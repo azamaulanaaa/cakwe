@@ -2,7 +2,9 @@
 
 use oci_client::Client;
 use oci_client::client::ClientConfig;
-use oci_client::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest};
+use oci_client::manifest::{
+    ImageIndexEntry, OciDescriptor, OciImageIndex, OciImageManifest, OciManifest,
+};
 
 use crate::Digest;
 use crate::error::{Error, Result};
@@ -66,12 +68,7 @@ impl Resolver {
 
         let mut layers = Vec::with_capacity(manifest.layers.len());
         for (descriptor, diff_id) in manifest.layers.iter().zip(&config.rootfs.diff_ids) {
-            layers.push(LayerMetadata {
-                digest: Digest::parse(&descriptor.digest)?,
-                diff_id: Digest::parse(diff_id)?,
-                media_type: MediaType::parse(&descriptor.media_type),
-                size: u64::try_from(descriptor.size).unwrap_or(0),
-            });
+            layers.push(layer_metadata(descriptor, diff_id)?);
         }
 
         Ok(ImageMetadata {
@@ -115,6 +112,17 @@ impl Resolver {
             }
         }
     }
+}
+
+/// Build the layer metadata from a manifest descriptor and a config diff ID.
+fn layer_metadata(descriptor: &OciDescriptor, diff_id: &str) -> Result<LayerMetadata> {
+    Ok(LayerMetadata {
+        digest: Digest::parse(&descriptor.digest)?,
+        diff_id: Digest::parse(diff_id)?,
+        media_type: MediaType::parse(&descriptor.media_type),
+        size: u64::try_from(descriptor.size).unwrap_or(0),
+        urls: descriptor.urls.clone().unwrap_or_default(),
+    })
 }
 
 /// Select the index entry for the platform.
@@ -171,9 +179,9 @@ fn available_platforms(index: &OciImageIndex) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::select_entry;
+    use super::{layer_metadata, select_entry};
     use crate::platform::{Architecture, Os, Platform};
-    use oci_client::manifest::OciImageIndex;
+    use oci_client::manifest::{OciDescriptor, OciImageIndex};
 
     const INDEX: &str = r#"{
         "schemaVersion": 2,
@@ -299,6 +307,21 @@ mod tests {
         let index = amd64_index()?;
         let platform = Platform::with_variant(Os::Linux, Architecture::Amd64, "v2");
         assert!(select_entry(&index, &platform).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn copies_the_layer_urls() -> Result<(), crate::Error> {
+        let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let descriptor = OciDescriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+            digest: digest.to_owned(),
+            size: 10,
+            urls: Some(vec!["https://example.com/layer".to_owned()]),
+            ..OciDescriptor::default()
+        };
+        let layer = layer_metadata(&descriptor, digest)?;
+        assert_eq!(layer.urls, vec!["https://example.com/layer".to_owned()]);
         Ok(())
     }
 }

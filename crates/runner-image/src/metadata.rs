@@ -115,6 +115,11 @@ pub struct LayerMetadata {
     pub media_type: MediaType,
     /// The size of the compressed blob in bytes.
     pub size: u64,
+    /// The additional URLs for the layer.
+    ///
+    /// The list is empty when the manifest has no additional URLs. The registry
+    /// is still the primary source.
+    pub urls: Vec<String>,
 }
 
 /// The image config fields that the runner uses.
@@ -207,6 +212,7 @@ mod tests {
                 diff_id: Digest::parse(diff_id)?,
                 media_type: MediaType::OciTarGzip,
                 size: 10,
+                urls: Vec::new(),
             });
         }
 
