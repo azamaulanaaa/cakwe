@@ -1,4 +1,6 @@
-# Project
+# runner
+
+A runner based on smolvm.
 
 ## License
 
