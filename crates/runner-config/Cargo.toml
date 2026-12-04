@@ -1,0 +1,9 @@
+[package]
+name = "runner-config"
+version = "0.1.0"
+edition = "2024"
+description = "Configuration library for runner, a runner based on smolvm"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
