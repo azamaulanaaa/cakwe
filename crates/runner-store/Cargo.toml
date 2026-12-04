@@ -1,0 +1,21 @@
+[package]
+name = "runner-store"
+version = "0.1.0"
+edition = "2024"
+description = "Content-addressed object storage for runner, a runner based on smolvm"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+hex = "0.4"
+object_store = "0.14"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }

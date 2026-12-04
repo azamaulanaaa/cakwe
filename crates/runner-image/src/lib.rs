@@ -39,17 +39,16 @@
 //! # }
 //! ```
 
-pub mod digest;
 pub mod error;
 pub mod metadata;
 pub mod platform;
 pub mod resolve;
 
-pub use digest::Digest;
 pub use error::{Error, PlatformError, Result};
 pub use metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
 pub use platform::{Architecture, Os, Platform};
 pub use resolve::Resolver;
+pub use runner_store::Digest;
 
 pub use oci_client::Reference;
 pub use oci_client::secrets::RegistryAuth;

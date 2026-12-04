@@ -1,0 +1,175 @@
+//! Object store tests that do not need a network.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStoreExt, PutPayload};
+use runner_store::{Digest, Error, Store};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "runner-store-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[tokio::test]
+async fn reads_and_writes_small_objects() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let bytes = b"{}";
+    let digest = Digest::from_bytes(bytes);
+
+    assert_eq!(store.get_bytes(&digest).await?, None);
+    store.put_bytes(&digest, bytes).await?;
+    assert_eq!(store.get_bytes(&digest).await?, Some(bytes.to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn copies_an_object_through_a_reader_and_writer() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let bytes = b"layer bytes";
+    let digest = Digest::from_bytes(bytes);
+
+    store.put(&digest, &bytes[..]).await?;
+    assert!(store.has(&digest).await?);
+
+    let mut output = Vec::new();
+    store.get(&digest, &mut output).await?;
+    assert_eq!(output, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_an_object_with_the_wrong_digest() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let digest = Digest::from_bytes(b"expected bytes");
+
+    let error = store.put_bytes(&digest, b"real bytes").await.err();
+    assert!(matches!(error, Some(Error::DigestMismatch { .. })));
+    assert!(!store.has(&digest).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reports_a_missing_object() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let digest = Digest::from_bytes(b"missing");
+
+    let mut output = Vec::new();
+    assert!(matches!(
+        store.get(&digest, &mut output).await,
+        Err(Error::NotFound { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_a_corrupt_object_on_read() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let digest = Digest::from_bytes(b"good bytes");
+    let path = ObjectPath::from(format!("blobs/sha256/{}", digest.hex()));
+    store
+        .objects()
+        .put(&path, PutPayload::from(b"bad bytes".to_vec()))
+        .await?;
+
+    let mut output = Vec::new();
+    let error = store.get(&digest, &mut output).await.err();
+    assert!(matches!(error, Some(Error::DigestMismatch { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn writes_an_object_with_a_buffered_writer() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let bytes = b"streamed bytes";
+    let digest = Digest::from_bytes(bytes);
+
+    let mut writer = store.writer(&digest);
+    writer.write_all(bytes).await?;
+    writer.shutdown().await?;
+
+    let mut output = Vec::new();
+    store.get(&digest, &mut output).await?;
+    assert_eq!(output, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reads_an_object_with_a_reader() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let bytes = b"layer bytes";
+    let digest = Digest::from_bytes(bytes);
+    store.put_bytes(&digest, bytes).await?;
+
+    let mut reader = store.reader(&digest).await?;
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).await?;
+    assert_eq!(output, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_reports_a_missing_object() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let digest = Digest::from_bytes(b"missing");
+
+    assert!(matches!(
+        store.reader(&digest).await,
+        Err(Error::NotFound { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn works_with_a_local_filesystem() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDir::new()?;
+    let local = LocalFileSystem::new_with_prefix(directory.path())?;
+    let store = Store::new(Arc::new(local));
+
+    let bytes = b"layer bytes";
+    let digest = Digest::from_bytes(bytes);
+    store.put_bytes(&digest, bytes).await?;
+    assert_eq!(store.get_bytes(&digest).await?, Some(bytes.to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn deletes_an_object() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let bytes = b"{}";
+    let digest = Digest::from_bytes(bytes);
+
+    store.put_bytes(&digest, bytes).await?;
+    store.delete(&digest).await?;
+    assert_eq!(store.get_bytes(&digest).await?, None);
+    store.delete(&digest).await?;
+    Ok(())
+}

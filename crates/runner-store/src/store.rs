@@ -1,0 +1,259 @@
+//! The content-addressed object store.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use futures_util::stream::BoxStream;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sha2::Digest as _;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::digest::Digest;
+use crate::error::{Error, Result};
+
+/// A buffered writer for one object.
+///
+/// The caller writes the object and calls `shutdown` to publish it. The writer
+/// does not verify the digest.
+pub type Writer = object_store::buffered::BufWriter;
+
+/// A reader for one object.
+///
+/// The reader does not verify the digest. Use [`Store::get`] for a verified
+/// copy.
+pub struct Reader {
+    stream: BoxStream<'static, object_store::Result<Bytes>>,
+    buffer: Bytes,
+    offset: usize,
+    done: bool,
+}
+
+impl Reader {
+    /// Create a reader from an object stream.
+    fn new(stream: BoxStream<'static, object_store::Result<Bytes>>) -> Self {
+        Self {
+            stream,
+            buffer: Bytes::new(),
+            offset: 0,
+            done: false,
+        }
+    }
+}
+
+impl AsyncRead for Reader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if self.offset < self.buffer.len() {
+                let start = self.offset;
+                let end = self.buffer.len().min(start.saturating_add(buf.remaining()));
+                buf.put_slice(&self.buffer[start..end]);
+                self.offset = end;
+                return Poll::Ready(Ok(()));
+            }
+            if self.done {
+                return Poll::Ready(Ok(()));
+            }
+            match self.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    self.buffer = bytes;
+                    self.offset = 0;
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    self.done = true;
+                    return Poll::Ready(Err(std::io::Error::other(error)));
+                }
+                Poll::Ready(None) => {
+                    self.done = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// A content-addressed object store.
+///
+/// Every object is keyed by its SHA-256 digest. The caller chooses the backend:
+/// `LocalFileSystem`, `InMemory`, S3, or a custom store.
+#[derive(Clone)]
+pub struct Store {
+    objects: Arc<dyn ObjectStore>,
+}
+
+impl Store {
+    /// Create a store from an object store.
+    ///
+    /// The caller chooses the backend and its location.
+    pub fn new(objects: Arc<dyn ObjectStore>) -> Self {
+        Self { objects }
+    }
+
+    /// Return the object store.
+    pub fn objects(&self) -> &Arc<dyn ObjectStore> {
+        &self.objects
+    }
+
+    /// Copy an object into the store.
+    ///
+    /// The function verifies the digest while it uploads the object. The
+    /// function publishes the object only when the digest matches. The writer
+    /// uses one PUT for a small object and a multipart upload for a large one.
+    pub async fn put(&self, digest: &Digest, mut reader: impl AsyncRead + Unpin) -> Result<()> {
+        let mut writer = self.writer(digest);
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+
+        loop {
+            let read = match reader.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(source) => {
+                    let _ = writer.abort().await;
+                    return Err(Error::Stream(source));
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            if let Err(source) = writer.write_all(&buffer[..read]).await {
+                let _ = writer.abort().await;
+                return Err(Error::Stream(source));
+            }
+        }
+
+        let actual = Digest::from_sha256(&hasher.finalize());
+        if actual != *digest {
+            let _ = writer.abort().await;
+            return Err(Error::DigestMismatch {
+                expected: digest.to_string(),
+                actual: actual.to_string(),
+            });
+        }
+
+        writer.shutdown().await.map_err(Error::Stream)?;
+        Ok(())
+    }
+
+    /// Copy a small object into the store.
+    ///
+    /// The function verifies the digest before it publishes the object. Use
+    /// [`Store::put`] for a large object.
+    pub async fn put_bytes(&self, digest: &Digest, bytes: &[u8]) -> Result<()> {
+        let actual = Digest::from_bytes(bytes);
+        if actual != *digest {
+            return Err(Error::DigestMismatch {
+                expected: digest.to_string(),
+                actual: actual.to_string(),
+            });
+        }
+        self.objects
+            .put(&content_path(digest), PutPayload::from(bytes.to_vec()))
+            .await?;
+        Ok(())
+    }
+
+    /// Copy an object to a writer.
+    ///
+    /// The function verifies the digest while it copies. The function writes
+    /// the bytes before it checks the digest, so the caller must discard the
+    /// output when the function returns an error.
+    pub async fn get(&self, digest: &Digest, mut writer: impl AsyncWrite + Unpin) -> Result<()> {
+        let mut reader = self.reader(digest).await?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+
+        loop {
+            let read = reader.read(&mut buffer).await.map_err(Error::Stream)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            writer
+                .write_all(&buffer[..read])
+                .await
+                .map_err(Error::Stream)?;
+        }
+        writer.flush().await.map_err(Error::Stream)?;
+
+        let actual = Digest::from_sha256(&hasher.finalize());
+        if actual != *digest {
+            return Err(Error::DigestMismatch {
+                expected: digest.to_string(),
+                actual: actual.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Read a small object.
+    ///
+    /// The function returns `None` when the object is absent.
+    pub async fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        match self.get(digest, &mut bytes).await {
+            Ok(()) => Ok(Some(bytes)),
+            Err(Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Return `true` when the object is in the store.
+    pub async fn has(&self, digest: &Digest) -> Result<bool> {
+        let object = content_path(digest);
+        match self.objects.head(&object).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Delete an object.
+    ///
+    /// The function does nothing when the object is absent. The function does
+    /// not check references.
+    pub async fn delete(&self, digest: &Digest) -> Result<()> {
+        match self.objects.delete(&content_path(digest)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Create a buffered writer for an object.
+    ///
+    /// The caller writes the object and calls `shutdown` to publish it. The
+    /// writer does not verify the digest.
+    pub fn writer(&self, digest: &Digest) -> Writer {
+        Writer::new(self.objects.clone(), content_path(digest))
+    }
+
+    /// Create a reader for an object.
+    ///
+    /// The reader does not verify the digest. Use [`Store::get`] for a verified
+    /// copy.
+    pub async fn reader(&self, digest: &Digest) -> Result<Reader> {
+        let object = content_path(digest);
+        let result = match self.objects.get(&object).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(Error::NotFound {
+                    key: object.to_string(),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Reader::new(result.into_stream()))
+    }
+}
+
+/// Return the object path for a digest.
+fn content_path(digest: &Digest) -> ObjectPath {
+    ObjectPath::from(format!("blobs/sha256/{}", digest.hex()))
+}

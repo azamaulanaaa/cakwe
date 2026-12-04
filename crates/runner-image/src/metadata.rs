@@ -11,7 +11,7 @@ use std::fmt;
 use oci_client::Reference;
 use oci_client::config::ConfigFile;
 
-use crate::digest::Digest;
+use crate::Digest;
 use crate::error::Result;
 use crate::platform::{Architecture, Os, Platform};
 
@@ -188,7 +188,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
-    use crate::digest::Digest;
+    use crate::Digest;
     use crate::platform::{Architecture, Os, Platform};
 
     const MANIFEST: &str =

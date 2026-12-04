@@ -3,6 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use sha2::Digest as _;
+
 use crate::error::{Error, Result};
 
 /// A content digest in the OCI form `algorithm:hex`.
@@ -34,6 +36,11 @@ impl Digest {
         })
     }
 
+    /// Hash `bytes` and return the digest.
+    pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        Self::from_sha256(&sha2::Sha256::digest(bytes.as_ref()))
+    }
+
     /// Return the algorithm name.
     ///
     /// The value is always `sha256`.
@@ -46,6 +53,13 @@ impl Digest {
     /// The hex part is lowercase.
     pub fn hex(&self) -> &str {
         &self.hex
+    }
+
+    /// Wrap a SHA-256 output.
+    pub(crate) fn from_sha256(bytes: &[u8]) -> Self {
+        Self {
+            hex: hex::encode(bytes),
+        }
     }
 }
 
@@ -86,6 +100,15 @@ mod tests {
                 "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn hashes_bytes() {
+        let digest = Digest::from_bytes(b"hello");
+        assert_eq!(
+            digest.hex(),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
     }
 }

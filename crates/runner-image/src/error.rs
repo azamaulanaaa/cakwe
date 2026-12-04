@@ -52,13 +52,9 @@ pub enum Error {
     #[error("the registry request failed: {0}")]
     Registry(#[source] Box<oci_client::errors::OciDistributionError>),
 
-    /// A digest is not valid.
-    #[error("the digest `{0}` is not valid: expected `sha256:` and 64 hex characters")]
-    InvalidDigest(String),
-
-    /// The digest algorithm is not supported.
-    #[error("the digest algorithm `{0}` is not supported: only sha256 is supported")]
-    UnsupportedDigest(String),
+    /// The object store request failed.
+    #[error(transparent)]
+    Store(#[from] runner_store::Error),
 
     /// The image config is not valid JSON.
     #[error("the image config is not valid JSON: {0}")]

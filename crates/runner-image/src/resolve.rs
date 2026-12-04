@@ -4,7 +4,7 @@ use oci_client::Client;
 use oci_client::client::ClientConfig;
 use oci_client::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest};
 
-use crate::digest::Digest;
+use crate::Digest;
 use crate::error::{Error, Result};
 use crate::metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
 use crate::platform::{Architecture, Os, Platform};
