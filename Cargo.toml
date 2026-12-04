@@ -5,8 +5,25 @@ edition = "2024"
 description = "A runner based on smolvm"
 license = "MIT OR Apache-2.0"
 
+[lints]
+workspace = true
+
 [workspace]
 members = ["crates/*"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
 
 [dependencies]
 runner-core = { path = "crates/runner-core" }

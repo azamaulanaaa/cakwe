@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "Core library for runner, a runner based on smolvm"
 license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
