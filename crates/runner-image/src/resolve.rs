@@ -1,17 +1,41 @@
 //! This module resolves a reference and a platform to image metadata.
 
-use oci_client::Client;
 use oci_client::client::ClientConfig;
 use oci_client::manifest::{
-    ImageIndexEntry, OciDescriptor, OciImageIndex, OciImageManifest, OciManifest,
+    IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, ImageIndexEntry,
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageIndex,
+    OciImageManifest, OciManifest,
 };
+use oci_client::secrets::RegistryAuth;
+use oci_client::{Client, Reference};
 
 use crate::Digest;
 use crate::error::{Error, Result};
 use crate::metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
 use crate::platform::{Architecture, Os, Platform};
 
-use oci_client::secrets::RegistryAuth;
+/// The manifest media types that the resolver accepts.
+const ACCEPTED_MANIFEST_TYPES: &[&str] = &[
+    OCI_IMAGE_INDEX_MEDIA_TYPE,
+    OCI_IMAGE_MEDIA_TYPE,
+    IMAGE_MANIFEST_LIST_MEDIA_TYPE,
+    IMAGE_MANIFEST_MEDIA_TYPE,
+];
+
+/// A resolved image with the raw manifest and config bytes.
+///
+/// The metadata is the parsed view. The raw bytes are the source of truth for
+/// the store. [`crate::ImageBuilder::pull`] consumes the bytes and keeps only
+/// the metadata.
+#[derive(Clone, Debug)]
+pub struct ResolvedImage {
+    /// The platform metadata.
+    pub metadata: ImageMetadata,
+    /// The raw platform manifest bytes.
+    pub manifest_bytes: Vec<u8>,
+    /// The raw image config bytes.
+    pub config_bytes: Vec<u8>,
+}
 
 /// Resolves image references against an OCI registry.
 ///
@@ -35,7 +59,7 @@ impl Resolver {
         }
     }
 
-    /// Resolve `source` to platform metadata.
+    /// Resolve `source` to platform metadata and raw image bytes.
     ///
     /// The function reads the manifest. If the manifest is an image index, the
     /// function selects the manifest for the platform. The function reads the
@@ -44,8 +68,9 @@ impl Resolver {
         &self,
         source: &ImageSource,
         auth: &RegistryAuth,
-    ) -> Result<ImageMetadata> {
-        let (index_digest, manifest, manifest_digest) = self.resolve_manifest(source, auth).await?;
+    ) -> Result<ResolvedImage> {
+        let (index_digest, manifest, manifest_bytes, manifest_digest) =
+            self.resolve_manifest(source, auth).await?;
 
         let config_digest = Digest::parse(&manifest.config.digest)?;
         let pinned = source
@@ -71,40 +96,83 @@ impl Resolver {
             layers.push(layer_metadata(descriptor, diff_id)?);
         }
 
-        Ok(ImageMetadata {
+        let metadata = ImageMetadata {
             source: source.clone(),
             index_digest,
             manifest_digest,
             config_digest,
             config: ImageConfig::from_config_file(&config),
             layers,
+        };
+
+        Ok(ResolvedImage {
+            metadata,
+            manifest_bytes,
+            config_bytes,
         })
+    }
+
+    /// Copy one blob from the registry to a writer.
+    ///
+    /// The OCI client verifies the compressed digest.
+    pub(crate) async fn pull_blob(
+        &self,
+        reference: &Reference,
+        layer: &LayerMetadata,
+        out: &mut runner_store::Writer,
+    ) -> Result<()> {
+        let descriptor = OciDescriptor {
+            media_type: layer.media_type.to_string(),
+            digest: layer.digest.to_string(),
+            size: i64::try_from(layer.size).unwrap_or(0),
+            urls: if layer.urls.is_empty() {
+                None
+            } else {
+                Some(layer.urls.clone())
+            },
+            ..OciDescriptor::default()
+        };
+        self.client.pull_blob(reference, &descriptor, out).await?;
+        Ok(())
     }
 
     /// Read the platform manifest.
     ///
-    /// The function follows one index level. The function returns three
-    /// values: the index digest, the image manifest, and the manifest digest.
-    /// The index digest is `None` when the reference points to an image
-    /// manifest.
+    /// The function follows one index level. The function returns four values:
+    /// the index digest, the image manifest, the raw manifest bytes, and the
+    /// manifest digest. The index digest is `None` when the reference points to
+    /// an image manifest.
     async fn resolve_manifest(
         &self,
         source: &ImageSource,
         auth: &RegistryAuth,
-    ) -> Result<(Option<Digest>, OciImageManifest, Digest)> {
-        let (manifest, digest) = self.client.pull_manifest(source.reference(), auth).await?;
+    ) -> Result<(Option<Digest>, OciImageManifest, Vec<u8>, Digest)> {
+        let (bytes, digest) = self
+            .client
+            .pull_manifest_raw(source.reference(), auth, ACCEPTED_MANIFEST_TYPES)
+            .await?;
         let digest = Digest::parse(&digest)?;
+        let manifest: OciManifest =
+            serde_json::from_slice(bytes.as_ref()).map_err(Error::Manifest)?;
 
         match manifest {
-            OciManifest::Image(manifest) => Ok((None, manifest, digest)),
+            OciManifest::Image(manifest) => Ok((None, manifest, bytes.to_vec(), digest)),
             OciManifest::ImageIndex(index) => {
                 let entry = select_entry(&index, source.platform())?;
                 let pinned = source.reference().clone_with_digest(entry.digest.clone());
-                let (manifest, platform_digest) = self.client.pull_manifest(&pinned, auth).await?;
+                let (bytes, platform_digest) = self
+                    .client
+                    .pull_manifest_raw(&pinned, auth, ACCEPTED_MANIFEST_TYPES)
+                    .await?;
+                let manifest: OciManifest =
+                    serde_json::from_slice(bytes.as_ref()).map_err(Error::Manifest)?;
                 match manifest {
-                    OciManifest::Image(manifest) => {
-                        Ok((Some(digest), manifest, Digest::parse(&platform_digest)?))
-                    }
+                    OciManifest::Image(manifest) => Ok((
+                        Some(digest),
+                        manifest,
+                        bytes.to_vec(),
+                        Digest::parse(&platform_digest)?,
+                    )),
                     OciManifest::ImageIndex(_) => Err(Error::NestedIndex {
                         digest: entry.digest.clone(),
                     }),

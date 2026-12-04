@@ -1293,6 +1293,7 @@ version = "0.1.0"
 name = "runner-image"
 version = "0.1.0"
 dependencies = [
+ "object_store",
  "oci-client",
  "runner-store",
  "serde_json",

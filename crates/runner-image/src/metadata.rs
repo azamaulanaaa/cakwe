@@ -89,6 +89,12 @@ impl ImageSource {
     pub fn platform(&self) -> &Platform {
         &self.platform
     }
+
+    /// Return the source with another platform.
+    pub fn with_platform(mut self, platform: Platform) -> Self {
+        self.platform = platform;
+        self
+    }
 }
 
 impl fmt::Display for ImageSource {

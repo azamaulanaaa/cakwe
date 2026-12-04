@@ -16,7 +16,7 @@ pub enum PlatformError {
     Whitespace,
 }
 
-/// An error from image resolution.
+/// An error from image resolution or pulling.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The image reference is not valid.
@@ -56,9 +56,17 @@ pub enum Error {
     #[error(transparent)]
     Store(#[from] runner_store::Error),
 
+    /// The image manifest is not valid JSON.
+    #[error("the image manifest is not valid JSON: {0}")]
+    Manifest(#[source] serde_json::Error),
+
     /// The image config is not valid JSON.
     #[error("the image config is not valid JSON: {0}")]
     Config(#[source] serde_json::Error),
+
+    /// The image stream failed.
+    #[error("the image stream failed: {0}")]
+    Stream(#[source] std::io::Error),
 
     /// The manifest and the config have different layer counts.
     #[error("the manifest has {manifest} layers, and the config has {config} layers")]
