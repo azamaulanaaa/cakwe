@@ -1,0 +1,91 @@
+//! Content digests.
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::error::{Error, Result};
+
+/// A content digest in the OCI form `algorithm:hex`.
+///
+/// The crate accepts only SHA-256. Registries and image manifests use SHA-256.
+/// The crate can verify SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Digest {
+    hex: String,
+}
+
+impl Digest {
+    /// Read a digest in the form `sha256:<64 hex characters>`.
+    ///
+    /// The function converts the hex part to lowercase. An uppercase digest and
+    /// its lowercase form compare equal.
+    pub fn parse(text: &str) -> Result<Self> {
+        let Some((algorithm, hex)) = text.split_once(':') else {
+            return Err(Error::InvalidDigest(text.to_owned()));
+        };
+        if algorithm != "sha256" {
+            return Err(Error::UnsupportedDigest(algorithm.to_owned()));
+        }
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::InvalidDigest(text.to_owned()));
+        }
+        Ok(Self {
+            hex: hex.to_ascii_lowercase(),
+        })
+    }
+
+    /// Return the algorithm name.
+    ///
+    /// The value is always `sha256`.
+    pub fn algorithm(&self) -> &'static str {
+        "sha256"
+    }
+
+    /// Return the hex part of the digest.
+    ///
+    /// The hex part is lowercase.
+    pub fn hex(&self) -> &str {
+        &self.hex
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{}", self.algorithm(), self.hex)
+    }
+}
+
+impl FromStr for Digest {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        Self::parse(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Digest;
+
+    #[test]
+    fn parses_and_normalizes_sha256() -> Result<(), super::Error> {
+        let upper = "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let parsed = Digest::parse(upper)?;
+        assert_eq!(parsed.hex(), "a".repeat(64));
+        assert_eq!(parsed.algorithm(), "sha256");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bad_digests() {
+        assert!(Digest::parse("sha256:abc").is_err());
+        assert!(Digest::parse("sha512:abc").is_err());
+        assert!(Digest::parse("no-colon").is_err());
+        assert!(
+            Digest::parse(
+                "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+            )
+            .is_err()
+        );
+    }
+}
