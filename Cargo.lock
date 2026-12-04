@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "runner"
 version = "0.1.0"
+dependencies = [
+ "runner-core",
+]
+
+[[package]]
+name = "runner-core"
+version = "0.1.0"
