@@ -25,7 +25,8 @@
 //!     .control_timeout(Duration::from_secs(30))
 //!     .start()?;
 //!
-//! let request = ExecRequest::new("/bin/echo").arg("hello");
+//! // The first argument is `argv[0]`; without one, the program path is used.
+//! let request = ExecRequest::new("/bin/echo").arg("echo").arg("hello");
 //! let stdout = std::io::stdout();
 //! let stderr = std::io::stderr();
 //! let mut process = vm.exec(&request, None, stdout.as_fd(), stderr.as_fd())?;
