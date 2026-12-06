@@ -48,6 +48,10 @@ pub enum Error {
     #[error("the path is not valid UTF-8: `{0}`")]
     InvalidPath(PathBuf),
 
+    /// A layer path is not absolute.
+    #[error("the layer path must be absolute: `{0}`")]
+    InvalidLayerPath(PathBuf),
+
     /// The layer bytes do not match the layer digest.
     #[error(
         "the layer with digest `{expected}` has different bytes. The actual digest is `{actual}`"
@@ -72,6 +76,7 @@ impl Error {
             Self::InvalidSize(_) => "disk.invalid_size",
             Self::SizeTooSmall { .. } => "disk.size_too_small",
             Self::InvalidPath(_) => "disk.invalid_path",
+            Self::InvalidLayerPath(_) => "disk.invalid_layer_path",
             Self::LayerDigest { .. } => "disk.layer_digest",
         }
     }
@@ -99,6 +104,7 @@ mod tests {
             "disk.invalid_size",
             "disk.size_too_small",
             "disk.invalid_path",
+            "disk.invalid_layer_path",
             "disk.layer_digest",
         ];
         let unique: BTreeSet<_> = codes.iter().collect();

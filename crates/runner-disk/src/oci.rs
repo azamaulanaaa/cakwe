@@ -215,6 +215,37 @@ impl OciLayers {
     }
 }
 
+/// Build one tar layer that contains one file.
+///
+/// The layer stores `bytes` at `path` with `mode`, owner `0:0`, and time 0.
+/// The digest is the sha256 of the tar bytes, so the same input always yields
+/// the same layer and the same base-disk key.
+///
+/// `path` must be absolute. The tar entry drops the leading slash.
+pub fn file_layer(path: &str, mode: u32, bytes: &[u8]) -> Result<(Digest, Vec<u8>)> {
+    if !path.starts_with('/') || path.len() < 2 {
+        return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+    }
+
+    let mut archive = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut archive);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(bytes.len() as u64);
+        header.set_mode(mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder.append_data(&mut header, path.trim_start_matches('/'), bytes)?;
+        builder.finish()?;
+    }
+
+    let digest = Digest::from_reader(archive.as_slice())?;
+    Ok((digest, archive))
+}
+
 /// Return the bytes that one layer needs in the image.
 fn measure_file(path: &Path) -> Result<u64> {
     let file = File::open(path)?;
@@ -230,4 +261,50 @@ fn measure_file(path: &Path) -> Result<u64> {
     }
 
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tar::Archive;
+
+    use super::file_layer;
+    use crate::error::{Error, Result};
+    use runner_store::Digest;
+
+    #[test]
+    fn the_file_layer_is_stable() -> Result<()> {
+        let first = file_layer("/.runner/agent", 0o755, b"binary")?;
+        let second = file_layer("/.runner/agent", 0o755, b"binary")?;
+
+        assert_eq!(first.0, second.0);
+        assert_eq!(first.1, second.1);
+        assert_eq!(first.0, Digest::from_reader(first.1.as_slice())?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_file_layer_keeps_the_path_mode_and_bytes() -> Result<()> {
+        let (_, bytes) = file_layer("/.runner/agent", 0o755, b"binary")?;
+        let mut archive = Archive::new(bytes.as_slice());
+        let mut entries = archive.entries()?;
+        let entry = entries
+            .next()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))??;
+
+        assert_eq!(entry.path()?.as_ref(), Path::new(".runner/agent"));
+        assert_eq!(entry.header().mode()?, 0o755);
+        assert_eq!(entry.header().uid()?, 0);
+        assert_eq!(entry.header().mtime()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_relative_layer_path_is_rejected() {
+        assert!(matches!(
+            file_layer("relative", 0o755, b""),
+            Err(Error::InvalidLayerPath(_))
+        ));
+    }
 }

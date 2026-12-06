@@ -131,7 +131,7 @@ pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
 pub use error::{Error, Result};
 pub use ext4::{Ext4Disk, Ext4Image};
 pub use job::{FromBase, JobDisk, create_job};
-pub use oci::{LayerPlan, OciLayers, PreparedLayers};
+pub use oci::{LayerPlan, OciLayers, PreparedLayers, file_layer};
 pub use qcow2::{QcowImage, convert};
 pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, plan_size};
 pub use store::StoredDisk;
