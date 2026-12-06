@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::console::Console;
 use crate::control::Control;
+use crate::disk::DiskAttachment;
 use crate::error::{Error, Result};
 
 /// The default idle command.
@@ -28,6 +29,7 @@ pub struct VmConfig {
     pub(crate) idle: Vec<String>,
     pub(crate) network: bool,
     pub(crate) console: Console,
+    pub(crate) disks: Vec<DiskAttachment>,
 }
 
 impl VmConfig {
@@ -46,6 +48,7 @@ impl VmConfig {
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
             network: true,
             console: Console::new(),
+            disks: Vec::new(),
         }
     }
 
@@ -57,6 +60,11 @@ impl VmConfig {
     /// Return the console configuration.
     pub fn console(&self) -> &Console {
         &self.console
+    }
+
+    /// Return the attached disks.
+    pub fn disks(&self) -> &[DiskAttachment] {
+        &self.disks
     }
 
     /// Check the configuration before starting a worker.
@@ -78,6 +86,28 @@ impl VmConfig {
             return Err(Error::MissingRootDisk(self.root_disk.clone()));
         }
 
+        let mut ids = std::collections::BTreeSet::new();
+        for disk in &self.disks {
+            if disk.id().is_empty() || disk.id() == "vda" {
+                return Err(Error::InvalidDisk(format!(
+                    "disk id must be set and must not be vda: {}",
+                    disk.id()
+                )));
+            }
+            if !ids.insert(disk.id()) {
+                return Err(Error::InvalidDisk(format!(
+                    "duplicate disk id: {}",
+                    disk.id()
+                )));
+            }
+            if !disk.path().is_file() {
+                return Err(Error::InvalidDisk(format!(
+                    "disk does not exist: {}",
+                    disk.path().display()
+                )));
+            }
+        }
+
         Ok(())
     }
 }
@@ -95,6 +125,7 @@ impl VmBuilder {
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
             network: true,
             console: Console::new(),
+            disks: Vec::new(),
         }
     }
 }
@@ -157,6 +188,7 @@ pub struct VmBuilder {
     idle: Vec<String>,
     network: bool,
     console: Console,
+    disks: Vec<DiskAttachment>,
 }
 
 impl VmBuilder {
@@ -208,6 +240,18 @@ impl VmBuilder {
         self
     }
 
+    /// Attach one qcow2 block device.
+    pub fn disk(mut self, disk: DiskAttachment) -> Self {
+        self.disks.push(disk);
+        self
+    }
+
+    /// Attach several qcow2 block devices.
+    pub fn disks(mut self, disks: impl IntoIterator<Item = DiskAttachment>) -> Self {
+        self.disks.extend(disks);
+        self
+    }
+
     /// Build the configuration.
     ///
     /// The control endpoint is required.
@@ -226,6 +270,7 @@ impl VmBuilder {
             idle: self.idle,
             network: self.network,
             console: self.console,
+            disks: self.disks,
         })
     }
 }
@@ -281,6 +326,33 @@ mod tests {
     }
 
     #[test]
+    fn validates_disk_attachments() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::NamedTempFile::new()?;
+        let disk = tempfile::NamedTempFile::new()?;
+        let config = VmConfig::builder(root.path())
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .disk(DiskAttachment::new("vdb", disk.path()))
+            .build()?;
+
+        config.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_the_root_device_as_an_attachment()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::NamedTempFile::new()?;
+        let disk = tempfile::NamedTempFile::new()?;
+        let config = VmConfig::builder(root.path())
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .disk(DiskAttachment::new("vda", disk.path()))
+            .build()?;
+
+        assert!(matches!(config.validate(), Err(Error::InvalidDisk(_))));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_a_missing_root_disk() {
         let config = VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock");
         assert!(matches!(config.validate(), Err(Error::MissingRootDisk(_))));
@@ -314,9 +386,11 @@ mod tests {
     fn round_trips_through_the_worker_config() -> std::result::Result<(), Box<dyn std::error::Error>>
     {
         let file = tempfile::NamedTempFile::new()?;
+        let disk = tempfile::NamedTempFile::new()?;
         let config = VmConfig::builder(file.path())
             .control(Control::unix_socket("/tmp/runner.sock"))
             .shutdown_timeout(Duration::from_secs(3))
+            .disk(DiskAttachment::new("vdb", disk.path()))
             .build()?;
 
         let json = serde_json::to_vec(&config)?;
@@ -324,6 +398,7 @@ mod tests {
 
         assert_eq!(decoded.control(), config.control());
         assert_eq!(decoded.shutdown_timeout, config.shutdown_timeout);
+        assert_eq!(decoded.disks[0].id(), "vdb");
         Ok(())
     }
 }

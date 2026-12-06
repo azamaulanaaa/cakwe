@@ -87,6 +87,13 @@ fn run(config: VmConfig) -> Result<()> {
     devices.add(init_fs);
     devices.add(root);
 
+    for disk in &config.disks {
+        let path = path_str(disk.path())?;
+        let mut device = BlockDevice::new(disk.id(), path, DiskFormat::Qcow2)?;
+        device.set_read_only(disk.is_read_only());
+        devices.add(device);
+    }
+
     let mut console = ConsoleDevice::builder();
     console.add_default_console(None, Some(stdout.as_fd()), Some(stderr.as_fd()))?;
     let console = console.build()?;

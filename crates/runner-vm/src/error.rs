@@ -19,6 +19,9 @@ pub enum Error {
     /// The configuration is not usable.
     #[error("invalid VM configuration: {0}")]
     InvalidConfiguration(&'static str),
+    /// A disk attachment is not usable.
+    #[error("invalid disk attachment: {0}")]
+    InvalidDisk(String),
     /// The control timeout does not fit in the libkrun API.
     #[error("the control timeout is too large: {0:?}")]
     InvalidTimeout(Duration),

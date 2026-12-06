@@ -88,6 +88,7 @@
 pub mod config;
 pub mod console;
 pub mod control;
+pub mod disk;
 pub mod error;
 pub mod state;
 pub mod vm;
@@ -96,6 +97,7 @@ pub mod worker;
 pub use config::{VmBuilder, VmConfig};
 pub use console::{Console, ConsoleOutput};
 pub use control::Control;
+pub use disk::DiskAttachment;
 pub use error::{Error, Result};
 pub use krun_init_blob::{Controller, ExecRequest, Process};
 pub use state::VmState;
