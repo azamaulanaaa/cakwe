@@ -1489,6 +1489,7 @@ dependencies = [
  "flate2",
  "imago",
  "object_store",
+ "runner-image",
  "runner-store",
  "ruzstd",
  "sha2 0.10.9",

@@ -2,7 +2,7 @@
 name = "runner-disk"
 version = "0.1.0"
 edition = "2024"
-description = "Build bootable ext4 and qcow2 disks for runner, a runner based on smolvm"
+description = "Build a bootable qcow2 rootfs from OCI layer data for runner, a runner based on smolvm"
 license = "MIT OR Apache-2.0"
 
 [lints]
@@ -15,6 +15,8 @@ imago = { version = "0.2.6", default-features = false, features = ["sync"] }
 runner-store = { path = "../runner-store" }
 ruzstd = "0.9"
 sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs"] }
 uuid = { version = "1", default-features = false }
@@ -22,6 +24,5 @@ uuid = { version = "1", default-features = false }
 [dev-dependencies]
 anyhow = "1"
 object_store = "0.14"
-tar = "0.4"
-tempfile = "3"
+runner-image = { path = "../runner-image" }
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }

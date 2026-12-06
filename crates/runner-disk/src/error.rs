@@ -29,9 +29,27 @@ pub enum Error {
     #[error("the size {0} is not a multiple of one ext4 block group (128 MiB)")]
     InvalidSize(u64),
 
+    /// The requested size is smaller than the layers need.
+    #[error("the requested size {requested} is smaller than the planned size {planned}")]
+    SizeTooSmall {
+        /// The size that the layers need.
+        planned: u64,
+        /// The size that the caller requested.
+        requested: u64,
+    },
+
     /// A path has no usable text form.
     #[error("the path `{0}` has no usable text form")]
     InvalidPath(String),
+
+    /// The layer bytes do not match the layer digest.
+    #[error("the layer digest `{expected}` does not match the bytes `{actual}`")]
+    LayerDigest {
+        /// The digest that the caller supplied.
+        expected: Digest,
+        /// The digest of the bytes.
+        actual: Digest,
+    },
 }
 
 /// A result with [`Error`] as the error type.

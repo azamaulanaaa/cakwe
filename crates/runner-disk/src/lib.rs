@@ -1,24 +1,58 @@
-//! Build bootable ext4 and qcow2 disks.
+//! Build a bootable qcow2 rootfs from OCI layer data.
 //!
-//! The crate is the disk layer for `runner`:
+//! The crate separates these concerns:
 //!
-//! - [`ext4`] writes a raw ext4 image from tar streams
-//! - [`qcow2`] converts the raw image into a standalone qcow2 image
-//! - [`store`] compresses and stores the qcow2 artifact
-//! - [`job`] creates a writable qcow2 overlay over a qcow2 base
+//! - [`ext4`] writes a raw ext4 image.
+//! - [`qcow2`] converts the raw image into a standalone qcow2 image.
+//! - [`oci`] resolves OCI layers, verifies their digests, and injects them into
+//!   an [`Ext4Disk`].
+//! - [`job`] creates a writable qcow2 overlay over a qcow2 base.
+//! - [`DiskBuilder`] composes them and stores the artifact.
 //!
 //! The crate is pure Rust. It does not call `mke2fs`, `qemu-img`, or any other
 //! host tool. The ext4 formatter is [`arcbox_ext4`], which also applies OCI
 //! whiteouts. The qcow2 writer is [`imago`], the same library that libkrun uses
 //! to read qcow2.
 //!
-//! The crate does not know about registries, image manifests, or image
-//! metadata. Layer resolution lives in a higher layer.
+//! # Example
 //!
-//! # Size
+//! ```no_run
+//! use std::io::Cursor;
 //!
-//! The ext4 image size must be a multiple of one block group, which is 128 MiB
-//! with 4096-byte blocks. [`plan_size`] applies that rule.
+//! use runner_disk::DiskBuilder;
+//! use runner_store::{Digest, Store};
+//!
+//! # async fn example(store: Store, bytes: Vec<u8>, digest: Digest)
+//! # -> Result<(), runner_disk::Error> {
+//! let disk = DiskBuilder::new(store)
+//!     .layer(Cursor::new(bytes), digest)
+//!     .build()
+//!     .await?;
+//! println!("{}", disk.digest());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The stages are also available separately:
+//!
+//! ```no_run
+//! use runner_disk::{Ext4Disk, OciLayers};
+//! use runner_store::{Digest, Store};
+//!
+//! # async fn example(store: Store, digest: Digest) -> Result<(), runner_disk::Error> {
+//! let prepared = OciLayers::new(store).stored_layer(digest).prepare().await?;
+//!
+//! let mut disk = Ext4Disk::create(
+//!     std::path::Path::new("/tmp/image.ext4"),
+//!     prepared.plan().planned_size(),
+//!     prepared.plan().seed(),
+//! )?;
+//! prepared.inject(&mut disk)?;
+//! let image = disk.finish()?;
+//! # let _ = image;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # Boot contract
 //!
@@ -29,18 +63,40 @@
 //! BlockDevice::new("vda", job_path, DiskFormat::Qcow2)
 //! set_root_disk_remount("/dev/vda", Some("ext4"), None)
 //! ```
+//!
+//! # Size
+//!
+//! The base image size must be a multiple of one ext4 block group, which is
+//! 128 MiB with 4096-byte blocks. [`plan_size`] applies that rule.
+//!
+//! The base size is also the job's hard disk limit, because a qcow2 overlay
+//! cannot be larger than its backing file. Set it deliberately with
+//! [`DiskBuilder::size`]:
+//!
+//! - the value must be a multiple of 128 MiB and at least the planned size
+//! - the guest cannot write more than the value
+//! - the overlay starts empty and grows as the guest writes, up to that value
+//! - the stored artifact stays small, because unwritten blocks compress
+//!
+//! The limit is per job. Concurrent jobs can each use up to the limit, so plan
+//! the host for `concurrency × limit`, and keep the workspace and build caches
+//! on separate, independently bounded storage.
 
+pub mod builder;
 pub mod error;
 pub mod ext4;
 pub mod job;
+pub mod oci;
 pub mod qcow2;
 pub mod size;
 pub mod store;
 mod tar;
 
+pub use builder::{DiskBuilder, FromLayers};
 pub use error::{Error, Result};
 pub use ext4::{Ext4Disk, Ext4Image};
 pub use job::{JobDisk, create_job};
+pub use oci::{LayerPlan, OciLayers, PreparedLayers};
 pub use qcow2::{QcowImage, convert};
 pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, plan_size};
 pub use store::StoredDisk;
