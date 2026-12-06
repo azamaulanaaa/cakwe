@@ -3,9 +3,14 @@
 //! The parent re-execs the current binary with [`WORKER_ENV`] set. The worker
 //! reads a serialized [`VmConfig`] from [`CONFIG_ENV`], drives libkrun, and
 //! reads `pause`/`resume` commands from stdin.
+//!
+//! The worker reports startup through the file named by [`STATUS_ENV`]. The
+//! parent reads that file while it waits for the worker, so a setup failure
+//! returns at once instead of burning the control timeout.
 
-use std::io::BufRead;
+use std::io::{BufRead, Write as _};
 use std::os::fd::AsFd;
+use std::path::Path;
 
 use krun::{
     BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, Payload,
@@ -23,6 +28,12 @@ pub(crate) const WORKER_ENV: &str = "RUNNER_VM_WORKER";
 /// The environment variable that names the worker configuration file.
 pub(crate) const CONFIG_ENV: &str = "RUNNER_VM_CONFIG";
 
+/// The environment variable that names the startup status file.
+pub(crate) const STATUS_ENV: &str = "RUNNER_VM_STATUS";
+
+/// The largest status line the worker writes.
+const MAX_STATUS_CHARS: usize = 1024;
+
 /// The vsock CID for a single-job VM.
 const VSOCK_CID: u64 = 3;
 
@@ -37,8 +48,20 @@ pub fn is_worker() -> bool {
 /// Run the worker mode selected by [`is_worker`].
 ///
 /// The function reads the configuration file named by [`CONFIG_ENV`], boots
-/// the VM, and runs until it exits.
+/// the VM, and runs until it exits. Startup failures are written to the status
+/// file before the error is returned.
 pub fn worker_main() -> Result<()> {
+    match worker_start() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            report(&format!("failed: {error}"));
+            Err(error)
+        }
+    }
+}
+
+/// Read the configuration and run the worker.
+fn worker_start() -> Result<()> {
     let path = std::env::var_os(CONFIG_ENV)
         .ok_or(Error::InvalidConfiguration("worker config path is missing"))?;
     let bytes = std::fs::read(path)?;
@@ -109,6 +132,8 @@ fn run(config: VmConfig) -> Result<()> {
         .build()?;
 
     let handle = vmm.handle()?;
+    report("ready");
+
     std::thread::spawn(move || command_loop(handle));
 
     vmm.run();
@@ -137,8 +162,72 @@ fn command_loop(handle: VmmHandle) {
     }
 }
 
+/// Write one status line to the parent, best effort.
+fn report(line: &str) {
+    let Some(path) = std::env::var_os(STATUS_ENV) else {
+        return;
+    };
+    let _ = write_status(Path::new(&path), line);
+}
+
+/// Replace the status file with one line.
+///
+/// The parent reads the file until it sees the trailing newline, so a partial
+/// write is never mistaken for the final status.
+fn write_status(path: &Path, line: &str) -> std::io::Result<()> {
+    let text = status_line(line);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.flush()
+}
+
+/// Return `line` as one bounded, single-line status line.
+fn status_line(line: &str) -> String {
+    let mut text: String = line
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(MAX_STATUS_CHARS)
+        .collect();
+    text.push('\n');
+    text
+}
+
 /// Return a path as UTF-8.
 fn path_str(path: &std::path::Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::NonUtf8Path(path.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_line_is_bounded_and_single_line() {
+        let line = status_line(&format!("failed: a\nb\tc{}", "x".repeat(MAX_STATUS_CHARS)));
+
+        assert_eq!(line.chars().count(), MAX_STATUS_CHARS + 1);
+        assert!(line.starts_with("failed: a b c"));
+        assert!(line.ends_with('\n'));
+        assert!(!line.trim_end().contains('\n'));
+    }
+
+    #[test]
+    fn writes_the_status_file() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+
+        write_status(file.path(), "ready")?;
+
+        assert_eq!(std::fs::read_to_string(file.path())?, "ready\n");
+        Ok(())
+    }
 }

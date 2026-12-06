@@ -14,7 +14,10 @@ use crate::console::ConsoleOutput;
 use crate::control::Control;
 use crate::error::{Error, Result};
 use crate::state::VmState;
-use crate::worker::{CONFIG_ENV, WORKER_ENV};
+use crate::worker::{CONFIG_ENV, STATUS_ENV, WORKER_ENV};
+
+/// How long to wait between startup status checks.
+const STARTUP_POLL: Duration = Duration::from_millis(2);
 
 /// A running job VM.
 ///
@@ -36,24 +39,31 @@ impl Vm {
     ///
     /// The current executable is re-executed in worker mode. The binary must
     /// dispatch [`crate::worker_main`] when [`crate::is_worker`] is true.
+    ///
+    /// The call returns as soon as the worker has built the VMM. A worker that
+    /// fails during startup reports the error instead of blocking the caller
+    /// for the whole control timeout.
     pub fn start(config: VmConfig) -> Result<Self> {
         config.validate()?;
 
         let socket = match &config.control {
             Control::UnixSocket(path) => path_str(path)?.to_owned(),
         };
-        let timeout_ms = u32::try_from(config.control_timeout.as_millis())
-            .map_err(|_| Error::InvalidTimeout(config.control_timeout))?;
+        let control_timeout = config.control_timeout;
+        u32::try_from(control_timeout.as_millis())
+            .map_err(|_| Error::InvalidTimeout(control_timeout))?;
         let shutdown_timeout = config.shutdown_timeout;
         let json = serde_json::to_vec(&config)?;
 
         let config_file = tempfile::NamedTempFile::new()?;
         std::fs::write(config_file.path(), json)?;
+        let status_file = tempfile::NamedTempFile::new()?;
 
         let executable = std::env::current_exe()?;
         let mut child = Command::new(executable)
             .env(WORKER_ENV, "1")
             .env(CONFIG_ENV, config_file.path())
+            .env(STATUS_ENV, status_file.path())
             .stdin(Stdio::piped())
             .stdout(console_stdio(config.console.stdout_output())?)
             .stderr(console_stdio(config.console.stderr_output())?)
@@ -61,21 +71,30 @@ impl Vm {
             .map_err(Error::Spawn)?;
 
         let Some(command) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_worker(&mut child);
             return Err(Error::InvalidConfiguration("worker stdin is unavailable"));
         };
 
-        let controller = match Controller::open(&socket, timeout_ms) {
+        let deadline = Instant::now() + control_timeout;
+        if let Err(error) = await_ready(status_file.path(), deadline, &mut child) {
+            stop_worker(&mut child);
+            return Err(error);
+        }
+
+        // Readiness means the worker has already read both files.
+        drop(config_file);
+        drop(status_file);
+
+        // The timeout is validated above, so the remaining budget fits.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+        let controller = match Controller::open(&socket, remaining_ms) {
             Ok(controller) => controller,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_worker(&mut child);
                 return Err(error.into());
             }
         };
-
-        drop(config_file);
 
         Ok(Self {
             controller,
@@ -278,6 +297,57 @@ pub fn run<T>(config: &VmConfig, session: impl FnOnce(&Controller) -> Result<T>)
     }
 }
 
+/// Wait for the worker's startup status.
+///
+/// The worker writes one line to the status file. A line is only final once it
+/// ends with a newline, so a partially written file is retried.
+fn await_ready(path: &Path, deadline: Instant, child: &mut Child) -> Result<()> {
+    loop {
+        if let Some(line) = completed_status(path)? {
+            return parse_ready(&line);
+        }
+
+        if let Some(status) = child.try_wait()? {
+            return Err(Error::WorkerExitedBeforeStart(status));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::StartupTimeout);
+        }
+        std::thread::sleep(remaining.min(STARTUP_POLL));
+    }
+}
+
+/// Return the status line if the worker finished writing it.
+fn completed_status(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.ends_with('\n') => Ok(Some(text.trim().to_owned())),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Interpret the startup status line.
+fn parse_ready(line: &str) -> Result<()> {
+    if line == "ready" {
+        return Ok(());
+    }
+    if let Some(reason) = line.strip_prefix("failed: ") {
+        return Err(Error::WorkerStartup(reason.to_owned()));
+    }
+    Err(Error::WorkerStartup(format!(
+        "unexpected startup status: {line}"
+    )))
+}
+
+/// Kill and reap a worker that could not start.
+fn stop_worker(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Check a worker exit status.
 fn check_status(status: ExitStatus) -> Result<()> {
     if status.success() {
@@ -398,6 +468,132 @@ mod tests {
     use std::io::Read;
 
     use super::*;
+
+    fn status_file(
+        text: &str,
+    ) -> std::result::Result<tempfile::NamedTempFile, Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), text)?;
+        Ok(file)
+    }
+
+    fn sleeping_child() -> std::io::Result<Child> {
+        Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    }
+
+    fn stop(child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn accepts_the_ready_status() {
+        assert!(parse_ready("ready").is_ok());
+    }
+
+    #[test]
+    fn reports_the_worker_failure_reason() {
+        assert!(matches!(
+            parse_ready("failed: no /dev/kvm"),
+            Err(Error::WorkerStartup(reason)) if reason == "no /dev/kvm"
+        ));
+    }
+
+    #[test]
+    fn rejects_an_unknown_status() {
+        assert!(matches!(
+            parse_ready("starting"),
+            Err(Error::WorkerStartup(_))
+        ));
+    }
+
+    #[test]
+    fn waits_for_the_trailing_newline() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let partial = status_file("rea")?;
+        assert!(completed_status(partial.path())?.is_none());
+
+        let complete = status_file("ready\n")?;
+        assert_eq!(completed_status(complete.path())?.as_deref(), Some("ready"));
+        Ok(())
+    }
+
+    #[test]
+    fn returns_when_the_worker_reports_ready() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let file = status_file("ready\n")?;
+        let mut child = sleeping_child()?;
+
+        let result = await_ready(
+            file.path(),
+            Instant::now() + Duration::from_secs(5),
+            &mut child,
+        );
+        stop(&mut child);
+
+        assert!(result.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_a_worker_startup_failure() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = status_file("failed: no /dev/kvm\n")?;
+        let mut child = sleeping_child()?;
+
+        let result = await_ready(
+            file.path(),
+            Instant::now() + Duration::from_secs(5),
+            &mut child,
+        );
+        stop(&mut child);
+
+        assert!(matches!(result, Err(Error::WorkerStartup(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn times_out_when_the_worker_is_silent() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut child = sleeping_child()?;
+
+        let result = await_ready(
+            file.path(),
+            Instant::now() + Duration::from_millis(20),
+            &mut child,
+        );
+        stop(&mut child);
+
+        assert!(matches!(result, Err(Error::StartupTimeout)));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_a_worker_that_exits_early() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let result = await_ready(
+            file.path(),
+            Instant::now() + Duration::from_secs(5),
+            &mut child,
+        );
+        let _ = child.wait();
+
+        assert!(matches!(result, Err(Error::WorkerExitedBeforeStart(_))));
+        Ok(())
+    }
 
     #[test]
     fn writes_signal_bytes() -> std::result::Result<(), Box<dyn std::error::Error>> {

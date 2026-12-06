@@ -58,6 +58,10 @@
 //! [`Vm::stop`] signals the guest, waits for a bounded grace period, then kills
 //! the worker if necessary. Dropping a running [`Vm`] kills the worker.
 //!
+//! The worker reports startup through a status file. [`VmBuilder::start`] waits
+//! for that report, so a worker that fails while building the VMM returns its
+//! error immediately instead of holding the caller for the control timeout.
+//!
 //! [`Vm::exec`] returns a [`GuestProcess`]. Clone its [`Signaler`] to deliver
 //! `SIGINT` or another signal while the process is waited on.
 //!

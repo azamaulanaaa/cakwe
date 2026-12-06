@@ -51,6 +51,15 @@ pub enum Error {
     /// The guest process was already waited for.
     #[error("the guest process was already waited for")]
     ProcessExited,
+    /// The worker failed while preparing the VM.
+    #[error("the VM worker failed during startup: {0}")]
+    WorkerStartup(String),
+    /// The worker exited before it reported a startup status.
+    #[error("the VM worker exited before reporting readiness: {0:?}")]
+    WorkerExitedBeforeStart(ExitStatus),
+    /// The worker did not report a startup status in time.
+    #[error("the VM worker did not report readiness in time")]
+    StartupTimeout,
     /// The worker exited unsuccessfully.
     #[error("the VM worker exited with {0:?}")]
     WorkerExit(ExitStatus),
