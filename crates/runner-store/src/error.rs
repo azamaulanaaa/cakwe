@@ -34,6 +34,12 @@ pub enum Error {
         /// The object key.
         key: String,
     },
+
+    /// A named object name is not valid.
+    #[error(
+        "the object name `{0}` is not valid: use letters, digits, `-`, `_`, `.`, or `:`"
+    )]
+    InvalidName(String),
 }
 
 /// A result with [`Error`] as the error type.

@@ -173,3 +173,55 @@ async fn deletes_an_object() -> Result<(), Box<dyn std::error::Error>> {
     store.delete(&digest).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn stores_and_replaces_a_named_object() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    assert!(!store.has_named("rust-target").await?);
+
+    store
+        .put_named("rust-target", b"first".as_slice())
+        .await?;
+    let mut output = Vec::new();
+    assert!(store.get_named("rust-target", &mut output).await?);
+    assert_eq!(output, b"first");
+
+    store
+        .put_named("rust-target", b"second".as_slice())
+        .await?;
+    let mut output = Vec::new();
+    store.get_named("rust-target", &mut output).await?;
+    assert_eq!(output, b"second");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn returns_false_for_a_missing_named_object() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let mut output = Vec::new();
+    assert!(!store.get_named("missing", &mut output).await?);
+    assert!(output.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deletes_a_named_object() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    store.put_named("node-modules", b"bytes".as_slice()).await?;
+    assert!(store.has_named("node-modules").await?);
+
+    store.delete_named("node-modules").await?;
+    assert!(!store.has_named("node-modules").await?);
+    store.delete_named("node-modules").await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_an_invalid_named_object_name() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let error = store.put_named("../escape", b"bytes".as_slice()).await.err();
+    assert!(matches!(error, Some(Error::InvalidName(_))));
+    Ok(())
+}

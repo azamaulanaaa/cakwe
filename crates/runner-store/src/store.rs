@@ -251,9 +251,102 @@ impl Store {
         };
         Ok(Reader::new(result.into_stream()))
     }
+
+    /// Store a named object.
+    ///
+    /// Named objects are not content-addressed. The function replaces any
+    /// object with the same name, and it does not verify the bytes. Use named
+    /// objects for mutable caches, not for image content.
+    pub async fn put_named(
+        &self,
+        name: &str,
+        mut reader: impl AsyncRead + Unpin,
+    ) -> Result<()> {
+        let object = named_path(name)?;
+        let mut writer = Writer::new(self.objects.clone(), object);
+        let mut buffer = vec![0u8; 1024 * 1024];
+
+        loop {
+            let read = match reader.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(source) => {
+                    let _ = writer.abort().await;
+                    return Err(Error::Stream(source));
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buffer[..read])
+                .await
+                .map_err(Error::Stream)?;
+        }
+
+        writer.shutdown().await.map_err(Error::Stream)
+    }
+
+    /// Copy a named object to a writer.
+    ///
+    /// The function returns `false` when the object is absent.
+    pub async fn get_named(
+        &self,
+        name: &str,
+        mut writer: impl AsyncWrite + Unpin,
+    ) -> Result<bool> {
+        let object = named_path(name)?;
+        let result = match self.objects.get(&object).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+
+        let mut reader = Reader::new(result.into_stream());
+        tokio::io::copy(&mut reader, &mut writer)
+            .await
+            .map_err(Error::Stream)?;
+        writer.flush().await.map_err(Error::Stream)?;
+        Ok(true)
+    }
+
+    /// Return `true` when the named object is in the store.
+    pub async fn has_named(&self, name: &str) -> Result<bool> {
+        let object = named_path(name)?;
+        match self.objects.head(&object).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Delete a named object.
+    ///
+    /// The function does nothing when the object is absent.
+    pub async fn delete_named(&self, name: &str) -> Result<()> {
+        let object = named_path(name)?;
+        match self.objects.delete(&object).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 /// Return the object path for a digest.
 fn content_path(digest: &Digest) -> ObjectPath {
     ObjectPath::from(format!("blobs/sha256/{}", digest.hex()))
+}
+
+/// Return the object path for a named object.
+fn named_path(name: &str) -> Result<ObjectPath> {
+    if name.is_empty() || name.len() > 200 {
+        return Err(Error::InvalidName(name.to_owned()));
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(Error::InvalidName(name.to_owned()));
+    }
+
+    Ok(ObjectPath::from(format!("named/{name}")))
 }
