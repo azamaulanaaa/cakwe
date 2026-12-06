@@ -10,7 +10,39 @@ use imago::file::File as ImagoFile;
 use imago::qcow2::{Qcow2, Qcow2CreateBuilder};
 use imago::DenyImplicitOpenGate;
 
+use crate::builder::DiskBuilder;
 use crate::error::{Error, Result};
+
+/// The mode that builds a job overlay over an existing disk.
+///
+/// Pass this type only when you write an explicit [`DiskBuilder`] type.
+pub struct FromBase {
+    base: PathBuf,
+    path: PathBuf,
+}
+
+impl DiskBuilder<FromBase> {
+    /// Create a builder for a job overlay.
+    ///
+    /// `base` is a local qcow2 image. `path` is the overlay to write.
+    pub fn job(base: impl Into<PathBuf>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            mode: FromBase {
+                base: base.into(),
+                path: path.into(),
+            },
+        }
+    }
+
+    /// Create the overlay.
+    ///
+    /// The function writes the absolute base path into the overlay header, so
+    /// the base must stay at that path while the job runs.
+    pub async fn build(self) -> Result<JobDisk> {
+        let FromBase { base, path } = self.mode;
+        create_job(&base, &path)
+    }
+}
 
 /// A writable job disk.
 ///
