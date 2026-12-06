@@ -12,6 +12,7 @@ use krun_init_blob::{Controller, ExecRequest, Process};
 use crate::config::{VmBuilder, VmConfig};
 use crate::control::Control;
 use crate::error::{Error, Result};
+use crate::state::VmState;
 use crate::worker::{CONFIG_ENV, WORKER_ENV};
 
 /// A running job VM.
@@ -25,7 +26,7 @@ pub struct Vm {
     controller: Controller,
     child: Child,
     command: ChildStdin,
-    stopped: bool,
+    state: VmState,
     shutdown_timeout: Duration,
 }
 
@@ -79,9 +80,14 @@ impl Vm {
             controller,
             child,
             command,
-            stopped: false,
+            state: VmState::Running,
             shutdown_timeout,
         })
+    }
+
+    /// Return the current lifecycle state.
+    pub fn state(&self) -> VmState {
+        self.state
     }
 
     /// Return the guest controller.
@@ -101,6 +107,8 @@ impl Vm {
         stdout: BorrowedFd<'_>,
         stderr: BorrowedFd<'_>,
     ) -> Result<GuestProcess> {
+        self.ensure(VmState::Running, "running")?;
+
         let (signals, sender) = UnixStream::pair().map_err(Error::Signal)?;
         let process = self.controller.exec_pipes(request, stdin, stdout, stderr)?;
 
@@ -117,6 +125,7 @@ impl Vm {
     /// This stops the VM when the idle workload handles the signal. To signal a
     /// step process, use [`GuestProcess::signal`] instead.
     pub fn signal_entrypoint(&self, signal: i32) -> Result<()> {
+        self.ensure_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(signal)?)
     }
 
@@ -126,7 +135,10 @@ impl Vm {
     /// alive. It does not create a durable checkpoint. If the worker exits or
     /// the host reboots, the paused state is lost.
     pub fn pause(&mut self) -> Result<()> {
-        self.write_command("pause")
+        self.ensure(VmState::Running, "running")?;
+        self.write_command("pause")?;
+        self.state = VmState::Paused;
+        Ok(())
     }
 
     /// Resume a live-paused VM.
@@ -134,7 +146,10 @@ impl Vm {
     /// This continues the same worker process. It does not restore a durable
     /// checkpoint.
     pub fn resume(&mut self) -> Result<()> {
-        self.write_command("resume")
+        self.ensure(VmState::Paused, "paused")?;
+        self.write_command("resume")?;
+        self.state = VmState::Running;
+        Ok(())
     }
 
     /// Signal the idle workload, then wait for the worker to exit.
@@ -142,18 +157,49 @@ impl Vm {
     /// If the worker does not exit within the configured shutdown timeout, it
     /// is killed.
     pub fn stop(mut self) -> Result<()> {
-        let _ = self.write_command("resume");
+        self.ensure_live("running or paused")?;
+
+        if self.state == VmState::Paused {
+            let _ = self.write_command("resume");
+            self.state = VmState::Running;
+        }
+
         let _ = self.controller.signal_entrypoint(libc::SIGTERM);
         let result = self.shutdown();
-        self.stopped = true;
+        self.state = VmState::Stopped;
         result
     }
 
     /// Wait for the worker to exit without sending a signal.
     pub fn wait(mut self) -> Result<()> {
+        self.ensure_live("running or paused")?;
         let result = self.wait_for_worker();
-        self.stopped = true;
+        self.state = VmState::Stopped;
         result
+    }
+
+    /// Ensure the VM is in `expected`.
+    fn ensure(&self, expected: VmState, name: &'static str) -> Result<()> {
+        if self.state == expected {
+            Ok(())
+        } else {
+            Err(Error::InvalidState {
+                expected: name,
+                actual: self.state,
+            })
+        }
+    }
+
+    /// Ensure the VM has not stopped.
+    fn ensure_live(&self, name: &'static str) -> Result<()> {
+        if self.state == VmState::Stopped {
+            Err(Error::InvalidState {
+                expected: name,
+                actual: self.state,
+            })
+        } else {
+            Ok(())
+        }
     }
 
     /// Send a worker command.
@@ -192,7 +238,7 @@ impl Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        if !self.stopped {
+        if self.state != VmState::Stopped {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }

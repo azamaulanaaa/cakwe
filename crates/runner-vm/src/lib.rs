@@ -61,6 +61,16 @@
 //! [`Vm::exec`] returns a [`GuestProcess`]. Clone its [`Signaler`] to deliver
 //! `SIGINT` or another signal while the process is waited on.
 //!
+//! [`Vm`] validates lifecycle transitions: commands require `Running`,
+//! `resume` requires `Paused`, and stopped VMs reject further operations.
+//!
+//! # Durable pause
+//!
+//! [`Vm::pause`] and [`Vm::resume`] are live operations: they keep the worker
+//! and guest RAM in memory. A durable checkpoint that survives worker exit or
+//! host reboot is a separate future subsystem. It is intentionally not modeled
+//! by the current [`VmState`] transitions.
+//!
 //! [`run`] is a convenience wrapper for short-lived sessions. It starts a VM,
 //! runs the closure, signals the guest init, and waits for the VM to exit.
 //!
@@ -78,6 +88,7 @@
 pub mod config;
 pub mod control;
 pub mod error;
+pub mod state;
 pub mod vm;
 pub mod worker;
 
@@ -85,5 +96,6 @@ pub use config::{VmBuilder, VmConfig};
 pub use control::Control;
 pub use error::{Error, Result};
 pub use krun_init_blob::{Controller, ExecRequest, Process};
+pub use state::VmState;
 pub use vm::{GuestProcess, Signaler, Vm, run};
 pub use worker::{is_worker, worker_main};

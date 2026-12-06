@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use crate::state::VmState;
+
 /// An error from booting or controlling a VM.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -20,6 +22,14 @@ pub enum Error {
     /// The control timeout does not fit in the libkrun API.
     #[error("the control timeout is too large: {0:?}")]
     InvalidTimeout(Duration),
+    /// The VM is in the wrong state for this operation.
+    #[error("invalid VM state: expected {expected}, found {actual:?}")]
+    InvalidState {
+        /// The state the operation requires.
+        expected: &'static str,
+        /// The current state.
+        actual: VmState,
+    },
     /// I/O failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
