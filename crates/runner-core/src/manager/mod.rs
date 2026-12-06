@@ -7,7 +7,7 @@
 //! recipes, [`RunnerManager::run`] and [`RunnerManager::run_image`], that
 //! compose them.
 //!
-//! The `image`, `cache`, `vm`, and `session` modules are private to this
+//! The `agent`, `image`, `cache`, `vm`, and `session` modules are private to this
 //! module. The cache layout, the base key, and the VM wiring are therefore not
 //! part of the API.
 
@@ -23,12 +23,14 @@ use crate::error::{Error, Result};
 use crate::job::{Job, Outcome, Step, StepResult};
 use crate::resource::{Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName};
 
+mod agent;
 mod cache;
 mod image;
 mod session;
 mod vm;
 mod volume;
 
+use agent::Agent;
 use image::ImageRecord;
 pub use session::VmSession;
 
@@ -49,14 +51,16 @@ pub use session::VmSession;
 /// [`runner_vm::is_worker`] is true; the VM runs in a supervised worker
 /// process.
 ///
-/// The guest entrypoint must exist in the image. The default is `/bin/sh`; use
-/// [`RunnerManagerBuilder::idle`] for images without a shell, such as
-/// distroless images.
+/// The guest entrypoint must exist in the image. The default is the injected
+/// agent at `/.runner/agent`, which keeps the VM alive without a shell, so a
+/// distroless image boots. Use [`RunnerManagerBuilder::idle`] to run a
+/// different entrypoint.
 #[derive(Clone)]
 pub struct RunnerManager {
     store: Store,
     cache_dir: PathBuf,
     idle: Option<Vec<String>>,
+    agent: Arc<Agent>,
 }
 
 impl std::fmt::Debug for RunnerManager {
@@ -64,6 +68,7 @@ impl std::fmt::Debug for RunnerManager {
         f.debug_struct("RunnerManager")
             .field("cache_dir", &self.cache_dir)
             .field("idle", &self.idle)
+            .field("agent", &self.agent.digest())
             .finish_non_exhaustive()
     }
 }
@@ -167,7 +172,8 @@ impl RunnerManager {
             .iter()
             .any(|record| record.id() == *id);
         if !shared {
-            cache::remove_base(&self.cache_dir.join("bases"), id).await?;
+            let key = cache::base_key(id, self.agent.digest());
+            cache::remove_base(&self.cache_dir.join("bases"), &key).await?;
         }
 
         Ok(())
@@ -187,7 +193,7 @@ impl RunnerManager {
         let keep = image::list(&self.store)
             .await?
             .iter()
-            .map(|record| record.id().as_str().to_owned())
+            .map(|record| cache::base_key(&record.id(), self.agent.digest()))
             .collect::<HashSet<_>>();
         cache::prune(&bases, &keep).await
     }
@@ -278,7 +284,7 @@ impl RunnerManager {
     /// Materialize the base disk for a record that is already loaded.
     async fn prepare_record(&self, record: &ImageRecord) -> Result<Prepared> {
         let bases = self.cache_dir.join("bases");
-        let base = cache::base_disk(&self.store, &bases, record).await?;
+        let base = cache::base_disk(&self.store, &bases, record, &self.agent).await?;
         Ok(Prepared {
             info: record.image(),
             base,
@@ -295,8 +301,8 @@ impl RunnerManager {
     /// blocking thread.
     ///
     /// A step selects a volume with [`Step::volume`]. Mounting runs the
-    /// `mkdir`, `mount`, and `umount` tools inside the guest, so an image
-    /// without them (distroless) fails with [`Error::VolumeToolMissing`].
+    /// injected agent in the guest, so the image needs no shell and no mount
+    /// tools, and a distroless image works.
     pub async fn boot(&self, id: &ImageId, volumes: &[VolumeName]) -> Result<VmSession> {
         let prepared = self.prepare(id).await?;
         let (directory, attached) = self.prepare_volumes(volumes).await?;
@@ -508,12 +514,11 @@ impl RunnerManagerBuilder {
     ///
     /// The first element is the executable. It must exist in the image.
     ///
-    /// This is a transitional escape hatch. The default is
-    /// `/bin/sh -c "exec sleep 3600"`, which is unsuitable for images without a
-    /// shell. The setting applies to every job that the manager runs, so use a
-    /// separate manager when jobs need different idle workloads. A future
-    /// release injects an agent into every base image and removes the need for
-    /// this method.
+    /// The default is the injected agent at `/.runner/agent` with `idle`. The
+    /// agent is in every base image, so the default works without a shell. Use
+    /// this method when the image must run a different entrypoint. The setting
+    /// applies to every job that the manager runs, so use a separate manager
+    /// when jobs need different idle workloads.
     pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.idle = Some(argv.into_iter().map(Into::into).collect());
         self
@@ -533,10 +538,16 @@ impl RunnerManagerBuilder {
         };
 
         std::fs::create_dir_all(&cache_dir)?;
+        let agent = Arc::new(Agent::new()?);
+        let idle = self
+            .idle
+            .or_else(|| Some(vec![agent::PATH.to_owned(), "idle".to_owned()]));
+
         Ok(RunnerManager {
             store,
             cache_dir,
-            idle: self.idle,
+            idle,
+            agent,
         })
     }
 }
@@ -655,7 +666,10 @@ mod tests {
 
         let bases = cache.join("bases");
         std::fs::create_dir_all(&bases)?;
-        let base = bases.join(format!("{}.qcow2", id.as_str()));
+        let base = bases.join(format!(
+            "{}.qcow2",
+            cache::base_key(&id, manager.agent.digest())
+        ));
         std::fs::write(&base, b"disk")?;
 
         manager.remove_image(&id).await?;

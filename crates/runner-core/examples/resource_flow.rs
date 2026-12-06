@@ -110,7 +110,8 @@ async fn run() -> anyhow::Result<()> {
 
     // The async boot materializes the base on the runtime and starts the VM on
     // a blocking thread. The session methods stay blocking, so run them off the
-    // runtime. Volumes need mkdir, mount, and umount inside the guest.
+    // runtime. Volume mounts use the injected guest agent, so the image needs
+    // no shell and no mount tools.
     let mut session = manager
         .boot(&info.id, std::slice::from_ref(&volume_name))
         .await?;

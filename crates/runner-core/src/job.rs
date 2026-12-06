@@ -70,9 +70,8 @@ pub struct Step {
     /// The volumes to mount for this step.
     ///
     /// The manager attaches every volume named by any step before it boots the
-    /// VM. Mounting happens inside the guest with the `mkdir`, `mount`, and
-    /// `umount` tools, so an image without them (distroless) fails with
-    /// [`crate::Error::VolumeToolMissing`].
+    /// VM. Mounting happens inside the guest with the injected agent, so the
+    /// image needs no tools, and a distroless image works.
     pub volumes: Vec<VolumeMount>,
 }
 

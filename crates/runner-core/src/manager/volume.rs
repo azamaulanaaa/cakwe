@@ -91,8 +91,9 @@ pub(crate) fn disks(volumes: &[AttachedVolume]) -> Vec<DiskAttachment> {
 
 /// Check that `mount` names a safe absolute path.
 ///
-/// The guest mounts through a shell, so a path that needs quoting is rejected
-/// instead of escaped. The accepted set is deliberately small.
+/// The manager passes the path to the agent as one argument, so this set is a
+/// policy, not a quoting rule: it rejects relative paths, NUL, and long paths
+/// before they reach the guest.
 pub(crate) fn validate(mount: &VolumeMount) -> Result<()> {
     let path = &mount.path;
     if !path.starts_with('/')
@@ -106,42 +107,29 @@ pub(crate) fn validate(mount: &VolumeMount) -> Result<()> {
     Ok(())
 }
 
-/// Candidate paths for `mkdir`.
-///
-/// Busybox images put the applets in `/bin`; many distributions use
-/// `/usr/bin`. The first path that starts wins.
-pub(crate) const MKDIR: [&str; 2] = ["/bin/mkdir", "/usr/bin/mkdir"];
+/// The injected agent in the guest.
+const AGENT: &str = super::agent::PATH;
 
-/// Candidate paths for `mount`.
-pub(crate) const MOUNT: [&str; 2] = ["/bin/mount", "/usr/bin/mount"];
-
-/// Candidate paths for `umount`.
-pub(crate) const UMOUNT: [&str; 2] = ["/bin/umount", "/usr/bin/umount"];
-
-/// The time limit for a mount or unmount command.
+/// The time limit for one agent command.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Build the guest command that creates `mount.path`.
-pub(crate) fn mkdir_step(program: &str, mount: &VolumeMount) -> Step {
-    Step::new(program)
-        .arg("-p")
-        .arg(&mount.path)
-        .timeout(TOOL_TIMEOUT)
-}
-
 /// Build the guest command that mounts `volume` at `mount.path`.
-pub(crate) fn mount_step(program: &str, volume: &AttachedVolume, mount: &VolumeMount) -> Step {
-    Step::new(program)
-        .arg("-t")
-        .arg("ext4")
+///
+/// The agent creates the directory when it is missing.
+pub(crate) fn mount_step(volume: &AttachedVolume, mount: &VolumeMount) -> Step {
+    Step::new(AGENT)
+        .arg("mount")
         .arg(volume.device())
         .arg(&mount.path)
         .timeout(TOOL_TIMEOUT)
 }
 
 /// Build the guest command that unmounts `mount.path`.
-pub(crate) fn unmount_step(program: &str, mount: &VolumeMount) -> Step {
-    Step::new(program).arg(&mount.path).timeout(TOOL_TIMEOUT)
+pub(crate) fn unmount_step(mount: &VolumeMount) -> Step {
+    Step::new(AGENT)
+        .arg("umount")
+        .arg(&mount.path)
+        .timeout(TOOL_TIMEOUT)
 }
 
 /// The maximum number of volumes that the device ids allow.

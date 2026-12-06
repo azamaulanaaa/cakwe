@@ -63,14 +63,14 @@ pub enum Error {
         /// The VM that does not have the volume.
         vm: VmId,
     },
-    /// The image cannot start a mount tool.
+    /// The guest did not start the injected agent.
     #[error(
-        "the volume `{volume}` cannot start the mount tool `{program}`: {detail}. The image must contain `mkdir`, `mount`, and `umount` in `/bin` or `/usr/bin`"
+        "the guest did not start the runner agent `{program}` for the volume `{volume}`: {detail}. Build the base image again with this runner version"
     )]
-    VolumeToolMissing {
+    AgentNotStarted {
         /// The volume name.
         volume: VolumeName,
-        /// The tool that the image does not contain.
+        /// The agent path that the guest did not start.
         program: String,
         /// The underlying failure.
         detail: String,
@@ -161,7 +161,7 @@ impl Error {
             Self::InvalidVolumeName(_) => "core.invalid_volume_name",
             Self::VolumeBusy(_) => "core.volume_busy",
             Self::VolumeNotAttached { .. } => "core.volume_not_attached",
-            Self::VolumeToolMissing { .. } => "core.volume_tool_missing",
+            Self::AgentNotStarted { .. } => "core.agent_not_started",
             Self::VolumeMount { .. } => "core.volume_mount",
             Self::VolumeUnmount { .. } => "core.volume_unmount",
             Self::VolumeSave { .. } => "core.volume_save",
@@ -211,7 +211,7 @@ mod tests {
             "core.invalid_volume_name",
             "core.volume_busy",
             "core.volume_not_attached",
-            "core.volume_tool_missing",
+            "core.agent_not_started",
             "core.volume_mount",
             "core.volume_unmount",
             "core.volume_save",
@@ -238,17 +238,17 @@ mod tests {
     }
 
     #[test]
-    fn volume_tool_message_has_no_semicolon() -> Result<()> {
+    fn agent_message_has_no_semicolon() -> Result<()> {
         let volume: VolumeName = "cache".parse()?;
-        let error = Error::VolumeToolMissing {
+        let error = Error::AgentNotStarted {
             volume,
-            program: "/bin/mkdir".to_owned(),
-            detail: "no output".to_owned(),
+            program: "/.runner/agent".to_owned(),
+            detail: "no such file".to_owned(),
         };
         let message = error.to_string();
         assert!(!message.contains(';'));
-        assert!(message.contains("`/bin/mkdir`"));
-        assert_eq!(error.code(), "core.volume_tool_missing");
+        assert!(message.contains("`/.runner/agent`"));
+        assert_eq!(error.code(), "core.agent_not_started");
         Ok(())
     }
 }

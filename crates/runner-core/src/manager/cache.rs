@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use runner_disk::DiskBuilder;
-use runner_store::Store;
+use runner_store::{Digest, Store};
 
+use super::agent::Agent;
 use super::image::ImageRecord;
 use crate::error::Result;
 use crate::resource::{ImageId, Pruned};
@@ -13,29 +14,50 @@ use crate::resource::{ImageId, Pruned};
 /// The suffix of a finished base disk.
 const SUFFIX: &str = ".qcow2";
 
+/// Return the base-disk key for `image` built with `agent`.
+///
+/// The key is a sha256 over the manifest digest and the agent digest, so a new
+/// agent invalidates every base disk. The result is 64 hex characters, which
+/// keeps the existing finished-base check valid.
+pub(crate) fn base_key(image: &ImageId, agent: &Digest) -> String {
+    let mut material = Vec::with_capacity(129);
+    material.extend_from_slice(image.as_str().as_bytes());
+    material.push(b':');
+    material.extend_from_slice(agent.hex().as_bytes());
+    Digest::from_bytes(material).hex().to_owned()
+}
+
 /// Return the base qcow2 for `image`, building and publishing it once.
 ///
-/// The base is keyed by the manifest digest, so a tag that moves to a new
-/// digest does not reuse the old disk. The build writes to a private file and
-/// publishes with a rename, so a concurrent job never reads a partial base.
-pub(crate) async fn base_disk(store: &Store, bases: &Path, image: &ImageRecord) -> Result<PathBuf> {
+/// The base is keyed by the manifest digest and the agent digest, so a tag
+/// that moves to a new digest or a new agent does not reuse the old disk. The
+/// build writes to a private file and publishes with a rename, so a concurrent
+/// job never reads a partial base.
+pub(crate) async fn base_disk(
+    store: &Store,
+    bases: &Path,
+    image: &ImageRecord,
+    agent: &Agent,
+) -> Result<PathBuf> {
     tokio::fs::create_dir_all(bases).await?;
 
-    let key = image.id();
-    let path = bases.join(format!("{}{SUFFIX}", key.as_str()));
+    let key = base_key(&image.id(), agent.digest());
+    let path = bases.join(format!("{key}{SUFFIX}"));
     if tokio::fs::try_exists(&path).await? {
         return Ok(path);
     }
 
+    let (bytes, digest) = agent.layer();
     let disk = DiskBuilder::new(store.clone())
         .stored_layers(image.layers.iter().cloned())
+        .layer(bytes, digest)
         .build()
         .await?;
 
     // The temporary suffix is not `.qcow2`, so `base_stats` and `prune` never
     // mistake an in-flight build (or a crashed one) for a finished base.
     let temporary = tempfile::Builder::new()
-        .prefix(key.as_str())
+        .prefix(&key)
         .suffix(".partial")
         .tempfile_in(bases)?;
     disk.write(temporary.path()).await?;
@@ -44,9 +66,9 @@ pub(crate) async fn base_disk(store: &Store, bases: &Path, image: &ImageRecord) 
     Ok(path)
 }
 
-/// Remove the base disk for `id`, if it exists.
-pub(crate) async fn remove_base(bases: &Path, id: &ImageId) -> Result<()> {
-    let path = bases.join(format!("{}{SUFFIX}", id.as_str()));
+/// Remove the base disk for `key`, if it exists.
+pub(crate) async fn remove_base(bases: &Path, key: &str) -> Result<()> {
+    let path = bases.join(format!("{key}{SUFFIX}"));
     match tokio::fs::remove_file(&path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -118,8 +140,13 @@ fn base_stem(path: &Path) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::base_stem;
     use std::path::Path;
+
+    use runner_store::Digest;
+
+    use super::{base_key, base_stem};
+    use crate::error::Result;
+    use crate::resource::ImageId;
 
     #[test]
     fn accepts_a_finished_base() {
@@ -133,5 +160,18 @@ mod tests {
         assert!(base_stem(Path::new("abc.partial")).is_none());
         assert!(base_stem(Path::new("short.qcow2")).is_none());
         assert!(base_stem(Path::new("notes.txt")).is_none());
+    }
+
+    #[test]
+    fn the_base_key_follows_the_agent() -> Result<()> {
+        let image: ImageId = "a".repeat(64).parse()?;
+
+        let first = base_key(&image, &Digest::from_bytes(b"one"));
+        let second = base_key(&image, &Digest::from_bytes(b"two"));
+
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+        assert_eq!(first, base_key(&image, &Digest::from_bytes(b"one")));
+        Ok(())
     }
 }

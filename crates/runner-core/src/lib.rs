@@ -7,7 +7,7 @@
 //! The crate turns a [`Job`] into a booted VM and a list of step results:
 //!
 //! 1. pull the OCI image into the [`runner_store::Store`] and index it
-//! 2. build the base qcow2 once per image manifest and cache it locally
+//! 2. build the base qcow2 once per image manifest and agent version
 //! 3. create a per-job qcow2 overlay over that base
 //! 4. boot one VM with [`runner_vm`] and probe the guest control channel
 //! 5. run the steps in order, capturing stdout, stderr, and the exit code
@@ -43,11 +43,11 @@
 //! only for that step. Create the volume first with
 //! [`RunnerManager::create_volume`].
 //!
-//! Mounting runs `mkdir -p`, `mount -t ext4`, and `umount` directly in the
-//! guest, with no shell. **The image must contain `mkdir`, `mount`, and
-//! `umount` in `/bin` or `/usr/bin`.** An image without them, including a
-//! distroless image, fails with [`Error::VolumeToolMissing`]; that requirement
-//! goes away when the injected runner agent lands.
+//! Mounting runs the injected agent at `/.runner/agent` in the guest. The
+//! agent creates the mount point and calls `mount(2)` and `umount2(2)`
+//! directly, so the image needs no shell and no mount tools. A distroless
+//! image works because every base image contains the agent. A mount that
+//! cannot start the agent fails with [`Error::AgentNotStarted`].
 //!
 //! A successful job saves the volume after the VM stops. A failed or timed-out
 //! job discards the changes, so a broken build cannot overwrite a good cache.
@@ -59,17 +59,17 @@
 //! - A *base disk* is the immutable disk that the manager builds from an image.
 //! - An *overlay* is the writable disk on top of a base disk.
 //! - A *distroless* image has no shell and no package manager.
-//! - The *runner agent* is the future in-guest helper that will replace the
-//!   mount tools and the default idle command.
+//! - The *runner agent* is the static in-guest helper that mounts volumes and
+//!   keeps the VM alive.
 //!
 //! The probe sends signal 0 to the guest entrypoint. It proves that the guest
 //! init mounted the standard filesystems, pivoted to the block root, and
 //! started the entrypoint, without running a shell or any other guest binary.
 //!
 //! A step that sets [`Step::timeout`] is killed with `SIGKILL` when the
-//! deadline expires; the result records `timed_out`. The guest entrypoint
-//! itself must exist in the image; use [`RunnerManagerBuilder::idle`] when the image
-//! has no `/bin/sh`.
+//! deadline expires; the result records `timed_out`. The default entrypoint is
+//! the injected agent, so an image does not need a shell. Use
+//! [`RunnerManagerBuilder::idle`] to run a different entrypoint.
 //!
 //! # Client/server
 //!

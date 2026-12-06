@@ -26,9 +26,9 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// the VM when it is still running and removes the per-VM directory.
 ///
 /// A step that declares volumes mounts them for its duration, including when it
-/// fails or times out. Mounting runs the `mkdir`, `mount`, and `umount` tools
-/// directly in the guest, with no shell, so images without those tools
-/// (distroless) fail with [`Error::VolumeToolMissing`].
+/// fails or times out. Mounting runs the injected agent at `/.runner/agent` in
+/// the guest, so an image needs no shell and no mount tools. A distroless image
+/// works because every base image contains the agent.
 ///
 /// A manual session does not save volume changes: `stop` and `delete` discard
 /// them. The recipes [`crate::RunnerManager::run`] and
@@ -99,23 +99,7 @@ impl VmSession {
                     vm: self.id,
                 })?;
 
-            let directory = run_tool(
-                vm,
-                &volume::MKDIR,
-                |program| volume::mkdir_step(program, mount),
-                &mount.volume,
-            )?;
-            if directory.code != 0 {
-                unmount_all(vm, &mounted)?;
-                return Err(mount_error(mount, &directory));
-            }
-
-            let result = run_tool(
-                vm,
-                &volume::MOUNT,
-                |program| volume::mount_step(program, attached, mount),
-                &mount.volume,
-            )?;
+            let result = agent_step(vm, &volume::mount_step(attached, mount), &mount.volume)?;
             if result.code != 0 {
                 unmount_all(vm, &mounted)?;
                 return Err(mount_error(mount, &result));
@@ -198,12 +182,7 @@ fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
     let mut failure = None;
 
     for mount in mounted.iter().rev().copied() {
-        match run_tool(
-            vm,
-            &volume::UMOUNT,
-            |program| volume::unmount_step(program, mount),
-            &mount.volume,
-        ) {
+        match agent_step(vm, &volume::unmount_step(mount), &mount.volume) {
             Ok(result) if result.code == 0 => {}
             Ok(result) => {
                 if failure.is_none() {
@@ -224,47 +203,20 @@ fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
     }
 }
 
-/// Run the first tool in `programs` that starts.
+/// Run one agent command, and report a failed start as a typed error.
 ///
-/// A missing tool makes `exec` fail before a process exists; a tool that starts
-/// and exits is returned as a result, even when the exit code is non-zero. When
-/// no candidate starts, the image lacks the tool.
-fn run_tool(
-    vm: &Vm,
-    programs: &[&str],
-    build: impl Fn(&str) -> Step,
-    volume: &VolumeName,
-) -> Result<StepResult> {
-    let mut last = None;
-    let mut last_program = programs.first().copied().unwrap_or("");
-
-    for program in programs.iter().copied() {
-        last_program = program;
-        match run_step(vm, &build(program)) {
-            Ok(result) => return Ok(result),
-            Err(error) => last = Some(error),
-        }
-    }
-
-    Err(Error::VolumeToolMissing {
+/// A timeout is a [`StepResult`] with `timed_out` set, not an error. An error
+/// here means the guest did not start the process.
+fn agent_step(vm: &Vm, step: &Step, volume: &VolumeName) -> Result<StepResult> {
+    run_step(vm, step).map_err(|error| Error::AgentNotStarted {
         volume: volume.clone(),
-        program: last_program.to_owned(),
-        detail: last
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "no output".to_owned()),
+        program: step.program.clone(),
+        detail: error.to_string(),
     })
 }
 
 /// Build the error for a failed mount.
 fn mount_error(mount: &VolumeMount, result: &StepResult) -> Error {
-    if result.code == 127 {
-        return Error::VolumeToolMissing {
-            volume: mount.volume.clone(),
-            program: result.program.clone(),
-            detail: detail(&result.stderr),
-        };
-    }
-
     Error::VolumeMount {
         volume: mount.volume.clone(),
         path: mount.path.clone(),
