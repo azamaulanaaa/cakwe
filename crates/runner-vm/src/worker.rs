@@ -1,10 +1,10 @@
 //! The supervised VMM worker process.
 //!
-//! The parent re-execs the current binary with [`WORKER_ENV`] set. The worker
-//! reads a serialized [`VmConfig`] from [`CONFIG_ENV`], drives libkrun, and
+//! The parent re-execs the current binary with `WORKER_ENV` set. The worker
+//! reads a serialized [`VmConfig`] from `CONFIG_ENV`, drives libkrun, and
 //! reads `pause`/`resume` commands from stdin.
 //!
-//! The worker reports startup through the file named by [`STATUS_ENV`]. The
+//! The worker reports startup through the file named by `STATUS_ENV`. The
 //! parent reads that file while it waits for the worker, so a setup failure
 //! returns at once instead of burning the control timeout.
 
@@ -47,7 +47,7 @@ pub fn is_worker() -> bool {
 
 /// Run the worker mode selected by [`is_worker`].
 ///
-/// The function reads the configuration file named by [`CONFIG_ENV`], boots
+/// The function reads the configuration file named by `CONFIG_ENV`, boots
 /// the VM, and runs until it exits. Startup failures are written to the status
 /// file before the error is returned.
 pub fn worker_main() -> Result<()> {
