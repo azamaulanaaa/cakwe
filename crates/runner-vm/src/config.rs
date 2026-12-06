@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::control::Control;
 use crate::error::{Error, Result};
 
@@ -14,13 +16,14 @@ const DEFAULT_IDLE: &[&str] = &[
 ];
 
 /// Configuration for one job VM.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VmConfig {
     pub(crate) root_disk: PathBuf,
     pub(crate) control: Control,
     pub(crate) vcpus: u8,
     pub(crate) memory_mib: u32,
     pub(crate) control_timeout: Duration,
+    pub(crate) shutdown_timeout: Duration,
     pub(crate) idle: Vec<String>,
     pub(crate) network: bool,
 }
@@ -37,6 +40,7 @@ impl VmConfig {
             vcpus: 2,
             memory_mib: 2048,
             control_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(10),
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
             network: true,
         }
@@ -45,6 +49,28 @@ impl VmConfig {
     /// Create a builder for `root_disk`.
     pub fn builder(root_disk: impl Into<PathBuf>) -> VmBuilder {
         VmBuilder::new(root_disk)
+    }
+
+    /// Check the configuration before starting a worker.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.vcpus == 0 {
+            return Err(Error::InvalidConfiguration(
+                "vcpus must be greater than zero",
+            ));
+        }
+        if self.memory_mib == 0 {
+            return Err(Error::InvalidConfiguration(
+                "memory_mib must be greater than zero",
+            ));
+        }
+        if self.idle.is_empty() {
+            return Err(Error::InvalidConfiguration("idle command is empty"));
+        }
+        if !self.root_disk.is_file() {
+            return Err(Error::MissingRootDisk(self.root_disk.clone()));
+        }
+
+        Ok(())
     }
 }
 
@@ -57,6 +83,7 @@ impl VmBuilder {
             vcpus: 2,
             memory_mib: 2048,
             control_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(10),
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
             network: true,
         }
@@ -87,6 +114,12 @@ impl VmConfig {
         self
     }
 
+    /// Set how long to wait for a graceful stop before killing the worker.
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
     /// Set the idle workload that keeps the guest alive.
     ///
     /// The first element is the executable. The workload must exit when it
@@ -111,6 +144,7 @@ pub struct VmBuilder {
     vcpus: u8,
     memory_mib: u32,
     control_timeout: Duration,
+    shutdown_timeout: Duration,
     idle: Vec<String>,
     network: bool,
 }
@@ -140,6 +174,12 @@ impl VmBuilder {
         self
     }
 
+    /// Set how long to wait for a graceful stop before killing the worker.
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
     /// Set the idle workload that keeps the guest alive.
     pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.idle = argv.into_iter().map(Into::into).collect();
@@ -166,6 +206,7 @@ impl VmBuilder {
             vcpus: self.vcpus,
             memory_mib: self.memory_mib,
             control_timeout: self.control_timeout,
+            shutdown_timeout: self.shutdown_timeout,
             idle: self.idle,
             network: self.network,
         })
@@ -203,6 +244,53 @@ mod tests {
             config.control(),
             &Control::UnixSocket(PathBuf::from("/tmp/runner.sock"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_missing_root_disk() {
+        let config = VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock");
+        assert!(matches!(config.validate(), Err(Error::MissingRootDisk(_))));
+    }
+
+    #[test]
+    fn rejects_zero_vcpus() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        let config = VmConfig::new(file.path(), "/tmp/runner.sock").vcpus(0);
+        assert!(matches!(
+            config.validate(),
+            Err(Error::InvalidConfiguration(
+                "vcpus must be greater than zero"
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_an_empty_idle_command() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        let config = VmConfig::new(file.path(), "/tmp/runner.sock").idle(Vec::<String>::new());
+        assert!(matches!(
+            config.validate(),
+            Err(Error::InvalidConfiguration("idle command is empty"))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_through_the_worker_config() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let file = tempfile::NamedTempFile::new()?;
+        let config = VmConfig::builder(file.path())
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .shutdown_timeout(Duration::from_secs(3))
+            .build()?;
+
+        let json = serde_json::to_vec(&config)?;
+        let decoded: VmConfig = serde_json::from_slice(&json)?;
+
+        assert_eq!(decoded.control(), config.control());
+        assert_eq!(decoded.shutdown_timeout, config.shutdown_timeout);
         Ok(())
     }
 }

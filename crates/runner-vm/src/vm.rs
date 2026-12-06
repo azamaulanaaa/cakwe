@@ -1,76 +1,86 @@
-//! Build, boot, and control a job VM.
+//! Build, boot, and control a supervised job VM.
 
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc;
-use std::thread::JoinHandle;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
-use krun::{
-    BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, Payload,
-    TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
-};
-use krun_init_blob::Config as InitConfig;
 use krun_init_blob::{Controller, ExecRequest, Process};
 
 use crate::config::{VmBuilder, VmConfig};
 use crate::control::Control;
 use crate::error::{Error, Result};
-
-/// The vsock CID for a single-job VM.
-const VSOCK_CID: u64 = 3;
-
-/// The device name for the root disk.
-const ROOT_DEVICE: &str = "/dev/vda";
+use crate::worker::{CONFIG_ENV, WORKER_ENV};
 
 /// A running job VM.
 ///
-/// The VM thread owns libkrun for the lifetime of the VM. The handle exposes
-/// guest command execution and, where libkrun supports it, pause/resume.
+/// The VM runs in a supervised worker process. The parent owns the worker's
+/// stdin, the guest controller, and the lifecycle state.
 ///
-/// Dropping a running [`Vm`] signals the idle workload. Call [`Vm::stop`] when
-/// the caller must wait for the VM to exit.
+/// Dropping a running [`Vm`] kills the worker. Call [`Vm::stop`] for a
+/// graceful guest shutdown and to observe the exit.
 pub struct Vm {
     controller: Controller,
-    handle: VmmHandle,
-    thread: Option<JoinHandle<()>>,
+    child: Child,
+    command: ChildStdin,
     stopped: bool,
+    shutdown_timeout: Duration,
 }
 
 impl Vm {
-    /// Boot a VM from `config`.
+    /// Start a supervised VM from `config`.
     ///
-    /// The function returns after the guest control socket answers. The VM
-    /// thread keeps running until [`Vm::stop`] or the idle workload exits.
+    /// The current executable is re-executed in worker mode. The binary must
+    /// dispatch [`crate::worker_main`] when [`crate::is_worker`] is true.
     pub fn start(config: VmConfig) -> Result<Self> {
-        validate(&config)?;
+        config.validate()?;
 
         let socket = match &config.control {
             Control::UnixSocket(path) => path_str(path)?.to_owned(),
         };
         let timeout_ms = u32::try_from(config.control_timeout.as_millis())
             .map_err(|_| Error::InvalidTimeout(config.control_timeout))?;
+        let shutdown_timeout = config.shutdown_timeout;
+        let json = serde_json::to_vec(&config)?;
 
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("runner-vm".to_owned())
-            .spawn(move || boot(config, ready_tx))
+        let config_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(config_file.path(), json)?;
+
+        let executable = std::env::current_exe()?;
+        let mut child = Command::new(executable)
+            .env(WORKER_ENV, "1")
+            .env(CONFIG_ENV, config_file.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
             .map_err(Error::Spawn)?;
 
-        let handle = match ready_rx.recv() {
-            Ok(Ok(handle)) => handle,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(Error::WorkerPanicked),
+        let Some(command) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::InvalidConfiguration("worker stdin is unavailable"));
         };
 
-        let controller = Controller::open(&socket, timeout_ms)?;
+        let controller = match Controller::open(&socket, timeout_ms) {
+            Ok(controller) => controller,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
+
+        drop(config_file);
 
         Ok(Self {
             controller,
-            handle,
-            thread: Some(thread),
+            child,
+            command,
             stopped: false,
+            shutdown_timeout,
         })
     }
 
@@ -110,49 +120,123 @@ impl Vm {
         Ok(self.controller.signal_entrypoint(signal)?)
     }
 
-    /// Pause the VM.
+    /// Pause the live VM.
     ///
-    /// Returns [`Error::Krun`] with
-    /// [`krun::VmmError::FeatureDisabled`] where libkrun does not support it.
-    pub fn pause(&self) -> Result<()> {
-        Ok(self.handle.pause()?)
+    /// This stops the guest vCPUs but keeps the worker process and guest RAM
+    /// alive. It does not create a durable checkpoint. If the worker exits or
+    /// the host reboots, the paused state is lost.
+    pub fn pause(&mut self) -> Result<()> {
+        self.write_command("pause")
     }
 
-    /// Resume a paused VM.
+    /// Resume a live-paused VM.
     ///
-    /// Returns [`Error::Krun`] with
-    /// [`krun::VmmError::FeatureDisabled`] where libkrun does not support it.
-    pub fn resume(&self) -> Result<()> {
-        Ok(self.handle.resume()?)
+    /// This continues the same worker process. It does not restore a durable
+    /// checkpoint.
+    pub fn resume(&mut self) -> Result<()> {
+        self.write_command("resume")
     }
 
-    /// Signal the idle workload and wait for the VM to exit.
+    /// Signal the idle workload, then wait for the worker to exit.
+    ///
+    /// If the worker does not exit within the configured shutdown timeout, it
+    /// is killed.
     pub fn stop(mut self) -> Result<()> {
-        self.controller.signal_entrypoint(libc::SIGTERM)?;
+        let _ = self.write_command("resume");
+        let _ = self.controller.signal_entrypoint(libc::SIGTERM);
+        let result = self.shutdown();
         self.stopped = true;
-        self.join()
+        result
     }
 
-    /// Wait for the VM to exit without sending a signal.
+    /// Wait for the worker to exit without sending a signal.
     pub fn wait(mut self) -> Result<()> {
+        let result = self.wait_for_worker();
         self.stopped = true;
-        self.join()
+        result
     }
 
-    /// Join the VM thread.
-    fn join(&mut self) -> Result<()> {
-        if let Some(thread) = self.thread.take() {
-            thread.join().map_err(|_| Error::WorkerPanicked)?;
-        }
+    /// Send a worker command.
+    fn write_command(&mut self, command: &str) -> Result<()> {
+        self.command.write_all(command.as_bytes())?;
+        self.command.write_all(b"\n")?;
+        self.command.flush()?;
         Ok(())
+    }
+
+    /// Stop the worker with a bounded grace period, then kill it.
+    fn shutdown(&mut self) -> Result<()> {
+        let deadline = Instant::now() + self.shutdown_timeout;
+
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return check_status(status);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let _ = self.child.kill();
+        let status = self.child.wait()?;
+        check_status(status)
+    }
+
+    /// Wait for the worker without killing it.
+    fn wait_for_worker(&mut self) -> Result<()> {
+        let status = self.child.wait()?;
+        check_status(status)
     }
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
         if !self.stopped {
-            let _ = self.controller.signal_entrypoint(libc::SIGTERM);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
+    }
+}
+
+impl VmBuilder {
+    /// Build the configuration and start the supervised VM.
+    pub fn start(self) -> Result<Vm> {
+        Vm::start(self.build()?)
+    }
+}
+
+/// Boot a VM, run `session`, and shut the VM down.
+///
+/// This is a convenience wrapper around [`Vm::start`]. The session receives a
+/// [`Controller`] for the guest. When the session returns, [`run`] signals the
+/// idle workload, which stops the VM.
+///
+/// The function blocks until the VM exits. Call it from a dedicated thread if
+/// the caller must remain responsive.
+pub fn run<T>(config: &VmConfig, session: impl FnOnce(&Controller) -> Result<T>) -> Result<T> {
+    let vm = Vm::start(config.clone())?;
+    let result = session(vm.controller());
+    let stopped = vm.stop();
+
+    match result {
+        Ok(value) => {
+            stopped?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = stopped;
+            Err(error)
+        }
+    }
+}
+
+/// Check a worker exit status.
+fn check_status(status: ExitStatus) -> Result<()> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::WorkerExit(status))
     }
 }
 
@@ -241,134 +325,6 @@ fn write_signal(mut stream: &UnixStream, signal: i32) -> Result<()> {
     stream.write_all(&[signal]).map_err(Error::Signal)
 }
 
-impl VmBuilder {
-    /// Build the configuration and boot the VM.
-    pub fn start(self) -> Result<Vm> {
-        Vm::start(self.build()?)
-    }
-}
-
-/// Boot a VM, run `session`, and shut the VM down.
-///
-/// This is a convenience wrapper around [`Vm::start`]. The session receives a
-/// [`Controller`] for the guest. When the session returns, [`run`] signals the
-/// idle workload, which stops the VM.
-///
-/// The function blocks until the VM exits. Call it from a dedicated thread if
-/// the caller must remain responsive.
-pub fn run<T>(config: &VmConfig, session: impl FnOnce(&Controller) -> Result<T>) -> Result<T> {
-    let vm = Vm::start(config.clone())?;
-    let result = session(vm.controller());
-    let stopped = vm.stop();
-
-    match result {
-        Ok(value) => {
-            stopped?;
-            Ok(value)
-        }
-        Err(error) => {
-            let _ = stopped;
-            Err(error)
-        }
-    }
-}
-
-/// Build the VM and run it on the current thread.
-///
-/// The function sends the VMM handle to [`Vm::start`] before entering the
-/// libkrun event loop.
-fn boot(config: VmConfig, ready: mpsc::Sender<Result<VmmHandle>>) {
-    let result = (|| -> Result<()> {
-        let root_disk = path_str(&config.root_disk)?;
-        let socket = match &config.control {
-            Control::UnixSocket(path) => path_str(path)?,
-        };
-        let idle: Vec<&str> = config.idle.iter().map(String::as_str).collect();
-
-        let mut payload = Payload::load_krunfw()?;
-        let mut vsock = VsockDevice::new(
-            VSOCK_CID,
-            if config.network {
-                TsiFlags::HIJACK_INET
-            } else {
-                TsiFlags::empty()
-            },
-        )?;
-
-        let init = InitConfig::builder()
-            .args(&idle)
-            .control_socket(socket)
-            .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None)
-            .build();
-
-        let mut overlay = FsOverlay::new();
-        init.apply_with_vsock(&mut overlay, &mut payload, &mut vsock)?;
-
-        let mut init_fs = FsDevice::new_null("/dev/root")?;
-        init_fs.set_overlay(overlay);
-
-        let root = BlockDevice::new("vda", root_disk, DiskFormat::Qcow2)?;
-
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let stderr = std::io::stderr();
-        let mut console = ConsoleDevice::builder();
-        console.add_default_console(
-            Some(stdin.as_fd()),
-            Some(stdout.as_fd()),
-            Some(stderr.as_fd()),
-        )?;
-        let console = console.build()?;
-
-        let mut devices = MmioDeviceManager::new();
-        devices.add(init_fs);
-        devices.add(root);
-        devices.add(console);
-        devices.add(vsock);
-
-        let vmm = VmmBuilder::new()
-            .vcpus(config.vcpus)?
-            .ram_mib(config.memory_mib)?
-            .payload(payload)
-            .devices(devices)
-            .build()?;
-
-        let handle = vmm.handle()?;
-        if ready.send(Ok(handle)).is_err() {
-            return Ok(());
-        }
-
-        vmm.run();
-        Ok(())
-    })();
-
-    if let Err(error) = result {
-        let _ = ready.send(Err(error));
-    }
-}
-
-/// Check the configuration before touching the VM.
-fn validate(config: &VmConfig) -> Result<()> {
-    if config.vcpus == 0 {
-        return Err(Error::InvalidConfiguration(
-            "vcpus must be greater than zero",
-        ));
-    }
-    if config.memory_mib == 0 {
-        return Err(Error::InvalidConfiguration(
-            "memory_mib must be greater than zero",
-        ));
-    }
-    if config.idle.is_empty() {
-        return Err(Error::InvalidConfiguration("idle command is empty"));
-    }
-    if !config.root_disk.is_file() {
-        return Err(Error::MissingRootDisk(config.root_disk.clone()));
-    }
-
-    Ok(())
-}
-
 /// Return a path as UTF-8.
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
@@ -377,34 +333,28 @@ fn path_str(path: &Path) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     #[test]
-    fn rejects_a_missing_root_disk() {
-        let config = VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock");
-        assert!(matches!(validate(&config), Err(Error::MissingRootDisk(_))));
-    }
+    fn writes_signal_bytes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (mut reader, writer) = UnixStream::pair()?;
+        write_signal(&writer, libc::SIGINT)?;
 
-    #[test]
-    fn rejects_zero_vcpus() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let file = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::new(file.path(), "/tmp/runner.sock").vcpus(0);
-        assert!(matches!(
-            validate(&config),
-            Err(Error::InvalidConfiguration(
-                "vcpus must be greater than zero"
-            ))
-        ));
+        let mut byte = [0_u8; 1];
+        reader.read_exact(&mut byte)?;
+        assert_eq!(byte[0], libc::SIGINT as u8);
         Ok(())
     }
 
     #[test]
-    fn rejects_an_empty_idle_command() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let file = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::new(file.path(), "/tmp/runner.sock").idle(Vec::<String>::new());
+    fn rejects_signal_outside_the_wire_range() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let (_reader, writer) = UnixStream::pair()?;
         assert!(matches!(
-            validate(&config),
-            Err(Error::InvalidConfiguration("idle command is empty"))
+            write_signal(&writer, 300),
+            Err(Error::InvalidSignal(300))
         ));
         Ok(())
     }

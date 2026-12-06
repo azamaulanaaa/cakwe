@@ -12,7 +12,7 @@ workspace = true
 krun = { package = "libkrun", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef", features = ["blk"] }
 krun-init-blob = { package = "krun-init-blob", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef" }
 libc = "0.2"
-thiserror = "2"
-
-[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
+thiserror = "2"

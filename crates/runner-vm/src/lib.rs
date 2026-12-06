@@ -51,8 +51,12 @@
 //!
 //! [`VmBuilder::start`] boots the VM and returns a [`Vm`] handle. The handle
 //! exposes [`Vm::exec`], [`Vm::pause`], [`Vm::resume`], [`Vm::stop`], and
-//! [`Vm::wait`]. Pause and resume return an error where libkrun does not
-//! support them.
+//! [`Vm::wait`].
+//!
+//! The VM runs in a supervised worker process. The current binary must dispatch
+//! [`worker_main`] when [`is_worker`] is true. The `runner` binary does this.
+//! [`Vm::stop`] signals the guest, waits for a bounded grace period, then kills
+//! the worker if necessary. Dropping a running [`Vm`] kills the worker.
 //!
 //! [`Vm::exec`] returns a [`GuestProcess`]. Clone its [`Signaler`] to deliver
 //! `SIGINT` or another signal while the process is waited on.
@@ -60,7 +64,7 @@
 //! [`run`] is a convenience wrapper for short-lived sessions. It starts a VM,
 //! runs the closure, signals the guest init, and waits for the VM to exit.
 //!
-//! The VM thread keeps running until it is stopped. If the guest never exposes
+//! The worker keeps running until it is stopped. If the guest never exposes
 //! the control socket, it keeps running until the idle command exits. Set
 //! [`VmConfig::idle`] to a bounded command when the caller needs a watchdog.
 //!
@@ -75,9 +79,11 @@ pub mod config;
 pub mod control;
 pub mod error;
 pub mod vm;
+pub mod worker;
 
 pub use config::{VmBuilder, VmConfig};
 pub use control::Control;
 pub use error::{Error, Result};
 pub use krun_init_blob::{Controller, ExecRequest, Process};
 pub use vm::{GuestProcess, Signaler, Vm, run};
+pub use worker::{is_worker, worker_main};

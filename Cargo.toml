@@ -27,3 +27,4 @@ dbg_macro = "deny"
 
 [dependencies]
 runner-core = { path = "crates/runner-core" }
+runner-vm = { path = "crates/runner-vm" }

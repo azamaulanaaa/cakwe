@@ -1,6 +1,7 @@
 //! VM errors.
 
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::time::Duration;
 
 /// An error from booting or controlling a VM.
@@ -19,6 +20,27 @@ pub enum Error {
     /// The control timeout does not fit in the libkrun API.
     #[error("the control timeout is too large: {0:?}")]
     InvalidTimeout(Duration),
+    /// I/O failed.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The worker configuration could not be serialized or parsed.
+    #[error("worker configuration: {0}")]
+    Config(#[from] serde_json::Error),
+    /// The VM worker could not start.
+    #[error("could not start the VM worker: {0}")]
+    Spawn(std::io::Error),
+    /// The guest process signal pipe failed.
+    #[error("could not signal the guest process: {0}")]
+    Signal(std::io::Error),
+    /// The signal number does not fit in the control protocol.
+    #[error("invalid signal number: {0}")]
+    InvalidSignal(i32),
+    /// The guest process was already waited for.
+    #[error("the guest process was already waited for")]
+    ProcessExited,
+    /// The worker exited unsuccessfully.
+    #[error("the VM worker exited with {0:?}")]
+    WorkerExit(ExitStatus),
     /// The libkrun VM failed.
     #[error("libkrun: {0}")]
     Krun(#[from] krun::VmmError),
@@ -31,18 +53,6 @@ pub enum Error {
     /// The guest control channel failed.
     #[error("guest control: {0}")]
     Control(#[from] krun_init_blob::ControlError),
-    /// The VM thread could not start.
-    #[error("could not start the VM thread: {0}")]
-    Spawn(std::io::Error),
-    /// The guest process signal pipe failed.
-    #[error("could not signal the guest process: {0}")]
-    Signal(std::io::Error),
-    /// The signal number does not fit in the control protocol.
-    #[error("invalid signal number: {0}")]
-    InvalidSignal(i32),
-    /// The guest process was already waited for.
-    #[error("the guest process was already waited for")]
-    ProcessExited,
     /// The control thread panicked.
     #[error("the guest control thread panicked")]
     WorkerPanicked,
