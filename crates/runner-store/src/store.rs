@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -328,6 +329,52 @@ impl Store {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Return the size of a named object in bytes.
+    ///
+    /// The function returns `None` when the object is absent.
+    pub async fn size_named(&self, name: &str) -> Result<Option<u64>> {
+        let object = named_path(name)?;
+        match self.objects.head(&object).await {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// List the names of the named objects that start with `prefix`.
+    ///
+    /// The names are returned without the `named/` part, in sorted order. An
+    /// empty prefix lists every named object.
+    ///
+    /// The backend lists on path segments, and named objects are flat, so the
+    /// function lists the `named/` directory and filters the names. A backend
+    /// with many named objects returns them all to the caller's process; the
+    /// manager keeps that set small.
+    pub async fn list_named(&self, prefix: &str) -> Result<Vec<String>> {
+        if !prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+        {
+            return Err(Error::InvalidName(prefix.to_owned()));
+        }
+
+        let root = ObjectPath::from("named");
+        let mut stream = self.objects.list(Some(&root));
+        let mut names = Vec::new();
+
+        while let Some(item) = stream.next().await {
+            let meta = item?;
+            if let Some(name) = meta.location.to_string().strip_prefix("named/")
+                && name.starts_with(prefix)
+            {
+                names.push(name.to_owned());
+            }
+        }
+
+        names.sort();
+        Ok(names)
     }
 }
 

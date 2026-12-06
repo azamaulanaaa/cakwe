@@ -225,3 +225,37 @@ async fn rejects_an_invalid_named_object_name() -> Result<(), Box<dyn std::error
     assert!(matches!(error, Some(Error::InvalidName(_))));
     Ok(())
 }
+
+#[tokio::test]
+async fn lists_named_objects_by_prefix() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    store.put_named("images.one", b"1".as_slice()).await?;
+    store.put_named("images.two", b"2".as_slice()).await?;
+    store.put_named("caches.one", b"3".as_slice()).await?;
+
+    let mut images = store.list_named("images.").await?;
+    images.sort();
+    assert_eq!(images, ["images.one", "images.two"]);
+
+    let mut all = store.list_named("").await?;
+    all.sort();
+    assert_eq!(all, ["caches.one", "images.one", "images.two"]);
+
+    store.delete_named("images.one").await?;
+    assert_eq!(store.list_named("images.").await?, ["images.two"]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn reports_the_size_of_a_named_object() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    assert_eq!(store.size_named("missing").await?, None);
+
+    store.put_named("volumes.cache", b"123456".as_slice()).await?;
+    assert_eq!(store.size_named("volumes.cache").await?, Some(6));
+
+    store.delete_named("volumes.cache").await?;
+    assert_eq!(store.size_named("volumes.cache").await?, None);
+    Ok(())
+}
