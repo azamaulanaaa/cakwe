@@ -1,0 +1,93 @@
+//! Create the writable job overlay.
+
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+
+use imago::FormatAccess;
+use imago::FormatCreateBuilder;
+use imago::FormatDriverBuilder;
+use imago::file::File as ImagoFile;
+use imago::qcow2::{Qcow2, Qcow2CreateBuilder};
+use imago::DenyImplicitOpenGate;
+
+use crate::error::{Error, Result};
+
+/// A writable job disk.
+///
+/// The disk is a qcow2 overlay. Its backing file is a qcow2 base image. The
+/// guest writes to the overlay, and the base stays unchanged.
+pub struct JobDisk {
+    path: PathBuf,
+    size: u64,
+}
+
+impl JobDisk {
+    /// Return the overlay path.
+    ///
+    /// Boot this file as a qcow2 block device.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Return the virtual disk size in bytes.
+    ///
+    /// The guest cannot write more than this size. The value equals the base
+    /// image size.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Delete the overlay.
+    ///
+    /// The function does not delete the base image. The function succeeds when
+    /// the file is already gone.
+    pub fn remove(self) -> Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Create a writable qcow2 overlay over a qcow2 base image.
+///
+/// The function writes the absolute base path into the overlay header, so the
+/// base must stay at that path while the job runs.
+pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
+    let size = base_size(base)?;
+    let backing = std::fs::canonicalize(base)?;
+    let backing = backing
+        .to_str()
+        .ok_or_else(|| Error::InvalidPath(backing.display().to_string()))?
+        .to_owned();
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(job)?;
+    let storage = ImagoFile::try_from(file)?;
+
+    let builder: Qcow2CreateBuilder<_, FormatAccess<ImagoFile>> = Qcow2::create_builder(storage)
+        .size(size)
+        .backing(backing, "qcow2".to_owned());
+    builder.create()?;
+
+    Ok(JobDisk {
+        path: job.to_owned(),
+        size,
+    })
+}
+
+/// Read the virtual size from a qcow2 image.
+fn base_size(path: &Path) -> Result<u64> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    let storage = ImagoFile::try_from(file)?;
+    let driver = Qcow2::<ImagoFile>::builder(storage)
+        .backing(None)
+        .open(DenyImplicitOpenGate::default())?;
+
+    Ok(FormatAccess::new(driver).size())
+}

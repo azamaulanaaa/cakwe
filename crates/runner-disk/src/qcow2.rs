@@ -1,0 +1,79 @@
+//! Convert a raw image to qcow2.
+
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+
+use imago::file::File as ImagoFile;
+use imago::qcow2::Qcow2;
+use imago::raw::Raw;
+use imago::{DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder};
+
+use crate::error::Result;
+
+/// The chunk size for the conversion.
+const CHUNK: usize = 1024 * 1024;
+
+/// A finished qcow2 image.
+#[derive(Debug)]
+pub struct QcowImage {
+    path: PathBuf,
+    size: u64,
+}
+
+impl QcowImage {
+    /// Return the image path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Return the virtual disk size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// Convert a raw image to a standalone qcow2 image.
+///
+/// The function copies only non-zero chunks, so a sparse raw image stays
+/// sparse. The qcow2 image has no backing file.
+pub fn convert(source: &Path, target: &Path) -> Result<QcowImage> {
+    let size = std::fs::metadata(source)?.len();
+
+    let source_file = OpenOptions::new().read(true).open(source)?;
+    let source_storage = ImagoFile::try_from(source_file)?;
+    let source = Raw::<ImagoFile>::builder(source_storage).open(DenyImplicitOpenGate::default())?;
+    let source = FormatAccess::new(source);
+
+    let target_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(target)?;
+    let target_storage = ImagoFile::try_from(target_file)?;
+    let driver = Qcow2::<ImagoFile>::create_builder(target_storage)
+        .size(size)
+        .create_open(DenyImplicitOpenGate::default(), |image| {
+            Ok(Qcow2::<ImagoFile>::builder(image)
+                .backing(None)
+                .write(true))
+        })?;
+    let target_driver = FormatAccess::new(driver);
+
+    let mut buffer = vec![0_u8; CHUNK];
+    let mut offset = 0_u64;
+
+    while offset < size {
+        let length = ((size - offset).min(CHUNK as u64)) as usize;
+        source.read(&mut buffer[..length], offset)?;
+        if buffer[..length].iter().any(|byte| *byte != 0) {
+            target_driver.write(&buffer[..length], offset)?;
+        }
+        offset += length as u64;
+    }
+
+    Ok(QcowImage {
+        path: target.to_owned(),
+        size,
+    })
+}
