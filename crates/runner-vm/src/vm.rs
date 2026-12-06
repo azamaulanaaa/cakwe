@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use krun_init_blob::{Controller, ExecRequest, Process};
 
 use crate::config::{VmBuilder, VmConfig};
+use crate::console::ConsoleOutput;
 use crate::control::Control;
 use crate::error::{Error, Result};
 use crate::state::VmState;
@@ -54,8 +55,8 @@ impl Vm {
             .env(WORKER_ENV, "1")
             .env(CONFIG_ENV, config_file.path())
             .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stdout(console_stdio(config.console.stdout_output())?)
+            .stderr(console_stdio(config.console.stderr_output())?)
             .spawn()
             .map_err(Error::Spawn)?;
 
@@ -283,6 +284,21 @@ fn check_status(status: ExitStatus) -> Result<()> {
         Ok(())
     } else {
         Err(Error::WorkerExit(status))
+    }
+}
+
+/// Convert a console destination into a worker stdio handle.
+fn console_stdio(output: &ConsoleOutput) -> Result<Stdio> {
+    match output {
+        ConsoleOutput::Inherit => Ok(Stdio::inherit()),
+        ConsoleOutput::Null => Ok(Stdio::null()),
+        ConsoleOutput::File(path) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            Ok(Stdio::from(file))
+        }
     }
 }
 

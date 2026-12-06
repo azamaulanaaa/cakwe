@@ -86,6 +86,7 @@
 #![cfg(unix)]
 
 pub mod config;
+pub mod console;
 pub mod control;
 pub mod error;
 pub mod state;
@@ -93,6 +94,7 @@ pub mod vm;
 pub mod worker;
 
 pub use config::{VmBuilder, VmConfig};
+pub use console::{Console, ConsoleOutput};
 pub use control::Control;
 pub use error::{Error, Result};
 pub use krun_init_blob::{Controller, ExecRequest, Process};

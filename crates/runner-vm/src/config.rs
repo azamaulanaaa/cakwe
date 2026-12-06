@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::console::Console;
 use crate::control::Control;
 use crate::error::{Error, Result};
 
@@ -26,6 +27,7 @@ pub struct VmConfig {
     pub(crate) shutdown_timeout: Duration,
     pub(crate) idle: Vec<String>,
     pub(crate) network: bool,
+    pub(crate) console: Console,
 }
 
 impl VmConfig {
@@ -43,12 +45,18 @@ impl VmConfig {
             shutdown_timeout: Duration::from_secs(10),
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
             network: true,
+            console: Console::new(),
         }
     }
 
     /// Create a builder for `root_disk`.
     pub fn builder(root_disk: impl Into<PathBuf>) -> VmBuilder {
         VmBuilder::new(root_disk)
+    }
+
+    /// Return the console configuration.
+    pub fn console(&self) -> &Console {
+        &self.console
     }
 
     /// Check the configuration before starting a worker.
@@ -86,6 +94,7 @@ impl VmBuilder {
             shutdown_timeout: Duration::from_secs(10),
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
             network: true,
+            console: Console::new(),
         }
     }
 }
@@ -147,6 +156,7 @@ pub struct VmBuilder {
     shutdown_timeout: Duration,
     idle: Vec<String>,
     network: bool,
+    console: Console,
 }
 
 impl VmBuilder {
@@ -192,6 +202,12 @@ impl VmBuilder {
         self
     }
 
+    /// Set the console output destinations.
+    pub fn console(mut self, console: Console) -> Self {
+        self.console = console;
+        self
+    }
+
     /// Build the configuration.
     ///
     /// The control endpoint is required.
@@ -209,6 +225,7 @@ impl VmBuilder {
             shutdown_timeout: self.shutdown_timeout,
             idle: self.idle,
             network: self.network,
+            console: self.console,
         })
     }
 }
@@ -216,6 +233,7 @@ impl VmBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::console::ConsoleOutput;
 
     #[test]
     fn builder_requires_a_control_endpoint() {
@@ -244,6 +262,21 @@ mod tests {
             config.control(),
             &Control::UnixSocket(PathBuf::from("/tmp/runner.sock"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn includes_console_configuration() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        let config = VmConfig::builder(file.path())
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .console(Console::new().stdout(ConsoleOutput::Null))
+            .build()?;
+
+        assert!(matches!(
+            config.console().stdout_output(),
+            ConsoleOutput::Null
+        ));
         Ok(())
     }
 
