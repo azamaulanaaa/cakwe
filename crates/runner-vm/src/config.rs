@@ -11,11 +11,11 @@ use crate::disk::DiskAttachment;
 use crate::error::{Error, Result};
 
 /// The default idle command.
-const DEFAULT_IDLE: &[&str] = &[
-    "/bin/sh",
-    "-c",
-    "trap 'exit 0' TERM; while :; do sleep 3600; done",
-];
+///
+/// The shell replaces itself with `sleep`, so `SIGTERM` reaches the process
+/// that is actually running. A `trap` around a foreground `sleep` would defer
+/// the trap until the sleep returns and make a graceful stop impossible.
+const DEFAULT_IDLE: &[&str] = &["/bin/sh", "-c", "exec sleep 3600"];
 
 /// Configuration for one job VM.
 #[derive(Clone, Debug, Serialize, Deserialize)]
