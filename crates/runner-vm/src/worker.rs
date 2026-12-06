@@ -8,7 +8,7 @@
 //! parent reads that file while it waits for the worker, so a setup failure
 //! returns at once instead of burning the control timeout.
 
-use std::io::{BufRead, Write as _};
+use std::io::{BufRead, ErrorKind, Write as _};
 use std::os::fd::AsFd;
 use std::path::Path;
 
@@ -140,26 +140,60 @@ fn run(config: VmConfig) -> Result<()> {
     Ok(())
 }
 
-/// Read pause/resume commands from the parent.
-fn command_loop(handle: VmmHandle) {
-    let mut reader = std::io::BufReader::new(std::io::stdin());
-    let mut line = String::new();
+/// The VMM operations the parent can request.
+trait VmmControl {
+    fn pause(&mut self);
+    fn resume(&mut self);
+}
 
+impl VmmControl for VmmHandle {
+    fn pause(&mut self) {
+        let _ = VmmHandle::pause(self);
+    }
+
+    fn resume(&mut self) {
+        let _ = VmmHandle::resume(self);
+    }
+}
+
+/// Why the command loop stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// The parent closed the command pipe.
+    SupervisorGone,
+    /// The command pipe could not be read.
+    ReadFailed,
+}
+
+/// Apply commands until the parent closes the pipe.
+fn drive(reader: &mut impl BufRead, control: &mut impl VmmControl) -> End {
     loop {
-        line.clear();
+        let mut line = String::new();
         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return End::SupervisorGone,
             Ok(_) => match line.trim() {
-                "pause" => {
-                    let _ = handle.pause();
-                }
-                "resume" => {
-                    let _ = handle.resume();
-                }
+                "pause" => control.pause(),
+                "resume" => control.resume(),
                 _ => {}
             },
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return End::ReadFailed,
         }
     }
+}
+
+/// Read pause/resume commands from the parent.
+///
+/// The parent owns the write end of the command pipe for the worker's whole
+/// life. When it dies, the read returns EOF. The worker must not outlive its
+/// supervisor: an orphan would keep guest RAM, vCPUs, and disk descriptors
+/// alive forever, so the process exits instead.
+fn command_loop(mut handle: VmmHandle) {
+    let mut reader = std::io::BufReader::new(std::io::stdin());
+    let end = drive(&mut reader, &mut handle);
+
+    eprintln!("runner-vm worker: supervisor is gone ({end:?}), stopping the VM");
+    std::process::exit(0);
 }
 
 /// Write one status line to the parent, best effort.
@@ -209,7 +243,34 @@ fn path_str(path: &std::path::Path) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    struct Recorder {
+        commands: Vec<&'static str>,
+    }
+
+    impl VmmControl for Recorder {
+        fn pause(&mut self) {
+            self.commands.push("pause");
+        }
+
+        fn resume(&mut self) {
+            self.commands.push("resume");
+        }
+    }
+
+    #[test]
+    fn applies_commands_until_the_parent_closes_the_pipe() {
+        let mut reader = Cursor::new(b"pause\nresume\nignored\n".to_vec());
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(control.commands, ["pause", "resume"]);
+    }
 
     #[test]
     fn status_line_is_bounded_and_single_line() {

@@ -62,6 +62,10 @@
 //! for that report, so a worker that fails while building the VMM returns its
 //! error immediately instead of holding the caller for the control timeout.
 //!
+//! The parent owns the worker's command pipe. When the parent process exits or
+//! crashes, the pipe reaches EOF and the worker exits instead of leaving an
+//! orphaned VM behind.
+//!
 //! [`Vm::exec`] returns a [`GuestProcess`]. Clone its [`Signaler`] to deliver
 //! `SIGINT` or another signal while the process is waited on.
 //!
