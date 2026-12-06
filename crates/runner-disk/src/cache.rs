@@ -16,6 +16,12 @@ use crate::qcow2::{convert, size};
 use crate::size::MIN_IMAGE_SIZE;
 use crate::store::{compress, decompress};
 
+/// The named-object prefix for cache disks.
+///
+/// Volumes share the named-object space with image records, so the prefix keeps
+/// the two sets apart and lets the manager list volumes.
+pub const CACHE_PREFIX: &str = "volumes.";
+
 /// A cache disk that was loaded or created.
 #[derive(Debug)]
 pub struct CachedDisk {
@@ -45,8 +51,8 @@ impl CachedDisk {
 
 /// A named cache disk.
 ///
-/// The cache keeps one standalone qcow2 image under `name`. The image holds an
-/// ext4 filesystem. The runner attaches it to the guest as a block device, and
+/// The cache keeps one standalone qcow2 image under `volumes.<name>`. The
+/// image holds an ext4 filesystem. The runner attaches it to the guest as a block device, and
 /// the guest mounts it at the directory that it should cache, so the cache
 /// covers exactly that directory tree. The image is never mounted on the host.
 ///
@@ -100,9 +106,19 @@ impl DiskCache {
         self
     }
 
+    /// Return the named-object key that stores this cache.
+    pub fn key(&self) -> String {
+        format!("{CACHE_PREFIX}{}", self.name)
+    }
+
     /// Return `true` when the store has the cache image.
     pub async fn exists(&self) -> Result<bool> {
-        Ok(self.store.has_named(&self.name).await?)
+        Ok(self.store.has_named(&self.key()).await?)
+    }
+
+    /// Return the stored size in bytes, or `None` when the image is absent.
+    pub async fn stored_size(&self) -> Result<Option<u64>> {
+        Ok(self.store.size_named(&self.key()).await?)
     }
 
     /// Materialize the cache as a local qcow2 at `path`.
@@ -146,7 +162,7 @@ impl DiskCache {
         let stored_size = compress(path, &archive)?;
 
         let file = tokio::fs::File::open(&archive).await?;
-        self.store.put_named(&self.name, file).await?;
+        self.store.put_named(&self.key(), file).await?;
 
         Ok(stored_size)
     }
@@ -155,19 +171,19 @@ impl DiskCache {
     ///
     /// The function does nothing when the image is absent.
     pub async fn delete(&self) -> Result<()> {
-        Ok(self.store.delete_named(&self.name).await?)
+        Ok(self.store.delete_named(&self.key()).await?)
     }
 
     /// Load the image into `path` and return its virtual size.
     async fn load_into(&self, path: &Path) -> Result<Option<u64>> {
-        if !self.store.has_named(&self.name).await? {
+        if !self.store.has_named(&self.key()).await? {
             return Ok(None);
         }
 
         let temporary = tempfile::tempdir()?;
         let archive = temporary.path().join("cache.qcow2.gz");
         let file = tokio::fs::File::create(&archive).await?;
-        if !self.store.get_named(&self.name, file).await? {
+        if !self.store.get_named(&self.key(), file).await? {
             return Ok(None);
         }
 

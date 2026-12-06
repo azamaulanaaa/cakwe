@@ -31,7 +31,7 @@ async fn creates_loads_and_deletes() -> Result<()> {
     assert!(!disk.loaded(), "the first call should create the disk");
     assert_eq!(disk.size(), size);
     assert_qcow2(disk.path())?;
-    assert!(store.has_named("target:test").await?);
+    assert!(store.has_named("volumes.target:test").await?);
 
     let stored = cache.save(disk.path()).await?;
     assert!(stored > 0);
@@ -43,7 +43,7 @@ async fn creates_loads_and_deletes() -> Result<()> {
 
     cache.delete().await?;
     assert!(!cache.exists().await?);
-    assert!(!store.has_named("target:test").await?);
+    assert!(!store.has_named("volumes.target:test").await?);
 
     let recreated = cache.materialize(&path).await?;
     assert!(!recreated.loaded());

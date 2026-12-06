@@ -120,7 +120,7 @@ pub mod store;
 mod tar;
 
 pub use builder::{DiskBuilder, FromLayers};
-pub use cache::{CachedDisk, DiskCache};
+pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
 pub use error::{Error, Result};
 pub use ext4::{Ext4Disk, Ext4Image};
 pub use job::{FromBase, JobDisk, create_job};
