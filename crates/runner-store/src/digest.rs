@@ -41,6 +41,24 @@ impl Digest {
         Self::from_sha256(&sha2::Sha256::digest(bytes.as_ref()))
     }
 
+    /// Hash a reader and return the digest.
+    ///
+    /// The function reads the reader to the end and does not verify anything.
+    pub fn from_reader(mut reader: impl std::io::Read) -> std::io::Result<Self> {
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = vec![0_u8; 1024 * 1024];
+
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+
+        Ok(Self::from_sha256(&hasher.finalize()))
+    }
+
     /// Return the algorithm name.
     ///
     /// The value is always `sha256`.
@@ -110,5 +128,12 @@ mod tests {
             digest.hex(),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn hashes_a_reader() -> Result<(), std::io::Error> {
+        let digest = Digest::from_reader(b"hello".as_slice())?;
+        assert_eq!(digest, Digest::from_bytes(b"hello"));
+        Ok(())
     }
 }
