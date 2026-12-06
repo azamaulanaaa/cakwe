@@ -97,6 +97,7 @@ fn run(config: VmConfig) -> Result<()> {
         .build();
 
     let mut overlay = FsOverlay::new();
+    add_mount_points(&mut overlay)?;
     init.apply_with_vsock(&mut overlay, &mut payload, &mut vsock)?;
 
     let mut init_fs = FsDevice::new_null("/dev/root")?;
@@ -182,6 +183,21 @@ fn drive(reader: &mut impl BufRead, control: &mut impl VmmControl) -> End {
     }
 }
 
+/// Directories the guest init creates before it pivots to the block root.
+///
+/// A null virtiofs device rejects `mkdir` with `ENOSYS`, so these mount points
+/// must already exist in the overlay. Without them the init fails at its first
+/// `create_dir_all("/dev")` and the VM never reaches the control socket.
+const INIT_MOUNT_POINTS: [&str; 4] = ["dev", "proc", "sys", "newroot"];
+
+/// Add the directories the guest init expects on the initial root.
+fn add_mount_points(overlay: &mut FsOverlay<'_>) -> Result<()> {
+    for dir in INIT_MOUNT_POINTS {
+        overlay.add_dir(dir, 0o040_755)?;
+    }
+    Ok(())
+}
+
 /// Read pause/resume commands from the parent.
 ///
 /// The parent owns the write end of the command pipe for the worker's whole
@@ -259,6 +275,22 @@ mod tests {
         fn resume(&mut self) {
             self.commands.push("resume");
         }
+    }
+
+    #[test]
+    fn overlay_declares_the_init_mount_points()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut overlay = FsOverlay::new();
+        add_mount_points(&mut overlay)?;
+
+        let names: Vec<String> = overlay
+            .into_entries()
+            .into_iter()
+            .map(|entry| entry.name.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(names, INIT_MOUNT_POINTS);
+        Ok(())
     }
 
     #[test]
