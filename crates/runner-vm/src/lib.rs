@@ -70,6 +70,10 @@
 //! [`Vm::exec`] returns a [`GuestProcess`]. Clone its [`Signaler`] to deliver
 //! `SIGINT` or another signal while the process is waited on.
 //!
+//! [`GuestProcess::wait_timeout`] bounds the wait. When the deadline expires,
+//! the guest process receives `SIGKILL` and the call returns
+//! [`GuestExit::TimedOut`].
+//!
 //! [`Vm`] validates lifecycle transitions: commands require `Running`,
 //! `resume` requires `Paused`, and stopped VMs reject further operations.
 //!
@@ -110,5 +114,5 @@ pub use disk::DiskAttachment;
 pub use error::{Error, Result};
 pub use krun_init_blob::{Controller, ExecRequest, Process};
 pub use state::VmState;
-pub use vm::{GuestProcess, Signaler, Vm, run};
+pub use vm::{GuestExit, GuestProcess, Signaler, Vm, run};
 pub use worker::{is_worker, worker_main};

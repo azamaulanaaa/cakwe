@@ -416,6 +416,11 @@ impl GuestProcess {
         self.signal(libc::SIGTERM)
     }
 
+    /// Send `SIGKILL` to this process.
+    pub fn kill(&self) -> Result<()> {
+        self.signal(libc::SIGKILL)
+    }
+
     /// Relay stdio and wait for the process to exit.
     ///
     /// Returns the shell-style exit code: the exit status, or `128 + signal`
@@ -426,6 +431,71 @@ impl GuestProcess {
         }
         self.waited = true;
         Ok(self.process.wait(Some(self.signals.as_fd()))?)
+    }
+
+    /// Relay stdio and wait for the process, killing it after `timeout`.
+    ///
+    /// The process receives `SIGKILL` when the deadline expires. Its
+    /// descendants are not signalled, so a shell that already forked a child
+    /// can leave that child running; the VM remains the backstop for cleanup.
+    ///
+    /// The function consumes the process: after a timeout the guest process is
+    /// gone and cannot be waited for again.
+    pub fn wait_timeout(self, timeout: Duration) -> Result<GuestExit> {
+        if self.waited {
+            return Err(Error::ProcessExited);
+        }
+
+        let signaler = self.signaler()?;
+        let GuestProcess {
+            mut process,
+            signals,
+            ..
+        } = self;
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let result = process.wait(Some(signals.as_fd()));
+            let _ = sender.send(result);
+        });
+
+        match receiver.recv_timeout(timeout) {
+            Ok(result) => Ok(GuestExit::Exited(result?)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The process may have exited between the deadline and the
+                // kill. Prefer its real exit code over an ESRCH failure.
+                if let Ok(result) = receiver.try_recv() {
+                    return Ok(GuestExit::Exited(result?));
+                }
+                signaler.kill()?;
+                let result = receiver.recv().map_err(|_| Error::ProcessWait)?;
+                Ok(GuestExit::TimedOut(result?))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::ProcessWait),
+        }
+    }
+}
+
+/// The outcome of waiting for a guest process with a deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestExit {
+    /// The process exited before the deadline.
+    Exited(i32),
+    /// The deadline expired and the process was killed.
+    TimedOut(i32),
+}
+
+impl GuestExit {
+    /// Return the shell-style exit code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Exited(code) | Self::TimedOut(code) => code,
+        }
+    }
+
+    /// Return `true` when the deadline expired.
+    pub fn timed_out(self) -> bool {
+        matches!(self, Self::TimedOut(_))
     }
 }
 
@@ -448,6 +518,11 @@ impl Signaler {
     /// Send `SIGTERM` to the process.
     pub fn terminate(&self) -> Result<()> {
         self.signal(libc::SIGTERM)
+    }
+
+    /// Send `SIGKILL` to the process.
+    pub fn kill(&self) -> Result<()> {
+        self.signal(libc::SIGKILL)
     }
 }
 
@@ -593,6 +668,14 @@ mod tests {
 
         assert!(matches!(result, Err(Error::WorkerExitedBeforeStart(_))));
         Ok(())
+    }
+
+    #[test]
+    fn reports_a_timeout() {
+        assert_eq!(GuestExit::Exited(0).code(), 0);
+        assert!(!GuestExit::Exited(0).timed_out());
+        assert_eq!(GuestExit::TimedOut(137).code(), 137);
+        assert!(GuestExit::TimedOut(137).timed_out());
     }
 
     #[test]

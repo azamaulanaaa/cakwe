@@ -51,6 +51,9 @@ pub enum Error {
     /// The guest process was already waited for.
     #[error("the guest process was already waited for")]
     ProcessExited,
+    /// The guest process wait task failed.
+    #[error("the guest process wait task failed")]
+    ProcessWait,
     /// The worker failed while preparing the VM.
     #[error("the VM worker failed during startup: {0}")]
     WorkerStartup(String),
