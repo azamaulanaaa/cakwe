@@ -65,22 +65,25 @@ impl StoredDisk {
     /// The function reads the artifact and decompresses it. It returns the
     /// number of bytes written.
     pub async fn write(&self, path: &Path) -> Result<u64> {
-        let bytes = self
-            .store
-            .get_bytes(&self.digest)
-            .await?
-            .ok_or_else(|| Error::MissingDisk(self.digest.clone()))?;
+        let temporary = tempfile::tempdir()?;
+        let archive = temporary.path().join("disk.qcow2.gz");
+        let file = tokio::fs::File::create(&archive).await?;
 
-        let mut decoder = GzDecoder::new(bytes.as_slice());
-        let mut file = File::create(path)?;
-        let size = std::io::copy(&mut decoder, &mut file)?;
+        if let Err(error) = self.store.get(&self.digest, file).await {
+            return match error {
+                runner_store::Error::NotFound { .. } => {
+                    Err(Error::MissingDisk(self.digest.clone()))
+                }
+                error => Err(error.into()),
+            };
+        }
 
-        Ok(size)
+        decompress(&archive, path)
     }
 }
 
 /// Compress a file with gzip and return the compressed size.
-fn compress(source: &Path, target: &Path) -> Result<u64> {
+pub(crate) fn compress(source: &Path, target: &Path) -> Result<u64> {
     let mut input = BufReader::new(File::open(source)?);
     let output = File::create(target)?;
     let mut encoder = GzEncoder::new(output, Compression::default());
@@ -89,4 +92,14 @@ fn compress(source: &Path, target: &Path) -> Result<u64> {
     encoder.finish()?;
 
     Ok(std::fs::metadata(target)?.len())
+}
+
+/// Decompress a gzip file and return the written size.
+pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
+    let input = BufReader::new(File::open(source)?);
+    let mut decoder = GzDecoder::new(input);
+    let mut output = File::create(target)?;
+    let size = std::io::copy(&mut decoder, &mut output)?;
+
+    Ok(size)
 }

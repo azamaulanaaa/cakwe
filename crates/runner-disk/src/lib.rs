@@ -54,6 +54,32 @@
 //! # }
 //! ```
 //!
+//! # Cache disks
+//!
+//! A cache disk is a named, standalone qcow2 image with an ext4 filesystem.
+//! The runner attaches it to the guest as a block device, and the guest mounts
+//! it at the directory that it should cache, so only that subtree is stored on
+//! the disk. The image is never mounted on the host. Use one disk per cache
+//! class (`target`, `cargo`, package stores) to keep independent sizes and
+//! lifetimes.
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use runner_disk::DiskCache;
+//! use runner_store::Store;
+//!
+//! # async fn example(store: Store, path: &Path) -> Result<(), runner_disk::Error> {
+//! let cache = DiskCache::new(store, "target:my-project").size(20 * 1024 * 1024 * 1024);
+//! let disk = cache.materialize(path).await?;
+//! // Attach disk.path() to the guest, mount it inside the guest at
+//! // /work/target, run the job, then unmount it.
+//! cache.save(path).await?;
+//! # let _ = disk;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Boot contract
 //!
 //! The stored artifact is a qcow2 image. Boot a job overlay as a qcow2 block
@@ -83,6 +109,7 @@
 //! on separate, independently bounded storage.
 
 pub mod builder;
+pub mod cache;
 pub mod error;
 pub mod ext4;
 pub mod job;
@@ -93,6 +120,7 @@ pub mod store;
 mod tar;
 
 pub use builder::{DiskBuilder, FromLayers};
+pub use cache::{CachedDisk, DiskCache};
 pub use error::{Error, Result};
 pub use ext4::{Ext4Disk, Ext4Image};
 pub use job::{FromBase, JobDisk, create_job};
