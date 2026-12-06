@@ -1,0 +1,18 @@
+[package]
+name = "runner-vm"
+version = "0.1.0"
+edition = "2024"
+description = "Boot and control a libkrun virtual machine for runner, a runner based on smolvm"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+krun = { package = "libkrun", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef", features = ["blk"] }
+krun-init-blob = { package = "krun-init-blob", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef" }
+libc = "0.2"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

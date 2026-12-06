@@ -1,0 +1,208 @@
+//! Configuration for one job VM.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::control::Control;
+use crate::error::{Error, Result};
+
+/// The default idle command.
+const DEFAULT_IDLE: &[&str] = &[
+    "/bin/sh",
+    "-c",
+    "trap 'exit 0' TERM; while :; do sleep 3600; done",
+];
+
+/// Configuration for one job VM.
+#[derive(Clone, Debug)]
+pub struct VmConfig {
+    pub(crate) root_disk: PathBuf,
+    pub(crate) control: Control,
+    pub(crate) vcpus: u8,
+    pub(crate) memory_mib: u32,
+    pub(crate) control_timeout: Duration,
+    pub(crate) idle: Vec<String>,
+    pub(crate) network: bool,
+}
+
+impl VmConfig {
+    /// Create a configuration for `root_disk` with a Unix control socket.
+    ///
+    /// This is the compatibility constructor. Use [`VmConfig::builder`] to
+    /// select the control endpoint explicitly.
+    pub fn new(root_disk: impl Into<PathBuf>, control_socket: impl Into<PathBuf>) -> Self {
+        Self {
+            root_disk: root_disk.into(),
+            control: Control::unix_socket(control_socket),
+            vcpus: 2,
+            memory_mib: 2048,
+            control_timeout: Duration::from_secs(30),
+            idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
+            network: true,
+        }
+    }
+
+    /// Create a builder for `root_disk`.
+    pub fn builder(root_disk: impl Into<PathBuf>) -> VmBuilder {
+        VmBuilder::new(root_disk)
+    }
+}
+
+impl VmBuilder {
+    /// Create a builder for `root_disk`.
+    pub fn new(root_disk: impl Into<PathBuf>) -> Self {
+        Self {
+            root_disk: root_disk.into(),
+            control: None,
+            vcpus: 2,
+            memory_mib: 2048,
+            control_timeout: Duration::from_secs(30),
+            idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
+            network: true,
+        }
+    }
+}
+
+impl VmConfig {
+    /// Return the control endpoint.
+    pub fn control(&self) -> &Control {
+        &self.control
+    }
+
+    /// Set the number of vCPUs.
+    pub fn vcpus(mut self, vcpus: u8) -> Self {
+        self.vcpus = vcpus;
+        self
+    }
+
+    /// Set the guest memory in MiB.
+    pub fn memory_mib(mut self, memory_mib: u32) -> Self {
+        self.memory_mib = memory_mib;
+        self
+    }
+
+    /// Set how long to wait for the guest control endpoint.
+    pub fn control_timeout(mut self, timeout: Duration) -> Self {
+        self.control_timeout = timeout;
+        self
+    }
+
+    /// Set the idle workload that keeps the guest alive.
+    ///
+    /// The first element is the executable. The workload must exit when it
+    /// receives `SIGTERM`; [`crate::run`] sends that signal after the session.
+    pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.idle = argv.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Enable or disable guest network access through libkrun TSI.
+    pub fn network(mut self, enabled: bool) -> Self {
+        self.network = enabled;
+        self
+    }
+}
+
+/// Builds a [`crate::Vm`] or its [`VmConfig`].
+#[derive(Clone, Debug)]
+pub struct VmBuilder {
+    root_disk: PathBuf,
+    control: Option<Control>,
+    vcpus: u8,
+    memory_mib: u32,
+    control_timeout: Duration,
+    idle: Vec<String>,
+    network: bool,
+}
+
+impl VmBuilder {
+    /// Set the host control endpoint.
+    pub fn control(mut self, control: Control) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    /// Set the number of vCPUs.
+    pub fn vcpus(mut self, vcpus: u8) -> Self {
+        self.vcpus = vcpus;
+        self
+    }
+
+    /// Set the guest memory in MiB.
+    pub fn memory_mib(mut self, memory_mib: u32) -> Self {
+        self.memory_mib = memory_mib;
+        self
+    }
+
+    /// Set how long to wait for the guest control endpoint.
+    pub fn control_timeout(mut self, timeout: Duration) -> Self {
+        self.control_timeout = timeout;
+        self
+    }
+
+    /// Set the idle workload that keeps the guest alive.
+    pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.idle = argv.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Enable or disable guest network access through libkrun TSI.
+    pub fn network(mut self, enabled: bool) -> Self {
+        self.network = enabled;
+        self
+    }
+
+    /// Build the configuration.
+    ///
+    /// The control endpoint is required.
+    pub fn build(self) -> Result<VmConfig> {
+        let control = self
+            .control
+            .ok_or(Error::InvalidConfiguration("control endpoint is not set"))?;
+
+        Ok(VmConfig {
+            root_disk: self.root_disk,
+            control,
+            vcpus: self.vcpus,
+            memory_mib: self.memory_mib,
+            control_timeout: self.control_timeout,
+            idle: self.idle,
+            network: self.network,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_requires_a_control_endpoint() {
+        let result = VmConfig::builder("/missing/job.qcow2").build();
+        assert!(matches!(
+            result,
+            Err(Error::InvalidConfiguration("control endpoint is not set"))
+        ));
+    }
+
+    #[test]
+    fn keeps_the_unix_socket_constructor() {
+        let config = VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock");
+        assert_eq!(
+            config.control(),
+            &Control::UnixSocket(PathBuf::from("/tmp/runner.sock"))
+        );
+    }
+
+    #[test]
+    fn builder_accepts_a_control_endpoint() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmConfig::builder("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .build()?;
+        assert_eq!(
+            config.control(),
+            &Control::UnixSocket(PathBuf::from("/tmp/runner.sock"))
+        );
+        Ok(())
+    }
+}

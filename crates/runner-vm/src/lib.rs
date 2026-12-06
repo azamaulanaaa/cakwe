@@ -1,0 +1,83 @@
+//! Boot and control a libkrun virtual machine.
+//!
+//! The crate wraps one job VM:
+//!
+//! - the root disk is a local qcow2 image
+//! - libkrun's init blob runs as the guest init
+//! - a vsock control socket starts processes inside the guest
+//!
+//! The caller supplies the qcow2 path. Building the base disk and the job
+//! overlay is [`runner_disk`](https://docs.rs/runner-disk)'s job.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use std::os::fd::AsFd;
+//! use std::time::Duration;
+//!
+//! use runner_vm::{Control, ExecRequest, VmBuilder};
+//!
+//! # fn example(socket: std::path::PathBuf) -> Result<(), runner_vm::Error> {
+//! let vm = VmBuilder::new("/work/job.qcow2")
+//!     .control(Control::unix_socket(socket))
+//!     .vcpus(2)
+//!     .memory_mib(2048)
+//!     .control_timeout(Duration::from_secs(30))
+//!     .start()?;
+//!
+//! let request = ExecRequest::new("/bin/echo").arg("hello");
+//! let stdout = std::io::stdout();
+//! let stderr = std::io::stderr();
+//! let mut process = vm.exec(&request, None, stdout.as_fd(), stderr.as_fd())?;
+//! process.wait()?;
+//!
+//! vm.stop()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Control endpoint
+//!
+//! [`Control`] currently has one variant, [`Control::UnixSocket`]: libkrun maps
+//! the guest control vsock port to a Unix socket on the host. The type is
+//! `#[non_exhaustive]`, so another transport can be added without breaking
+//! callers.
+//!
+//! [`VmConfig::new`] keeps the original Unix-socket constructor. Use
+//! [`VmBuilder::new`] with [`VmBuilder::control`] to choose the control
+//! endpoint explicitly. The builder is transport-agnostic.
+//!
+//! # Lifecycle
+//!
+//! [`VmBuilder::start`] boots the VM and returns a [`Vm`] handle. The handle
+//! exposes [`Vm::exec`], [`Vm::pause`], [`Vm::resume`], [`Vm::stop`], and
+//! [`Vm::wait`]. Pause and resume return an error where libkrun does not
+//! support them.
+//!
+//! [`Vm::exec`] returns a [`GuestProcess`]. Clone its [`Signaler`] to deliver
+//! `SIGINT` or another signal while the process is waited on.
+//!
+//! [`run`] is a convenience wrapper for short-lived sessions. It starts a VM,
+//! runs the closure, signals the guest init, and waits for the VM to exit.
+//!
+//! The VM thread keeps running until it is stopped. If the guest never exposes
+//! the control socket, it keeps running until the idle command exits. Set
+//! [`VmConfig::idle`] to a bounded command when the caller needs a watchdog.
+//!
+//! # Requirements
+//!
+//! The host needs KVM and `libkrunfw`. The guest image must contain the idle
+//! command, by default `/bin/sh` and `sleep`.
+
+#![cfg(unix)]
+
+pub mod config;
+pub mod control;
+pub mod error;
+pub mod vm;
+
+pub use config::{VmBuilder, VmConfig};
+pub use control::Control;
+pub use error::{Error, Result};
+pub use krun_init_blob::{Controller, ExecRequest, Process};
+pub use vm::{GuestProcess, Signaler, Vm, run};
