@@ -1,0 +1,279 @@
+//! The job description and its results.
+//!
+//! These types are the data contract of [`crate::RunnerManager`]. The input types are
+//! built with constructors and builders; their fields are public for inspection
+//! but the types are `#[non_exhaustive]`, so new fields can be added without
+//! breaking a caller that reads them.
+//!
+//! The module has no dependency on the image, disk, or VM crates. The types are
+//! candidates for a shared protocol crate: it can take this module verbatim and
+//! [`crate`] can re-export it, so `runner_core::Job` keeps working for callers.
+
+use crate::resource::{ImageId, VolumeName};
+
+/// One job: an image and the steps to run inside it.
+///
+/// A job runs in one VM. The image becomes the base disk, the VM writes to a
+/// per-job overlay, and every step runs in the same guest.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Job {
+    /// The OCI image reference, for example `alpine:3.20`.
+    pub image: String,
+    /// The steps to run, in order.
+    pub steps: Vec<Step>,
+}
+
+impl Job {
+    /// Create a job for `image` with no steps.
+    pub fn new(image: impl Into<String>) -> Self {
+        Self {
+            image: image.into(),
+            steps: Vec::new(),
+        }
+    }
+
+    /// Append one step.
+    pub fn step(mut self, step: Step) -> Self {
+        self.steps.push(step);
+        self
+    }
+}
+
+/// One process to run inside the guest.
+///
+/// Build a step with [`Step::new`] and the chained setters. The executable does
+/// not need to be a shell; any absolute path in the image works.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Step {
+    /// The executable path inside the guest.
+    ///
+    /// The value is also used as `argv[0]`.
+    pub program: String,
+    /// The arguments after `argv[0]`.
+    pub args: Vec<String>,
+    /// The environment variables for the process, as name/value pairs.
+    ///
+    /// The guest process receives exactly these variables plus a default
+    /// `PATH` when the list does not set one.
+    pub env: Vec<(String, String)>,
+    /// The working directory inside the guest.
+    ///
+    /// The guest init working directory, usually `/`, is used when unset.
+    pub cwd: Option<String>,
+    /// How long the step may run before it is killed.
+    ///
+    /// The process receives `SIGKILL` when the deadline expires. `None` waits
+    /// without a deadline.
+    pub timeout: Option<std::time::Duration>,
+    /// The volumes to mount for this step.
+    ///
+    /// The manager attaches every volume named by any step before it boots the
+    /// VM. Mounting happens inside the guest with the `mkdir`, `mount`, and
+    /// `umount` tools, so an image without them (distroless) fails with
+    /// [`crate::Error::VolumeToolMissing`].
+    pub volumes: Vec<VolumeMount>,
+}
+
+impl Step {
+    /// Create a step that runs `program`.
+    pub fn new(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Append one argument after `argv[0]`.
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Set one environment variable.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Set the working directory.
+    pub fn cwd(mut self, dir: impl Into<String>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Set the time limit for the step.
+    pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Create a step that runs `script` with `/bin/sh -c`.
+    ///
+    /// The image must contain `/bin/sh`. Use [`Step::new`] for images that do
+    /// not.
+    pub fn sh(script: impl Into<String>) -> Self {
+        Self::new("/bin/sh").arg("-c").arg(script)
+    }
+
+    /// Mount `volume` at `path` for this step.
+    ///
+    /// The path must be absolute and contain only letters, digits, `/`, `.`,
+    /// `-`, `_`, and `:`. The manager mounts the volume before the step and
+    /// unmounts it afterwards, including when the step fails or times out.
+    pub fn volume(mut self, volume: VolumeName, path: impl Into<String>) -> Self {
+        self.volumes.push(VolumeMount {
+            volume,
+            path: path.into(),
+        });
+        self
+    }
+}
+
+/// One volume mounted into a step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VolumeMount {
+    /// The volume to mount.
+    pub volume: VolumeName,
+    /// The absolute path inside the guest.
+    pub path: String,
+}
+
+/// The result of one step.
+///
+/// The type is `#[non_exhaustive]`: read fields directly, but do not build it
+/// with a struct literal. Fields are added when the runner gains new reported
+/// data, such as an output cap or a cache hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StepResult {
+    /// The executable that ran.
+    pub program: String,
+    /// The shell-style exit code: the status, or `128 + signal`.
+    pub code: i32,
+    /// Return `true` when the step deadline expired.
+    pub timed_out: bool,
+    /// The captured standard output.
+    pub stdout: Vec<u8>,
+    /// The captured standard error.
+    pub stderr: Vec<u8>,
+}
+
+impl StepResult {
+    /// Return `true` when the step exited with code zero before its deadline.
+    pub fn success(&self) -> bool {
+        self.code == 0 && !self.timed_out
+    }
+}
+
+/// The result of a job.
+///
+/// A step failure is part of the outcome, not an error. Orchestration errors
+/// (image, disk, VM) are returned as [`crate::Error`]. The step list stops at
+/// the first failing step.
+///
+/// A job with no steps succeeds when the guest boots and the probe passes.
+///
+/// The type is `#[non_exhaustive]`, so new summary fields, such as the resolved
+/// image digest, do not break a caller that reads the existing ones.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Outcome {
+    /// The image that ran, after the reference resolved.
+    pub image_id: ImageId,
+    /// The steps that ran, in order.
+    pub steps: Vec<StepResult>,
+}
+
+impl Outcome {
+    /// Return `true` when every step that ran exited with code zero.
+    pub fn success(&self) -> bool {
+        self.steps.iter().all(StepResult::success)
+    }
+
+    /// Return the first failing step, if any.
+    pub fn failed(&self) -> Option<&StepResult> {
+        self.steps.iter().find(|step| !step.success())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImageId, Outcome, Step, StepResult, VolumeName};
+
+    fn id() -> ImageId {
+        ImageId::new("0".repeat(64))
+    }
+
+    fn result(code: i32) -> StepResult {
+        StepResult {
+            program: "step".to_owned(),
+            code,
+            timed_out: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn step_mounts_a_volume() -> crate::error::Result<()> {
+        let name: VolumeName = "build-cache".parse()?;
+        let step = Step::sh("echo").volume(name.clone(), "/cache");
+
+        assert_eq!(step.volumes.len(), 1);
+        assert_eq!(step.volumes[0].volume, name);
+        assert_eq!(step.volumes[0].path, "/cache");
+        Ok(())
+    }
+
+    #[test]
+    fn success_requires_every_step() {
+        assert!(
+            Outcome {
+                image_id: id(),
+                steps: vec![result(0), result(0)]
+            }
+            .success()
+        );
+        assert!(
+            !Outcome {
+                image_id: id(),
+                steps: vec![result(0), result(3)]
+            }
+            .success()
+        );
+        assert!(
+            Outcome {
+                image_id: id(),
+                steps: Vec::new()
+            }
+            .success()
+        );
+    }
+
+    #[test]
+    fn failed_returns_the_first_failure() {
+        let outcome = Outcome {
+            image_id: id(),
+            steps: vec![result(0), result(2), result(3)],
+        };
+
+        assert_eq!(outcome.failed().map(|step| step.code), Some(2));
+    }
+
+    #[test]
+    fn a_timed_out_step_is_not_success() {
+        let mut step = result(0);
+        step.timed_out = true;
+        assert!(!step.success());
+        assert!(
+            !Outcome {
+                image_id: id(),
+                steps: vec![step]
+            }
+            .success()
+        );
+    }
+}

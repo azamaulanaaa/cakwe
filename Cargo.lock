@@ -1981,7 +1981,6 @@ dependencies = [
 name = "runner"
 version = "0.1.0"
 dependencies = [
- "runner-core",
  "runner-vm",
 ]
 
@@ -1996,6 +1995,19 @@ dependencies = [
 [[package]]
 name = "runner-core"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "object_store",
+ "runner-disk",
+ "runner-image",
+ "runner-store",
+ "runner-vm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "runner-disk"

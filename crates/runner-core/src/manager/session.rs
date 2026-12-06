@@ -1,0 +1,523 @@
+//! One booted VM that the caller controls.
+//!
+//! [`VmSession`] owns the VM and its per-VM directory. The methods are
+//! blocking, because the guest control protocol is synchronous. Call them on a
+//! blocking thread, or give one session to one worker thread and send it
+//! commands over a channel.
+
+use std::io::Read;
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use runner_vm::{ExecRequest, GuestExit, Vm, VmState};
+
+use super::volume::{self, AttachedVolume};
+use crate::error::{Error, Result};
+use crate::job::{Step, StepResult, VolumeMount};
+use crate::resource::{ImageId, VmId, VmStatus, VolumeName};
+
+/// The `PATH` given to a step that does not set one.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// A running VM and the directory that holds its disks.
+///
+/// The session is created by [`crate::RunnerManager::boot`]. Dropping it stops
+/// the VM when it is still running and removes the per-VM directory.
+///
+/// A step that declares volumes mounts them for its duration, including when it
+/// fails or times out. Mounting runs the `mkdir`, `mount`, and `umount` tools
+/// directly in the guest, with no shell, so images without those tools
+/// (distroless) fail with [`Error::VolumeToolMissing`].
+///
+/// A manual session does not save volume changes: `stop` and `delete` discard
+/// them. The recipes [`crate::RunnerManager::run`] and
+/// [`crate::RunnerManager::run_image`] save the volumes after a successful job.
+pub struct VmSession {
+    id: VmId,
+    image: ImageId,
+    vm: Option<Vm>,
+    volumes: Vec<AttachedVolume>,
+    _directory: tempfile::TempDir,
+}
+
+impl VmSession {
+    /// Create a session around a running VM.
+    pub(crate) fn new(
+        id: VmId,
+        image: ImageId,
+        vm: Vm,
+        directory: tempfile::TempDir,
+        volumes: Vec<AttachedVolume>,
+    ) -> Self {
+        Self {
+            id,
+            image,
+            vm: Some(vm),
+            volumes,
+            _directory: directory,
+        }
+    }
+
+    /// Return the session id.
+    pub fn id(&self) -> VmId {
+        self.id
+    }
+
+    /// Return the image that the VM booted.
+    pub fn image_id(&self) -> &ImageId {
+        &self.image
+    }
+
+    /// Return the current state.
+    pub fn status(&self) -> VmStatus {
+        match &self.vm {
+            Some(vm) => VmStatus::from(vm.state()),
+            None => VmStatus::Stopped,
+        }
+    }
+
+    /// Run one step and capture its output.
+    ///
+    /// The call blocks until the process exits or its timeout expires. A
+    /// timeout kills the step process and returns [`StepResult::timed_out`].
+    ///
+    /// Every volume that the step declares is mounted first and unmounted
+    /// afterwards, in reverse order, even when the step fails or times out.
+    pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
+        let vm = self.vm.as_ref().ok_or(Error::NotRunning)?;
+
+        let mut mounted: Vec<&VolumeMount> = Vec::with_capacity(step.volumes.len());
+        for mount in &step.volumes {
+            volume::validate(mount)?;
+            let attached = self
+                .volumes
+                .iter()
+                .find(|attached| attached.name == mount.volume)
+                .ok_or_else(|| Error::VolumeNotAttached(mount.volume.clone()))?;
+
+            let directory = run_tool(
+                vm,
+                &volume::MKDIR,
+                |program| volume::mkdir_step(program, mount),
+                &mount.volume,
+            )?;
+            if directory.code != 0 {
+                unmount_all(vm, &mounted)?;
+                return Err(mount_error(mount, &directory));
+            }
+
+            let result = run_tool(
+                vm,
+                &volume::MOUNT,
+                |program| volume::mount_step(program, attached, mount),
+                &mount.volume,
+            )?;
+            if result.code != 0 {
+                unmount_all(vm, &mounted)?;
+                return Err(mount_error(mount, &result));
+            }
+            mounted.push(mount);
+        }
+
+        let result = run_step(vm, step);
+        let unmounted = unmount_all(vm, &mounted);
+
+        match (result, unmounted) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Pause the VM.
+    pub fn pause(&mut self) -> Result<()> {
+        self.vm.as_mut().ok_or(Error::NotRunning)?.pause()?;
+        Ok(())
+    }
+
+    /// Resume a paused VM.
+    pub fn resume(&mut self) -> Result<()> {
+        self.vm.as_mut().ok_or(Error::NotRunning)?.resume()?;
+        Ok(())
+    }
+
+    /// Stop the VM and keep the session.
+    ///
+    /// The guest process table is destroyed. The per-VM directory stays until
+    /// the session is dropped or [`VmSession::delete`] is called. Volume
+    /// changes are not saved; use [`crate::RunnerManager::run`] or
+    /// [`crate::RunnerManager::run_image`] for a job that persists them.
+    pub fn stop(&mut self) -> Result<()> {
+        match self.vm.take() {
+            Some(vm) => Ok(vm.stop()?),
+            None => Ok(()),
+        }
+    }
+
+    /// Stop the VM and remove its directory.
+    pub fn delete(mut self) -> Result<()> {
+        self.stop()
+    }
+
+    /// Save the attached volumes to the store.
+    ///
+    /// The function is for the manager's recipe after a successful job. It
+    /// requires a stopped or paused VM so that every volume is quiescent.
+    pub(crate) fn save_volumes(&self) -> Result<()> {
+        if self.volumes.is_empty() {
+            return Ok(());
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| Error::Task(error.to_string()))?;
+
+        runtime.block_on(async {
+            for volume in &self.volumes {
+                volume
+                    .cache
+                    .save(&volume.path)
+                    .await
+                    .map_err(|source| Error::VolumeSave {
+                        volume: volume.name.clone(),
+                        source,
+                    })?;
+            }
+            Ok::<(), Error>(())
+        })
+    }
+}
+
+/// Unmount every volume in reverse order, returning the first failure.
+fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
+    let mut failure = None;
+
+    for mount in mounted.iter().rev().copied() {
+        match run_tool(
+            vm,
+            &volume::UMOUNT,
+            |program| volume::unmount_step(program, mount),
+            &mount.volume,
+        ) {
+            Ok(result) if result.code == 0 => {}
+            Ok(result) => {
+                if failure.is_none() {
+                    failure = Some(unmount_error(mount, &result));
+                }
+            }
+            Err(error) => {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Run the first tool in `programs` that starts.
+///
+/// A missing tool makes `exec` fail before a process exists; a tool that starts
+/// and exits is returned as a result, even when the exit code is non-zero. When
+/// no candidate starts, the image lacks the tool.
+fn run_tool(
+    vm: &Vm,
+    programs: &[&str],
+    build: impl Fn(&str) -> Step,
+    volume: &VolumeName,
+) -> Result<StepResult> {
+    let mut last = None;
+
+    for program in programs.iter().copied() {
+        match run_step(vm, &build(program)) {
+            Ok(result) => return Ok(result),
+            Err(error) => last = Some(error),
+        }
+    }
+
+    Err(Error::VolumeToolMissing {
+        volume: volume.clone(),
+        detail: last.map(|error| error.to_string()).unwrap_or_default(),
+    })
+}
+
+/// Build the error for a failed mount.
+fn mount_error(mount: &VolumeMount, result: &StepResult) -> Error {
+    if result.code == 127 {
+        return Error::VolumeToolMissing {
+            volume: mount.volume.clone(),
+            detail: detail(&result.stderr),
+        };
+    }
+
+    Error::VolumeMount {
+        volume: mount.volume.clone(),
+        path: mount.path.clone(),
+        code: result.code,
+        detail: detail(&result.stderr),
+    }
+}
+
+/// Build the error for a failed unmount.
+fn unmount_error(mount: &VolumeMount, result: &StepResult) -> Error {
+    Error::VolumeUnmount {
+        volume: mount.volume.clone(),
+        path: mount.path.clone(),
+        code: result.code,
+        detail: detail(&result.stderr),
+    }
+}
+
+/// Trim captured standard error to a bounded detail string.
+fn detail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        "-".to_owned()
+    } else {
+        text.chars().take(512).collect()
+    }
+}
+
+impl Drop for VmSession {
+    fn drop(&mut self) {
+        if let Some(vm) = self.vm.take() {
+            let _ = vm.stop();
+        }
+    }
+}
+
+impl From<VmState> for VmStatus {
+    fn from(state: VmState) -> Self {
+        match state {
+            VmState::Running => Self::Running,
+            VmState::Paused => Self::Paused,
+            VmState::Stopped => Self::Stopped,
+            // `VmState` is non-exhaustive. Report a state that this crate does
+            // not know instead of guessing that the VM is usable.
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Run one step and capture its output.
+fn run_step(vm: &Vm, step: &Step) -> Result<StepResult> {
+    let (stdout_reader, stdout_writer) = std::io::pipe()?;
+    let (stderr_reader, stderr_writer) = std::io::pipe()?;
+
+    let mut process = vm.exec(
+        &request(step),
+        None,
+        stdout_writer.as_fd(),
+        stderr_writer.as_fd(),
+    )?;
+
+    // The controller duplicates the descriptors, so the parent must drop its
+    // copies to let the reader threads see EOF.
+    drop(stdout_writer);
+    drop(stderr_writer);
+
+    let stdout = Capture::new();
+    let stderr = Capture::new();
+    let stdout_thread = std::thread::spawn({
+        let capture = stdout.clone();
+        move || read_into(stdout_reader, capture)
+    });
+    let stderr_thread = std::thread::spawn({
+        let capture = stderr.clone();
+        move || read_into(stderr_reader, capture)
+    });
+
+    let exit = match step.timeout {
+        Some(timeout) => process.wait_timeout(timeout)?,
+        None => GuestExit::Exited(process.wait()?),
+    };
+
+    if exit.timed_out() {
+        // A killed step can leave descendants holding the pipes open. Stop the
+        // readers and return the captured prefix instead of joining a thread
+        // that may never see EOF.
+        stdout.stop();
+        stderr.stop();
+    } else {
+        join_reader(stdout_thread)?;
+        join_reader(stderr_thread)?;
+    }
+
+    Ok(StepResult {
+        program: step.program.clone(),
+        code: exit.code(),
+        timed_out: exit.timed_out(),
+        stdout: stdout.snapshot(),
+        stderr: stderr.snapshot(),
+    })
+}
+
+/// The parts of one guest command.
+struct Command {
+    /// `argv[0]` followed by the step arguments.
+    argv: Vec<String>,
+    /// Environment variables in `NAME=value` form.
+    env: Vec<String>,
+    cwd: Option<String>,
+}
+
+/// Build the guest command for one step.
+///
+/// The guest protocol uses the first argument as `argv[0]`, so the program
+/// path is repeated as the first element.
+fn command(step: &Step) -> Command {
+    let mut argv = Vec::with_capacity(step.args.len() + 1);
+    argv.push(step.program.clone());
+    argv.extend(step.args.iter().cloned());
+
+    let mut env = Vec::with_capacity(step.env.len() + 1);
+    if !step.env.iter().any(|(name, _)| name == "PATH") {
+        env.push(format!("PATH={DEFAULT_PATH}"));
+    }
+    for (name, value) in &step.env {
+        env.push(format!("{name}={value}"));
+    }
+
+    Command {
+        argv,
+        env,
+        cwd: step.cwd.clone(),
+    }
+}
+
+/// Build the guest request for one step.
+fn request(step: &Step) -> ExecRequest {
+    let command = command(step);
+    let mut request = ExecRequest::new(&step.program);
+
+    for arg in &command.argv {
+        request = request.arg(arg);
+    }
+    for var in &command.env {
+        request = request.env_var(var);
+    }
+    if let Some(cwd) = &command.cwd {
+        request = request.cwd(cwd);
+    }
+
+    request
+}
+
+/// Output captured from one guest stream.
+///
+/// The buffer is shared so a timed-out step can return its captured prefix
+/// without waiting for the reader thread to observe EOF.
+struct Capture {
+    bytes: Mutex<Vec<u8>>,
+    stopped: AtomicBool,
+}
+
+impl Capture {
+    /// Create an empty capture.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    /// Append one chunk.
+    fn push(&self, chunk: &[u8]) {
+        if let Ok(mut bytes) = self.bytes.lock() {
+            bytes.extend_from_slice(chunk);
+        }
+    }
+
+    /// Return a copy of the captured bytes.
+    fn snapshot(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .map(|bytes| bytes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Stop appending new chunks.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Read a guest stream into `capture` until EOF or a stop request.
+fn read_into(mut reader: impl Read, capture: Arc<Capture>) -> std::io::Result<()> {
+    let mut buffer = [0_u8; 8192];
+
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 || capture.stopped.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        capture.push(&buffer[..read]);
+    }
+}
+
+/// Join a reader thread.
+fn join_reader(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<()> {
+    match handle.join() {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(Error::Task("the step output reader panicked".to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_puts_the_program_first() {
+        let step = Step::new("/bin/sh").arg("-c").arg("true");
+
+        let command = command(&step);
+
+        assert_eq!(command.argv, ["/bin/sh", "-c", "true"]);
+        assert_eq!(command.env, [format!("PATH={DEFAULT_PATH}")]);
+        assert_eq!(command.cwd, None);
+    }
+
+    #[test]
+    fn command_keeps_a_user_path_and_other_variables() {
+        let step = Step::new("/bin/echo")
+            .env("PATH", "/custom/bin")
+            .env("LANG", "C");
+
+        let command = command(&step);
+
+        assert_eq!(command.env, ["PATH=/custom/bin", "LANG=C"]);
+    }
+
+    #[test]
+    fn command_passes_the_working_directory() {
+        let step = Step::new("pwd").cwd("/work");
+
+        assert_eq!(command(&step).cwd.as_deref(), Some("/work"));
+    }
+
+    #[test]
+    fn reads_a_stream() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let capture = Capture::new();
+        read_into(b"hello".as_slice(), capture.clone())?;
+        assert_eq!(capture.snapshot(), b"hello");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_capture_discards_new_chunks() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let capture = Capture::new();
+        capture.stop();
+        read_into(b"hello".as_slice(), capture.clone())?;
+        assert!(capture.snapshot().is_empty());
+        Ok(())
+    }
+}

@@ -1,0 +1,729 @@
+//! The runner manager: the public façade over the image, cache, and VM stages.
+//!
+//! [`RunnerManager`] owns the host resources: the object store, the base-disk
+//! cache, the durable volumes, and the booted VMs. It exposes the resource
+//! lifecycle (`pull`, `image`, `images`, `stats`, `remove_image`, `prune`,
+//! `volumes`, `volume`, `create_volume`, `remove_volume`, `boot`) and two
+//! recipes, [`RunnerManager::run`] and [`RunnerManager::run_image`], that
+//! compose them.
+//!
+//! The `image`, `cache`, `vm`, and `session` modules are private to this
+//! module. The cache layout, the base key, and the VM wiring are therefore not
+//! part of the API.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use object_store::local::LocalFileSystem;
+use runner_disk::{CACHE_PREFIX, DiskCache, create_job};
+use runner_store::Store;
+
+use crate::error::{Error, Result};
+use crate::job::{Job, Outcome, Step, StepResult};
+use crate::resource::{Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName};
+
+mod cache;
+mod image;
+mod session;
+mod vm;
+mod volume;
+
+use image::ImageRecord;
+pub use session::VmSession;
+
+/// Runs jobs against one store and one cache directory.
+///
+/// This is the orchestration façade. Parent crates, such as the CLI and a
+/// future daemon, own one `RunnerManager` and call its methods per job.
+///
+/// The manager sequences stages that are private to this crate: image
+/// resolution and pull, the base-disk cache, and the VM session. Only the
+/// resource methods are public, so the cache layout, the base key, and the VM
+/// wiring can change without breaking a caller.
+///
+/// Build a manager with [`RunnerManager::builder`] or
+/// [`RunnerManager::local`].
+///
+/// The current executable must dispatch [`runner_vm::worker_main`] when
+/// [`runner_vm::is_worker`] is true; the VM runs in a supervised worker
+/// process.
+///
+/// The guest entrypoint must exist in the image. The default is `/bin/sh`; use
+/// [`RunnerManagerBuilder::idle`] for images without a shell, such as
+/// distroless images.
+#[derive(Clone)]
+pub struct RunnerManager {
+    store: Store,
+    cache_dir: PathBuf,
+    idle: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for RunnerManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunnerManager")
+            .field("cache_dir", &self.cache_dir)
+            .field("idle", &self.idle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunnerManager {
+    /// Return a builder for a manager.
+    pub fn builder() -> RunnerManagerBuilder {
+        RunnerManagerBuilder::new()
+    }
+
+    /// Create a manager backed by a local object store.
+    ///
+    /// `store_dir` holds image layers and disk artifacts. `cache_dir` holds
+    /// prepared base disks and per-VM temporary directories.
+    ///
+    /// Both directories are created when they are missing.
+    pub fn local(store_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::builder()
+            .store_dir(store_dir)
+            .cache_dir(cache_dir)
+            .build()
+    }
+
+    /// Return the store.
+    ///
+    /// Use the store to pre-seed layers, or to inspect what a job pulled.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Return the cache directory.
+    ///
+    /// The directory holds prepared base disks and per-VM temporary
+    /// directories. Its internal layout is not part of the API; treat the path
+    /// as a location to measure or clean, not as a set of files to read.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Pull `reference` and add it to the local index.
+    ///
+    /// The function resolves the reference, pulls the missing layers and the
+    /// manifest, and writes the index record last. Pulling the same reference
+    /// again replaces its record, so a moved tag points at its new manifest.
+    pub async fn pull(&self, reference: &str) -> Result<Image> {
+        Ok(image::pull(&self.store, reference).await?.image())
+    }
+
+    /// Return one image from the local index.
+    ///
+    /// Fails with [`Error::ImageNotFound`] when the id is not indexed.
+    pub async fn image(&self, id: &ImageId) -> Result<Image> {
+        Ok(image::load(&self.store, id).await?.image())
+    }
+
+    /// Return every image in the local index, ordered by reference.
+    pub async fn images(&self) -> Result<Vec<Image>> {
+        Ok(image::list(&self.store)
+            .await?
+            .iter()
+            .map(ImageRecord::image)
+            .collect())
+    }
+
+    /// Return the disk usage that the manager knows about.
+    ///
+    /// Image sizes come from the index, so the function does not scan the
+    /// content-addressed store. Base-disk sizes come from the cache directory.
+    pub async fn stats(&self) -> Result<Stats> {
+        let images = image::list(&self.store).await?;
+        let volumes = self.volumes().await?;
+        let (base_disks, base_bytes) = cache::base_stats(&self.cache_dir.join("bases")).await?;
+
+        Ok(Stats {
+            images: images.len(),
+            layer_bytes: images.iter().map(|record| record.size).sum(),
+            base_disks,
+            base_bytes,
+            volumes: volumes.len(),
+            volume_bytes: volumes.iter().map(|volume| volume.stored_bytes).sum(),
+        })
+    }
+
+    /// Remove an image and its base disk.
+    ///
+    /// The function removes the index records and, when no other reference uses
+    /// the same manifest digest, the prepared base disk. Layers and manifests
+    /// stay in the store because another image may share them. Call
+    /// [`RunnerManager::prune`] to remove orphaned base disks.
+    ///
+    /// Do not remove an image while a session booted from it is running: the
+    /// running overlay may still read the base disk.
+    pub async fn remove_image(&self, id: &ImageId) -> Result<()> {
+        if !image::remove(&self.store, id).await? {
+            return Err(Error::ImageNotFound(id.clone()));
+        }
+
+        // Another reference may still point at the same digest.
+        let shared = image::list(&self.store)
+            .await?
+            .iter()
+            .any(|record| record.id() == *id);
+        if !shared {
+            cache::remove_base(&self.cache_dir.join("bases"), id).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Remove the base disks that no indexed image needs.
+    ///
+    /// The function never touches the object store, which is shared and
+    /// content-addressed. It removes only finished base disks in the cache
+    /// directory whose manifest digest is not in the index, so an in-flight
+    /// build, a crashed build, and unrelated files stay.
+    ///
+    /// Do not remove an image and then prune while a session from that image is
+    /// running: a running overlay may still read its backing file.
+    pub async fn prune(&self) -> Result<Pruned> {
+        let bases = self.cache_dir.join("bases");
+        let keep = image::list(&self.store)
+            .await?
+            .iter()
+            .map(|record| record.id().as_str().to_owned())
+            .collect::<HashSet<_>>();
+        cache::prune(&bases, &keep).await
+    }
+
+    /// Return every volume, ordered by name.
+    pub async fn volumes(&self) -> Result<Vec<Volume>> {
+        let mut volumes = Vec::new();
+        for key in self.store.list_named(CACHE_PREFIX).await? {
+            let Some(text) = key.strip_prefix(CACHE_PREFIX) else {
+                continue;
+            };
+            let Ok(name) = text.parse::<VolumeName>() else {
+                continue;
+            };
+            let Some(size) = self.store.size_named(&key).await? else {
+                continue;
+            };
+            volumes.push(Volume {
+                name,
+                stored_bytes: size,
+            });
+        }
+        volumes.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(volumes)
+    }
+
+    /// Return one volume.
+    ///
+    /// Fails with [`Error::VolumeNotFound`] when the name is not stored.
+    pub async fn volume(&self, name: &VolumeName) -> Result<Volume> {
+        let cache = DiskCache::new(self.store.clone(), name.as_str());
+        let size = cache
+            .stored_size()
+            .await?
+            .ok_or_else(|| Error::VolumeNotFound(name.clone()))?;
+        Ok(Volume {
+            name: name.clone(),
+            stored_bytes: size,
+        })
+    }
+
+    /// Create an empty volume.
+    ///
+    /// `size` is the virtual disk size and must be a multiple of 128 MiB; the
+    /// disk builder rejects other values. Fails with [`Error::VolumeExists`]
+    /// when the name is taken.
+    pub async fn create_volume(&self, name: &VolumeName, size: u64) -> Result<Volume> {
+        let cache = DiskCache::new(self.store.clone(), name.as_str()).size(size);
+        if cache.exists().await? {
+            return Err(Error::VolumeExists(name.clone()));
+        }
+
+        let directory = tempfile::Builder::new()
+            .prefix("volume-")
+            .tempdir_in(&self.cache_dir)?;
+        let path = directory.path().join("volume.qcow2");
+        cache.materialize(&path).await?;
+
+        let size = cache
+            .stored_size()
+            .await?
+            .ok_or_else(|| Error::VolumeNotFound(name.clone()))?;
+        Ok(Volume {
+            name: name.clone(),
+            stored_bytes: size,
+        })
+    }
+
+    /// Remove a volume and its data.
+    ///
+    /// Fails with [`Error::VolumeNotFound`] when the name is not stored. Do not
+    /// remove a volume while a session has it mounted.
+    pub async fn remove_volume(&self, name: &VolumeName) -> Result<()> {
+        let cache = DiskCache::new(self.store.clone(), name.as_str());
+        if !cache.exists().await? {
+            return Err(Error::VolumeNotFound(name.clone()));
+        }
+        cache.delete().await?;
+        Ok(())
+    }
+
+    /// Load `id` and materialize its base disk.
+    async fn prepare(&self, id: &ImageId) -> Result<Prepared> {
+        let record = image::load(&self.store, id).await?;
+        self.prepare_record(&record).await
+    }
+
+    /// Materialize the base disk for a record that is already loaded.
+    async fn prepare_record(&self, record: &ImageRecord) -> Result<Prepared> {
+        let bases = self.cache_dir.join("bases");
+        let base = cache::base_disk(&self.store, &bases, record).await?;
+        Ok(Prepared {
+            info: record.image(),
+            base,
+        })
+    }
+
+    /// Boot the indexed image with `volumes` attached and return a session.
+    ///
+    /// Every volume must already exist; a missing volume is
+    /// [`Error::VolumeNotFound`]. The call materializes the base disk and the
+    /// volume images on the async side and starts the VM on a blocking thread,
+    /// so it is safe to call from a Tokio runtime. It is the only way to create
+    /// a [`VmSession`]; the session methods are blocking, so run them on a
+    /// blocking thread.
+    ///
+    /// A step selects a volume with [`Step::volume`]. Mounting runs the
+    /// `mkdir`, `mount`, and `umount` tools inside the guest, so an image
+    /// without them (distroless) fails with [`Error::VolumeToolMissing`].
+    pub async fn boot(&self, id: &ImageId, volumes: &[VolumeName]) -> Result<VmSession> {
+        let prepared = self.prepare(id).await?;
+        let (directory, attached) = self.prepare_volumes(volumes).await?;
+        let manager = self.clone();
+
+        tokio::task::spawn_blocking(move || manager.start_session(&prepared, directory, attached))
+            .await
+            .map_err(|error| Error::Task(error.to_string()))?
+    }
+
+    /// Create the session directory and attach `volumes` into it.
+    async fn prepare_volumes(
+        &self,
+        names: &[VolumeName],
+    ) -> Result<(tempfile::TempDir, Vec<volume::AttachedVolume>)> {
+        let directory = tempfile::Builder::new()
+            .prefix("vm-")
+            .tempdir_in(&self.cache_dir)?;
+        let attached =
+            volume::attach(&self.store, &self.cache_dir, directory.path(), names).await?;
+        Ok((directory, attached))
+    }
+
+    /// Start a VM on the current thread.
+    fn start_session(
+        &self,
+        prepared: &Prepared,
+        directory: tempfile::TempDir,
+        volumes: Vec<volume::AttachedVolume>,
+    ) -> Result<VmSession> {
+        let overlay = directory.path().join("job.qcow2");
+        create_job(&prepared.base, &overlay)?;
+
+        let socket = directory.path().join("control.sock");
+        let console = directory.path().join("console.log");
+        let disks = volume::disks(&volumes);
+        let vm = vm::start(&overlay, &socket, &console, self.idle.as_deref(), disks)?;
+
+        Ok(VmSession::new(
+            VmId::next(),
+            prepared.info.id.clone(),
+            vm,
+            directory,
+            volumes,
+        ))
+    }
+
+    /// Pull `job.image`, prepare it, and run the steps in one VM.
+    ///
+    /// The VM is stopped and its directory is removed on every path, including
+    /// an error. The function stops at the first failing step and returns the
+    /// results up to that step. Step failures are returned in the [`Outcome`];
+    /// setup failures are returned as [`Error`]. A job with no steps succeeds
+    /// when the guest boots and the probe passes.
+    ///
+    /// Use [`RunnerManager::run_image`] to run an already indexed image without
+    /// a registry request.
+    pub async fn run(&self, job: &Job) -> Result<Outcome> {
+        if job.image.trim().is_empty() {
+            return Err(Error::MissingImage);
+        }
+
+        let record = image::pull(&self.store, &job.image).await?;
+        let prepared = self.prepare_record(&record).await?;
+        let steps = self.execute(prepared, job.steps.clone()).await?;
+
+        Ok(Outcome {
+            image_id: record.id(),
+            steps,
+        })
+    }
+
+    /// Run the steps against an indexed image without resolving a reference.
+    ///
+    /// The function never contacts a registry, so it works offline as long as
+    /// the image is in the local index. It stops at the first failing step, like
+    /// [`RunnerManager::run`].
+    pub async fn run_image(&self, id: &ImageId, steps: &[Step]) -> Result<Outcome> {
+        let record = image::load(&self.store, id).await?;
+        let prepared = self.prepare_record(&record).await?;
+        let results = self.execute(prepared, steps.to_vec()).await?;
+
+        Ok(Outcome {
+            image_id: record.id(),
+            steps: results,
+        })
+    }
+
+    /// Attach the step volumes, run the steps on a blocking thread, and save.
+    async fn execute(&self, prepared: Prepared, steps: Vec<Step>) -> Result<Vec<StepResult>> {
+        let names = required_volumes(&steps);
+        let (directory, attached) = self.prepare_volumes(&names).await?;
+        let manager = self.clone();
+
+        tokio::task::spawn_blocking(move || {
+            manager.run_session(&prepared, directory, attached, &steps)
+        })
+        .await
+        .map_err(|error| Error::Task(error.to_string()))?
+    }
+
+    /// Boot a prepared image and run the steps until one fails.
+    ///
+    /// A successful job stops the VM and saves the attached volumes. A failed
+    /// job stops the VM and discards them, so a broken build never overwrites a
+    /// good cache.
+    fn run_session(
+        &self,
+        prepared: &Prepared,
+        directory: tempfile::TempDir,
+        volumes: Vec<volume::AttachedVolume>,
+        steps: &[Step],
+    ) -> Result<Vec<StepResult>> {
+        let mut session = self.start_session(prepared, directory, volumes)?;
+        let mut results = Vec::with_capacity(steps.len());
+        let mut failed = false;
+
+        for step in steps {
+            let result = session.exec(step)?;
+            let step_failed = !result.success();
+            results.push(result);
+            if step_failed {
+                failed = true;
+                break;
+            }
+        }
+
+        session.stop()?;
+        if !failed {
+            session.save_volumes()?;
+        }
+
+        Ok(results)
+    }
+}
+
+/// Return the distinct volume names that any step mounts, in first-use order.
+fn required_volumes(steps: &[Step]) -> Vec<VolumeName> {
+    let mut names: Vec<VolumeName> = Vec::new();
+    for step in steps {
+        for mount in &step.volumes {
+            if !names.contains(&mount.volume) {
+                names.push(mount.volume.clone());
+            }
+        }
+    }
+    names
+}
+
+/// An image whose base disk is ready to boot.
+#[derive(Clone)]
+struct Prepared {
+    info: Image,
+    base: PathBuf,
+}
+
+/// A builder for [`RunnerManager`].
+///
+/// The store and the cache directory are required. [`RunnerManagerBuilder::build`]
+/// fails when either is missing, and creates the directories that do not exist.
+#[derive(Default)]
+pub struct RunnerManagerBuilder {
+    source: Option<Source>,
+    cache_dir: Option<PathBuf>,
+    idle: Option<Vec<String>>,
+}
+
+/// Where the object store comes from.
+#[derive(Clone)]
+enum Source {
+    /// Use the store the caller supplied.
+    Store(Store),
+    /// Create a local store in this directory.
+    Directory(PathBuf),
+}
+
+impl RunnerManagerBuilder {
+    /// Create an empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Use `store` as the object store.
+    pub fn store(mut self, store: Store) -> Self {
+        self.source = Some(Source::Store(store));
+        self
+    }
+
+    /// Create a local object store in `store_dir`.
+    ///
+    /// The directory is created by [`RunnerManagerBuilder::build`] when it is
+    /// missing.
+    pub fn store_dir(mut self, store_dir: impl Into<PathBuf>) -> Self {
+        self.source = Some(Source::Directory(store_dir.into()));
+        self
+    }
+
+    /// Set the cache directory.
+    ///
+    /// The directory holds prepared base disks and per-VM temporary
+    /// directories. Its internal layout is not part of the API. The directory
+    /// is created by [`RunnerManagerBuilder::build`] when it is missing.
+    pub fn cache_dir(mut self, cache_dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(cache_dir.into());
+        self
+    }
+
+    /// Set the idle workload that keeps the guest alive.
+    ///
+    /// The first element is the executable. It must exist in the image.
+    ///
+    /// This is a transitional escape hatch. The default is
+    /// `/bin/sh -c "exec sleep 3600"`, which is unsuitable for images without a
+    /// shell. The setting applies to every job that the manager runs, so use a
+    /// separate manager when jobs need different idle workloads. A future
+    /// release injects an agent into every base image and removes the need for
+    /// this method.
+    pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.idle = Some(argv.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Build the manager.
+    ///
+    /// Fails when the store or the cache directory is missing. Creates the
+    /// store directory and the cache directory when they do not exist.
+    pub fn build(self) -> Result<RunnerManager> {
+        let source = self.source.ok_or(Error::MissingStore)?;
+        let cache_dir = self.cache_dir.ok_or(Error::MissingCacheDir)?;
+
+        let store = match source {
+            Source::Store(store) => store,
+            Source::Directory(store_dir) => local_store(&store_dir)?,
+        };
+
+        std::fs::create_dir_all(&cache_dir)?;
+        Ok(RunnerManager {
+            store,
+            cache_dir,
+            idle: self.idle,
+        })
+    }
+}
+
+/// Create a local object store in `store_dir`.
+fn local_store(store_dir: &Path) -> Result<Store> {
+    std::fs::create_dir_all(store_dir)?;
+    let objects = LocalFileSystem::new_with_prefix(store_dir).map_err(std::io::Error::other)?;
+    Ok(Store::new(Arc::new(objects)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        fn assert_send<T: Send + 'static>() {}
+        assert_bounds::<RunnerManager>();
+        assert_bounds::<RunnerManagerBuilder>();
+        assert_bounds::<Prepared>();
+        assert_bounds::<Job>();
+        assert_bounds::<Outcome>();
+        assert_send::<VmSession>();
+    }
+
+    #[test]
+    fn build_requires_a_store() {
+        let result = RunnerManager::builder()
+            .cache_dir(std::env::temp_dir())
+            .build();
+        assert!(matches!(result, Err(Error::MissingStore)));
+    }
+
+    #[test]
+    fn build_requires_a_cache_dir() {
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let result = RunnerManager::builder().store(store).build();
+        assert!(matches!(result, Err(Error::MissingCacheDir)));
+    }
+
+    #[test]
+    fn build_creates_the_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store_dir = root.path().join("objects");
+        let cache_dir = root.path().join("cache");
+
+        let manager = RunnerManager::builder()
+            .store_dir(&store_dir)
+            .cache_dir(&cache_dir)
+            .build()?;
+
+        assert!(store_dir.is_dir());
+        assert!(cache_dir.is_dir());
+        assert_eq!(manager.cache_dir(), cache_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_empty_stats() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+
+        assert_eq!(manager.stats().await?, Stats::default());
+        assert!(manager.images().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_an_empty_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+
+        let result = manager.run(&Job::new("")).await;
+
+        assert!(matches!(result, Err(Error::MissingImage)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_an_unknown_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let id = ImageId::new("0".repeat(64));
+
+        assert!(matches!(
+            manager.boot(&id, &[]).await,
+            Err(Error::ImageNotFound(_))
+        ));
+        assert!(matches!(
+            manager.image(&id).await,
+            Err(Error::ImageNotFound(_))
+        ));
+        assert!(matches!(
+            manager.remove_image(&id).await,
+            Err(Error::ImageNotFound(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_image_removes_the_base_disk() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = root.path().join("cache");
+        let manager = RunnerManager::local(root.path().join("objects"), &cache)?;
+        let record = ImageRecord {
+            reference: "test:image".to_owned(),
+            platform: "linux/amd64".to_owned(),
+            manifest: runner_store::Digest::from_bytes(b"image"),
+            layers: Vec::new(),
+            size: 0,
+        };
+        image::save(manager.store(), &record).await?;
+        let id = record.id();
+
+        let bases = cache.join("bases");
+        std::fs::create_dir_all(&bases)?;
+        let base = bases.join(format!("{}.qcow2", id.as_str()));
+        std::fs::write(&base, b"disk")?;
+
+        manager.remove_image(&id).await?;
+
+        assert!(!base.exists());
+        assert!(manager.images().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creates_lists_and_removes_a_volume() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let name: VolumeName = "test:cache".parse()?;
+        let size = runner_disk::MIN_IMAGE_SIZE;
+
+        let created = manager.create_volume(&name, size).await?;
+        assert_eq!(created.name, name);
+        assert!(created.stored_bytes > 0);
+
+        let volumes = manager.volumes().await?;
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].name, name);
+        assert!(matches!(
+            manager.create_volume(&name, size).await,
+            Err(Error::VolumeExists(_))
+        ));
+
+        manager.remove_volume(&name).await?;
+        assert!(manager.volumes().await?.is_empty());
+        assert!(matches!(
+            manager.volume(&name).await,
+            Err(Error::VolumeNotFound(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn volume_names_are_distinct_and_ordered() -> crate::error::Result<()> {
+        let cache: VolumeName = "cache".parse()?;
+        let target: VolumeName = "target".parse()?;
+        let steps = vec![
+            Step::sh("one").volume(cache.clone(), "/cache"),
+            Step::sh("two")
+                .volume(target.clone(), "/target")
+                .volume(cache.clone(), "/cache"),
+        ];
+
+        assert_eq!(required_volumes(&steps), vec![cache, target]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_removes_a_base_without_an_index_record() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let bases = manager.cache_dir().join("bases");
+        std::fs::create_dir_all(&bases)?;
+        let base = bases.join(format!("{}.qcow2", "a".repeat(64)));
+        std::fs::write(&base, b"disk")?;
+
+        assert_eq!(manager.stats().await?.base_disks, 1);
+
+        let pruned = manager.prune().await?;
+        assert_eq!(pruned.base_disks, 1);
+        assert_eq!(pruned.base_bytes, 4);
+        assert!(!base.exists());
+        assert_eq!(manager.stats().await?.base_disks, 0);
+        Ok(())
+    }
+}

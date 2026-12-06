@@ -1,13 +1,13 @@
 //! `runner` binary entry point.
 
 fn main() {
-    if runner_vm::is_worker() {
-        if let Err(error) = runner_vm::worker_main() {
-            eprintln!("runner-vm worker: {error}");
-            std::process::exit(1);
-        }
+    if !runner_vm::is_worker() {
+        // The CLI lives here, on top of `runner-core`. It is not implemented yet.
         return;
     }
 
-    println!("{}", runner_core::greet());
+    if let Err(error) = runner_vm::worker_main() {
+        eprintln!("runner-vm worker: {error}");
+        std::process::exit(1);
+    }
 }

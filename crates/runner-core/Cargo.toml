@@ -2,8 +2,24 @@
 name = "runner-core"
 version = "0.1.0"
 edition = "2024"
-description = "Core library for runner, a runner based on smolvm"
+description = "Job orchestration for runner: OCI image to booted VM"
 license = "MIT OR Apache-2.0"
 
 [lints]
 workspace = true
+
+[dependencies]
+object_store = "0.14"
+runner-disk = { path = "../runner-disk" }
+runner-image = { path = "../runner-image" }
+runner-store = { path = "../runner-store" }
+runner-vm = { path = "../runner-vm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "rt"] }
+
+[dev-dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
