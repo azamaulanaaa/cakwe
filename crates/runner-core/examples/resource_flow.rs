@@ -25,12 +25,16 @@ fn main() -> anyhow::Result<()> {
 
 async fn run() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let store = args
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("usage: resource_flow <store> <cache>"))?;
-    let cache = args
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("usage: resource_flow <store> <cache>"))?;
+    let store = args.next().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the resource_flow example needs a store directory and a cache directory as its two arguments"
+        )
+    })?;
+    let cache = args.next().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the resource_flow example needs a store directory and a cache directory as its two arguments"
+        )
+    })?;
 
     let manager = RunnerManager::builder()
         .store_dir(store)
@@ -95,8 +99,13 @@ async fn run() -> anyhow::Result<()> {
         written.image_id,
         written.success()
     );
-    if !written.success() {
-        anyhow::bail!("the writer job failed");
+    if let Some(step) = written.failed() {
+        print_result("writer step", step);
+        anyhow::bail!(
+            "the writer job failed at step `{}` with exit code {}",
+            step.program,
+            step.code
+        );
     }
 
     // The async boot materializes the base on the runtime and starts the VM on
@@ -148,8 +157,12 @@ async fn run() -> anyhow::Result<()> {
     for step in &read.steps {
         print_result("reader step", step);
     }
-    if !read.success() {
-        anyhow::bail!("the reader job failed");
+    if let Some(step) = read.failed() {
+        anyhow::bail!(
+            "the reader job failed at step `{}` with exit code {}",
+            step.program,
+            step.code
+        );
     }
 
     manager.remove_image(&info.id).await?;

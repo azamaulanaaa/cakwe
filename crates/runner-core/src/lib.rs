@@ -53,6 +53,15 @@
 //! job discards the changes, so a broken build cannot overwrite a good cache.
 //! A manual [`VmSession`] discards volume changes on `stop` or `delete`.
 //!
+//! # Terms
+//!
+//! - A *volume* is a named, durable cache disk that jobs can attach.
+//! - A *base disk* is the immutable disk that the manager builds from an image.
+//! - An *overlay* is the writable disk on top of a base disk.
+//! - A *distroless* image has no shell and no package manager.
+//! - The *runner agent* is the future in-guest helper that will replace the
+//!   mount tools and the default idle command.
+//!
 //! The probe sends signal 0 to the guest entrypoint. It proves that the guest
 //! init mounted the standard filesystems, pivoted to the block root, and
 //! started the entrypoint, without running a shell or any other guest binary.

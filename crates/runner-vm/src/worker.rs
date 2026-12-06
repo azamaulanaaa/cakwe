@@ -54,7 +54,7 @@ pub fn worker_main() -> Result<()> {
     match worker_start() {
         Ok(()) => Ok(()),
         Err(error) => {
-            report(&format!("failed: {error}"));
+            report(&format!("failed {}: {error}", error.code()));
             Err(error)
         }
     }
@@ -62,8 +62,7 @@ pub fn worker_main() -> Result<()> {
 
 /// Read the configuration and run the worker.
 fn worker_start() -> Result<()> {
-    let path = std::env::var_os(CONFIG_ENV)
-        .ok_or(Error::InvalidConfiguration("worker config path is missing"))?;
+    let path = std::env::var_os(CONFIG_ENV).ok_or(Error::MissingWorkerConfig)?;
     let bytes = std::fs::read(path)?;
     let config: VmConfig = serde_json::from_slice(&bytes)?;
 
@@ -208,8 +207,16 @@ fn command_loop(mut handle: VmmHandle) {
     let mut reader = std::io::BufReader::new(std::io::stdin());
     let end = drive(&mut reader, &mut handle);
 
-    eprintln!("runner-vm worker: supervisor is gone ({end:?}), stopping the VM");
-    std::process::exit(0);
+    match end {
+        End::SupervisorGone => {
+            eprintln!("runner-vm worker: the supervisor closed the command pipe, stopping the VM");
+            std::process::exit(0);
+        }
+        End::ReadFailed => {
+            eprintln!("runner-vm worker: the command pipe could not be read, stopping the VM");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Write one status line to the parent, best effort.

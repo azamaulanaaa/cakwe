@@ -212,16 +212,25 @@ impl FromStr for Platform {
     fn from_str(text: &str) -> Result<Self> {
         let parts: Vec<&str> = text.split('/').collect();
         if !(2..=3).contains(&parts.len()) {
-            return Err(invalid_platform(text, PlatformError::PartCount));
+            return Err(invalid_platform(
+                text,
+                PlatformError::PartCount { parts: parts.len() },
+            ));
         }
-        if parts.iter().any(|part| part.is_empty()) {
-            return Err(invalid_platform(text, PlatformError::EmptyPart));
+        if let Some(part) = parts.iter().position(|part| part.is_empty()) {
+            return Err(invalid_platform(
+                text,
+                PlatformError::EmptyPart { part: part + 1 },
+            ));
         }
-        if parts
+        if let Some(part) = parts
             .iter()
-            .any(|part| part.chars().any(char::is_whitespace))
+            .position(|part| part.chars().any(char::is_whitespace))
         {
-            return Err(invalid_platform(text, PlatformError::Whitespace));
+            return Err(invalid_platform(
+                text,
+                PlatformError::Whitespace { part: part + 1 },
+            ));
         }
 
         Ok(Self {

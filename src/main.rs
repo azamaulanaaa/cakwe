@@ -7,7 +7,7 @@ fn main() {
     }
 
     if let Err(error) = runner_vm::worker_main() {
-        eprintln!("runner-vm worker: {error}");
-        std::process::exit(1);
+        eprintln!("runner-vm: {}: {error}", error.code());
+        std::process::exit(error.exit_code());
     }
 }

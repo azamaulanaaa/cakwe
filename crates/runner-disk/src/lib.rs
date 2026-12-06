@@ -14,6 +14,13 @@
 //! whiteouts. The qcow2 writer is [`imago`], the same library that libkrun uses
 //! to read qcow2.
 //!
+//! # Terms
+//!
+//! - *ext4* is the Linux filesystem inside the disk image.
+//! - *qcow2* is the copy-on-write disk image format that the guest boots.
+//! - A *layer* is one compressed tar archive from an OCI image.
+//! - A *disk artifact* is the gzip-compressed qcow2 image in the store.
+//!
 //! # Example
 //!
 //! ```no_run

@@ -304,7 +304,7 @@ impl RunnerManager {
 
         tokio::task::spawn_blocking(move || manager.start_session(&prepared, directory, attached))
             .await
-            .map_err(|error| Error::Task(error.to_string()))?
+            .map_err(Error::Join)?
     }
 
     /// Create the session directory and attach `volumes` into it.
@@ -395,7 +395,7 @@ impl RunnerManager {
             manager.run_session(&prepared, directory, attached, &steps)
         })
         .await
-        .map_err(|error| Error::Task(error.to_string()))?
+        .map_err(Error::Join)?
     }
 
     /// Boot a prepared image and run the steps until one fails.

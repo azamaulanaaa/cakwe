@@ -72,7 +72,7 @@ impl StoredDisk {
         if let Err(error) = self.store.get(&self.digest, file).await {
             return match error {
                 runner_store::Error::NotFound { .. } => {
-                    Err(Error::MissingDisk(self.digest.clone()))
+                    Err(Error::DiskNotFound(self.digest.clone()))
                 }
                 error => Err(error.into()),
             };

@@ -4,16 +4,36 @@
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PlatformError {
     /// The text does not have two or three parts.
-    #[error("expected two or three parts separated by `/`")]
-    PartCount,
+    #[error("the platform does not have two or three parts: it has {parts}")]
+    PartCount {
+        /// The number of parts in the input.
+        parts: usize,
+    },
 
     /// One part is empty.
-    #[error("one part is empty")]
-    EmptyPart,
+    #[error("part {part} is empty")]
+    EmptyPart {
+        /// The one-based position of the empty part.
+        part: usize,
+    },
 
     /// One part contains whitespace.
-    #[error("one part contains whitespace")]
-    Whitespace,
+    #[error("part {part} contains whitespace")]
+    Whitespace {
+        /// The one-based position of the part with whitespace.
+        part: usize,
+    },
+}
+
+impl PlatformError {
+    /// Return a stable code for this error.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PartCount { .. } => "image.platform.part_count",
+            Self::EmptyPart { .. } => "image.platform.empty_part",
+            Self::Whitespace { .. } => "image.platform.whitespace",
+        }
+    }
 }
 
 /// An error from image resolution or pulling.
@@ -24,16 +44,19 @@ pub enum Error {
     Reference(#[from] oci_client::ParseError),
 
     /// The platform is not valid.
-    #[error("the platform `{text}` is not valid: {reason}")]
+    #[error("`{text}` is not a valid platform: {reason}")]
     InvalidPlatform {
         /// The input text.
         text: String,
         /// The reason the text is not valid.
+        #[source]
         reason: PlatformError,
     },
 
     /// The image index has no manifest for the platform.
-    #[error("the image index has no manifest for platform `{platform}` (available: {available})")]
+    #[error(
+        "the image index has no manifest for platform `{platform}`. Available platforms: {available}"
+    )]
     PlatformNotFound {
         /// The requested platform.
         platform: String,
@@ -41,41 +64,63 @@ pub enum Error {
         available: String,
     },
 
-    /// An index entry points to another index.
-    #[error("index entry `{digest}` points to another index, not to an image manifest")]
+    /// An index entry refers to another index.
+    #[error(
+        "the image index entry `{digest}` refers to another image index, and the resolver follows only one index level"
+    )]
     NestedIndex {
         /// The digest of the index entry.
         digest: String,
     },
 
     /// A registry request failed.
-    #[error("the registry request failed: {0}")]
+    #[error("the registry returned an error: {0}")]
     Registry(#[source] Box<oci_client::errors::OciDistributionError>),
 
-    /// The object store request failed.
-    #[error(transparent)]
+    /// The object store returned an error.
+    #[error("the object store returned an error: {0}")]
     Store(#[from] runner_store::Error),
 
     /// The image manifest is not valid JSON.
     #[error("the image manifest is not valid JSON: {0}")]
-    Manifest(#[source] serde_json::Error),
+    ManifestJson(#[source] serde_json::Error),
 
     /// The image config is not valid JSON.
     #[error("the image config is not valid JSON: {0}")]
-    Config(#[source] serde_json::Error),
+    ConfigJson(#[source] serde_json::Error),
 
-    /// The image stream failed.
-    #[error("the image stream failed: {0}")]
+    /// The image transfer failed.
+    #[error("the image transfer stopped with an I/O error: {0}")]
     Stream(#[source] std::io::Error),
 
     /// The manifest and the config have different layer counts.
-    #[error("the manifest has {manifest} layers, and the config has {config} layers")]
+    #[error(
+        "the manifest has {manifest} layers. The config has {config} layers. The counts must be equal."
+    )]
     LayerCount {
         /// The number of layers in the manifest.
         manifest: usize,
         /// The number of layers in the config.
         config: usize,
     },
+}
+
+impl Error {
+    /// Return a stable code for this error.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Reference(_) => "image.reference",
+            Self::InvalidPlatform { .. } => "image.invalid_platform",
+            Self::PlatformNotFound { .. } => "image.platform_not_found",
+            Self::NestedIndex { .. } => "image.nested_index",
+            Self::Registry(_) => "image.registry",
+            Self::Store(_) => "image.store",
+            Self::ManifestJson(_) => "image.manifest_json",
+            Self::ConfigJson(_) => "image.config_json",
+            Self::Stream(_) => "image.stream",
+            Self::LayerCount { .. } => "image.layer_count",
+        }
+    }
 }
 
 impl From<oci_client::errors::OciDistributionError> for Error {
@@ -86,3 +131,55 @@ impl From<oci_client::errors::OciDistributionError> for Error {
 
 /// A result with [`Error`] as the error type.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{Error, PlatformError};
+
+    #[test]
+    fn error_codes_are_unique() {
+        let codes = [
+            "image.reference",
+            "image.invalid_platform",
+            "image.platform_not_found",
+            "image.nested_index",
+            "image.registry",
+            "image.store",
+            "image.manifest_json",
+            "image.config_json",
+            "image.stream",
+            "image.layer_count",
+        ];
+        let unique: BTreeSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
+    }
+
+    #[test]
+    fn platform_codes_are_unique() {
+        let codes = [
+            "image.platform.part_count",
+            "image.platform.empty_part",
+            "image.platform.whitespace",
+        ];
+        let unique: BTreeSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
+    }
+
+    #[test]
+    fn platform_reason_names_the_part() {
+        let error = Error::InvalidPlatform {
+            text: "linux//amd64".to_owned(),
+            reason: PlatformError::EmptyPart { part: 2 },
+        };
+        assert_eq!(
+            error.to_string(),
+            "`linux//amd64` is not a valid platform: part 2 is empty"
+        );
+        assert_eq!(error.code(), "image.invalid_platform");
+        if let Error::InvalidPlatform { reason, .. } = &error {
+            assert_eq!(reason.code(), "image.platform.empty_part");
+        }
+    }
+}

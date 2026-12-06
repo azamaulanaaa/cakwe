@@ -20,6 +20,13 @@
 //! Tags and other pointers are not content-addressed. They belong to the named
 //! set.
 //!
+//! # Terms
+//!
+//! - A *blob* is one content-addressed object, keyed by its SHA-256 digest.
+//! - An *object* is one value in the store, either content-addressed or named.
+//! - A *digest* is the OCI text `sha256:` followed by 64 hexadecimal characters.
+//! - A *named object* is a mutable object that is not content-addressed.
+//!
 //! # Example
 //!
 //! ```no_run

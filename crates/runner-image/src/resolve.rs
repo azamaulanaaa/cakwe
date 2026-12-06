@@ -82,7 +82,7 @@ impl Resolver {
             .pull_blob(&pinned, &manifest.config, &mut config_bytes)
             .await?;
         let config: oci_client::config::ConfigFile =
-            serde_json::from_slice(&config_bytes).map_err(Error::Config)?;
+            serde_json::from_slice(&config_bytes).map_err(Error::ConfigJson)?;
 
         if manifest.layers.len() != config.rootfs.diff_ids.len() {
             return Err(Error::LayerCount {
@@ -153,7 +153,7 @@ impl Resolver {
             .await?;
         let digest = Digest::parse(&digest)?;
         let manifest: OciManifest =
-            serde_json::from_slice(bytes.as_ref()).map_err(Error::Manifest)?;
+            serde_json::from_slice(bytes.as_ref()).map_err(Error::ManifestJson)?;
 
         match manifest {
             OciManifest::Image(manifest) => Ok((None, manifest, bytes.to_vec(), digest)),
@@ -165,7 +165,7 @@ impl Resolver {
                     .pull_manifest_raw(&pinned, auth, ACCEPTED_MANIFEST_TYPES)
                     .await?;
                 let manifest: OciManifest =
-                    serde_json::from_slice(bytes.as_ref()).map_err(Error::Manifest)?;
+                    serde_json::from_slice(bytes.as_ref()).map_err(Error::ManifestJson)?;
                 match manifest {
                     OciManifest::Image(manifest) => Ok((
                         Some(digest),
@@ -230,6 +230,9 @@ fn platform_of(platform: &oci_client::manifest::Platform) -> Platform {
     }
 }
 
+/// The maximum number of platform names in an error message.
+const MAX_AVAILABLE_PLATFORMS: usize = 5;
+
 /// Format the platform list for an error message.
 fn available_platforms(index: &OciImageIndex) -> String {
     let platforms: Vec<String> = index
@@ -239,10 +242,16 @@ fn available_platforms(index: &OciImageIndex) -> String {
         .map(|platform| platform_of(platform).to_string())
         .collect();
     if platforms.is_empty() {
-        "none".to_owned()
-    } else {
-        platforms.join(", ")
+        return "none".to_owned();
     }
+    if platforms.len() <= MAX_AVAILABLE_PLATFORMS {
+        return platforms.join(", ");
+    }
+    format!(
+        "{} and {} more",
+        platforms[..MAX_AVAILABLE_PLATFORMS].join(", "),
+        platforms.len() - MAX_AVAILABLE_PLATFORMS
+    )
 }
 
 #[cfg(test)]

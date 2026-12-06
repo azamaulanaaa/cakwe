@@ -3,7 +3,7 @@
 use runner_config::RunnerConfig;
 
 #[test]
-fn deserialize_v1_config() -> Result<(), serde_norway::Error> {
+fn deserialize_v1_config() -> Result<(), runner_config::Error> {
     let yaml = r#"
 version: 1
 image: alpine
@@ -12,7 +12,7 @@ steps:
     cmd: ["echo", "hello world"]
 "#;
 
-    let config: RunnerConfig = serde_norway::from_str(yaml)?;
+    let config = RunnerConfig::from_yaml(yaml)?;
 
     match config {
         RunnerConfig::V1 { image, steps } => {
@@ -34,5 +34,16 @@ image: alpine
 steps: []
 "#;
 
-    assert!(serde_norway::from_str::<RunnerConfig>(yaml).is_err());
+    assert!(RunnerConfig::from_yaml(yaml).is_err());
+}
+
+#[test]
+fn reports_a_code_for_invalid_yaml() {
+    let result = RunnerConfig::from_yaml("version: [");
+
+    assert!(result.is_err());
+    if let Err(error) = result {
+        assert_eq!(error.code(), "config.yaml");
+        assert!(error.to_string().contains("not valid YAML"));
+    }
 }

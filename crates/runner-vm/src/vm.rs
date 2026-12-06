@@ -68,15 +68,15 @@ impl Vm {
             .stdout(console_stdio(config.console.stdout_output())?)
             .stderr(console_stdio(config.console.stderr_output())?)
             .spawn()
-            .map_err(Error::Spawn)?;
+            .map_err(Error::WorkerSpawn)?;
 
         let Some(command) = child.stdin.take() else {
             stop_worker(&mut child);
-            return Err(Error::InvalidConfiguration("worker stdin is unavailable"));
+            return Err(Error::MissingWorkerStdin);
         };
 
         let deadline = Instant::now() + control_timeout;
-        if let Err(error) = await_ready(status_file.path(), deadline, &mut child) {
+        if let Err(error) = await_ready(status_file.path(), control_timeout, &mut child) {
             stop_worker(&mut child);
             return Err(error);
         }
@@ -129,7 +129,7 @@ impl Vm {
     ) -> Result<GuestProcess> {
         self.ensure(VmState::Running, "running")?;
 
-        let (signals, sender) = UnixStream::pair().map_err(Error::Signal)?;
+        let (signals, sender) = UnixStream::pair().map_err(Error::SignalWrite)?;
         let process = self.controller.exec_pipes(request, stdin, stdout, stderr)?;
 
         Ok(GuestProcess {
@@ -312,7 +312,8 @@ pub fn run<T>(config: &VmConfig, session: impl FnOnce(&Controller) -> Result<T>)
 ///
 /// The worker writes one line to the status file. A line is only final once it
 /// ends with a newline, so a partially written file is retried.
-fn await_ready(path: &Path, deadline: Instant, child: &mut Child) -> Result<()> {
+fn await_ready(path: &Path, timeout: Duration, child: &mut Child) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(line) = completed_status(path)? {
             return parse_ready(&line);
@@ -324,7 +325,7 @@ fn await_ready(path: &Path, deadline: Instant, child: &mut Child) -> Result<()> 
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(Error::StartupTimeout);
+            return Err(Error::StartupTimeout(timeout));
         }
         std::thread::sleep(remaining.min(STARTUP_POLL));
     }
@@ -342,15 +343,29 @@ fn completed_status(path: &Path) -> Result<Option<String>> {
 
 /// Interpret the startup status line.
 fn parse_ready(line: &str) -> Result<()> {
+    const STARTUP_CODE: &str = "vm.worker_startup";
+
     if line == "ready" {
         return Ok(());
     }
-    if let Some(reason) = line.strip_prefix("failed: ") {
-        return Err(Error::WorkerStartup(reason.to_owned()));
+    if let Some(rest) = line.strip_prefix("failed ")
+        && let Some((code, message)) = rest.split_once(": ")
+    {
+        return Err(Error::WorkerStartup {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        });
     }
-    Err(Error::WorkerStartup(format!(
-        "unexpected startup status: {line}"
-    )))
+    if let Some(reason) = line.strip_prefix("failed: ") {
+        return Err(Error::WorkerStartup {
+            code: STARTUP_CODE.to_owned(),
+            message: reason.to_owned(),
+        });
+    }
+    Err(Error::WorkerStartup {
+        code: STARTUP_CODE.to_owned(),
+        message: format!("unexpected startup status: {line}"),
+    })
 }
 
 /// Kill and reap a worker that could not start.
@@ -403,7 +418,7 @@ impl GuestProcess {
     /// Return a cloneable handle for sending signals.
     pub fn signaler(&self) -> Result<Signaler> {
         Ok(Signaler {
-            sender: self.sender.try_clone().map_err(Error::Signal)?,
+            sender: self.sender.try_clone().map_err(Error::SignalWrite)?,
         })
     }
 
@@ -412,7 +427,7 @@ impl GuestProcess {
     /// The signal is delivered while [`wait`](Self::wait) runs.
     pub fn signal(&self, signal: i32) -> Result<()> {
         if self.waited {
-            return Err(Error::ProcessExited);
+            return Err(Error::AlreadyWaited);
         }
         write_signal(&self.sender, signal)
     }
@@ -438,7 +453,7 @@ impl GuestProcess {
     /// when the guest process was killed by a signal.
     pub fn wait(&mut self) -> Result<i32> {
         if self.waited {
-            return Err(Error::ProcessExited);
+            return Err(Error::AlreadyWaited);
         }
         self.waited = true;
         Ok(self.process.wait(Some(self.signals.as_fd()))?)
@@ -454,7 +469,7 @@ impl GuestProcess {
     /// gone and cannot be waited for again.
     pub fn wait_timeout(self, timeout: Duration) -> Result<GuestExit> {
         if self.waited {
-            return Err(Error::ProcessExited);
+            return Err(Error::AlreadyWaited);
         }
 
         let signaler = self.signaler()?;
@@ -479,10 +494,13 @@ impl GuestProcess {
                     return Ok(GuestExit::Exited(result?));
                 }
                 signaler.kill()?;
-                let result = receiver.recv().map_err(|_| Error::ProcessWait)?;
+                let result = receiver.recv().map_err(Error::WaitTaskEnded)?;
                 Ok(GuestExit::TimedOut(result?))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::ProcessWait),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match receiver.recv() {
+                Err(source) => Err(Error::WaitTaskEnded(source)),
+                Ok(result) => Ok(GuestExit::Exited(result?)),
+            },
         }
     }
 }
@@ -540,7 +558,7 @@ impl Signaler {
 /// Write one signal number to the process signal pipe.
 fn write_signal(mut stream: &UnixStream, signal: i32) -> Result<()> {
     let signal = u8::try_from(signal).map_err(|_| Error::InvalidSignal(signal))?;
-    stream.write_all(&[signal]).map_err(Error::Signal)
+    stream.write_all(&[signal]).map_err(Error::SignalWrite)
 }
 
 /// Return a path as UTF-8.
@@ -584,10 +602,19 @@ mod tests {
     }
 
     #[test]
-    fn reports_the_worker_failure_reason() {
+    fn reports_the_worker_failure_code_and_reason() {
+        assert!(matches!(
+            parse_ready("failed vm.krun: no /dev/kvm"),
+            Err(Error::WorkerStartup { code, message })
+                if code == "vm.krun" && message == "no /dev/kvm"
+        ));
+    }
+
+    #[test]
+    fn accepts_the_old_failure_status() {
         assert!(matches!(
             parse_ready("failed: no /dev/kvm"),
-            Err(Error::WorkerStartup(reason)) if reason == "no /dev/kvm"
+            Err(Error::WorkerStartup { message, .. }) if message == "no /dev/kvm"
         ));
     }
 
@@ -595,7 +622,7 @@ mod tests {
     fn rejects_an_unknown_status() {
         assert!(matches!(
             parse_ready("starting"),
-            Err(Error::WorkerStartup(_))
+            Err(Error::WorkerStartup { .. })
         ));
     }
 
@@ -615,11 +642,7 @@ mod tests {
         let file = status_file("ready\n")?;
         let mut child = sleeping_child()?;
 
-        let result = await_ready(
-            file.path(),
-            Instant::now() + Duration::from_secs(5),
-            &mut child,
-        );
+        let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
         stop(&mut child);
 
         assert!(result.is_ok());
@@ -628,17 +651,13 @@ mod tests {
 
     #[test]
     fn reports_a_worker_startup_failure() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let file = status_file("failed: no /dev/kvm\n")?;
+        let file = status_file("failed vm.krun: no /dev/kvm\n")?;
         let mut child = sleeping_child()?;
 
-        let result = await_ready(
-            file.path(),
-            Instant::now() + Duration::from_secs(5),
-            &mut child,
-        );
+        let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
         stop(&mut child);
 
-        assert!(matches!(result, Err(Error::WorkerStartup(_))));
+        assert!(matches!(result, Err(Error::WorkerStartup { .. })));
         Ok(())
     }
 
@@ -648,14 +667,10 @@ mod tests {
         let file = tempfile::NamedTempFile::new()?;
         let mut child = sleeping_child()?;
 
-        let result = await_ready(
-            file.path(),
-            Instant::now() + Duration::from_millis(20),
-            &mut child,
-        );
+        let result = await_ready(file.path(), Duration::from_millis(20), &mut child);
         stop(&mut child);
 
-        assert!(matches!(result, Err(Error::StartupTimeout)));
+        assert!(matches!(result, Err(Error::StartupTimeout(_))));
         Ok(())
     }
 
@@ -670,11 +685,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()?;
 
-        let result = await_ready(
-            file.path(),
-            Instant::now() + Duration::from_secs(5),
-            &mut child,
-        );
+        let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
         let _ = child.wait();
 
         assert!(matches!(result, Err(Error::WorkerExitedBeforeStart(_))));

@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::error::Result;
+
 /// The runner configuration.
 ///
 /// The `version` field selects the configuration variant.
@@ -14,6 +16,13 @@ pub enum RunnerConfig {
         /// The runner runs these steps in serial.
         steps: Vec<RunnerConfigStep>,
     },
+}
+
+impl RunnerConfig {
+    /// Parse a runner configuration from YAML text.
+    pub fn from_yaml(text: &str) -> Result<Self> {
+        serde_norway::from_str(text).map_err(Into::into)
+    }
 }
 
 /// One step in the runner configuration.

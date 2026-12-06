@@ -96,6 +96,16 @@
 //!
 //! The host needs KVM and `libkrunfw`. The guest image must contain the idle
 //! command, by default `/bin/sh` and `sleep`.
+//!
+//! # Terms
+//!
+//! - A *VM* is one virtual machine with its own guest kernel.
+//! - A *vCPU* is one virtual CPU that the VM can run on.
+//! - *libkrun* is the library that runs the VM.
+//! - *virtio* is the device interface for guest disks and consoles.
+//! - A *worker* is the child process that runs libkrun.
+//! - An *entrypoint* is the idle process that keeps the guest alive.
+//! - *vsock* is the virtual socket that carries guest control messages.
 
 #![cfg(unix)]
 

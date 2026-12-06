@@ -86,10 +86,10 @@ impl JobDisk {
 /// base must stay at that path while the job runs.
 pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
     let size = crate::qcow2::size(base)?;
-    let backing = std::fs::canonicalize(base)?;
-    let backing = backing
+    let canonical = std::fs::canonicalize(base)?;
+    let backing = canonical
         .to_str()
-        .ok_or_else(|| Error::InvalidPath(backing.display().to_string()))?
+        .ok_or_else(|| Error::InvalidPath(canonical.clone()))?
         .to_owned();
 
     let file = OpenOptions::new()

@@ -70,17 +70,13 @@ impl VmConfig {
     /// Check the configuration before starting a worker.
     pub(crate) fn validate(&self) -> Result<()> {
         if self.vcpus == 0 {
-            return Err(Error::InvalidConfiguration(
-                "vcpus must be greater than zero",
-            ));
+            return Err(Error::InvalidVcpus);
         }
         if self.memory_mib == 0 {
-            return Err(Error::InvalidConfiguration(
-                "memory_mib must be greater than zero",
-            ));
+            return Err(Error::InvalidMemory);
         }
         if self.idle.is_empty() {
-            return Err(Error::InvalidConfiguration("idle command is empty"));
+            return Err(Error::EmptyIdle);
         }
         if !self.root_disk.is_file() {
             return Err(Error::MissingRootDisk(self.root_disk.clone()));
@@ -88,23 +84,21 @@ impl VmConfig {
 
         let mut ids = std::collections::BTreeSet::new();
         for disk in &self.disks {
-            if disk.id().is_empty() || disk.id() == "vda" {
-                return Err(Error::InvalidDisk(format!(
-                    "disk id must be set and must not be vda: {}",
-                    disk.id()
-                )));
+            if disk.id().is_empty() {
+                return Err(Error::DiskIdEmpty);
+            }
+            if disk.id() == "vda" {
+                return Err(Error::DiskIdIsRoot);
             }
             if !ids.insert(disk.id()) {
-                return Err(Error::InvalidDisk(format!(
-                    "duplicate disk id: {}",
-                    disk.id()
-                )));
+                return Err(Error::DuplicateDiskId {
+                    id: disk.id().to_owned(),
+                });
             }
             if !disk.path().is_file() {
-                return Err(Error::InvalidDisk(format!(
-                    "disk does not exist: {}",
-                    disk.path().display()
-                )));
+                return Err(Error::MissingDisk {
+                    path: disk.path().to_owned(),
+                });
             }
         }
 
@@ -256,9 +250,7 @@ impl VmBuilder {
     ///
     /// The control endpoint is required.
     pub fn build(self) -> Result<VmConfig> {
-        let control = self
-            .control
-            .ok_or(Error::InvalidConfiguration("control endpoint is not set"))?;
+        let control = self.control.ok_or(Error::MissingControl)?;
 
         Ok(VmConfig {
             root_disk: self.root_disk,
@@ -283,10 +275,7 @@ mod tests {
     #[test]
     fn builder_requires_a_control_endpoint() {
         let result = VmConfig::builder("/missing/job.qcow2").build();
-        assert!(matches!(
-            result,
-            Err(Error::InvalidConfiguration("control endpoint is not set"))
-        ));
+        assert!(matches!(result, Err(Error::MissingControl)));
     }
 
     #[test]
@@ -348,7 +337,7 @@ mod tests {
             .disk(DiskAttachment::new("vda", disk.path()))
             .build()?;
 
-        assert!(matches!(config.validate(), Err(Error::InvalidDisk(_))));
+        assert!(matches!(config.validate(), Err(Error::DiskIdIsRoot)));
         Ok(())
     }
 
@@ -362,12 +351,7 @@ mod tests {
     fn rejects_zero_vcpus() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
         let config = VmConfig::new(file.path(), "/tmp/runner.sock").vcpus(0);
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidConfiguration(
-                "vcpus must be greater than zero"
-            ))
-        ));
+        assert!(matches!(config.validate(), Err(Error::InvalidVcpus)));
         Ok(())
     }
 
@@ -375,10 +359,7 @@ mod tests {
     fn rejects_an_empty_idle_command() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
         let config = VmConfig::new(file.path(), "/tmp/runner.sock").idle(Vec::<String>::new());
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidConfiguration("idle command is empty"))
-        ));
+        assert!(matches!(config.validate(), Err(Error::EmptyIdle)));
         Ok(())
     }
 

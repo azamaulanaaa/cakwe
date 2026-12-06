@@ -19,6 +19,16 @@
 //! media type, and the size. The crate does not build a rootfs. The crate does
 //! not boot a virtual machine.
 //!
+//! # Terms
+//!
+//! - *OCI* is the Open Container Initiative image format.
+//! - A *registry* is the server that stores and serves OCI images.
+//! - A *manifest* lists the config and the layers of one image.
+//! - A *config* holds the runtime settings of one image.
+//! - A *layer* is one compressed tar archive in an image.
+//! - A *platform* is the operating system and CPU architecture, for example
+//!   `linux/amd64`.
+//!
 //! # Example
 //!
 //! ```no_run

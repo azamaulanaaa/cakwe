@@ -85,7 +85,7 @@ impl VmSession {
     /// Every volume that the step declares is mounted first and unmounted
     /// afterwards, in reverse order, even when the step fails or times out.
     pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
-        let vm = self.vm.as_ref().ok_or(Error::NotRunning)?;
+        let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
 
         let mut mounted: Vec<&VolumeMount> = Vec::with_capacity(step.volumes.len());
         for mount in &step.volumes {
@@ -94,7 +94,10 @@ impl VmSession {
                 .volumes
                 .iter()
                 .find(|attached| attached.name == mount.volume)
-                .ok_or_else(|| Error::VolumeNotAttached(mount.volume.clone()))?;
+                .ok_or_else(|| Error::VolumeNotAttached {
+                    volume: mount.volume.clone(),
+                    vm: self.id,
+                })?;
 
             let directory = run_tool(
                 vm,
@@ -132,13 +135,13 @@ impl VmSession {
 
     /// Pause the VM.
     pub fn pause(&mut self) -> Result<()> {
-        self.vm.as_mut().ok_or(Error::NotRunning)?.pause()?;
+        self.vm.as_mut().ok_or(Error::SessionStopped)?.pause()?;
         Ok(())
     }
 
     /// Resume a paused VM.
     pub fn resume(&mut self) -> Result<()> {
-        self.vm.as_mut().ok_or(Error::NotRunning)?.resume()?;
+        self.vm.as_mut().ok_or(Error::SessionStopped)?.resume()?;
         Ok(())
     }
 
@@ -172,7 +175,7 @@ impl VmSession {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|error| Error::Task(error.to_string()))?;
+            .map_err(Error::Runtime)?;
 
         runtime.block_on(async {
             for volume in &self.volumes {
@@ -233,8 +236,10 @@ fn run_tool(
     volume: &VolumeName,
 ) -> Result<StepResult> {
     let mut last = None;
+    let mut last_program = programs.first().copied().unwrap_or("");
 
     for program in programs.iter().copied() {
+        last_program = program;
         match run_step(vm, &build(program)) {
             Ok(result) => return Ok(result),
             Err(error) => last = Some(error),
@@ -243,7 +248,10 @@ fn run_tool(
 
     Err(Error::VolumeToolMissing {
         volume: volume.clone(),
-        detail: last.map(|error| error.to_string()).unwrap_or_default(),
+        program: last_program.to_owned(),
+        detail: last
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "no output".to_owned()),
     })
 }
 
@@ -252,6 +260,7 @@ fn mount_error(mount: &VolumeMount, result: &StepResult) -> Error {
     if result.code == 127 {
         return Error::VolumeToolMissing {
             volume: mount.volume.clone(),
+            program: result.program.clone(),
             detail: detail(&result.stderr),
         };
     }
@@ -277,9 +286,10 @@ fn unmount_error(mount: &VolumeMount, result: &StepResult) -> Error {
 /// Trim captured standard error to a bounded detail string.
 fn detail(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let text = text.trim();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.replace(';', ",");
     if text.is_empty() {
-        "-".to_owned()
+        "no output".to_owned()
     } else {
         text.chars().take(512).collect()
     }
@@ -466,7 +476,7 @@ fn read_into(mut reader: impl Read, capture: Arc<Capture>) -> std::io::Result<()
 fn join_reader(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<()> {
     match handle.join() {
         Ok(result) => Ok(result?),
-        Err(_) => Err(Error::Task("the step output reader panicked".to_owned())),
+        Err(_) => Err(Error::ReaderPanicked),
     }
 }
 

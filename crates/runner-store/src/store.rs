@@ -117,7 +117,10 @@ impl Store {
                 Ok(read) => read,
                 Err(source) => {
                     let _ = writer.abort().await;
-                    return Err(Error::Stream(source));
+                    return Err(Error::Stream {
+                        operation: "read",
+                        source,
+                    });
                 }
             };
             if read == 0 {
@@ -126,7 +129,10 @@ impl Store {
             hasher.update(&buffer[..read]);
             if let Err(source) = writer.write_all(&buffer[..read]).await {
                 let _ = writer.abort().await;
-                return Err(Error::Stream(source));
+                return Err(Error::Stream {
+                    operation: "write",
+                    source,
+                });
             }
         }
 
@@ -139,7 +145,10 @@ impl Store {
             });
         }
 
-        writer.shutdown().await.map_err(Error::Stream)?;
+        writer.shutdown().await.map_err(|source| Error::Stream {
+            operation: "close",
+            source,
+        })?;
         Ok(())
     }
 
@@ -172,7 +181,13 @@ impl Store {
         let mut buffer = vec![0u8; 1024 * 1024];
 
         loop {
-            let read = reader.read(&mut buffer).await.map_err(Error::Stream)?;
+            let read = reader
+                .read(&mut buffer)
+                .await
+                .map_err(|source| Error::Stream {
+                    operation: "read",
+                    source,
+                })?;
             if read == 0 {
                 break;
             }
@@ -180,9 +195,15 @@ impl Store {
             writer
                 .write_all(&buffer[..read])
                 .await
-                .map_err(Error::Stream)?;
+                .map_err(|source| Error::Stream {
+                    operation: "write",
+                    source,
+                })?;
         }
-        writer.flush().await.map_err(Error::Stream)?;
+        writer.flush().await.map_err(|source| Error::Stream {
+            operation: "flush",
+            source,
+        })?;
 
         let actual = Digest::from_sha256(&hasher.finalize());
         if actual != *digest {
@@ -245,7 +266,7 @@ impl Store {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => {
                 return Err(Error::NotFound {
-                    key: object.to_string(),
+                    key: digest.to_string(),
                 });
             }
             Err(error) => return Err(error.into()),
@@ -258,11 +279,7 @@ impl Store {
     /// Named objects are not content-addressed. The function replaces any
     /// object with the same name, and it does not verify the bytes. Use named
     /// objects for mutable caches, not for image content.
-    pub async fn put_named(
-        &self,
-        name: &str,
-        mut reader: impl AsyncRead + Unpin,
-    ) -> Result<()> {
+    pub async fn put_named(&self, name: &str, mut reader: impl AsyncRead + Unpin) -> Result<()> {
         let object = named_path(name)?;
         let mut writer = Writer::new(self.objects.clone(), object);
         let mut buffer = vec![0u8; 1024 * 1024];
@@ -272,7 +289,10 @@ impl Store {
                 Ok(read) => read,
                 Err(source) => {
                     let _ = writer.abort().await;
-                    return Err(Error::Stream(source));
+                    return Err(Error::Stream {
+                        operation: "read",
+                        source,
+                    });
                 }
             };
             if read == 0 {
@@ -281,20 +301,22 @@ impl Store {
             writer
                 .write_all(&buffer[..read])
                 .await
-                .map_err(Error::Stream)?;
+                .map_err(|source| Error::Stream {
+                    operation: "write",
+                    source,
+                })?;
         }
 
-        writer.shutdown().await.map_err(Error::Stream)
+        writer.shutdown().await.map_err(|source| Error::Stream {
+            operation: "close",
+            source,
+        })
     }
 
     /// Copy a named object to a writer.
     ///
     /// The function returns `false` when the object is absent.
-    pub async fn get_named(
-        &self,
-        name: &str,
-        mut writer: impl AsyncWrite + Unpin,
-    ) -> Result<bool> {
+    pub async fn get_named(&self, name: &str, mut writer: impl AsyncWrite + Unpin) -> Result<bool> {
         let object = named_path(name)?;
         let result = match self.objects.get(&object).await {
             Ok(result) => result,
@@ -305,8 +327,14 @@ impl Store {
         let mut reader = Reader::new(result.into_stream());
         tokio::io::copy(&mut reader, &mut writer)
             .await
-            .map_err(Error::Stream)?;
-        writer.flush().await.map_err(Error::Stream)?;
+            .map_err(|source| Error::Stream {
+                operation: "copy",
+                source,
+            })?;
+        writer.flush().await.map_err(|source| Error::Stream {
+            operation: "flush",
+            source,
+        })?;
         Ok(true)
     }
 
@@ -357,7 +385,7 @@ impl Store {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
         {
-            return Err(Error::InvalidName(prefix.to_owned()));
+            return Err(Error::InvalidPrefix(prefix.to_owned()));
         }
 
         let root = ObjectPath::from("named");

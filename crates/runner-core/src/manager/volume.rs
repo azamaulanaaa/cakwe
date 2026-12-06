@@ -149,11 +149,11 @@ const MAX_VOLUMES: usize = (LAST_DEVICE - FIRST_DEVICE + 1) as usize;
 
 /// Return the device id for the volume at `index`.
 fn device_id(index: usize) -> Result<String> {
-    let offset = u8::try_from(index).map_err(|_| Error::TooManyVolumes(index + 1))?;
+    let offset = u8::try_from(index).map_err(|_| Error::DeviceIdOverflow(index))?;
     let letter = FIRST_DEVICE
         .checked_add(offset)
         .filter(|letter| *letter <= LAST_DEVICE)
-        .ok_or(Error::TooManyVolumes(index + 1))?;
+        .ok_or(Error::DeviceIdOverflow(index))?;
     Ok(format!("vd{}", letter as char))
 }
 
