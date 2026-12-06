@@ -5,10 +5,8 @@ use std::path::{Path, PathBuf};
 
 use imago::FormatAccess;
 use imago::FormatCreateBuilder;
-use imago::FormatDriverBuilder;
 use imago::file::File as ImagoFile;
 use imago::qcow2::{Qcow2, Qcow2CreateBuilder};
-use imago::DenyImplicitOpenGate;
 
 use crate::builder::DiskBuilder;
 use crate::error::{Error, Result};
@@ -87,7 +85,7 @@ impl JobDisk {
 /// The function writes the absolute base path into the overlay header, so the
 /// base must stay at that path while the job runs.
 pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
-    let size = base_size(base)?;
+    let size = crate::qcow2::size(base)?;
     let backing = std::fs::canonicalize(base)?;
     let backing = backing
         .to_str()
@@ -111,15 +109,4 @@ pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
         path: job.to_owned(),
         size,
     })
-}
-
-/// Read the virtual size from a qcow2 image.
-fn base_size(path: &Path) -> Result<u64> {
-    let file = OpenOptions::new().read(true).open(path)?;
-    let storage = ImagoFile::try_from(file)?;
-    let driver = Qcow2::<ImagoFile>::builder(storage)
-        .backing(None)
-        .open(DenyImplicitOpenGate::default())?;
-
-    Ok(FormatAccess::new(driver).size())
 }

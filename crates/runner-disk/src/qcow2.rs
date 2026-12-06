@@ -32,6 +32,19 @@ impl QcowImage {
     }
 }
 
+/// Read the virtual size from a qcow2 image.
+///
+/// The function reads the header only. It does not open a backing file.
+pub fn size(path: &Path) -> Result<u64> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    let storage = ImagoFile::try_from(file)?;
+    let driver = Qcow2::<ImagoFile>::builder(storage)
+        .backing(None)
+        .open(DenyImplicitOpenGate::default())?;
+
+    Ok(FormatAccess::new(driver).size())
+}
+
 /// Convert a raw image to a standalone qcow2 image.
 ///
 /// The function copies only non-zero chunks, so a sparse raw image stays
