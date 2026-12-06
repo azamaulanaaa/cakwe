@@ -72,7 +72,8 @@
 //!
 //! [`GuestProcess::wait_timeout`] bounds the wait. When the deadline expires,
 //! the guest process receives `SIGKILL` and the call returns
-//! [`GuestExit::TimedOut`].
+//! [`GuestExit::TimedOut`]. [`Vm::probe`] checks that the entrypoint is alive
+//! without running a guest binary, so it works on images without a shell.
 //!
 //! [`Vm`] validates lifecycle transitions: commands require `Running`,
 //! `resume` requires `Paused`, and stopped VMs reject further operations.

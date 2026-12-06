@@ -149,6 +149,17 @@ impl Vm {
         Ok(self.controller.signal_entrypoint(signal)?)
     }
 
+    /// Check that the guest entrypoint is alive.
+    ///
+    /// The check sends signal 0 through the guest control channel. The guest
+    /// init answers it only after it has mounted the standard filesystems,
+    /// pivoted to the block root, and started the entrypoint. No guest binary is
+    /// executed, so the check also works for images without a shell.
+    pub fn probe(&self) -> Result<()> {
+        self.ensure_live("running or paused")?;
+        Ok(self.controller.signal_entrypoint(0)?)
+    }
+
     /// Pause the live VM.
     ///
     /// This stops the guest vCPUs but keeps the worker process and guest RAM
