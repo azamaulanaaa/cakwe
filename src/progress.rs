@@ -24,10 +24,8 @@ const GIB_BYTES: f64 = 1_073_741_824.0;
 const MIB_BYTES: f64 = 1_048_576.0;
 /// The byte count in one KiB for display conversion.
 const KIB_BYTES: f64 = 1_024.0;
-/// The width of one progress bar at the default terminal width.
+/// The width of one progress bar when the terminal width is unknown.
 const BAR_WIDTH: usize = 24;
-/// The most cells one progress bar can take on a wide terminal.
-const MAX_BAR_WIDTH: usize = 48;
 /// The layer label column width. Each layer colon sits after this
 /// many cells. The layer lines form one table. Other lines do not
 /// take part in the table and keep their natural form.
@@ -338,18 +336,16 @@ fn bar_with_width(done: u64, total: u64, width: usize) -> String {
     )
 }
 
-/// Pick the bar cell count that fits the terminal width.
+/// Pick the bar cell count that fills the terminal width.
 ///
 /// `without_bar` counts each cell of the line except the bar cells.
-/// Brackets and spaces count. The result is zero on a narrow terminal.
+/// Brackets and spaces count. One column stays free at the right
+/// edge. The result is zero on a narrow terminal.
 fn fit_bar_width(width: Option<usize>, without_bar: usize) -> usize {
     let Some(width) = width else {
         return BAR_WIDTH;
     };
-    width
-        .saturating_sub(1)
-        .saturating_sub(without_bar)
-        .min(MAX_BAR_WIDTH)
+    width.saturating_sub(1).saturating_sub(without_bar)
 }
 
 /// Format the bar text for one active line. The text ends with a space.
@@ -789,7 +785,8 @@ mod tests {
     #[test]
     fn bar_width_fits_the_terminal_width() {
         assert_eq!(fit_bar_width(None, 30), 24);
-        assert_eq!(fit_bar_width(Some(80), 30), 48);
+        assert_eq!(fit_bar_width(Some(80), 30), 49);
+        assert_eq!(fit_bar_width(Some(200), 30), 169);
         assert_eq!(fit_bar_width(Some(41), 30), 10);
         assert_eq!(fit_bar_width(Some(20), 30), 0);
     }
