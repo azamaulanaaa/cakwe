@@ -91,13 +91,14 @@ impl VmSession {
             let result = match agent_step(vm, &data::mount_step(entry), entry.name.as_str()) {
                 Ok(result) => result,
                 Err(error) => {
-                    unmount_data_all(vm, &mounted)?;
+                    // Keep the mount error. Cleanup is best effort here.
+                    let _ = unmount_data_all(vm, &mounted);
                     return Err(error);
                 }
             };
 
             if result.code != 0 {
-                unmount_data_all(vm, &mounted)?;
+                let _ = unmount_data_all(vm, &mounted);
                 return Err(data_mount_error(entry, &result));
             }
             mounted.push(entry);
@@ -312,8 +313,20 @@ fn agent_step(vm: &Vm, step: &Step, disk: &str) -> Result<StepResult> {
     run_step(vm, step).map_err(|error| Error::AgentNotStarted {
         disk: disk.to_owned(),
         program: step.program.clone(),
-        detail: error.to_string(),
+        source: vm_error_source(error),
     })
+}
+
+/// Return the VM error for one run failure.
+///
+/// A VM failure keeps its original error. A local failure becomes an I/O
+/// error with the same message.
+fn vm_error_source(error: Error) -> runner_vm::Error {
+    match error {
+        Error::Vm(source) => source,
+        Error::Io(source) => source.into(),
+        other => std::io::Error::other(other.to_string()).into(),
+    }
 }
 
 /// Build the error for a failed mount.

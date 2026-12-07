@@ -65,15 +65,16 @@ pub enum Error {
     },
     /// The guest did not start the injected agent.
     #[error(
-        "the guest did not start the runner agent `{program}` for the disk `{disk}`: {detail}. Build the base image again with this runner version"
+        "the guest did not start the runner agent `{program}` for the disk `{disk}`: {source}. Build the base image again with this runner version"
     )]
     AgentNotStarted {
         /// The volume or data disk name.
         disk: String,
         /// The agent path that the guest did not start.
         program: String,
-        /// The underlying failure.
-        detail: String,
+        /// The underlying VM failure.
+        #[source]
+        source: runner_vm::Error,
     },
     /// The guest could not mount a volume.
     #[error(
@@ -239,7 +240,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Error, Result};
+    use super::Error;
     use crate::resource::VolumeName;
 
     #[test]
@@ -298,12 +299,18 @@ mod tests {
     }
 
     #[test]
-    fn agent_message_has_no_semicolon() -> Result<()> {
+    fn agent_message_has_no_semicolon() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let volume: VolumeName = "cache".parse()?;
+        // The VM error type is non-exhaustive. Get one instance from a
+        // start that validation rejects.
+        let config = runner_vm::VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock").vcpus(0);
+        let Err(source) = runner_vm::Vm::start(config) else {
+            return Err("the start must fail".into());
+        };
         let error = Error::AgentNotStarted {
             disk: volume.to_string(),
             program: "/.runner/agent".to_owned(),
-            detail: "no such file".to_owned(),
+            source,
         };
         let message = error.to_string();
         assert!(!message.contains(';'));
