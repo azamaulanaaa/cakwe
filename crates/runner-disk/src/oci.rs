@@ -232,13 +232,29 @@ impl OciLayers {
 /// The digest is the sha256 of the tar bytes, so the same input always yields
 /// the same layer and the same base-disk key.
 ///
-/// `path` must be absolute. The tar entry drops the leading slash.
+/// `path` must be absolute. The path must not contain parent or current
+/// segments. The tar entry drops the leading slash.
 /// # Errors
 ///
 /// Returns [`crate::Error::InvalidLayerPath`] when the path is not absolute.
+/// Returns [`crate::Error::InvalidLayerPath`] when the path has parent or current segments.
 /// Returns [`crate::Error::Io`] when a tar write fails.
 pub fn file_layer(path: &str, mode: u32, bytes: &[u8]) -> Result<(Digest, Vec<u8>)> {
     if !path.starts_with('/') || path.len() < 2 {
+        return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+    }
+    // Reject parent and current segments. The component iterator hides a
+    // current segment after the root. The segment scan catches that case.
+    let has_dot_segment = path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".");
+    let has_dot_component = Path::new(path).components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    });
+    if has_dot_segment || has_dot_component {
         return Err(Error::InvalidLayerPath(PathBuf::from(path)));
     }
 
@@ -321,5 +337,18 @@ mod tests {
             file_layer("relative", 0o755, b""),
             Err(Error::InvalidLayerPath(_))
         ));
+    }
+
+    #[test]
+    fn parent_and_current_segments_are_rejected() {
+        for path in ["/../escape", "/a/../../escape", "/a/./b", "/./escape"] {
+            assert!(
+                matches!(
+                    file_layer(path, 0o755, b""),
+                    Err(Error::InvalidLayerPath(_))
+                ),
+                "path {path} must fail"
+            );
+        }
     }
 }

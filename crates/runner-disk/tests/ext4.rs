@@ -5,7 +5,7 @@ use std::io::Cursor;
 use anyhow::Result;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use runner_disk::{Ext4Disk, GROUP_ALIGN, MIN_IMAGE_SIZE};
+use runner_disk::{Error, Ext4Disk, GROUP_ALIGN, MIN_IMAGE_SIZE, file_layer};
 use tar::{Builder as TarBuilder, EntryType, Header};
 
 /// Build a tar archive in memory.
@@ -67,6 +67,19 @@ fn applies_tar_streams_and_whiteouts() -> Result<()> {
 }
 
 #[test]
+fn rejects_parent_segments_in_file_layer_paths() {
+    for path in ["/../escape", "/a/../../escape", "/a/./b", "/./escape"] {
+        assert!(
+            matches!(
+                file_layer(path, 0o644, b"data"),
+                Err(Error::InvalidLayerPath(_))
+            ),
+            "path {path} must fail"
+        );
+    }
+}
+
+#[test]
 fn reads_a_gzip_stream() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let image = directory.path().join("base.ext4");
@@ -86,7 +99,10 @@ fn reads_a_gzip_stream() -> Result<()> {
     let base = disk.finish()?;
 
     let mut reader = arcbox_ext4::Reader::new(base.path())?;
-    assert_eq!(reader.read_file("/etc/os-release", 0, None)?, b"NAME=test\n");
+    assert_eq!(
+        reader.read_file("/etc/os-release", 0, None)?,
+        b"NAME=test\n"
+    );
 
     Ok(())
 }
