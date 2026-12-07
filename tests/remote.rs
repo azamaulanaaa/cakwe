@@ -162,6 +162,68 @@ fn remote_images_volume_and_stats() -> TestResult {
 }
 
 #[test]
+fn remote_volume_export_writes_the_archive() -> TestResult {
+    let (_server, dir, url) = start_server("export", None)?;
+    let archive = dir.join("cache.tar.gz");
+    let archive_text = archive.to_string_lossy().into_owned();
+
+    let missing = run_cakwe(
+        &[
+            "--server",
+            &url,
+            "volume",
+            "export",
+            "build-cache",
+            &archive_text,
+        ],
+        None,
+    )?;
+    assert!(!missing.status.success(), "missing export must fail");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("core.volume_not_found"), "stderr: {stderr}");
+    assert!(!archive.exists(), "no archive stays after a failure");
+
+    let created = run_cakwe(
+        &[
+            "--server",
+            &url,
+            "volume",
+            "create",
+            "build-cache",
+            "--size",
+            "128MiB",
+        ],
+        None,
+    )?;
+    assert!(created.status.success(), "stderr: {created:?}");
+
+    let exported = run_cakwe(
+        &[
+            "--server",
+            &url,
+            "volume",
+            "export",
+            "build-cache",
+            &archive_text,
+        ],
+        None,
+    )?;
+    assert!(exported.status.success(), "stderr: {exported:?}");
+    let stdout = String::from_utf8_lossy(&exported.stdout);
+    assert!(
+        stdout.contains("exported volume build-cache"),
+        "stdout: {stdout}"
+    );
+
+    let bytes = std::fs::read(&archive)?;
+    assert!(bytes.len() > 2, "archive bytes: {}", bytes.len());
+    assert_eq!(&bytes[..2], &[0x1f, 0x8b], "archive is gzip data");
+
+    let _removed = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn remote_requires_the_token() -> TestResult {
     let (_server, dir, url) = start_server("token", Some("secret"))?;
 

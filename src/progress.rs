@@ -416,6 +416,16 @@ fn transient_line(
                 width,
             ))
         }
+        ProgressEvent::ExportProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            let suffix = format!("{}/{}", human(*done_bytes), human(*total_bytes));
+            let placeholder = format!("[cakwe] Exporting [] {suffix}");
+            let without_bar = line_cells(&placeholder);
+            let bar_text = bar_text(*done_bytes, *total_bytes, width, without_bar);
+            Some(format!("[cakwe] Exporting {bar_text}{suffix}"))
+        }
         ProgressEvent::DiskConvertProgress {
             done_bytes,
             total_bytes,

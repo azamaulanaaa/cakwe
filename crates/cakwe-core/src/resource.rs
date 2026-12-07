@@ -91,6 +91,18 @@ pub struct Volume {
     pub stored_bytes: u64,
 }
 
+/// A volume archive that the manager wrote to a host file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExportedVolume {
+    /// The number of entries in the archive.
+    pub entries: u64,
+    /// The number of special files that the archive does not hold.
+    pub skipped: u64,
+    /// The archive size in bytes.
+    pub bytes: u64,
+}
+
 /// The name of a data disk.
 ///
 /// A data disk holds user data for a job. The default mount is read-only. A job

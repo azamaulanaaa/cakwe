@@ -167,5 +167,6 @@ pub use monitoring::{
     VmMonitorSample,
 };
 pub use resource::{
-    DataDisk, DataDiskName, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume, VolumeName,
+    DataDisk, DataDiskName, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume,
+    VolumeName,
 };

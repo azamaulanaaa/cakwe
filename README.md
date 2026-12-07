@@ -100,6 +100,8 @@ cakwe run --file cakwe.yaml      # run it
 cakwe volume create cargo-cache --size 8GiB   # default 1GiB, in multiples of 128MiB
 cakwe volume ls
 cakwe volume rm cargo-cache
+cakwe volume export cargo-cache cargo-cache.tar.gz   # write the volume as a tar archive
+# With --server the archive streams from the server to this host.
 
 cakwe data-disk create fixtures fixtures.tar.gz   # plain, gzip or zstd tar, or '-' for stdin
 cakwe run --data fixtures:/data alpine:3.20 ls /data
@@ -132,7 +134,7 @@ Pull and first-run preparation print Docker-style progress lines to standard err
 | `images`, `image ls\|inspect\|rm` | List, inspect (by manifest-digest ID), or remove images |
 | `prune` | Remove base disks that no indexed image needs |
 | `stats` | Print store and cache usage |
-| `volume create\|ls\|inspect\|rm`, `volumes` | Manage durable volumes |
+| `volume create\|ls\|inspect\|rm\|export`, `volumes` | Manage durable volumes |
 | `data-disk create\|ls\|inspect\|rm` | Manage tarball-backed data disks |
 | `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |
 | `serve [--listen ADDR] [--no-network] [--token TOKEN]` | Start the gRPC server (default `127.0.0.1:50051`) |

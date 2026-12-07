@@ -162,6 +162,24 @@ fn error_info(error: &Error) -> pb::ErrorInfo {
     }
 }
 
+/// Return the temporary archive suffix for one client archive name.
+///
+/// A name without a known suffix keeps its last suffix. The disk
+/// export then reports the bad suffix as an export error.
+fn archive_suffix(archive: &str) -> String {
+    let name = archive.rsplit('/').next().unwrap_or(archive).to_lowercase();
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return ".tar.gz".to_owned();
+    }
+    if name.ends_with(".tar") {
+        return ".tar".to_owned();
+    }
+    match name.rfind('.') {
+        Some(dot) => name[dot..].to_owned(),
+        None => ".archive".to_owned(),
+    }
+}
+
 /// The broadcast sender for realtime monitor samples.
 type LiveSender = tokio::sync::broadcast::Sender<pb::MonitorSample>;
 
@@ -177,6 +195,7 @@ struct Service {
 impl CakweService for Service {
     type RunJobStream = ReceiverStream<std::result::Result<pb::RunJobEvent, Status>>;
     type PullImageStream = ReceiverStream<std::result::Result<pb::PullImageEvent, Status>>;
+    type ExportVolumeStream = ReceiverStream<std::result::Result<pb::ExportVolumeEvent, Status>>;
     type WatchMonitorStream = ReceiverStream<std::result::Result<pb::MonitorSample, Status>>;
 
     async fn get_server_info(
@@ -343,6 +362,124 @@ impl CakweService for Service {
                 },
             };
             let sent = events.send(Ok(event)).await;
+            let _ = sent;
+        });
+
+        Ok(Response::new(ReceiverStream::new(receiver)))
+    }
+
+    async fn export_volume(
+        &self,
+        request: Request<pb::ExportVolumeRequest>,
+    ) -> std::result::Result<Response<Self::ExportVolumeStream>, Status> {
+        let request = request.into_inner();
+        let name: VolumeName = request
+            .name
+            .parse()
+            .map_err(|error| fail(Error::Core(error)))?;
+        let suffix = archive_suffix(&request.archive);
+
+        let (events, receiver) =
+            tokio::sync::mpsc::channel::<std::result::Result<pb::ExportVolumeEvent, Status>>(64);
+        let cakwe = self.cakwe.clone();
+        tokio::spawn(async move {
+            let directory = match tempfile::Builder::new()
+                .prefix("export-")
+                .tempdir_in(cakwe.cache_dir())
+            {
+                Ok(directory) => directory,
+                Err(error) => {
+                    let sent = events
+                        .send(Ok(pb::ExportVolumeEvent {
+                            event: Some(pb::export_volume_event::Event::Error(error_info(
+                                &Error::Io(error),
+                            ))),
+                        }))
+                        .await;
+                    let _ = sent;
+                    return;
+                }
+            };
+            let archive = directory.path().join(format!("volume{suffix}"));
+            let progress_events = events.clone();
+            let progress = Progress::from_fn(move |event| {
+                let wire_event = pb::ExportVolumeEvent {
+                    event: Some(pb::export_volume_event::Event::Progress(
+                        wire::progress_to_proto(event),
+                    )),
+                };
+                let _sent = progress_events.try_send(Ok(wire_event));
+            });
+            let exported = match cakwe
+                .export_volume_with_progress(&name, &archive, progress)
+                .await
+            {
+                Ok(exported) => exported,
+                Err(error) => {
+                    let sent = events
+                        .send(Ok(pb::ExportVolumeEvent {
+                            event: Some(pb::export_volume_event::Event::Error(error_info(
+                                &Error::Core(error),
+                            ))),
+                        }))
+                        .await;
+                    let _ = sent;
+                    return;
+                }
+            };
+
+            use tokio::io::AsyncReadExt as _;
+
+            let mut file = match tokio::fs::File::open(&archive).await {
+                Ok(file) => file,
+                Err(error) => {
+                    let sent = events
+                        .send(Ok(pb::ExportVolumeEvent {
+                            event: Some(pb::export_volume_event::Event::Error(error_info(
+                                &Error::Io(error),
+                            ))),
+                        }))
+                        .await;
+                    let _ = sent;
+                    return;
+                }
+            };
+            let mut buffer = vec![0_u8; 64 * 1024];
+            loop {
+                match file.read(&mut buffer).await {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        let event = pb::ExportVolumeEvent {
+                            event: Some(pb::export_volume_event::Event::Chunk(
+                                pb::ExportVolumeChunk {
+                                    data: buffer[..count].to_vec(),
+                                },
+                            )),
+                        };
+                        if events.send(Ok(event)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let sent = events
+                            .send(Ok(pb::ExportVolumeEvent {
+                                event: Some(pb::export_volume_event::Event::Error(error_info(
+                                    &Error::Io(error),
+                                ))),
+                            }))
+                            .await;
+                        let _ = sent;
+                        return;
+                    }
+                }
+            }
+            let sent = events
+                .send(Ok(pb::ExportVolumeEvent {
+                    event: Some(pb::export_volume_event::Event::Completed(
+                        wire::exported_volume_to_proto(&exported),
+                    )),
+                }))
+                .await;
             let _ = sent;
         });
 

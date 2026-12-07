@@ -483,6 +483,14 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
             wire.done_bytes = *done_bytes;
             wire.total_bytes = *total_bytes;
         }
+        ProgressEvent::ExportProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::ExportProgress as i32;
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
         ProgressEvent::DiskStored {
             virtual_bytes,
             stored_bytes,
@@ -598,6 +606,10 @@ pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Optio
             done_bytes: wire.done_bytes,
             total_bytes: wire.total_bytes,
         },
+        x if x == ProgressKind::ExportProgress as i32 => ProgressEvent::ExportProgress {
+            done_bytes: wire.done_bytes,
+            total_bytes: wire.total_bytes,
+        },
         x if x == ProgressKind::DiskStored as i32 => ProgressEvent::DiskStored {
             virtual_bytes: wire.virtual_bytes,
             stored_bytes: wire.stored_bytes,
@@ -707,6 +719,17 @@ pub(crate) fn volume_to_proto(volume: &Volume) -> cakwe_proto::pb::Volume {
     cakwe_proto::pb::Volume {
         name: volume.name.as_str().to_owned(),
         stored_bytes: volume.stored_bytes,
+    }
+}
+
+/// Convert one exported volume result to a wire value.
+pub(crate) fn exported_volume_to_proto(
+    exported: &cakwe_core::ExportedVolume,
+) -> cakwe_proto::pb::ExportedVolume {
+    cakwe_proto::pb::ExportedVolume {
+        entries: exported.entries,
+        skipped: exported.skipped,
+        bytes: exported.bytes,
     }
 }
 
@@ -923,6 +946,10 @@ mod tests {
                 manifest_digest: "sha256:def".to_owned(),
                 virtual_bytes: 4096,
                 stored_bytes: 1024,
+            },
+            ProgressEvent::ExportProgress {
+                done_bytes: 512,
+                total_bytes: 1024,
             },
         ];
 

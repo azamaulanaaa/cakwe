@@ -312,6 +312,26 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             line(format!("removed volume {name}"))?;
             Ok(0)
         }
+        VolumeCommand::Export { name, archive } => {
+            let name: VolumeName = name.parse()?;
+            let exported = cakwe(cli)?.export_volume(&name, archive).await?;
+            line(format!(
+                "exported volume {name} to {} ({} entries, {} bytes)",
+                archive.display(),
+                exported.entries,
+                exported.bytes
+            ))?;
+            if exported.skipped > 0 {
+                let mut stderr = std::io::stderr().lock();
+                writeln!(
+                    stderr,
+                    "warning: skipped {} special files in the volume. \
+                     Tar cannot store special files.",
+                    exported.skipped
+                )?;
+            }
+            Ok(0)
+        }
     }
 }
 

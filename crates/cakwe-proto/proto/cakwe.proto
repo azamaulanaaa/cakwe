@@ -20,6 +20,10 @@ service Cakwe {
   // event with the image record.
   rpc PullImage(PullImageRequest) returns (stream PullImageEvent);
 
+  // Export one volume as a tar archive. The server sends progress
+  // events and archive chunks. The client writes the archive file.
+  rpc ExportVolume(ExportVolumeRequest) returns (stream ExportVolumeEvent);
+
   // List every image in the local index.
   rpc ListImages(ListImagesRequest) returns (ListImagesReply);
 
@@ -172,6 +176,7 @@ enum ProgressKind {
   PROGRESS_KIND_DISK_STORED = 13;
   PROGRESS_KIND_BASE_DISK_READY = 14;
   PROGRESS_KIND_BASE_DISK_CACHED = 15;
+  PROGRESS_KIND_EXPORT_PROGRESS = 16;
 }
 
 // One progress step for a pull or a base disk build. Fields that the
@@ -314,6 +319,32 @@ message PullImageEvent {
     ErrorInfo error = 2;
     ProgressEvent progress = 3;
   }
+}
+
+message ExportVolumeRequest {
+  string name = 1;
+  // The archive name the client wants. The suffix selects plain
+  // tar or gzip. The server writes no file at this path.
+  string archive = 2;
+}
+
+message ExportVolumeEvent {
+  oneof event {
+    ProgressEvent progress = 1;
+    ExportVolumeChunk chunk = 2;
+    ExportedVolume completed = 3;
+    ErrorInfo error = 4;
+  }
+}
+
+message ExportVolumeChunk {
+  bytes data = 1;
+}
+
+message ExportedVolume {
+  uint64 entries = 1;
+  uint64 skipped = 2;
+  uint64 bytes = 3;
 }
 
 message ListImagesRequest {}

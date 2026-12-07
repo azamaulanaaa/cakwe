@@ -113,6 +113,15 @@ pub enum Error {
         #[source]
         source: cakwe_disk::Error,
     },
+    /// A volume could not be exported to a tar archive.
+    #[error("the manager could not export the volume `{volume}`: {source}")]
+    VolumeExport {
+        /// The volume name.
+        volume: VolumeName,
+        /// The disk error.
+        #[source]
+        source: cakwe_disk::Error,
+    },
     /// A data disk could not be created.
     #[error("the manager could not create the data disk `{disk}`: {source}")]
     DataDiskCreate {
@@ -240,6 +249,7 @@ impl Error {
             Self::VolumeMount { .. } => "core.volume_mount",
             Self::VolumeUnmount { .. } => "core.volume_unmount",
             Self::VolumeSave { .. } => "core.volume_save",
+            Self::VolumeExport { .. } => "core.volume_export",
             Self::DataDiskCreate { .. } => "core.data_disk_create",
             Self::DataDiskNotFound(_) => "core.data_disk_not_found",
             Self::DataDiskExists(_) => "core.data_disk_exists",
@@ -363,6 +373,10 @@ mod tests {
                 detail: "test failure".to_owned(),
             },
             Error::VolumeSave {
+                volume: volume.clone(),
+                source: disk_error()?,
+            },
+            Error::VolumeExport {
                 volume: volume.clone(),
                 source: disk_error()?,
             },

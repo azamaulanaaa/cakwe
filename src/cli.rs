@@ -303,6 +303,17 @@ pub(crate) enum VolumeCommand {
         /// The volume name.
         name: String,
     },
+
+    /// Write a volume to a tar archive on this host.
+    Export {
+        /// The volume name.
+        name: String,
+
+        /// The archive file to write. Use a `.tar` name for a plain tar
+        /// archive. Use a `.tar.gz` name for a gzip archive.
+        #[arg(value_name = "ARCHIVE")]
+        archive: PathBuf,
+    },
 }
 
 /// One data disk command.

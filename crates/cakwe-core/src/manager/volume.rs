@@ -160,14 +160,14 @@ pub(crate) fn device_id(index: usize) -> Result<String> {
 /// The lock is a file that the process creates and removes. It is a best-effort
 /// lock: a crash leaves the file behind, and the operator removes it after
 /// checking that no job uses the volume.
-struct VolumeLock {
+pub(crate) struct VolumeLock {
     path: PathBuf,
     token: String,
 }
 
 impl VolumeLock {
     /// Create the lock file, or fail when another writer holds it.
-    fn acquire(directory: &Path, name: &VolumeName) -> Result<Self> {
+    pub(crate) fn acquire(directory: &Path, name: &VolumeName) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
         let path = directory.join(format!("{}.lock", name.as_str()));
         let token = new_token();

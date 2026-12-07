@@ -240,6 +240,7 @@ dependencies = [
  "cakwe-proto",
  "cakwe-vm",
  "clap",
+ "tempfile",
  "terminal_size",
  "thiserror",
  "tokio",

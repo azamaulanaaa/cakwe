@@ -41,6 +41,7 @@ cakwe-progress = { path = "crates/cakwe-progress" }
 cakwe-proto = { path = "crates/cakwe-proto" }
 cakwe-vm = { path = "crates/cakwe-vm" }
 terminal_size = "0.4"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "rt-multi-thread", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

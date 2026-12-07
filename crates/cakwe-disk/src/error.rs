@@ -67,6 +67,16 @@ pub enum Error {
         /// The digest of the bytes.
         actual: Digest,
     },
+
+    /// The ext4 reader failed.
+    #[error("the ext4 reader stopped with an error: {0}")]
+    Read(#[from] arcbox_ext4::error::ReadError),
+
+    /// The archive name has an unsupported suffix.
+    #[error(
+        "the archive name `{0}` does not end in `.tar` or `.tar.gz`. Use a `.tar` or `.tar.gz` name."
+    )]
+    UnsupportedArchive(PathBuf),
 }
 
 impl Error {
@@ -84,6 +94,8 @@ impl Error {
             Self::InvalidPath(_) => "disk.invalid_path",
             Self::InvalidLayerPath(_) => "disk.invalid_layer_path",
             Self::LayerDigest { .. } => "disk.layer_digest",
+            Self::Read(_) => "disk.read",
+            Self::UnsupportedArchive(_) => "disk.unsupported_archive",
         }
     }
 }
@@ -124,6 +136,8 @@ mod tests {
                 expected: Digest::from_bytes(b"expected"),
                 actual: Digest::from_bytes(b"actual"),
             },
+            Error::Read(arcbox_ext4::error::ReadError::InvalidSuperBlock),
+            Error::UnsupportedArchive(std::path::PathBuf::from("volume.zip")),
         ];
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
@@ -154,6 +168,22 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "the size `1` in bytes is not a multiple of 128 MiB, the size of one ext4 block group. Use a multiple of 128 MiB."
+        );
+    }
+
+    #[test]
+    fn unsupported_archive_states_the_problem_and_the_fix() {
+        let error = Error::UnsupportedArchive(std::path::PathBuf::from("volume.zip"));
+
+        assert_eq!(
+            error.to_string(),
+            "the archive name `volume.zip` does not end in `.tar` or `.tar.gz`. \
+             Use a `.tar` or `.tar.gz` name."
+        );
+        assert_eq!(error.code(), "disk.unsupported_archive");
+        assert!(
+            !error.to_string().contains(';'),
+            "the message must contain no semicolon: {error}"
         );
     }
 }

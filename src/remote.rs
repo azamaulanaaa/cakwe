@@ -102,7 +102,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
             crate::line(format!("data_bytes: {}", reply.data_bytes))?;
             Ok(0)
         }
-        Command::Volume { command } => volume(&mut client, command).await,
+        Command::Volume { command } => volume(&mut client, command, cli).await,
         Command::Volumes => list_volumes(&mut client).await,
         Command::DataDisk { command } => data_disk(&mut client, command).await,
         Command::Serve(_) | Command::Validate { .. } => Err(Error::ConflictingServeOptions),
@@ -327,7 +327,7 @@ fn print_image(image: Option<pb::Image>) -> Result<()> {
 }
 
 /// Run one volume command on the server.
-async fn volume(client: &mut Client, command: &VolumeCommand) -> Result<i32> {
+async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Result<i32> {
     match command {
         VolumeCommand::Create { name, size } => {
             let size = match size {
@@ -369,6 +369,63 @@ async fn volume(client: &mut Client, command: &VolumeCommand) -> Result<i32> {
             )?;
             crate::line(format!("removed volume {}", reply.name))?;
             Ok(0)
+        }
+        VolumeCommand::Export { name, archive } => {
+            let parent = archive
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut temporary = tempfile::Builder::new()
+                .prefix(".cakwe-export-")
+                .tempfile_in(parent)?;
+            let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
+            let progress_sink = renderer.sink();
+            let mut stream = client
+                .export_volume(Request::new(pb::ExportVolumeRequest {
+                    name: name.clone(),
+                    archive: archive.to_string_lossy().into_owned(),
+                }))
+                .await
+                .map_err(remote_error)?
+                .into_inner();
+            while let Some(item) = stream.next().await {
+                let event = item.map_err(remote_error)?;
+                match event.event {
+                    Some(pb::export_volume_event::Event::Progress(wire_event)) => {
+                        if let Some(progress_event) = wire::progress_from_proto(wire_event) {
+                            progress_sink.report(&progress_event);
+                        }
+                    }
+                    Some(pb::export_volume_event::Event::Chunk(chunk)) => {
+                        temporary.write_all(&chunk.data)?;
+                    }
+                    Some(pb::export_volume_event::Event::Completed(done)) => {
+                        temporary.flush()?;
+                        temporary.persist(archive).map_err(|error| error.error)?;
+                        crate::line(format!(
+                            "exported volume {name} to {} ({} entries, {} bytes)",
+                            archive.display(),
+                            done.entries,
+                            done.bytes
+                        ))?;
+                        if done.skipped > 0 {
+                            let mut stderr = std::io::stderr().lock();
+                            writeln!(
+                                stderr,
+                                "warning: skipped {} special files in the volume. \
+                                 Tar cannot store special files.",
+                                done.skipped
+                            )?;
+                        }
+                        return Ok(0);
+                    }
+                    Some(pb::export_volume_event::Event::Error(info)) => {
+                        return Err(remote_info(info));
+                    }
+                    None => {}
+                }
+            }
+            Err(remote_missing("export completion"))
         }
     }
 }

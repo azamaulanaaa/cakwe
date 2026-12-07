@@ -29,7 +29,7 @@ pub struct FromLayers {
 ///
 /// - [`OciLayers`] resolves the layers and measures them
 /// - [`Ext4Disk`] writes the raw ext4 image
-/// - [`convert`] writes the qcow2 artifact
+/// - [`crate::qcow2::convert`] writes the qcow2 artifact
 /// - [`StoredDisk::store`] stores the artifact
 ///
 /// It does not know about registries, image manifests, or image metadata.

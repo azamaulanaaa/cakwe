@@ -255,6 +255,14 @@ pub enum ProgressEvent {
         total_bytes: u64,
     },
 
+    /// The archive export wrote more file data.
+    ExportProgress {
+        /// The file bytes written so far.
+        done_bytes: u64,
+        /// The total regular file bytes in the archive.
+        total_bytes: u64,
+    },
+
     /// The compressed disk artifact is in the store.
     DiskStored {
         /// The virtual disk size in bytes.

@@ -4,7 +4,7 @@
 //! cache, the durable volumes, the data disks, and the booted VMs. It
 //! exposes the resource lifecycle (`pull`, `image`, `images`, `stats`,
 //! `remove_image`, `prune`, `volumes`, `volume`, `create_volume`,
-//! `remove_volume`, `data_disks`, `data_disk`, `create_data_disk`,
+//! `remove_volume`, `export_volume`, `data_disks`, `data_disk`, `create_data_disk`,
 //! `remove_data_disk`, `boot`) and two recipes, [`Cakwe::run`] and
 //! [`Cakwe::run_image`], that compose them.
 //!
@@ -25,7 +25,7 @@ use tokio::io::AsyncRead;
 use crate::error::{Error, Result};
 use crate::job::{DataMount, Job, Outcome, Step, StepResult};
 use crate::resource::{
-    DataDisk, DataDiskName, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
+    DataDisk, DataDiskName, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
 };
 
 mod agent;
@@ -385,6 +385,86 @@ impl Cakwe {
         }
         cache.delete().await?;
         Ok(())
+    }
+
+    /// Write a volume to a tar archive on this host.
+    ///
+    /// The function reads the stored volume image. It runs no guest. The
+    /// archive holds the volume tree from its root. Entry names are
+    /// relative to the root. The archive name must end in `.tar` or
+    /// `.tar.gz`, so the name selects plain or gzip compression.
+    ///
+    /// The function holds the volume lock while it reads the image. A
+    /// failure leaves an existing file at `archive` unchanged.
+    ///
+    /// Fails with [`Error::VolumeNotFound`] when the name is not stored.
+    /// Fails with [`Error::VolumeBusy`] when a session holds the volume.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
+    /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    pub async fn export_volume(&self, name: &VolumeName, archive: &Path) -> Result<ExportedVolume> {
+        self.export_volume_with_progress(name, archive, self.progress.clone())
+            .await
+    }
+
+    /// Write a volume to a tar archive on this host. Report progress.
+    ///
+    /// The function behaves like [`Cakwe::export_volume`]. The sink in
+    /// `progress` replaces the sink from [`CakweBuilder::progress`] here.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
+    /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    pub async fn export_volume_with_progress(
+        &self,
+        name: &VolumeName,
+        archive: &Path,
+        progress: Progress,
+    ) -> Result<ExportedVolume> {
+        let cache = DiskCache::new(self.store.clone(), name.as_str());
+        if !cache.exists().await? {
+            return Err(Error::VolumeNotFound(name.clone()));
+        }
+
+        let _lock = volume::VolumeLock::acquire(&self.cache_dir.join("locks"), name)?;
+        let directory = tempfile::Builder::new()
+            .prefix("export-")
+            .tempdir_in(&self.cache_dir)?;
+        let qcow2 = directory.path().join("volume.qcow2");
+        cache
+            .materialize(&qcow2)
+            .await
+            .map_err(|source| Error::VolumeExport {
+                volume: name.clone(),
+                source,
+            })?;
+
+        let archive = archive.to_path_buf();
+        let exported = match cache::build_on_blocking_thread(move || async move {
+            cakwe_disk::export_archive(&qcow2, &archive, &progress)
+        })
+        .await
+        {
+            Ok(exported) => exported,
+            Err(Error::Disk(source)) => {
+                return Err(Error::VolumeExport {
+                    volume: name.clone(),
+                    source,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+
+        Ok(ExportedVolume {
+            entries: exported.entries(),
+            skipped: exported.skipped(),
+            bytes: exported.bytes(),
+        })
     }
 
     /// Create a data disk from a tar stream.
@@ -1407,6 +1487,36 @@ mod tests {
             manager.volume(&name).await,
             Err(Error::VolumeNotFound(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exports_a_volume_to_a_tar_archive() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let name: VolumeName = "test:cache".parse()?;
+        let archive = root.path().join("cache.tar");
+
+        assert!(matches!(
+            manager.export_volume(&name, &archive).await,
+            Err(Error::VolumeNotFound(_))
+        ));
+
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+        let exported = manager.export_volume(&name, &archive).await?;
+
+        // An empty volume holds the root entry only.
+        assert_eq!(exported.entries, 1, "entry count");
+        assert_eq!(exported.skipped, 0, "skipped count");
+        assert!(exported.bytes > 0, "archive bytes");
+        let file = std::fs::File::open(&archive)?;
+        assert_eq!(
+            tar::Archive::new(file).entries()?.count(),
+            1,
+            "tar entry count"
+        );
         Ok(())
     }
 

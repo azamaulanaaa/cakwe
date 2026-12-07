@@ -1,6 +1,7 @@
 //! Convert a raw image to qcow2.
 
 use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use cakwe_progress::{Progress, ProgressEvent};
@@ -113,4 +114,53 @@ pub fn convert_with_progress(
         path: target.to_owned(),
         size,
     })
+}
+
+/// Convert a qcow2 image to a raw image. Report each chunk.
+///
+/// The function writes only non-zero chunks. Unwritten areas stay as holes
+/// in the raw file. The raw image has the virtual size of the qcow2 image.
+/// The export path uses the raw image as a scratch file. It is not a
+/// public conversion result.
+/// # Errors
+///
+/// Returns [`crate::Error::Io`] when a file operation fails.
+pub(crate) fn convert_to_raw_with_progress(
+    source: &Path,
+    target: &Path,
+    progress: &Progress,
+) -> Result<()> {
+    let source_file = OpenOptions::new().read(true).open(source)?;
+    let source_storage = ImagoFile::try_from(source_file)?;
+    let driver = Qcow2::<ImagoFile>::builder(source_storage)
+        .backing(None)
+        .open(DenyImplicitOpenGate::default())?;
+    let source = FormatAccess::new(driver);
+    let size = source.size();
+
+    let mut target_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(target)?;
+    target_file.set_len(size)?;
+
+    let mut buffer = vec![0_u8; CHUNK];
+    let mut offset = 0_u64;
+    while offset < size {
+        let length = ((size - offset).min(CHUNK as u64)) as usize;
+        source.read(&mut buffer[..length], offset)?;
+        if buffer[..length].iter().any(|byte| *byte != 0) {
+            target_file.seek(SeekFrom::Start(offset))?;
+            target_file.write_all(&buffer[..length])?;
+        }
+        offset += length as u64;
+        progress.report(&ProgressEvent::DiskConvertProgress {
+            done_bytes: offset,
+            total_bytes: size,
+        });
+    }
+
+    Ok(())
 }
