@@ -4,8 +4,10 @@
 //! as a virtio block device, and lets the guest mount it. The store keeps one
 //! compressed image per volume name.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runner_disk::DiskCache;
 use runner_store::Store;
@@ -160,6 +162,7 @@ pub(crate) fn device_id(index: usize) -> Result<String> {
 /// checking that no job uses the volume.
 struct VolumeLock {
     path: PathBuf,
+    token: String,
 }
 
 impl VolumeLock {
@@ -167,13 +170,20 @@ impl VolumeLock {
     fn acquire(directory: &Path, name: &VolumeName) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
         let path = directory.join(format!("{}.lock", name.as_str()));
+        let token = new_token();
 
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
         {
-            Ok(_) => Ok(Self { path }),
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(token.as_bytes()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                Ok(Self { path, token })
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(Error::VolumeBusy(name.clone()))
             }
@@ -182,9 +192,26 @@ impl VolumeLock {
     }
 }
 
+/// Return a token that is unique for one acquisition.
+fn new_token() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{count}-{nanos}", std::process::id())
+}
+
 impl Drop for VolumeLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Remove the file only when it still holds our token. A later
+        // holder may have taken the same path after a crash.
+        if let Ok(content) = std::fs::read_to_string(&self.path)
+            && content.trim() == self.token
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -225,6 +252,25 @@ mod tests {
 
         drop(first);
         assert!(VolumeLock::acquire(root.path(), &name).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn drop_keeps_a_lock_file_with_another_token() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let name: VolumeName = "cache".parse()?;
+
+        let first = VolumeLock::acquire(root.path(), &name)?;
+        let path = root.path().join("cache.lock");
+        std::fs::write(&path, "another-holder")?;
+
+        drop(first);
+
+        assert!(path.exists());
+        assert!(matches!(
+            VolumeLock::acquire(root.path(), &name),
+            Err(Error::VolumeBusy(_))
+        ));
         Ok(())
     }
 }
