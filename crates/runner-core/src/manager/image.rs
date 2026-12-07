@@ -113,7 +113,10 @@ impl ImageRecord {
                 .iter()
                 .map(|layer| layer.digest.clone())
                 .collect(),
-            size: metadata.layers.iter().map(|layer| layer.size).sum(),
+            size: metadata
+                .layers
+                .iter()
+                .fold(0_u64, |total, layer| total.saturating_add(layer.size)),
         }
     }
 

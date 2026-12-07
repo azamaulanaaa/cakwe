@@ -190,7 +190,9 @@ pub struct ImageMetadata {
 impl ImageMetadata {
     /// Return the sum of the compressed layer sizes.
     pub fn total_layer_bytes(&self) -> u64 {
-        self.layers.iter().map(|layer| layer.size).sum()
+        self.layers
+            .iter()
+            .fold(0_u64, |total, layer| total.saturating_add(layer.size))
     }
 }
 
@@ -248,6 +250,15 @@ mod tests {
             source.reference().to_string(),
             "docker.io/library/alpine:latest"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_layer_total_saturates_on_overflow() -> Result<(), crate::Error> {
+        let mut image = metadata(&[A, B])?;
+        image.layers[0].size = u64::MAX;
+        image.layers[1].size = 1;
+        assert_eq!(image.total_layer_bytes(), u64::MAX);
         Ok(())
     }
 

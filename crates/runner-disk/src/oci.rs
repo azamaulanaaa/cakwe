@@ -162,7 +162,7 @@ impl OciLayers {
         };
 
         let mut files = Vec::with_capacity(inputs.len());
-        let mut measured = 0;
+        let mut measured = 0_u64;
         let mut seed = Vec::new();
 
         for (index, input) in inputs.into_iter().enumerate() {
@@ -198,7 +198,7 @@ impl OciLayers {
                 }
             };
 
-            measured += measure_file(&path)?;
+            measured = measured.saturating_add(measure_file(&path)?);
             seed.extend_from_slice(digest.to_string().as_bytes());
             seed.push(0);
             files.push(path);
@@ -250,13 +250,13 @@ pub fn file_layer(path: &str, mode: u32, bytes: &[u8]) -> Result<(Digest, Vec<u8
 fn measure_file(path: &Path) -> Result<u64> {
     let file = File::open(path)?;
     let mut archive = Archive::new(decompressed(file)?);
-    let mut total = 0;
+    let mut total = 0_u64;
 
     for entry in archive.entries()? {
         let entry = entry?;
-        total += file_footprint(entry.size());
+        total = total.saturating_add(file_footprint(entry.size()));
         if entry.header().entry_type().is_dir() {
-            total += BLOCK_SIZE as u64;
+            total = total.saturating_add(BLOCK_SIZE as u64);
         }
     }
 

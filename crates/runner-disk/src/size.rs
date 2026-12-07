@@ -26,7 +26,7 @@ pub const MIN_IMAGE_SIZE: u64 = GROUP_ALIGN;
 pub fn plan_size(measured: u64) -> u64 {
     let slack = measured / 5 + 32 * 1024 * 1024;
     let wanted = measured.saturating_add(slack).max(MIN_IMAGE_SIZE);
-    wanted.div_ceil(GROUP_ALIGN) * GROUP_ALIGN
+    wanted.div_ceil(GROUP_ALIGN).saturating_mul(GROUP_ALIGN)
 }
 
 /// Return the number of bytes that one file needs on disk.
@@ -34,7 +34,9 @@ pub fn plan_size(measured: u64) -> u64 {
 /// The function rounds the size up to a block, and adds one inode. It does not
 /// count directory blocks.
 pub fn file_footprint(size: u64) -> u64 {
-    size.div_ceil(BLOCK_SIZE as u64) * BLOCK_SIZE as u64 + 256
+    size.div_ceil(BLOCK_SIZE as u64)
+        .saturating_mul(BLOCK_SIZE as u64)
+        .saturating_add(256)
 }
 
 #[cfg(test)]
@@ -65,6 +67,16 @@ mod tests {
         let planned = plan_size(measured);
         assert!(planned > measured);
         assert!(planned >= measured + measured / 5);
+    }
+
+    #[test]
+    fn the_planned_size_saturates_on_overflow() {
+        assert_eq!(plan_size(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn the_file_footprint_saturates_on_overflow() {
+        assert_eq!(file_footprint(u64::MAX), u64::MAX);
     }
 
     #[test]

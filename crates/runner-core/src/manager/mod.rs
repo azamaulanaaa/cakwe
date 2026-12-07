@@ -150,13 +150,19 @@ impl RunnerManager {
 
         Ok(Stats {
             images: images.len(),
-            layer_bytes: images.iter().map(|record| record.size).sum(),
+            layer_bytes: images
+                .iter()
+                .fold(0_u64, |total, record| total.saturating_add(record.size)),
             base_disks,
             base_bytes,
             volumes: volumes.len(),
-            volume_bytes: volumes.iter().map(|volume| volume.stored_bytes).sum(),
+            volume_bytes: volumes.iter().fold(0_u64, |total, volume| {
+                total.saturating_add(volume.stored_bytes)
+            }),
             data_disks: data.len(),
-            data_bytes: data.iter().map(|disk| disk.stored_bytes).sum(),
+            data_bytes: data
+                .iter()
+                .fold(0_u64, |total, disk| total.saturating_add(disk.stored_bytes)),
         })
     }
 
