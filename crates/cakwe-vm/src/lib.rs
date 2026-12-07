@@ -113,11 +113,12 @@
 //! the idle command, by default `/bin/sh` and `sleep`.
 //!
 //! A build can embed libkrunfw instead of requiring it on the host.
-//! Set `CAKWE_LIBKRUNFW_BIN` to a libkrunfw shared library (ABI 6) at
-//! build time. [`Vm::start`] extracts it to a cache directory and
-//! points the worker's loader search path at it. The resulting binary
-//! needs no system libkrunfw. Build that library with the libkrunfw
-//! project's `make` (cross-compile `make OS=Windows` for the DLL).
+//! Builds download the pinned library for the target by default. The
+//! download is SHA-256 verified. Set `CAKWE_LIBKRUNFW_BIN` to embed a
+//! locally built library instead. [`Vm::start`] extracts the embedded
+//! copy to a cache directory and points the worker's loader search
+//! path at it. The resulting binary needs no system libkrunfw. Build every variant from source with
+//! `scripts/build-libkrunfw.sh`.
 //!
 //! # Terms
 //!

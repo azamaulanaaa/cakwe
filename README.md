@@ -17,11 +17,34 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 
 ## Requirements
 
-- Your host must run Linux with KVM and `libkrunfw`, macOS with HVF, or Windows with the Windows Hypervisor Platform (Windows support is compile-checked; the VM layer follows smolvm's approach of AF_UNIX over WinSock). Or build with `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` set to a libkrunfw ABI 6 library for your OS (`libkrunfw.so.6.x` on Linux, `libkrunfw.dll` on Windows, built with upstream libkrunfw's `make` / `make OS=Windows`) and cakwe embeds it — no system libkrunfw needed at runtime.
+- Your host must run Linux (x86_64 or arm64) with KVM, macOS (arm64) with HVF, or Windows (x86_64 or arm64) with the Windows Hypervisor Platform (Windows support is compile-checked; the VM layer follows smolvm's approach of AF_UNIX over WinSock). Builds embed libkrunfw by default. The build downloads the pinned library for your target. The download is SHA-256 verified. Set `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` to embed a locally built library instead. Build all variants from source with `scripts/build-libkrunfw.sh`. With either setting, cakwe embeds the library — no system libkrunfw needed at runtime.
 - You need Rust 1.89 or newer to build cakwe.
 - Add the musl target for the embedded guest agent: `rustup target add x86_64-unknown-linux-musl`.
 - Use your host architecture in the target name.
 - Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary. That setting skips the nested agent build.
+
+### The embedded libkrunfw library
+
+Every build embeds a libkrunfw library. Docs.rs builds are the only exception. Docs.rs has no network access. The build downloads the pinned library for your target by default. The build verifies the SHA-256 sum before it embeds the library. A mismatch fails the build.
+
+Pinned artifacts exist for these targets:
+
+- Linux x86_64 (`libkrunfw-x86_64-linux.so.6.0.0`)
+- Linux arm64 (`libkrunfw-aarch64-linux.so.6.0.0`)
+- Windows x86_64 (`libkrunfw-x86_64-windows.dll`)
+- Windows arm64 (`libkrunfw-aarch64-windows.dll`)
+- macOS arm64 (`libkrunfw-aarch64-macos.dylib`)
+
+Set `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` to embed a locally built library instead. Set `CAKWE_LIBKRUNFW_URL_BASE` to download from a mirror. The mirror must serve the exact file names above.
+
+Build all variants from source with the helper script:
+
+```sh
+git clone https://github.com/containers/libkrunfw libkrunfw
+LIBKRUNFW_DIR=./libkrunfw ./scripts/build-libkrunfw.sh
+```
+
+The script writes the artifacts to `dist/libkrunfw/`. It also writes `dist/libkrunfw/SHA256SUMS`. Publish the artifacts at the download location. Update the pinned hashes in `crates/cakwe-vm/build.rs`. The script needs a kernel build toolchain. It needs GCC for the kernel builds. It needs mingw-w64 for the Windows x86_64 link. It needs clang and lld for the arm64 and macOS links.
 
 ## Quickstart
 
