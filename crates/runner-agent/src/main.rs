@@ -38,6 +38,9 @@ enum Command {
         device: String,
         /// The mount point inside the guest.
         path: String,
+        /// Mount the filesystem read-only.
+        #[arg(long)]
+        read_only: bool,
     },
     /// Unmount the mount point.
     Umount {
@@ -52,7 +55,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Command::Mount { device, path } => mount_volume(&device, &path),
+        Command::Mount {
+            device,
+            path,
+            read_only,
+        } => mount_volume(&device, &path, read_only),
         Command::Umount { path } => unmount_volume(&path),
         Command::Idle => return idle(),
     };
@@ -71,20 +78,18 @@ fn main() -> ExitCode {
 /// The mount refuses setuid binaries and device nodes. It still permits
 /// execution, because build caches hold programs such as
 /// `node_modules/.bin/tsc`.
-fn mount_volume(device: &str, path: &str) -> std::io::Result<()> {
+fn mount_volume(device: &str, path: &str, read_only: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
 
     let device = cstring(device)?;
     let path = cstring(path)?;
 
-    mount(
-        &device,
-        &path,
-        c"ext4",
-        MountFlags::NOSUID | MountFlags::NODEV,
-        c"",
-    )
-    .map_err(std::io::Error::from)
+    let mut flags = MountFlags::NOSUID | MountFlags::NODEV;
+    if read_only {
+        flags |= MountFlags::RDONLY;
+    }
+
+    mount(&device, &path, c"ext4", flags, c"").map_err(std::io::Error::from)
 }
 
 /// Unmount `path`.
@@ -121,6 +126,22 @@ mod tests {
             Command::Mount {
                 device: "/dev/vdb".to_owned(),
                 path: "/cache".to_owned(),
+                read_only: false,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_read_only_mount() -> Result<(), clap::Error> {
+        let cli =
+            Cli::try_parse_from(["runner-agent", "mount", "/dev/vdb", "/data", "--read-only"])?;
+        assert_eq!(
+            cli.command,
+            Command::Mount {
+                device: "/dev/vdb".to_owned(),
+                path: "/data".to_owned(),
+                read_only: true,
             }
         );
         Ok(())
@@ -153,7 +174,14 @@ mod tests {
             &["runner-agent", "mount", "/dev/vdb"][..],
             &["runner-agent", "umount"][..],
             &["runner-agent", "idle", "extra"][..],
-            &["runner-agent", "mount", "/dev/vdb", "/cache", "extra"][..],
+            &[
+                "runner-agent",
+                "mount",
+                "/dev/vdb",
+                "/cache",
+                "--read-only",
+                "extra",
+            ][..],
             &["runner-agent", "unknown"][..],
         ] {
             assert!(Cli::try_parse_from(values).is_err(), "{values:?}");
