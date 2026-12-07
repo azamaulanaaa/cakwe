@@ -75,10 +75,11 @@ pub(crate) fn format_step_report(report: &StepReport) -> String {
         format!(" storage: {}", parts.join(", "))
     };
     format!(
-        "[{}] time={}s cpu={}s ram-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB{storage}",
+        "[{}] time={}s cpu={}s cpu-peak={:.1}% ram-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB{storage}",
         report.step_name,
         seconds(report.time_taken),
         cpu_seconds(report.cpu_seconds),
+        report.cpu_peak_percent,
         gib(report.ram_peak_bytes),
         gib(report.net_rx_bytes.saturating_add(report.net_tx_bytes)),
         gib(report
@@ -105,10 +106,11 @@ pub(crate) fn format_job_report(report: &JobReport) -> String {
         }
     };
     format!(
-        "[vm] job time={}s cpu={}s ({:.1}%) ram-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB (r {:.2}GiB / w {:.2}GiB){storage}",
+        "[vm] job time={}s cpu={}s ({:.1}%) cpu-peak={:.1}% ram-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB (r {:.2}GiB / w {:.2}GiB){storage}",
         seconds(report.time_taken),
         cpu_seconds(report.cpu_seconds_total),
         report.cpu_percent_avg,
+        report.cpu_peak_percent,
         gib(report.ram_peak_bytes),
         gib(report.net_total_bytes),
         gib(report.disk_total_bytes),
@@ -223,6 +225,7 @@ mod tests {
             disk_read_bytes: 512,
             disk_written_bytes: 1024,
             mounts: Vec::new(),
+            cpu_peak_percent: 75.0,
         }
     }
 
@@ -254,6 +257,7 @@ mod tests {
             }],
             host_total_bytes: 1_610_612_736,
             host_delta_bytes: Some(536_870_912),
+            cpu_peak_percent: 90.0,
         })
     }
 
@@ -280,7 +284,7 @@ mod tests {
     fn formats_a_step_report_line() {
         assert_eq!(
             format_step_report(&step_report()),
-            "[build] time=12.5s cpu=3.00s ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB"
+            "[build] time=12.5s cpu=3.00s cpu-peak=75.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB"
         );
     }
 
@@ -288,7 +292,7 @@ mod tests {
     fn formats_a_job_report_line() {
         assert_eq!(
             format_job_report(&job_report()),
-            "[vm] job time=30.0s cpu=60.00s (50.0%) ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
+            "[vm] job time=30.0s cpu=60.00s (50.0%) cpu-peak=90.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
         );
     }
 
@@ -300,7 +304,7 @@ mod tests {
         tiny.cpu_percent_avg = 60.0;
         assert_eq!(
             format_job_report(&tiny),
-            "[vm] job time=0.1s cpu=0.06s (60.0%) ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
+            "[vm] job time=0.1s cpu=0.06s (60.0%) cpu-peak=90.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
         );
     }
 
@@ -348,7 +352,7 @@ mod tests {
         let with_mount = step_report_from_proto(wire_step);
         assert_eq!(
             format_step_report(&with_mount),
-            "[build] time=12.5s cpu=3.00s ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB storage: /cache +0.50GiB"
+            "[build] time=12.5s cpu=3.00s cpu-peak=75.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB storage: /cache +0.50GiB"
         );
     }
 
@@ -360,7 +364,7 @@ mod tests {
         without_storage.host_delta_bytes = None;
         assert_eq!(
             format_job_report(&without_storage),
-            "[vm] job time=30.0s cpu=60.00s (50.0%) ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB)"
+            "[vm] job time=30.0s cpu=60.00s (50.0%) cpu-peak=90.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB)"
         );
     }
 

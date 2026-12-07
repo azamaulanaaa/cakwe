@@ -198,6 +198,7 @@ pub(crate) fn step_report_to_proto(report: &StepReport) -> cakwe_proto::pb::Step
         disk_read_bytes: report.disk_read_bytes,
         disk_written_bytes: report.disk_written_bytes,
         mounts: report.mounts.iter().map(mount_step_to_proto).collect(),
+        cpu_peak_percent: report.cpu_peak_percent,
     }
 }
 
@@ -213,6 +214,7 @@ pub(crate) fn step_report_from_proto(report: cakwe_proto::pb::StepReport) -> Ste
         net_tx_bytes: report.net_tx_bytes,
         disk_read_bytes: report.disk_read_bytes,
         disk_written_bytes: report.disk_written_bytes,
+        cpu_peak_percent: report.cpu_peak_percent,
         mounts: report
             .mounts
             .into_iter()
@@ -240,6 +242,7 @@ pub(crate) fn job_report_to_proto(report: &JobReport) -> cakwe_proto::pb::JobRep
         host_disks: report.host_disks.iter().map(host_disk_to_proto).collect(),
         host_total_bytes: report.host_total_bytes,
         host_delta_bytes: report.host_delta_bytes,
+        cpu_peak_percent: report.cpu_peak_percent,
     }
 }
 
@@ -274,6 +277,7 @@ pub(crate) fn job_report_from_proto(report: cakwe_proto::pb::JobReport) -> JobRe
             .collect(),
         host_total_bytes: report.host_total_bytes,
         host_delta_bytes: report.host_delta_bytes,
+        cpu_peak_percent: report.cpu_peak_percent,
     }
 }
 
@@ -801,6 +805,7 @@ mod tests {
                 total_bytes: 16384,
                 available_bytes: 12288,
             }],
+            cpu_peak_percent: 75.0,
         };
         let wire_job = pb::JobReport {
             time_taken_millis: 30000,
@@ -833,6 +838,7 @@ mod tests {
             }],
             host_total_bytes: 2048,
             host_delta_bytes: Some(512),
+            cpu_peak_percent: 90.0,
         };
         let job = job_report_from_proto(wire_job.clone());
 

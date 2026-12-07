@@ -255,6 +255,7 @@ message StepReport {
   uint64 disk_read_bytes = 8;
   uint64 disk_written_bytes = 9;
   repeated MountStepReport mounts = 10;
+  double cpu_peak_percent = 11;
 }
 
 // The measured report for the whole job. Durations use milliseconds.
@@ -275,6 +276,7 @@ message JobReport {
   repeated HostDiskUsage host_disks = 14;
   uint64 host_total_bytes = 15;
   optional int64 host_delta_bytes = 16;
+  double cpu_peak_percent = 17;
 }
 
 // One realtime monitor sample. Durations use milliseconds. The step

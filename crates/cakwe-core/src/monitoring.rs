@@ -318,6 +318,10 @@ pub struct StepReport {
     /// The percent comes from counter deltas only.
     /// The value 100.0 means all guest CPUs were busy.
     pub cpu_percent_avg: f64,
+    /// The peak CPU percent over the samples during the step.
+    ///
+    /// The value 100.0 means all guest CPUs were busy.
+    pub cpu_peak_percent: f64,
     /// The peak RAM in bytes during the step.
     pub ram_peak_bytes: u64,
     /// The received bytes during the step.
@@ -362,6 +366,10 @@ pub struct JobReport {
     pub cpu_seconds_total: Duration,
     /// The average CPU percent over the first-to-last counter delta.
     pub cpu_percent_avg: f64,
+    /// The peak CPU percent over all samples.
+    ///
+    /// The value 100.0 means all guest CPUs were busy.
+    pub cpu_peak_percent: f64,
     /// The peak RAM in bytes over all samples.
     pub ram_peak_bytes: u64,
     /// The step name at the peak RAM sample. The value is `None` outside a step.
@@ -584,12 +592,14 @@ pub(crate) struct MonitorAccumulator {
     samples: Vec<VmMonitorSample>,
     ram_peak_bytes: u64,
     ram_peak_step: Option<String>,
+    cpu_peak_percent: f64,
     mount_peaks: BTreeMap<String, u64>,
     step_reports: Vec<StepReport>,
     current_step: Option<String>,
     current_step_started_at: Option<Instant>,
     current_step_paths: Vec<String>,
     step_ram_peak_bytes: u64,
+    step_cpu_peak_percent: f64,
     step_mount_peaks: BTreeMap<String, u64>,
     host_starts: Vec<HostDiskStart>,
 }
@@ -605,12 +615,14 @@ impl MonitorAccumulator {
             samples: Vec::new(),
             ram_peak_bytes: 0,
             ram_peak_step: None,
+            cpu_peak_percent: 0.0,
             mount_peaks: BTreeMap::new(),
             step_reports: Vec::new(),
             current_step: None,
             current_step_started_at: None,
             current_step_paths: Vec::new(),
             step_ram_peak_bytes: 0,
+            step_cpu_peak_percent: 0.0,
             step_mount_peaks: BTreeMap::new(),
             host_starts: Vec::new(),
         }
@@ -644,6 +656,7 @@ impl MonitorAccumulator {
         self.current_step_started_at = Some(started_at);
         self.current_step_paths = paths;
         self.step_ram_peak_bytes = 0;
+        self.step_cpu_peak_percent = 0.0;
         self.step_mount_peaks.clear();
     }
 
@@ -716,6 +729,10 @@ impl MonitorAccumulator {
             }
             None => (0.0, Duration::ZERO, Duration::ZERO),
         };
+        self.cpu_peak_percent = self.cpu_peak_percent.max(cpu_percent);
+        if self.current_step.is_some() {
+            self.step_cpu_peak_percent = self.step_cpu_peak_percent.max(cpu_percent);
+        }
 
         let net_rx_delta = previous.as_ref().map_or(0, |previous| {
             taken
@@ -858,6 +875,7 @@ impl MonitorAccumulator {
             time_taken,
             cpu_seconds: ticks_to_duration(busy_delta, rate),
             cpu_percent_avg: percent_from_deltas(busy_delta, total_delta),
+            cpu_peak_percent: self.step_cpu_peak_percent,
             ram_peak_bytes: ram_peak,
             net_rx_bytes: match (before, after) {
                 (Some(before), Some(after)) => after
@@ -906,6 +924,8 @@ impl MonitorAccumulator {
             self.ram_peak_step = std::mem::take(&mut other.ram_peak_step);
         }
         self.step_ram_peak_bytes = self.step_ram_peak_bytes.max(other.step_ram_peak_bytes);
+        self.cpu_peak_percent = self.cpu_peak_percent.max(other.cpu_peak_percent);
+        self.step_cpu_peak_percent = self.step_cpu_peak_percent.max(other.step_cpu_peak_percent);
         for (path, peak) in &other.mount_peaks {
             let entry = self.mount_peaks.entry(path.clone()).or_insert(0);
             *entry = (*entry).max(*peak);
@@ -1004,6 +1024,7 @@ impl MonitorAccumulator {
             steps: self.step_reports.clone(),
             cpu_seconds_total,
             cpu_percent_avg,
+            cpu_peak_percent: self.cpu_peak_percent,
             ram_peak_bytes: self.ram_peak_bytes,
             ram_peak_step: self.ram_peak_step.clone(),
             net_rx_bytes: net_rx,
@@ -1105,6 +1126,47 @@ mod tests {
         snap.cgroup.memory_peak_bytes = Some(900 * 1024 * 1024);
         let sample = monitor.record(snap, start + Duration::from_secs(1));
         assert_eq!(sample.ram_peak_bytes, 900 * 1024 * 1024);
+    }
+
+    #[test]
+    fn cpu_peaks_track_step_and_job_samples() {
+        let start = base_time();
+        let mut monitor = MonitorAccumulator::new(start, allocation());
+        monitor.begin_step("build".to_owned(), start, Vec::new());
+        monitor.record(snapshot(), start + Duration::from_secs(1));
+
+        let mut busy = snapshot();
+        busy.cpu.busy_ticks = 1000;
+        busy.cpu.total_ticks = 2000;
+        monitor.record(busy, start + Duration::from_secs(2));
+
+        let step = monitor.finish_step("build", None, None, Duration::from_secs(2));
+        assert_eq!(
+            step.cpu_peak_percent, 80.0,
+            "step peak must keep the busy sample"
+        );
+
+        monitor.begin_step(
+            "lint".to_owned(),
+            start + Duration::from_secs(2),
+            Vec::new(),
+        );
+        let mut quiet = snapshot();
+        quiet.cpu.busy_ticks = 1010;
+        quiet.cpu.total_ticks = 3000;
+        monitor.record(quiet, start + Duration::from_secs(3));
+        let lint = monitor.finish_step("lint", None, None, Duration::from_secs(1));
+        assert_eq!(
+            lint.cpu_peak_percent, 1.0,
+            "step peak must reset at the next step"
+        );
+
+        let job = monitor.job_report(start + Duration::from_secs(4));
+        assert_eq!(
+            job.cpu_peak_percent, 80.0,
+            "job peak must keep the highest sample"
+        );
+        assert_eq!(job.steps.len(), 2);
     }
 
     #[test]
