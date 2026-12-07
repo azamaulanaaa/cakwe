@@ -6,7 +6,7 @@
 //! cargo run -p runner-core --example resource_flow -- ./store ./cache
 //! ```
 
-use runner_core::{Job, RunnerManager, Step, VolumeName};
+use runner_core::{Job, Runner, Step, VolumeName};
 use runner_disk::MIN_IMAGE_SIZE;
 
 fn main() -> anyhow::Result<()> {
@@ -36,7 +36,7 @@ async fn run() -> anyhow::Result<()> {
         )
     })?;
 
-    let manager = RunnerManager::builder()
+    let manager = Runner::builder()
         .store_dir(store)
         .cache_dir(cache)
         .build()?;

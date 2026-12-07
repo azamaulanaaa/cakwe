@@ -13,26 +13,26 @@
 //! 5. run the steps in order, capturing stdout, stderr, and the exit code
 //! 6. stop the VM and remove the per-job directory
 //!
-//! A [`RunnerManager`] runs that flow. It is a façade: the image, cache, and VM
+//! A [`Runner`] runs that flow. It is a façade: the image, cache, and VM
 //! stages are private to the crate, so the cache layout and the VM wiring are
 //! not part of the API.
 //!
 //! # Resources
 //!
-//! [`RunnerManager`] also exposes the resource lifecycle, and
-//! [`RunnerManager::run`] is only a recipe over it:
+//! [`Runner`] also exposes the resource lifecycle, and
+//! [`Runner::run`] is only a recipe over it:
 //!
-//! * images: [`RunnerManager::pull`], [`RunnerManager::image`],
-//!   [`RunnerManager::images`], [`RunnerManager::remove_image`],
-//!   [`RunnerManager::prune`], [`RunnerManager::stats`]
-//! * volumes: [`RunnerManager::volumes`], [`RunnerManager::volume`],
-//!   [`RunnerManager::create_volume`], [`RunnerManager::remove_volume`]
-//! * data disks: [`RunnerManager::data_disks`], [`RunnerManager::data_disk`],
-//!   [`RunnerManager::create_data_disk`], [`RunnerManager::remove_data_disk`]
-//! * VMs: [`RunnerManager::boot`], the only way to create a [`VmSession`];
+//! * images: [`Runner::pull`], [`Runner::image`],
+//!   [`Runner::images`], [`Runner::remove_image`],
+//!   [`Runner::prune`], [`Runner::stats`]
+//! * volumes: [`Runner::volumes`], [`Runner::volume`],
+//!   [`Runner::create_volume`], [`Runner::remove_volume`]
+//! * data disks: [`Runner::data_disks`], [`Runner::data_disk`],
+//!   [`Runner::create_data_disk`], [`Runner::remove_data_disk`]
+//! * VMs: [`Runner::boot`], the only way to create a [`VmSession`];
 //!   the session has `exec`, `pause`, `resume`, `stop`, and `delete`
-//! * recipes: [`RunnerManager::run`] for a reference and
-//!   [`RunnerManager::run_image`] for an indexed image without a registry
+//! * recipes: [`Runner::run`] for a reference and
+//!   [`Runner::run_image`] for an indexed image without a registry
 //!   request
 //!
 //! The image id is the manifest digest ([`ImageId`]), not a tag, so a moved tag
@@ -43,7 +43,7 @@
 //! A step opts into a volume with [`Step::volume`]. The manager attaches every
 //! volume that any step names before it boots the VM, and the guest mounts it
 //! only for that step. Create the volume first with
-//! [`RunnerManager::create_volume`].
+//! [`Runner::create_volume`].
 //!
 //! Mounting runs the injected agent at `/.runner/agent` in the guest. The
 //! agent creates the mount point and calls `mount(2)` and `umount2(2)`
@@ -58,8 +58,8 @@
 //! # Data disks
 //!
 //! A data disk holds user data. It has a name and a mount path. Create it
-//! once from a tar with [`RunnerManager::create_data_disk`]. Then mount it for
-//! a job with [`Job::data_disk`] or [`RunnerManager::boot`].
+//! once from a tar with [`Runner::create_data_disk`]. Then mount it for
+//! a job with [`Job::data_disk`] or [`Runner::boot`].
 //!
 //! The block device and the mount are read-only by default.
 //! [`DataMount::writable`] gives one job a private writable copy instead. The
@@ -83,7 +83,7 @@
 //! A step that sets [`Step::timeout`] is killed with `SIGKILL` when the
 //! deadline expires; the result records `timed_out`. The default entrypoint is
 //! the injected agent, so an image does not need a shell. Use
-//! [`RunnerManagerBuilder::idle`] to run a different entrypoint.
+//! [`RunnerBuilder::idle`] to run a different entrypoint.
 //!
 //! # Client/server
 //!
@@ -95,9 +95,9 @@
 //!   carry. The [`job`] module has no dependency on the image, disk, or VM
 //!   crates, so it can move to a shared protocol crate and be re-exported from
 //!   here without changing a caller's path.
-//! * [`RunnerManager`] is the server side. It owns the store, the cache, and the VM.
+//! * [`Runner`] is the server side. It owns the store, the cache, and the VM.
 //!   A remote client would send a [`Job`] to a server that holds the
-//!   [`RunnerManager`]; it would not construct one.
+//!   [`Runner`]; it would not construct one.
 //! * [`Error`] is local to the orchestrator and is not a wire type. A remote
 //!   client maps the server's failure to its own error.
 //!
@@ -108,10 +108,10 @@
 //! # Example
 //!
 //! ```no_run
-//! use runner_core::{Job, RunnerManager, Step};
+//! use runner_core::{Job, Runner, Step};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let manager = RunnerManager::local("/var/lib/runner/objects", "/var/lib/runner/cache")?;
+//! let manager = Runner::local("/var/lib/runner/objects", "/var/lib/runner/cache")?;
 //! let job = Job::new("alpine:3.20").step(
 //!     Step::new("/bin/sh")
 //!         .arg("-c")
@@ -136,7 +136,7 @@ pub mod resource;
 
 pub use error::{Error, Result};
 pub use job::{DataMount, Job, Outcome, Step, StepResult};
-pub use manager::{RunnerManager, RunnerManagerBuilder, VmSession};
+pub use manager::{Runner, RunnerBuilder, VmSession};
 pub use resource::{
     DataDisk, DataDiskName, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume, VolumeName,
 };

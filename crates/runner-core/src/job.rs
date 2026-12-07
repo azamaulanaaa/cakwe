@@ -1,6 +1,6 @@
 //! The job description and its results.
 //!
-//! These types are the data contract of [`crate::RunnerManager`]. The input types are
+//! These types are the data contract of [`crate::Runner`]. The input types are
 //! built with constructors and builders; their fields are public for inspection
 //! but the types are `#[non_exhaustive]`, so new fields can be added without
 //! breaking a caller that reads them.

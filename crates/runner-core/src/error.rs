@@ -176,10 +176,10 @@ pub enum Error {
     #[error("the VM session stopped")]
     SessionStopped,
     /// The builder has no object store.
-    #[error("the builder has no object store. Call `RunnerManagerBuilder::store` or `store_dir`.")]
+    #[error("the builder has no object store. Call `RunnerBuilder::store` or `store_dir`.")]
     MissingStore,
     /// The builder has no cache directory.
-    #[error("the builder has no cache directory. Call `RunnerManagerBuilder::cache_dir`.")]
+    #[error("the builder has no cache directory. Call `RunnerBuilder::cache_dir`.")]
     MissingCacheDir,
     /// A worker task failed.
     #[error("a worker task stopped with an error: {0}")]

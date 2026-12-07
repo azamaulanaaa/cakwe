@@ -1,6 +1,6 @@
 //! Resource identities and summaries.
 //!
-//! These types address the resources that [`crate::RunnerManager`] owns. They
+//! These types address the resources that [`crate::Runner`] owns. They
 //! are plain owned data, so they are also the values a future protocol would
 //! carry.
 
@@ -221,7 +221,7 @@ pub struct Stats {
     pub data_bytes: u64,
 }
 
-/// What [`crate::RunnerManager::prune`] removed.
+/// What [`crate::Runner::prune`] removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Pruned {

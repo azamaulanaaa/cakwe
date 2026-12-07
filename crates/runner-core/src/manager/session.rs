@@ -29,7 +29,7 @@ pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
 /// A running VM and the directory that holds its disks.
 ///
-/// The session is created by [`crate::RunnerManager::boot`]. Dropping it stops
+/// The session is created by [`crate::Runner::boot`]. Dropping it stops
 /// the VM when it is still running and removes the per-VM directory.
 ///
 /// Drop can block for a long time. Drop unmounts each mounted data disk.
@@ -49,8 +49,8 @@ pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// a session cannot change the stored data.
 ///
 /// A manual session does not save volume changes: `stop` and `delete` discard
-/// them. The recipes [`crate::RunnerManager::run`] and
-/// [`crate::RunnerManager::run_image`] save the volumes after a successful job.
+/// them. The recipes [`crate::Runner::run`] and
+/// [`crate::Runner::run_image`] save the volumes after a successful job.
 pub struct VmSession {
     id: VmId,
     image: ImageId,
@@ -258,8 +258,8 @@ impl VmSession {
     ///
     /// The guest process table is destroyed. The per-VM directory stays until
     /// the session is dropped or [`VmSession::delete`] is called. Volume
-    /// changes are not saved; use [`crate::RunnerManager::run`] or
-    /// [`crate::RunnerManager::run_image`] for a job that persists them.
+    /// changes are not saved; use [`crate::Runner::run`] or
+    /// [`crate::Runner::run_image`] for a job that persists them.
     /// # Errors
     ///
     /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.

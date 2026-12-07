@@ -1,12 +1,12 @@
-//! The runner manager: the public façade over the image, cache, and VM stages.
+//! The runner: the public façade over the image, cache, and VM stages.
 //!
-//! [`RunnerManager`] owns the host resources: the object store, the base-disk
+//! [`Runner`] owns the host resources: the object store, the base-disk
 //! cache, the durable volumes, the data disks, and the booted VMs. It
 //! exposes the resource lifecycle (`pull`, `image`, `images`, `stats`,
 //! `remove_image`, `prune`, `volumes`, `volume`, `create_volume`,
 //! `remove_volume`, `data_disks`, `data_disk`, `create_data_disk`,
-//! `remove_data_disk`, `boot`) and two recipes, [`RunnerManager::run`] and
-//! [`RunnerManager::run_image`], that compose them.
+//! `remove_data_disk`, `boot`) and two recipes, [`Runner::run`] and
+//! [`Runner::run_image`], that compose them.
 //!
 //! The `agent`, `image`, `cache`, `data`, `vm`, and `session` modules are private to this
 //! module. The cache layout, the base key, and the VM wiring are therefore not
@@ -42,15 +42,15 @@ pub use session::VmSession;
 /// Runs jobs against one store and one cache directory.
 ///
 /// This is the orchestration façade. Parent crates, such as the CLI and a
-/// future daemon, own one `RunnerManager` and call its methods per job.
+/// future daemon, own one `Runner` and call its methods per job.
 ///
 /// The manager sequences stages that are private to this crate: image
 /// resolution and pull, the base-disk cache, and the VM session. Only the
 /// resource methods are public, so the cache layout, the base key, and the VM
 /// wiring can change without breaking a caller.
 ///
-/// Build a manager with [`RunnerManager::builder`] or
-/// [`RunnerManager::local`].
+/// Build a manager with [`Runner::builder`] or
+/// [`Runner::local`].
 ///
 /// The current executable must dispatch [`runner_vm::worker_main`] when
 /// [`runner_vm::is_worker`] is true; the VM runs in a supervised worker
@@ -58,19 +58,19 @@ pub use session::VmSession;
 ///
 /// The guest entrypoint must exist in the image. The default is the injected
 /// agent at `/.runner/agent`, which keeps the VM alive without a shell, so a
-/// distroless image boots. Use [`RunnerManagerBuilder::idle`] to run a
+/// distroless image boots. Use [`RunnerBuilder::idle`] to run a
 /// different entrypoint.
 #[derive(Clone)]
-pub struct RunnerManager {
+pub struct Runner {
     store: Store,
     cache_dir: PathBuf,
     idle: Option<Vec<String>>,
     agent: Arc<Agent>,
 }
 
-impl std::fmt::Debug for RunnerManager {
+impl std::fmt::Debug for Runner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RunnerManager")
+        f.debug_struct("Runner")
             .field("cache_dir", &self.cache_dir)
             .field("idle", &self.idle)
             .field("agent", &self.agent.digest())
@@ -78,10 +78,10 @@ impl std::fmt::Debug for RunnerManager {
     }
 }
 
-impl RunnerManager {
+impl Runner {
     /// Return a builder for a manager.
-    pub fn builder() -> RunnerManagerBuilder {
-        RunnerManagerBuilder::new()
+    pub fn builder() -> RunnerBuilder {
+        RunnerBuilder::new()
     }
 
     /// Create a manager backed by a local object store.
@@ -193,7 +193,7 @@ impl RunnerManager {
     /// The function removes the index records and, when no other reference uses
     /// the same manifest digest, the prepared base disk. Layers and manifests
     /// stay in the store because another image may share them. Call
-    /// [`RunnerManager::prune`] to remove orphaned base disks.
+    /// [`Runner::prune`] to remove orphaned base disks.
     ///
     /// Do not remove an image while a session booted from it is running: the
     /// running overlay may still read the base disk.
@@ -557,7 +557,7 @@ impl RunnerManager {
     /// for the whole job. The mount is read-only unless the job requests a
     /// writable copy.
     ///
-    /// Use [`RunnerManager::run_image`] to run an already indexed image without
+    /// Use [`Runner::run_image`] to run an already indexed image without
     /// a registry request.
     /// # Errors
     ///
@@ -587,7 +587,7 @@ impl RunnerManager {
     ///
     /// The function never contacts a registry, so it works offline as long as
     /// the image is in the local index. It stops at the first failing step, like
-    /// [`RunnerManager::run`]. Every data disk in `data` is attached and mounted
+    /// [`Runner::run`]. Every data disk in `data` is attached and mounted
     /// for the whole session, read-only unless the mount requests a writable
     /// copy.
     /// # Errors
@@ -691,12 +691,12 @@ struct Prepared {
     base: PathBuf,
 }
 
-/// A builder for [`RunnerManager`].
+/// A builder for [`Runner`].
 ///
-/// The store and the cache directory are required. [`RunnerManagerBuilder::build`]
+/// The store and the cache directory are required. [`RunnerBuilder::build`]
 /// fails when either is missing, and creates the directories that do not exist.
 #[derive(Default)]
-pub struct RunnerManagerBuilder {
+pub struct RunnerBuilder {
     source: Option<Source>,
     cache_dir: Option<PathBuf>,
     idle: Option<Vec<String>>,
@@ -711,7 +711,7 @@ enum Source {
     Directory(PathBuf),
 }
 
-impl RunnerManagerBuilder {
+impl RunnerBuilder {
     /// Create an empty builder.
     pub fn new() -> Self {
         Self::default()
@@ -725,7 +725,7 @@ impl RunnerManagerBuilder {
 
     /// Create a local object store in `store_dir`.
     ///
-    /// The directory is created by [`RunnerManagerBuilder::build`] when it is
+    /// The directory is created by [`RunnerBuilder::build`] when it is
     /// missing.
     pub fn store_dir(mut self, store_dir: impl Into<PathBuf>) -> Self {
         self.source = Some(Source::Directory(store_dir.into()));
@@ -736,7 +736,7 @@ impl RunnerManagerBuilder {
     ///
     /// The directory holds prepared base disks and per-VM temporary
     /// directories. Its internal layout is not part of the API. The directory
-    /// is created by [`RunnerManagerBuilder::build`] when it is missing.
+    /// is created by [`RunnerBuilder::build`] when it is missing.
     pub fn cache_dir(mut self, cache_dir: impl Into<PathBuf>) -> Self {
         self.cache_dir = Some(cache_dir.into());
         self
@@ -765,7 +765,7 @@ impl RunnerManagerBuilder {
     /// Returns [`crate::Error::MissingStore`] when no store is set.
     /// Returns [`crate::Error::MissingCacheDir`] when no cache directory is set.
     /// Returns [`crate::Error::Io`] when a directory cannot be created.
-    pub fn build(self) -> Result<RunnerManager> {
+    pub fn build(self) -> Result<Runner> {
         let source = self.source.ok_or(Error::MissingStore)?;
         let cache_dir = self.cache_dir.ok_or(Error::MissingCacheDir)?;
 
@@ -780,7 +780,7 @@ impl RunnerManagerBuilder {
             .idle
             .or_else(|| Some(vec![agent::PATH.to_owned(), "idle".to_owned()]));
 
-        Ok(RunnerManager {
+        Ok(Runner {
             store,
             cache_dir,
             idle,
@@ -804,8 +804,8 @@ mod tests {
     fn manager_is_send_and_sync() {
         fn assert_bounds<T: Send + Sync + 'static>() {}
         fn assert_send<T: Send + 'static>() {}
-        assert_bounds::<RunnerManager>();
-        assert_bounds::<RunnerManagerBuilder>();
+        assert_bounds::<Runner>();
+        assert_bounds::<RunnerBuilder>();
         assert_bounds::<Prepared>();
         assert_bounds::<Job>();
         assert_bounds::<Outcome>();
@@ -814,16 +814,14 @@ mod tests {
 
     #[test]
     fn build_requires_a_store() {
-        let result = RunnerManager::builder()
-            .cache_dir(std::env::temp_dir())
-            .build();
+        let result = Runner::builder().cache_dir(std::env::temp_dir()).build();
         assert!(matches!(result, Err(Error::MissingStore)));
     }
 
     #[test]
     fn build_requires_a_cache_dir() {
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let result = RunnerManager::builder().store(store).build();
+        let result = Runner::builder().store(store).build();
         assert!(matches!(result, Err(Error::MissingCacheDir)));
     }
 
@@ -833,7 +831,7 @@ mod tests {
         let store_dir = root.path().join("objects");
         let cache_dir = root.path().join("cache");
 
-        let manager = RunnerManager::builder()
+        let manager = Runner::builder()
             .store_dir(&store_dir)
             .cache_dir(&cache_dir)
             .build()?;
@@ -847,7 +845,7 @@ mod tests {
     #[tokio::test]
     async fn reports_empty_stats() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
 
         assert_eq!(manager.stats().await?, Stats::default());
         assert!(manager.images().await?.is_empty());
@@ -857,7 +855,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
 
         let result = manager.run(&Job::new("")).await;
 
@@ -868,7 +866,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_unknown_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
         let id = ImageId::new("0".repeat(64));
 
         assert!(matches!(
@@ -890,7 +888,7 @@ mod tests {
     async fn remove_image_removes_the_base_disk() -> Result<()> {
         let root = tempfile::tempdir()?;
         let cache = root.path().join("cache");
-        let manager = RunnerManager::local(root.path().join("objects"), &cache)?;
+        let manager = Runner::local(root.path().join("objects"), &cache)?;
         let record = ImageRecord {
             reference: "test:image".to_owned(),
             platform: "linux/amd64".to_owned(),
@@ -919,7 +917,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn creates_lists_and_removes_a_volume() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
         let name: VolumeName = "test:cache".parse()?;
         let size = runner_disk::MIN_IMAGE_SIZE;
 
@@ -962,7 +960,7 @@ mod tests {
     #[tokio::test]
     async fn prune_removes_a_base_without_an_index_record() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = RunnerManager::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
         let bases = manager.cache_dir().join("bases");
         std::fs::create_dir_all(&bases)?;
         let base = bases.join(format!("{}.qcow2", "a".repeat(64)));

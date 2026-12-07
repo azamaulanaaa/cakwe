@@ -6,7 +6,7 @@
 //! cargo run -p runner-core --example data_flow -- ./store ./cache
 //! ```
 
-use runner_core::{DataDiskName, DataMount, Job, RunnerManager, Step};
+use runner_core::{DataDiskName, DataMount, Job, Runner, Step};
 
 fn main() -> anyhow::Result<()> {
     // The VM runs in a supervised worker that re-execs this binary. Dispatch
@@ -31,7 +31,7 @@ async fn run() -> anyhow::Result<()> {
         anyhow::anyhow!("the data_flow example needs a store directory and a cache directory")
     })?;
 
-    let manager = RunnerManager::builder()
+    let manager = Runner::builder()
         .store_dir(store)
         .cache_dir(cache)
         .build()?;
