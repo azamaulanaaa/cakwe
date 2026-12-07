@@ -1,14 +1,14 @@
 //! Build the immutable disk and store it.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use runner_store::{Digest, Store};
 
 use crate::error::{Error, Result};
 use crate::ext4::Ext4Disk;
 use crate::oci::OciLayers;
-use crate::qcow2::convert;
+use crate::qcow2::{QcowImage, convert};
 use crate::store::StoredDisk;
 
 /// The mode that builds an immutable disk from layers.
@@ -84,10 +84,7 @@ impl DiskBuilder<FromLayers> {
     /// Add several layers that are already in the store.
     ///
     /// The function adds the layers in the order of the iterator.
-    pub fn stored_layers(
-        mut self,
-        digests: impl IntoIterator<Item = Digest>,
-    ) -> Self {
+    pub fn stored_layers(mut self, digests: impl IntoIterator<Item = Digest>) -> Self {
         self.mode.layers = self.mode.layers.stored_layers(digests);
         self
     }
@@ -133,29 +130,40 @@ impl DiskBuilder<FromLayers> {
             }
         };
 
-        let prepared = layers.workdir(directory.as_path()).prepare().await?;
-        let planned = prepared.plan().planned_size();
-        let size = match size {
-            Some(size) => {
-                if size < planned {
-                    return Err(Error::SizeTooSmall {
-                        planned,
-                        requested: size,
-                    });
-                }
-                size
-            }
-            None => planned,
-        };
-
-        let disk_path = directory.join("base.ext4");
-        let mut disk = Ext4Disk::create(&disk_path, size, prepared.plan().seed())?;
-        prepared.inject(&mut disk)?;
-        let image = disk.finish()?;
-
-        let qcow_path = directory.join("base.qcow2");
-        let image = convert(image.path(), &qcow_path)?;
-
+        let image = build_image(layers, &directory, size).await?;
         StoredDisk::store(store, &image, directory.as_path()).await
     }
+}
+
+/// Build a qcow2 image from `layers` in `directory`.
+///
+/// The function writes the ext4 image and converts it to qcow2. The caller owns
+/// `directory` and must keep it until the image is no longer needed.
+pub(crate) async fn build_image(
+    layers: OciLayers,
+    directory: &Path,
+    size: Option<u64>,
+) -> Result<QcowImage> {
+    let prepared = layers.workdir(directory.to_owned()).prepare().await?;
+    let planned = prepared.plan().planned_size();
+    let size = match size {
+        Some(size) => {
+            if size < planned {
+                return Err(Error::SizeTooSmall {
+                    planned,
+                    requested: size,
+                });
+            }
+            size
+        }
+        None => planned,
+    };
+
+    let disk_path = directory.join("base.ext4");
+    let mut disk = Ext4Disk::create(&disk_path, size, prepared.plan().seed())?;
+    prepared.inject(&mut disk)?;
+    let image = disk.finish()?;
+
+    let qcow_path = directory.join("base.qcow2");
+    convert(image.path(), &qcow_path)
 }

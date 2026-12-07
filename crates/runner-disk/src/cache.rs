@@ -12,9 +12,9 @@ use runner_store::Store;
 
 use crate::error::Result;
 use crate::ext4::Ext4Disk;
-use crate::qcow2::{convert, size};
+use crate::named::NamedArchive;
+use crate::qcow2::convert;
 use crate::size::MIN_IMAGE_SIZE;
-use crate::store::{compress, decompress};
 
 /// The named-object prefix for cache disks.
 ///
@@ -80,7 +80,7 @@ impl CachedDisk {
 /// # }
 /// ```
 pub struct DiskCache {
-    store: Store,
+    disk: NamedArchive,
     name: String,
     size: Option<u64>,
 }
@@ -90,9 +90,10 @@ impl DiskCache {
     ///
     /// The name accepts letters, digits, `-`, `_`, `.`, and `:`.
     pub fn new(store: Store, name: impl Into<String>) -> Self {
+        let name = name.into();
         Self {
-            store,
-            name: name.into(),
+            disk: NamedArchive::new(store, format!("{CACHE_PREFIX}{name}")),
+            name,
             size: None,
         }
     }
@@ -108,17 +109,17 @@ impl DiskCache {
 
     /// Return the named-object key that stores this cache.
     pub fn key(&self) -> String {
-        format!("{CACHE_PREFIX}{}", self.name)
+        self.disk.key().to_owned()
     }
 
     /// Return `true` when the store has the cache image.
     pub async fn exists(&self) -> Result<bool> {
-        Ok(self.store.has_named(&self.key()).await?)
+        self.disk.exists().await
     }
 
     /// Return the stored size in bytes, or `None` when the image is absent.
     pub async fn stored_size(&self) -> Result<Option<u64>> {
-        Ok(self.store.size_named(&self.key()).await?)
+        self.disk.stored_size().await
     }
 
     /// Materialize the cache as a local qcow2 at `path`.
@@ -127,7 +128,7 @@ impl DiskCache {
     /// absent, the function builds an empty ext4 image, makes it qcow2, and
     /// stores it under the name.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
-        if let Some(size) = self.load_into(path).await? {
+        if let Some(size) = self.disk.load(path).await? {
             return Ok(CachedDisk {
                 path: path.to_owned(),
                 size,
@@ -142,7 +143,7 @@ impl DiskCache {
 
         let image = convert(&raw, path)?;
         let _ = std::fs::remove_file(&raw);
-        self.save(image.path()).await?;
+        self.disk.save(image.path()).await?;
 
         Ok(CachedDisk {
             path: path.to_owned(),
@@ -157,37 +158,13 @@ impl DiskCache {
     /// bytes. Call it after the guest has unmounted the disk and the VM no
     /// longer uses it, so the image is consistent.
     pub async fn save(&self, path: &Path) -> Result<u64> {
-        let temporary = tempfile::tempdir()?;
-        let archive = temporary.path().join("cache.qcow2.gz");
-        let stored_size = compress(path, &archive)?;
-
-        let file = tokio::fs::File::open(&archive).await?;
-        self.store.put_named(&self.key(), file).await?;
-
-        Ok(stored_size)
+        self.disk.save(path).await
     }
 
     /// Delete the cache image from the store.
     ///
     /// The function does nothing when the image is absent.
     pub async fn delete(&self) -> Result<()> {
-        Ok(self.store.delete_named(&self.key()).await?)
-    }
-
-    /// Load the image into `path` and return its virtual size.
-    async fn load_into(&self, path: &Path) -> Result<Option<u64>> {
-        if !self.store.has_named(&self.key()).await? {
-            return Ok(None);
-        }
-
-        let temporary = tempfile::tempdir()?;
-        let archive = temporary.path().join("cache.qcow2.gz");
-        let file = tokio::fs::File::create(&archive).await?;
-        if !self.store.get_named(&self.key(), file).await? {
-            return Ok(None);
-        }
-
-        decompress(&archive, path)?;
-        Ok(Some(size(path)?))
+        self.disk.delete().await
     }
 }

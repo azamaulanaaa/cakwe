@@ -117,9 +117,11 @@
 
 pub mod builder;
 pub mod cache;
+pub mod data;
 pub mod error;
 pub mod ext4;
 pub mod job;
+mod named;
 pub mod oci;
 pub mod qcow2;
 pub mod size;
@@ -128,6 +130,7 @@ mod tar;
 
 pub use builder::{DiskBuilder, FromLayers};
 pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
+pub use data::{DATA_PREFIX, DiskData};
 pub use error::{Error, Result};
 pub use ext4::{Ext4Disk, Ext4Image};
 pub use job::{FromBase, JobDisk, create_job};

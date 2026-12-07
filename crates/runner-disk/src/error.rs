@@ -44,6 +44,10 @@ pub enum Error {
         requested: u64,
     },
 
+    /// The named data disk is not in the store.
+    #[error("the data disk `{0}` is not in the store")]
+    DataDiskNotFound(String),
+
     /// A path is not valid UTF-8.
     #[error("the path is not valid UTF-8: `{0}`")]
     InvalidPath(PathBuf),
@@ -73,6 +77,7 @@ impl Error {
             Self::Format(_) => "disk.format",
             Self::Zstd(_) => "disk.zstd",
             Self::DiskNotFound(_) => "disk.not_found",
+            Self::DataDiskNotFound(_) => "disk.data_not_found",
             Self::InvalidSize(_) => "disk.invalid_size",
             Self::SizeTooSmall { .. } => "disk.size_too_small",
             Self::InvalidPath(_) => "disk.invalid_path",
@@ -101,6 +106,7 @@ mod tests {
             "disk.format",
             "disk.zstd",
             "disk.not_found",
+            "disk.data_not_found",
             "disk.invalid_size",
             "disk.size_too_small",
             "disk.invalid_path",
