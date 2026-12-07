@@ -1,7 +1,7 @@
 //! Errors returned by the `runner` command line interface.
 //!
-//! Each message states one problem. Each message then states one fix.
-//! A message contains no semicolon.
+//! A validation message states one problem and one fix. A wrapped error
+//! keeps the text of the wrapped error. A message contains no semicolon.
 
 /// An error from the `runner` command line interface.
 #[derive(Debug, thiserror::Error)]
@@ -72,11 +72,40 @@ pub(crate) enum Error {
     /// The size is not a multiple of 128 MiB.
     #[error("`{0}` is not a multiple of 128 MiB. Set `--size` to a multiple of 128 MiB.")]
     SizeNotMultiple(String),
+    /// The client cannot connect to the server.
+    #[error("`{0}` is not a reachable server. Start the server or check the address.")]
+    RemoteUnavailable(String),
+    /// The server returned a structured error.
+    ///
+    /// The message is the server message. The code from the server is
+    /// the code of this error.
+    #[error("{message}")]
+    Remote {
+        /// The stable error code from the server.
+        code: String,
+        /// The error message from the server.
+        message: String,
+    },
+    /// The server transport stopped with an error.
+    #[error("the server transport stopped with an error: {0}")]
+    Transport(String),
+    /// The serve command conflicts with the client `--server` option.
+    #[error(
+        "the serve command conflicts with the `--server` option. Remove `--server` to start a server."
+    )]
+    ConflictingServeOptions,
+    /// A remote listen address has no token.
+    #[error(
+        "the listen address `{0}` is not a loopback address. Set `--token` for a remote address. Or use a loopback address."
+    )]
+    InsecureServerBind(String),
 }
 
 impl Error {
     /// Return a stable code for this error.
-    pub(crate) fn code(&self) -> &'static str {
+    ///
+    /// A remote error returns the code from the server.
+    pub(crate) fn code(&self) -> String {
         match self {
             Self::Io(_) => "cli.io",
             Self::Config(error) => error.code(),
@@ -93,7 +122,13 @@ impl Error {
             Self::InvalidWorkingDirectory(_) => "cli.invalid_working_directory",
             Self::InvalidSize(_) => "cli.invalid_size",
             Self::SizeNotMultiple(_) => "cli.size_not_multiple",
+            Self::RemoteUnavailable(_) => "cli.remote_unavailable",
+            Self::Remote { code, .. } => code.as_str(),
+            Self::Transport(_) => "cli.transport",
+            Self::ConflictingServeOptions => "cli.conflicting_serve_options",
+            Self::InsecureServerBind(_) => "cli.insecure_server_bind",
         }
+        .to_owned()
     }
 }
 
@@ -124,6 +159,14 @@ mod tests {
             Error::InvalidWorkingDirectory("relative".to_owned()),
             Error::InvalidSize("large".to_owned()),
             Error::SizeNotMultiple("1KiB".to_owned()),
+            Error::RemoteUnavailable("http://127.0.0.1:50051".to_owned()),
+            Error::Remote {
+                code: "core.missing_image".to_owned(),
+                message: "the job image reference is empty".to_owned(),
+            },
+            Error::Transport("transport closed".to_owned()),
+            Error::ConflictingServeOptions,
+            Error::InsecureServerBind("0.0.0.0:50051".to_owned()),
         ]
     }
 
@@ -174,5 +217,11 @@ mod tests {
              Remove the field from `resources`."
         );
         assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");
+        let remote = Error::Remote {
+            code: "core.missing_image".to_owned(),
+            message: "the job image reference is empty".to_owned(),
+        };
+        assert_eq!(remote.code(), "core.missing_image");
+        assert_eq!(remote.to_string(), "the job image reference is empty");
     }
 }

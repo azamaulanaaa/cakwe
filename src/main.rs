@@ -3,6 +3,9 @@
 mod cli;
 mod convert;
 mod error;
+mod remote;
+mod server;
+mod wire;
 
 use std::io::Write;
 use std::path::Path;
@@ -14,9 +17,6 @@ use runner_core::{DataDiskName, ImageId, Job, Runner, VolumeName};
 
 use cli::{Cli, Command, DataDiskCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
-
-/// The exit code for a step that times out.
-const TIMEOUT_EXIT_CODE: i32 = 124;
 
 fn main() -> ExitCode {
     if runner_vm::is_worker() {
@@ -65,7 +65,22 @@ fn line(text: impl std::fmt::Display) -> Result<()> {
 }
 
 /// Run one CLI command. Return the process exit code for a run command.
+///
+/// The `serve` command starts a server. The `validate` command always
+/// runs in this process. Each other command runs on the server when the
+/// `--server` option has a value. Each other command runs in this
+/// process when the option has no value.
 async fn dispatch(cli: &Cli) -> Result<i32> {
+    match &cli.command {
+        Command::Serve(args) => return server::serve(cli, args).await,
+        Command::Validate { .. } => {}
+        _ => {
+            if cli.server.is_some() {
+                return remote::dispatch(cli).await;
+            }
+        }
+    }
+
     match &cli.command {
         Command::Run(args) => run(cli, args).await,
         Command::Pull { image } => {
@@ -130,6 +145,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             ))?;
             Ok(0)
         }
+        Command::Serve(args) => server::serve(cli, args).await,
     }
 }
 
@@ -228,11 +244,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     stdout.flush()?;
     stderr.flush()?;
 
-    Ok(match outcome.failed() {
-        Some(step) if step.timed_out => TIMEOUT_EXIT_CODE,
-        Some(step) => step.code,
-        None => 0,
-    })
+    Ok(wire::job_exit_code(&outcome))
 }
 
 /// List images in the local store.

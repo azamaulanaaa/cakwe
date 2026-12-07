@@ -677,6 +677,37 @@ impl Runner {
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     /// Returns [`crate::Error::Join`] when the blocking task fails.
     pub async fn run(&self, job: &Job) -> Result<Outcome> {
+        self.run_with_events(job, |_result| {}).await
+    }
+
+    /// Pull `job.image`, prepare it, and run the steps in one VM. Call
+    /// `on_step` after each step finishes.
+    ///
+    /// The function behaves like [`Runner::run`]. The difference is the
+    /// callback. The callback receives each [`StepResult`] as the step
+    /// finishes, before the next step starts. The callback runs on the
+    /// blocking thread that runs the steps. The callback must not block
+    /// for long and must not panic. A panic in the callback stops the
+    /// blocking task and returns [`Error::Join`].
+    ///
+    /// The job VM gets guest network access only if the job enables network
+    /// access and the manager enables network access.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
+    /// or step variable name is not valid.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
+    /// or step variable value contains a NUL byte.
+    /// Returns [`crate::Error::Image`] when the image stage fails.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    pub async fn run_with_events(
+        &self,
+        job: &Job,
+        on_step: impl FnMut(StepResult) + Send + 'static,
+    ) -> Result<Outcome> {
         if job.image.trim().is_empty() {
             return Err(Error::MissingImage);
         }
@@ -690,7 +721,14 @@ impl Runner {
         };
         let network = self.network && job.network;
         let steps = self
-            .execute(prepared, job.steps.clone(), job.data.clone(), env, network)
+            .execute(
+                prepared,
+                job.steps.clone(),
+                job.data.clone(),
+                env,
+                network,
+                Some(Box::new(on_step)),
+            )
             .await?;
 
         Ok(Outcome {
@@ -732,6 +770,7 @@ impl Runner {
                 data.to_vec(),
                 SessionEnv::default(),
                 self.network,
+                None,
             )
             .await?;
 
@@ -750,6 +789,7 @@ impl Runner {
         data: Vec<DataMount>,
         env: SessionEnv,
         network: bool,
+        on_step: Option<StepSink>,
     ) -> Result<Vec<StepResult>> {
         let names = required_volumes(&steps);
         let (directory, attached) = self.prepare_volumes(&names).await?;
@@ -768,6 +808,7 @@ impl Runner {
                     env,
                 },
                 &steps,
+                on_step,
             )
         })
         .await
@@ -779,7 +820,12 @@ impl Runner {
     /// A successful job stops the VM and saves the attached volumes. A failed
     /// job stops the VM and discards them, so a broken build never overwrites a
     /// good cache.
-    fn run_session(&self, start: SessionStart<'_>, steps: &[Step]) -> Result<Vec<StepResult>> {
+    fn run_session(
+        &self,
+        start: SessionStart<'_>,
+        steps: &[Step],
+        mut on_step: Option<StepSink>,
+    ) -> Result<Vec<StepResult>> {
         let mut session = self.start_session(start)?;
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;
@@ -787,7 +833,10 @@ impl Runner {
         for step in steps {
             let result = session.exec(step)?;
             let step_failed = !result.success();
-            results.push(result);
+            results.push(result.clone());
+            if let Some(on_step) = on_step.as_mut() {
+                on_step(result);
+            }
             if step_failed {
                 failed = true;
                 break;
@@ -815,6 +864,9 @@ fn required_volumes(steps: &[Step]) -> Vec<VolumeName> {
     }
     names
 }
+
+/// The callback that receives each step result as the step finishes.
+type StepSink = Box<dyn FnMut(StepResult) + Send>;
 
 /// An image whose base disk is ready to boot.
 #[derive(Clone)]
@@ -1057,6 +1109,17 @@ mod tests {
         let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
 
         let result = manager.run(&Job::new("")).await;
+
+        assert!(matches!(result, Err(Error::MissingImage)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_with_events_rejects_an_empty_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
+
+        let result = manager.run_with_events(&Job::new(""), |_result| {}).await;
 
         assert!(matches!(result, Err(Error::MissingImage)));
         Ok(())

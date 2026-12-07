@@ -25,6 +25,27 @@ pub(crate) struct Cli {
     #[arg(long, env = "RUNNER_CACHE_DIR", value_name = "DIR")]
     pub(crate) cache_dir: Option<PathBuf>,
 
+    /// Send commands to a runner server instead of a local store.
+    ///
+    /// Use a value such as `http://127.0.0.1:50051`. The environment
+    /// variable `RUNNER_SERVER` sets the same value. Without this
+    /// option, the commands run in this process against the local store.
+    #[arg(long, env = "RUNNER_SERVER", value_name = "URL")]
+    pub(crate) server: Option<String>,
+
+    /// The bearer token for the runner server.
+    ///
+    /// The environment variable `RUNNER_TOKEN` sets the same value. For
+    /// the `serve` command, this value is the token that clients must
+    /// send.
+    #[arg(
+        long,
+        env = "RUNNER_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
+    pub(crate) token: Option<String>,
+
     /// The command to run.
     #[command(subcommand)]
     pub(crate) command: Command,
@@ -83,6 +104,28 @@ pub(crate) enum Command {
         #[arg(value_name = "FILE")]
         file: PathBuf,
     },
+
+    /// Start a runner server on this host.
+    ///
+    /// The server holds the store, the cache, and the VM worker. Clients
+    /// connect with `--server`.
+    Serve(ServeArgs),
+}
+
+/// The arguments for the `serve` command.
+#[derive(Debug, PartialEq, Eq, clap::Args)]
+pub(crate) struct ServeArgs {
+    /// The listen address and port.
+    #[arg(
+        long = "listen",
+        value_name = "ADDR",
+        default_value = "127.0.0.1:50051"
+    )]
+    pub(crate) listen: std::net::SocketAddr,
+
+    /// Disable guest network access in every job VM.
+    #[arg(long = "no-network")]
+    pub(crate) no_network: bool,
 }
 
 /// The arguments for the `run` command.
@@ -449,6 +492,31 @@ mod tests {
             xdg_dir("PATH", ".local/share"),
             std::path::PathBuf::from(expected)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_server_globals_and_the_serve_command() -> Result<(), clap::Error> {
+        let client = Cli::try_parse_from([
+            "runner",
+            "--server",
+            "http://127.0.0.1:50051",
+            "--token",
+            "secret",
+            "images",
+        ])?;
+        assert_eq!(client.server.as_deref(), Some("http://127.0.0.1:50051"));
+        assert_eq!(client.token.as_deref(), Some("secret"));
+
+        let server = Cli::try_parse_from(["runner", "serve"])?;
+        let Command::Serve(args) = server.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a serve command",
+            ));
+        };
+        assert_eq!(args.listen.to_string(), "127.0.0.1:50051");
+        assert!(!args.no_network);
         Ok(())
     }
 

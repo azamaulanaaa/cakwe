@@ -1,0 +1,178 @@
+//! End-to-end tests for the remote client and server modes.
+//!
+//! Each test starts a real `runner serve` process on a loopback port.
+//! The commands in the tests use only the local store. The tests boot
+//! no virtual machine.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A server child process. Drop the guard stops the server.
+struct Server {
+    /// The server child process.
+    child: Child,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _killed = self.child.kill();
+        let _waited = self.child.wait();
+    }
+}
+
+/// Run the `runner` binary with the given arguments.
+fn run_runner(
+    args: &[&str],
+    stdin_text: Option<&str>,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runner"));
+    command
+        .args(args)
+        .env_remove("RUNNER_VM_WORKER")
+        .env_remove("RUNNER_SERVER")
+        .env_remove("RUNNER_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(text) = stdin_text {
+        child
+            .stdin
+            .as_mut()
+            .ok_or("the child stdin must exist")?
+            .write_all(text.as_bytes())?;
+    }
+    Ok(child.wait_with_output()?)
+}
+
+/// Return a fresh directory for one test.
+fn test_dir(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let dir =
+        std::env::temp_dir().join(format!("runner-remote-test-{}-{name}", std::process::id()));
+    let _removed = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Return a free loopback port.
+fn free_port() -> Result<u16, Box<dyn std::error::Error>> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// Start a server for one test. Wait until the server answers a client
+/// `images` command, or fail after five seconds.
+fn start_server(
+    name: &str,
+    token: Option<&str>,
+) -> Result<(Server, PathBuf, String), Box<dyn std::error::Error>> {
+    let dir = test_dir(name)?;
+    let store = dir.join("store");
+    let cache = dir.join("cache");
+    let port = free_port()?;
+    let url = format!("http://127.0.0.1:{port}");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runner"));
+    command
+        .arg("--store-dir")
+        .arg(&store)
+        .arg("--cache-dir")
+        .arg(&cache);
+    if let Some(token) = token {
+        command.arg("--token").arg(token);
+    }
+    let child = command
+        .arg("serve")
+        .arg("--listen")
+        .arg(format!("127.0.0.1:{port}"))
+        .env_remove("RUNNER_VM_WORKER")
+        .env_remove("RUNNER_SERVER")
+        .env_remove("RUNNER_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let server = Server { child };
+
+    for _attempt in 0..50 {
+        let mut args = vec!["--server", url.as_str()];
+        if let Some(token) = token {
+            args.push("--token");
+            args.push(token);
+        }
+        args.push("images");
+        let output = run_runner(&args, None)?;
+        if output.status.success() {
+            return Ok((server, dir, url));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("the server did not answer in five seconds".into())
+}
+
+#[test]
+fn remote_images_volume_and_stats() -> TestResult {
+    let (_server, dir, url) = start_server("ops", None)?;
+
+    let images = run_runner(&["--server", &url, "images"], None)?;
+    assert!(images.status.success(), "stderr: {images:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&images.stdout).trim(),
+        "ID REFERENCE PLATFORM LAYER_BYTES"
+    );
+
+    let created = run_runner(
+        &[
+            "--server",
+            &url,
+            "volume",
+            "create",
+            "build-cache",
+            "--size",
+            "128MiB",
+        ],
+        None,
+    )?;
+    assert!(created.status.success(), "stderr: {created:?}");
+    assert!(
+        String::from_utf8_lossy(&created.stdout).contains("created volume build-cache"),
+        "stdout: {created:?}"
+    );
+
+    let volumes = run_runner(&["--server", &url, "volumes"], None)?;
+    assert!(volumes.status.success(), "stderr: {volumes:?}");
+    assert!(
+        String::from_utf8_lossy(&volumes.stdout).contains("build-cache"),
+        "stdout: {volumes:?}"
+    );
+
+    let stats = run_runner(&["--server", &url, "stats"], None)?;
+    assert!(stats.status.success(), "stderr: {stats:?}");
+    assert!(
+        String::from_utf8_lossy(&stats.stdout).contains("volumes: 1"),
+        "stdout: {stats:?}"
+    );
+
+    let _removed = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn remote_requires_the_token() -> TestResult {
+    let (_server, dir, url) = start_server("token", Some("secret"))?;
+
+    let denied = run_runner(&["--server", &url, "images"], None)?;
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(stderr.contains("no valid token"), "stderr: {stderr}");
+
+    let allowed = run_runner(&["--server", &url, "--token", "secret", "images"], None)?;
+    assert!(allowed.status.success(), "stderr: {allowed:?}");
+
+    let _removed = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
