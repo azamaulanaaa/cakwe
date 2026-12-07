@@ -1,13 +1,14 @@
 //! The runner manager: the public façade over the image, cache, and VM stages.
 //!
 //! [`RunnerManager`] owns the host resources: the object store, the base-disk
-//! cache, the durable volumes, and the booted VMs. It exposes the resource
-//! lifecycle (`pull`, `image`, `images`, `stats`, `remove_image`, `prune`,
-//! `volumes`, `volume`, `create_volume`, `remove_volume`, `boot`) and two
-//! recipes, [`RunnerManager::run`] and [`RunnerManager::run_image`], that
-//! compose them.
+//! cache, the durable volumes, the data disks, and the booted VMs. It
+//! exposes the resource lifecycle (`pull`, `image`, `images`, `stats`,
+//! `remove_image`, `prune`, `volumes`, `volume`, `create_volume`,
+//! `remove_volume`, `data_disks`, `data_disk`, `create_data_disk`,
+//! `remove_data_disk`, `boot`) and two recipes, [`RunnerManager::run`] and
+//! [`RunnerManager::run_image`], that compose them.
 //!
-//! The `agent`, `image`, `cache`, `vm`, and `session` modules are private to this
+//! The `agent`, `image`, `cache`, `data`, `vm`, and `session` modules are private to this
 //! module. The cache layout, the base key, and the VM wiring are therefore not
 //! part of the API.
 
@@ -16,15 +17,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use object_store::local::LocalFileSystem;
-use runner_disk::{CACHE_PREFIX, DiskCache, create_job};
+use runner_disk::{CACHE_PREFIX, DATA_PREFIX, DiskCache, DiskData, create_job};
 use runner_store::Store;
+use tokio::io::AsyncRead;
 
 use crate::error::{Error, Result};
-use crate::job::{Job, Outcome, Step, StepResult};
-use crate::resource::{Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName};
+use crate::job::{DataMount, Job, Outcome, Step, StepResult};
+use crate::resource::{
+    DataDisk, DataDiskName, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
+};
 
 mod agent;
 mod cache;
+mod data;
 mod image;
 mod session;
 mod vm;
@@ -140,6 +145,7 @@ impl RunnerManager {
     pub async fn stats(&self) -> Result<Stats> {
         let images = image::list(&self.store).await?;
         let volumes = self.volumes().await?;
+        let data = self.data_disks().await?;
         let (base_disks, base_bytes) = cache::base_stats(&self.cache_dir.join("bases")).await?;
 
         Ok(Stats {
@@ -149,6 +155,8 @@ impl RunnerManager {
             base_bytes,
             volumes: volumes.len(),
             volume_bytes: volumes.iter().map(|volume| volume.stored_bytes).sum(),
+            data_disks: data.len(),
+            data_bytes: data.iter().map(|disk| disk.stored_bytes).sum(),
         })
     }
 
@@ -201,14 +209,8 @@ impl RunnerManager {
     /// Return every volume, ordered by name.
     pub async fn volumes(&self) -> Result<Vec<Volume>> {
         let mut volumes = Vec::new();
-        for key in self.store.list_named(CACHE_PREFIX).await? {
-            let Some(text) = key.strip_prefix(CACHE_PREFIX) else {
-                continue;
-            };
+        for (text, size) in self.named_sizes(CACHE_PREFIX).await? {
             let Ok(name) = text.parse::<VolumeName>() else {
-                continue;
-            };
-            let Some(size) = self.store.size_named(&key).await? else {
                 continue;
             };
             volumes.push(Volume {
@@ -218,6 +220,21 @@ impl RunnerManager {
         }
         volumes.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(volumes)
+    }
+
+    /// Return the named objects with `prefix` and their stored sizes.
+    async fn named_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let mut objects = Vec::new();
+        for key in self.store.list_named(prefix).await? {
+            let Some(text) = key.strip_prefix(prefix) else {
+                continue;
+            };
+            let Some(size) = self.store.size_named(&key).await? else {
+                continue;
+            };
+            objects.push((text.to_owned(), size));
+        }
+        Ok(objects)
     }
 
     /// Return one volume.
@@ -275,6 +292,85 @@ impl RunnerManager {
         Ok(())
     }
 
+    /// Create a data disk from a tar stream.
+    ///
+    /// The tar may be compressed with gzip or zstd. The manager builds an ext4
+    /// image, converts it to qcow2, and stores it under `data.<name>`. Jobs
+    /// mount the disk read-only by default, and the manager never saves it.
+    ///
+    /// The reader is async because the caller usually streams from the object
+    /// store or a network source. The disk layer spools the tar for its two
+    /// build passes.
+    ///
+    /// Fails with [`Error::DataDiskExists`] when the name is taken.
+    pub async fn create_data_disk(
+        &self,
+        name: &DataDiskName,
+        tar: impl AsyncRead + Send + Unpin,
+    ) -> Result<DataDisk> {
+        let disk = DiskData::new(self.store.clone(), name.as_str());
+        if disk.exists().await? {
+            return Err(Error::DataDiskExists(name.clone()));
+        }
+
+        let stored = disk
+            .create(tar)
+            .await
+            .map_err(|source| Error::DataDiskCreate {
+                disk: name.clone(),
+                source,
+            })?;
+
+        Ok(DataDisk {
+            name: name.clone(),
+            stored_bytes: stored,
+        })
+    }
+
+    /// Return every data disk, ordered by name.
+    pub async fn data_disks(&self) -> Result<Vec<DataDisk>> {
+        let mut disks = Vec::new();
+        for (text, size) in self.named_sizes(DATA_PREFIX).await? {
+            let Ok(name) = text.parse::<DataDiskName>() else {
+                continue;
+            };
+            disks.push(DataDisk {
+                name,
+                stored_bytes: size,
+            });
+        }
+        disks.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(disks)
+    }
+
+    /// Return one data disk.
+    ///
+    /// Fails with [`Error::DataDiskNotFound`] when the name is not stored.
+    pub async fn data_disk(&self, name: &DataDiskName) -> Result<DataDisk> {
+        let disk = DiskData::new(self.store.clone(), name.as_str());
+        let size = disk
+            .stored_size()
+            .await?
+            .ok_or_else(|| Error::DataDiskNotFound(name.clone()))?;
+        Ok(DataDisk {
+            name: name.clone(),
+            stored_bytes: size,
+        })
+    }
+
+    /// Remove a data disk.
+    ///
+    /// Fails with [`Error::DataDiskNotFound`] when the name is not stored. Do
+    /// not remove a data disk while a session has it mounted.
+    pub async fn remove_data_disk(&self, name: &DataDiskName) -> Result<()> {
+        let disk = DiskData::new(self.store.clone(), name.as_str());
+        if !disk.exists().await? {
+            return Err(Error::DataDiskNotFound(name.clone()));
+        }
+        disk.delete().await?;
+        Ok(())
+    }
+
     /// Load `id` and materialize its base disk.
     async fn prepare(&self, id: &ImageId) -> Result<Prepared> {
         let record = image::load(&self.store, id).await?;
@@ -291,26 +387,37 @@ impl RunnerManager {
         })
     }
 
-    /// Boot the indexed image with `volumes` attached and return a session.
+    /// Boot the indexed image with `volumes` and `data` attached.
     ///
-    /// Every volume must already exist; a missing volume is
-    /// [`Error::VolumeNotFound`]. The call materializes the base disk and the
-    /// volume images on the async side and starts the VM on a blocking thread,
-    /// so it is safe to call from a Tokio runtime. It is the only way to create
-    /// a [`VmSession`]; the session methods are blocking, so run them on a
-    /// blocking thread.
+    /// Every volume and data disk must already exist. A missing volume is
+    /// [`Error::VolumeNotFound`] and a missing data disk is
+    /// [`Error::DataDiskNotFound`]. The call materializes the base disk, the
+    /// volume images, and the data images on the async side and starts the VM
+    /// on a blocking thread, so it is safe to call from a Tokio runtime. It is
+    /// the only way to create a [`VmSession`]; the session methods are blocking,
+    /// so run them on a blocking thread.
     ///
-    /// A step selects a volume with [`Step::volume`]. Mounting runs the
-    /// injected agent in the guest, so the image needs no shell and no mount
-    /// tools, and a distroless image works.
-    pub async fn boot(&self, id: &ImageId, volumes: &[VolumeName]) -> Result<VmSession> {
+    /// A step selects a volume with [`Step::volume`]. Data disks are mounted
+    /// once for the whole session at the path in each [`DataMount`], read-only
+    /// by default. Mounting runs the injected agent in the guest. The image
+    /// needs no shell and no mount tools, so a distroless image works.
+    pub async fn boot(
+        &self,
+        id: &ImageId,
+        volumes: &[VolumeName],
+        data: &[DataMount],
+    ) -> Result<VmSession> {
         let prepared = self.prepare(id).await?;
         let (directory, attached) = self.prepare_volumes(volumes).await?;
+        let attached_data =
+            data::attach(&self.store, directory.path(), data, attached.len()).await?;
         let manager = self.clone();
 
-        tokio::task::spawn_blocking(move || manager.start_session(&prepared, directory, attached))
-            .await
-            .map_err(Error::Join)?
+        tokio::task::spawn_blocking(move || {
+            manager.start_session(&prepared, directory, attached, attached_data)
+        })
+        .await
+        .map_err(Error::Join)?
     }
 
     /// Create the session directory and attach `volumes` into it.
@@ -332,22 +439,27 @@ impl RunnerManager {
         prepared: &Prepared,
         directory: tempfile::TempDir,
         volumes: Vec<volume::AttachedVolume>,
+        data: Vec<data::AttachedData>,
     ) -> Result<VmSession> {
         let overlay = directory.path().join("job.qcow2");
         create_job(&prepared.base, &overlay)?;
 
         let socket = directory.path().join("control.sock");
         let console = directory.path().join("console.log");
-        let disks = volume::disks(&volumes);
+        let disks = volume::disks(&volumes)
+            .into_iter()
+            .chain(data::disks(&data))
+            .collect();
         let vm = vm::start(&overlay, &socket, &console, self.idle.as_deref(), disks)?;
 
-        Ok(VmSession::new(
+        VmSession::new(
             VmId::next(),
             prepared.info.id.clone(),
             vm,
             directory,
             volumes,
-        ))
+            data,
+        )
     }
 
     /// Pull `job.image`, prepare it, and run the steps in one VM.
@@ -358,6 +470,10 @@ impl RunnerManager {
     /// setup failures are returned as [`Error`]. A job with no steps succeeds
     /// when the guest boots and the probe passes.
     ///
+    /// Every data disk in [`Job::data_disk`] is attached at boot and mounted
+    /// for the whole job. The mount is read-only unless the job requests a
+    /// writable copy.
+    ///
     /// Use [`RunnerManager::run_image`] to run an already indexed image without
     /// a registry request.
     pub async fn run(&self, job: &Job) -> Result<Outcome> {
@@ -367,7 +483,9 @@ impl RunnerManager {
 
         let record = image::pull(&self.store, &job.image).await?;
         let prepared = self.prepare_record(&record).await?;
-        let steps = self.execute(prepared, job.steps.clone()).await?;
+        let steps = self
+            .execute(prepared, job.steps.clone(), job.data.clone())
+            .await?;
 
         Ok(Outcome {
             image_id: record.id(),
@@ -379,11 +497,20 @@ impl RunnerManager {
     ///
     /// The function never contacts a registry, so it works offline as long as
     /// the image is in the local index. It stops at the first failing step, like
-    /// [`RunnerManager::run`].
-    pub async fn run_image(&self, id: &ImageId, steps: &[Step]) -> Result<Outcome> {
+    /// [`RunnerManager::run`]. Every data disk in `data` is attached and mounted
+    /// for the whole session, read-only unless the mount requests a writable
+    /// copy.
+    pub async fn run_image(
+        &self,
+        id: &ImageId,
+        steps: &[Step],
+        data: &[DataMount],
+    ) -> Result<Outcome> {
         let record = image::load(&self.store, id).await?;
         let prepared = self.prepare_record(&record).await?;
-        let results = self.execute(prepared, steps.to_vec()).await?;
+        let results = self
+            .execute(prepared, steps.to_vec(), data.to_vec())
+            .await?;
 
         Ok(Outcome {
             image_id: record.id(),
@@ -391,14 +518,22 @@ impl RunnerManager {
         })
     }
 
-    /// Attach the step volumes, run the steps on a blocking thread, and save.
-    async fn execute(&self, prepared: Prepared, steps: Vec<Step>) -> Result<Vec<StepResult>> {
+    /// Attach the step volumes and data disks, run the steps on a blocking
+    /// thread, and save.
+    async fn execute(
+        &self,
+        prepared: Prepared,
+        steps: Vec<Step>,
+        data: Vec<DataMount>,
+    ) -> Result<Vec<StepResult>> {
         let names = required_volumes(&steps);
         let (directory, attached) = self.prepare_volumes(&names).await?;
+        let attached_data =
+            data::attach(&self.store, directory.path(), &data, attached.len()).await?;
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
-            manager.run_session(&prepared, directory, attached, &steps)
+            manager.run_session(&prepared, directory, attached, attached_data, &steps)
         })
         .await
         .map_err(Error::Join)?
@@ -414,9 +549,10 @@ impl RunnerManager {
         prepared: &Prepared,
         directory: tempfile::TempDir,
         volumes: Vec<volume::AttachedVolume>,
+        data: Vec<data::AttachedData>,
         steps: &[Step],
     ) -> Result<Vec<StepResult>> {
-        let mut session = self.start_session(prepared, directory, volumes)?;
+        let mut session = self.start_session(prepared, directory, volumes, data)?;
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;
 
@@ -635,7 +771,7 @@ mod tests {
         let id = ImageId::new("0".repeat(64));
 
         assert!(matches!(
-            manager.boot(&id, &[]).await,
+            manager.boot(&id, &[], &[]).await,
             Err(Error::ImageNotFound(_))
         ));
         assert!(matches!(

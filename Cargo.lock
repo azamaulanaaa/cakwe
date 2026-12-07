@@ -2051,6 +2051,7 @@ dependencies = [
  "runner-vm",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror",
  "tokio",

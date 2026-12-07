@@ -9,7 +9,7 @@
 //! candidates for a shared protocol crate: it can take this module verbatim and
 //! [`crate`] can re-export it, so `runner_core::Job` keeps working for callers.
 
-use crate::resource::{ImageId, VolumeName};
+use crate::resource::{DataDiskName, ImageId, VolumeName};
 
 /// One job: an image and the steps to run inside it.
 ///
@@ -22,6 +22,8 @@ pub struct Job {
     pub image: String,
     /// The steps to run, in order.
     pub steps: Vec<Step>,
+    /// The data disks to mount for the whole job.
+    pub data: Vec<DataMount>,
 }
 
 impl Job {
@@ -30,12 +32,24 @@ impl Job {
         Self {
             image: image.into(),
             steps: Vec::new(),
+            data: Vec::new(),
         }
     }
 
     /// Append one step.
     pub fn step(mut self, step: Step) -> Self {
         self.steps.push(step);
+        self
+    }
+
+    /// Mount one data disk for the whole job.
+    ///
+    /// The manager attaches every data disk at boot and mounts it once at
+    /// `mount.path`. The mount is read-only by default. A writable mount is a
+    /// private copy. The manager discards the copy when the job ends, so the
+    /// next job starts from the stored image.
+    pub fn data_disk(mut self, mount: DataMount) -> Self {
+        self.data.push(mount);
         self
     }
 }
@@ -140,6 +154,47 @@ pub struct VolumeMount {
     pub path: String,
 }
 
+/// One data disk mounted into the VM.
+///
+/// The manager attaches the disk at boot and mounts it once for the whole
+/// session. The disk is read-only by default. Call [`DataMount::writable`] to
+/// give the job a private writable copy. The manager never saves a data disk.
+/// The next job starts from the stored image in both modes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataMount {
+    /// The data disk to mount.
+    pub disk: DataDiskName,
+    /// The absolute path inside the guest.
+    pub path: String,
+    /// Mount the disk read-only. Set this to `false` for a writable copy. The
+    /// default is `true`.
+    pub read_only: bool,
+}
+
+impl DataMount {
+    /// Mount `disk` at `path` for the whole VM, read-only.
+    ///
+    /// The path must be absolute and contain only letters, digits, `/`, `.`,
+    /// `-`, `_`, and `:`.
+    pub fn new(disk: DataDiskName, path: impl Into<String>) -> Self {
+        Self {
+            disk,
+            path: path.into(),
+            read_only: true,
+        }
+    }
+
+    /// Give this job a writable copy of the disk.
+    ///
+    /// The copy exists only for the session. The manager discards it when the
+    /// session stops, so the next job starts from the stored image.
+    pub fn writable(mut self) -> Self {
+        self.read_only = false;
+        self
+    }
+}
+
 /// The result of one step.
 ///
 /// The type is `#[non_exhaustive]`: read fields directly, but do not build it
@@ -200,7 +255,8 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageId, Outcome, Step, StepResult, VolumeName};
+    use super::{DataMount, ImageId, Outcome, Step, StepResult, VolumeName};
+    use crate::resource::DataDiskName;
 
     fn id() -> ImageId {
         ImageId::new("0".repeat(64))
@@ -224,6 +280,18 @@ mod tests {
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume, name);
         assert_eq!(step.volumes[0].path, "/cache");
+        Ok(())
+    }
+
+    #[test]
+    fn data_mounts_are_read_only_by_default() -> crate::error::Result<()> {
+        let name: DataDiskName = "fixtures".parse()?;
+        let mount = DataMount::new(name.clone(), "/data");
+
+        assert!(mount.read_only);
+        assert_eq!(mount.disk, name);
+        assert_eq!(mount.path, "/data");
+        assert!(!mount.writable().read_only);
         Ok(())
     }
 

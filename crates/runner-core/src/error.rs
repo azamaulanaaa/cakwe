@@ -1,6 +1,6 @@
 //! Errors from job orchestration.
 
-use crate::resource::{ImageId, VmId, VolumeName};
+use crate::resource::{DataDiskName, ImageId, VmId, VolumeName};
 
 /// An error while preparing or running a job.
 ///
@@ -65,11 +65,11 @@ pub enum Error {
     },
     /// The guest did not start the injected agent.
     #[error(
-        "the guest did not start the runner agent `{program}` for the volume `{volume}`: {detail}. Build the base image again with this runner version"
+        "the guest did not start the runner agent `{program}` for the disk `{disk}`: {detail}. Build the base image again with this runner version"
     )]
     AgentNotStarted {
-        /// The volume name.
-        volume: VolumeName,
+        /// The volume or data disk name.
+        disk: String,
         /// The agent path that the guest did not start.
         program: String,
         /// The underlying failure.
@@ -112,11 +112,59 @@ pub enum Error {
         #[source]
         source: runner_disk::Error,
     },
+    /// A data disk could not be created.
+    #[error("the manager could not create the data disk `{disk}`: {source}")]
+    DataDiskCreate {
+        /// The data disk name.
+        disk: DataDiskName,
+        /// The disk error.
+        #[source]
+        source: runner_disk::Error,
+    },
+    /// The data disk does not exist.
+    #[error("the data disk `{0}` does not exist")]
+    DataDiskNotFound(DataDiskName),
+    /// The data disk already exists.
+    #[error("the data disk `{0}` already exists")]
+    DataDiskExists(DataDiskName),
+    /// The text is not a valid data disk name.
+    #[error(
+        "`{0}` is not a valid data disk name. Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`."
+    )]
+    InvalidDataDiskName(String),
+    /// The guest could not mount a data disk.
+    #[error(
+        "the guest could not mount the data disk `{disk}` at `{path}` (exit code {code}): {detail}"
+    )]
+    DataMount {
+        /// The data disk name.
+        disk: DataDiskName,
+        /// The path inside the guest.
+        path: String,
+        /// The guest exit code.
+        code: i32,
+        /// The captured standard error, trimmed.
+        detail: String,
+    },
+    /// The guest could not unmount a data disk.
+    #[error(
+        "the guest could not unmount the data disk `{disk}` from `{path}` (exit code {code}): {detail}"
+    )]
+    DataUnmount {
+        /// The data disk name.
+        disk: DataDiskName,
+        /// The path inside the guest.
+        path: String,
+        /// The guest exit code.
+        code: i32,
+        /// The captured standard error, trimmed.
+        detail: String,
+    },
     /// The mount path is not valid.
     #[error(
-        "`{0}` is not a valid volume mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
+        "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
     )]
-    InvalidVolumePath(String),
+    InvalidMountPath(String),
     /// A VM has more volumes than the virtio device names allow.
     #[error("the job requests {0} volumes, but the virtio block device names allow at most 25")]
     TooManyVolumes(usize),
@@ -165,7 +213,13 @@ impl Error {
             Self::VolumeMount { .. } => "core.volume_mount",
             Self::VolumeUnmount { .. } => "core.volume_unmount",
             Self::VolumeSave { .. } => "core.volume_save",
-            Self::InvalidVolumePath(_) => "core.invalid_volume_path",
+            Self::DataDiskCreate { .. } => "core.data_disk_create",
+            Self::DataDiskNotFound(_) => "core.data_disk_not_found",
+            Self::DataDiskExists(_) => "core.data_disk_exists",
+            Self::InvalidDataDiskName(_) => "core.invalid_data_disk_name",
+            Self::DataMount { .. } => "core.data_mount",
+            Self::DataUnmount { .. } => "core.data_unmount",
+            Self::InvalidMountPath(_) => "core.invalid_mount_path",
             Self::TooManyVolumes(_) => "core.too_many_volumes",
             Self::DeviceIdOverflow(_) => "core.device_id_overflow",
             Self::SessionStopped => "core.session_stopped",
@@ -215,7 +269,13 @@ mod tests {
             "core.volume_mount",
             "core.volume_unmount",
             "core.volume_save",
-            "core.invalid_volume_path",
+            "core.data_disk_create",
+            "core.data_disk_not_found",
+            "core.data_disk_exists",
+            "core.invalid_data_disk_name",
+            "core.data_mount",
+            "core.data_unmount",
+            "core.invalid_mount_path",
             "core.too_many_volumes",
             "core.device_id_overflow",
             "core.session_stopped",
@@ -241,7 +301,7 @@ mod tests {
     fn agent_message_has_no_semicolon() -> Result<()> {
         let volume: VolumeName = "cache".parse()?;
         let error = Error::AgentNotStarted {
-            volume,
+            disk: volume.to_string(),
             program: "/.runner/agent".to_owned(),
             detail: "no such file".to_owned(),
         };

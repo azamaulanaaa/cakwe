@@ -22,4 +22,5 @@ tokio = { version = "1", features = ["fs", "rt"] }
 
 [dev-dependencies]
 anyhow = "1"
+tar = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

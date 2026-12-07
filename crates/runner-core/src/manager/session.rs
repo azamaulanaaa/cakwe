@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use runner_vm::{ExecRequest, GuestExit, Vm, VmState};
 
+use super::data::{self, AttachedData};
 use super::volume::{self, AttachedVolume};
 use crate::error::{Error, Result};
 use crate::job::{Step, StepResult, VolumeMount};
-use crate::resource::{ImageId, VmId, VmStatus, VolumeName};
+use crate::resource::{ImageId, VmId, VmStatus};
 
 /// The `PATH` given to a step that does not set one.
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -30,6 +31,11 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// the guest, so an image needs no shell and no mount tools. A distroless image
 /// works because every base image contains the agent.
 ///
+/// Data disks are mounted when the session starts, and they stay mounted until
+/// `stop` or `delete`. A data disk is read-only by default, and `DataMount`
+/// can request a writable private copy. The manager never saves a data disk, so
+/// a session cannot change the stored data.
+///
 /// A manual session does not save volume changes: `stop` and `delete` discard
 /// them. The recipes [`crate::RunnerManager::run`] and
 /// [`crate::RunnerManager::run_image`] save the volumes after a successful job.
@@ -38,24 +44,94 @@ pub struct VmSession {
     image: ImageId,
     vm: Option<Vm>,
     volumes: Vec<AttachedVolume>,
+    data: Vec<AttachedData>,
+    data_mounted: bool,
     _directory: tempfile::TempDir,
 }
 
 impl VmSession {
-    /// Create a session around a running VM.
+    /// Create a session around a running VM and mount its data disks.
     pub(crate) fn new(
         id: VmId,
         image: ImageId,
         vm: Vm,
         directory: tempfile::TempDir,
         volumes: Vec<AttachedVolume>,
-    ) -> Self {
-        Self {
+        data: Vec<AttachedData>,
+    ) -> Result<Self> {
+        let mut session = Self {
             id,
             image,
             vm: Some(vm),
             volumes,
+            data,
+            data_mounted: false,
             _directory: directory,
+        };
+        session.mount_data()?;
+        Ok(session)
+    }
+
+    /// Mount every attached data disk for the session.
+    fn mount_data(&mut self) -> Result<()> {
+        self.data_mounted = false;
+
+        let Some(vm) = self.vm.as_ref() else {
+            return Err(Error::SessionStopped);
+        };
+
+        let mut mounted: Vec<&AttachedData> = Vec::with_capacity(self.data.len());
+        for entry in &self.data {
+            let result = match agent_step(vm, &data::mount_step(entry), entry.name.as_str()) {
+                Ok(result) => result,
+                Err(error) => {
+                    unmount_data_all(vm, &mounted)?;
+                    return Err(error);
+                }
+            };
+
+            if result.code != 0 {
+                unmount_data_all(vm, &mounted)?;
+                return Err(data_mount_error(entry, &result));
+            }
+            mounted.push(entry);
+        }
+
+        self.data_mounted = true;
+        Ok(())
+    }
+
+    /// Unmount every data disk in reverse order, returning the first failure.
+    fn unmount_data(&mut self) -> Result<()> {
+        if !self.data_mounted {
+            return Ok(());
+        }
+        self.data_mounted = false;
+
+        let Some(vm) = self.vm.as_ref() else {
+            return Ok(());
+        };
+
+        let mut failure = None;
+        for entry in self.data.iter().rev() {
+            match agent_step(vm, &data::unmount_step(entry), entry.name.as_str()) {
+                Ok(result) if result.code == 0 => {}
+                Ok(result) => {
+                    if failure.is_none() {
+                        failure = Some(data_unmount_error(entry, &result));
+                    }
+                }
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -89,7 +165,7 @@ impl VmSession {
 
         let mut mounted: Vec<&VolumeMount> = Vec::with_capacity(step.volumes.len());
         for mount in &step.volumes {
-            volume::validate(mount)?;
+            volume::validate_path(&mount.path)?;
             let attached = self
                 .volumes
                 .iter()
@@ -99,7 +175,11 @@ impl VmSession {
                     vm: self.id,
                 })?;
 
-            let result = agent_step(vm, &volume::mount_step(attached, mount), &mount.volume)?;
+            let result = agent_step(
+                vm,
+                &volume::mount_step(attached, mount),
+                mount.volume.as_str(),
+            )?;
             if result.code != 0 {
                 unmount_all(vm, &mounted)?;
                 return Err(mount_error(mount, &result));
@@ -136,10 +216,12 @@ impl VmSession {
     /// changes are not saved; use [`crate::RunnerManager::run`] or
     /// [`crate::RunnerManager::run_image`] for a job that persists them.
     pub fn stop(&mut self) -> Result<()> {
-        match self.vm.take() {
+        let unmount = self.unmount_data();
+        let stopped = match self.vm.take() {
             Some(vm) => Ok(vm.stop()?),
             None => Ok(()),
-        }
+        };
+        unmount.and(stopped)
     }
 
     /// Stop the VM and remove its directory.
@@ -182,7 +264,7 @@ fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
     let mut failure = None;
 
     for mount in mounted.iter().rev().copied() {
-        match agent_step(vm, &volume::unmount_step(mount), &mount.volume) {
+        match agent_step(vm, &volume::unmount_step(mount), mount.volume.as_str()) {
             Ok(result) if result.code == 0 => {}
             Ok(result) => {
                 if failure.is_none() {
@@ -207,9 +289,9 @@ fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
 ///
 /// A timeout is a [`StepResult`] with `timed_out` set, not an error. An error
 /// here means the guest did not start the process.
-fn agent_step(vm: &Vm, step: &Step, volume: &VolumeName) -> Result<StepResult> {
+fn agent_step(vm: &Vm, step: &Step, disk: &str) -> Result<StepResult> {
     run_step(vm, step).map_err(|error| Error::AgentNotStarted {
-        volume: volume.clone(),
+        disk: disk.to_owned(),
         program: step.program.clone(),
         detail: error.to_string(),
     })
@@ -235,6 +317,52 @@ fn unmount_error(mount: &VolumeMount, result: &StepResult) -> Error {
     }
 }
 
+/// Unmount every data disk in reverse order, returning the first failure.
+fn unmount_data_all(vm: &Vm, mounted: &[&AttachedData]) -> Result<()> {
+    let mut failure = None;
+
+    for entry in mounted.iter().rev().copied() {
+        match agent_step(vm, &data::unmount_step(entry), entry.name.as_str()) {
+            Ok(result) if result.code == 0 => {}
+            Ok(result) => {
+                if failure.is_none() {
+                    failure = Some(data_unmount_error(entry, &result));
+                }
+            }
+            Err(error) => {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Build the error for a failed data mount.
+fn data_mount_error(data: &AttachedData, result: &StepResult) -> Error {
+    Error::DataMount {
+        disk: data.name.clone(),
+        path: data.mount.path.clone(),
+        code: result.code,
+        detail: detail(&result.stderr),
+    }
+}
+
+/// Build the error for a failed data unmount.
+fn data_unmount_error(data: &AttachedData, result: &StepResult) -> Error {
+    Error::DataUnmount {
+        disk: data.name.clone(),
+        path: data.mount.path.clone(),
+        code: result.code,
+        detail: detail(&result.stderr),
+    }
+}
+
 /// Trim captured standard error to a bounded detail string.
 fn detail(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -249,6 +377,7 @@ fn detail(bytes: &[u8]) -> String {
 
 impl Drop for VmSession {
     fn drop(&mut self) {
+        let _ = self.unmount_data();
         if let Some(vm) = self.vm.take() {
             let _ = vm.stop();
         }

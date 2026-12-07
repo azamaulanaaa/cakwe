@@ -58,8 +58,13 @@ async fn run() -> anyhow::Result<()> {
 
     let stats = manager.stats().await?;
     println!(
-        "stats: images={} layer_bytes={} base_disks={} base_bytes={}",
-        stats.images, stats.layer_bytes, stats.base_disks, stats.base_bytes
+        "stats: images={} layer_bytes={} base_disks={} base_bytes={} data_disks={} data_bytes={}",
+        stats.images,
+        stats.layer_bytes,
+        stats.base_disks,
+        stats.base_bytes,
+        stats.data_disks,
+        stats.data_bytes
     );
 
     let volume_name: VolumeName = "build-cache".parse()?;
@@ -80,13 +85,15 @@ async fn run() -> anyhow::Result<()> {
 
     let stats = manager.stats().await?;
     println!(
-        "stats: images={} layer_bytes={} base_disks={} base_bytes={} volumes={} volume_bytes={}",
+        "stats: images={} layer_bytes={} base_disks={} base_bytes={} volumes={} volume_bytes={} data_disks={} data_bytes={}",
         stats.images,
         stats.layer_bytes,
         stats.base_disks,
         stats.base_bytes,
         stats.volumes,
-        stats.volume_bytes
+        stats.volume_bytes,
+        stats.data_disks,
+        stats.data_bytes
     );
 
     // A recipe that writes to the volume. run() saves the volume after a
@@ -113,7 +120,7 @@ async fn run() -> anyhow::Result<()> {
     // runtime. Volume mounts use the injected guest agent, so the image needs
     // no shell and no mount tools.
     let mut session = manager
-        .boot(&info.id, std::slice::from_ref(&volume_name))
+        .boot(&info.id, std::slice::from_ref(&volume_name), &[])
         .await?;
     println!(
         "boot: vm={} status={:?} image={}",
@@ -149,7 +156,7 @@ async fn run() -> anyhow::Result<()> {
     // Offline path: the image is already indexed, so no registry request. The
     // reader proves that the writer's volume was saved.
     let reader = Step::sh("cat /cache/file").volume(volume_name.clone(), "/cache");
-    let read = manager.run_image(&info.id, &[reader]).await?;
+    let read = manager.run_image(&info.id, &[reader], &[]).await?;
     println!(
         "run_image read: image={} success={}",
         read.image_id,

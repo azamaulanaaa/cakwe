@@ -27,6 +27,8 @@
 //!   [`RunnerManager::prune`], [`RunnerManager::stats`]
 //! * volumes: [`RunnerManager::volumes`], [`RunnerManager::volume`],
 //!   [`RunnerManager::create_volume`], [`RunnerManager::remove_volume`]
+//! * data disks: [`RunnerManager::data_disks`], [`RunnerManager::data_disk`],
+//!   [`RunnerManager::create_data_disk`], [`RunnerManager::remove_data_disk`]
 //! * VMs: [`RunnerManager::boot`], the only way to create a [`VmSession`];
 //!   the session has `exec`, `pause`, `resume`, `stop`, and `delete`
 //! * recipes: [`RunnerManager::run`] for a reference and
@@ -53,13 +55,25 @@
 //! job discards the changes, so a broken build cannot overwrite a good cache.
 //! A manual [`VmSession`] discards volume changes on `stop` or `delete`.
 //!
+//! # Data disks
+//!
+//! A data disk holds user data. It has a name and a mount path. Create it
+//! once from a tar with [`RunnerManager::create_data_disk`]. Then mount it for
+//! a job with [`Job::data_disk`] or [`RunnerManager::boot`].
+//!
+//! The block device and the mount are read-only by default.
+//! [`DataMount::writable`] gives one job a private writable copy instead. The
+//! manager never saves a data disk. Both modes discard the job's changes, so
+//! the next job starts from the stored image.
+//!
 //! # Terms
 //!
 //! - A *volume* is a named, durable cache disk that jobs can attach.
+//! - A *data disk* is a named disk that jobs mount, read-only by default.
 //! - A *base disk* is the immutable disk that the manager builds from an image.
 //! - An *overlay* is the writable disk on top of a base disk.
 //! - A *distroless* image has no shell and no package manager.
-//! - The *runner agent* is the static in-guest helper that mounts volumes and
+//! - The *runner agent* is the static in-guest helper that mounts disks and
 //!   keeps the VM alive.
 //!
 //! The probe sends signal 0 to the guest entrypoint. It proves that the guest
@@ -121,6 +135,8 @@ pub mod manager;
 pub mod resource;
 
 pub use error::{Error, Result};
-pub use job::{Job, Outcome, Step, StepResult};
+pub use job::{DataMount, Job, Outcome, Step, StepResult};
 pub use manager::{RunnerManager, RunnerManagerBuilder, VmSession};
-pub use resource::{Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume, VolumeName};
+pub use resource::{
+    DataDisk, DataDiskName, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume, VolumeName,
+};

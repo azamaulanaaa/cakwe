@@ -53,7 +53,7 @@ impl fmt::Display for ImageId {
 /// The name of a durable volume.
 ///
 /// A volume is a named cache disk that jobs can opt into. The name accepts
-/// letters, digits, `-`, `_`, `.`, and `:`; it is case-sensitive.
+/// letters, digits, `-`, `_`, `.`, and `:`. The name is case-sensitive.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VolumeName(String);
 
@@ -68,12 +68,7 @@ impl FromStr for VolumeName {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self> {
-        if text.is_empty()
-            || text.len() > 180
-            || !text.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-            })
-        {
+        if !valid_name(text) {
             return Err(Error::InvalidVolumeName(text.to_owned()));
         }
         Ok(Self(text.to_owned()))
@@ -94,6 +89,57 @@ pub struct Volume {
     pub name: VolumeName,
     /// The stored, compressed size in bytes.
     pub stored_bytes: u64,
+}
+
+/// The name of a data disk.
+///
+/// A data disk holds user data for a job. The default mount is read-only. A job
+/// can request a writable private copy. The name accepts letters, digits, `-`,
+/// `_`, `.`, and `:`. The name is case-sensitive.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DataDiskName(String);
+
+impl DataDiskName {
+    /// Return the name text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for DataDiskName {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        if !valid_name(text) {
+            return Err(Error::InvalidDataDiskName(text.to_owned()));
+        }
+        Ok(Self(text.to_owned()))
+    }
+}
+
+impl fmt::Display for DataDiskName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// A data disk and its stored size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataDisk {
+    /// The data disk name.
+    pub name: DataDiskName,
+    /// The stored, compressed size in bytes.
+    pub stored_bytes: u64,
+}
+
+/// Check a volume or data disk name.
+fn valid_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 180
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
 /// The identity of one booted VM in this process.
@@ -169,6 +215,10 @@ pub struct Stats {
     pub volumes: usize,
     /// The stored size of the durable volumes, in bytes.
     pub volume_bytes: u64,
+    /// The number of data disks.
+    pub data_disks: usize,
+    /// The stored size of the data disks, in bytes.
+    pub data_bytes: u64,
 }
 
 /// What [`crate::RunnerManager::prune`] removed.
@@ -183,7 +233,7 @@ pub struct Pruned {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageId, VolumeName};
+    use super::{DataDiskName, ImageId, VolumeName};
 
     #[test]
     fn parses_a_hex_id() -> crate::error::Result<()> {
@@ -210,5 +260,19 @@ mod tests {
         assert!("".parse::<VolumeName>().is_err());
         assert!("bad/name".parse::<VolumeName>().is_err());
         assert!("x".repeat(181).parse::<VolumeName>().is_err());
+    }
+
+    #[test]
+    fn parses_a_data_disk_name() -> crate::error::Result<()> {
+        let name: DataDiskName = "fixtures:one".parse()?;
+        assert_eq!(name.as_str(), "fixtures:one");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_bad_data_disk_name() {
+        assert!("".parse::<DataDiskName>().is_err());
+        assert!("bad/name".parse::<DataDiskName>().is_err());
+        assert!("x".repeat(181).parse::<DataDiskName>().is_err());
     }
 }

@@ -73,7 +73,9 @@ async fn run() -> anyhow::Result<()> {
     }
     manager.create_volume(&name, MIN_IMAGE_SIZE).await?;
 
-    let mut session = manager.boot(&image.id, std::slice::from_ref(&name)).await?;
+    let mut session = manager
+        .boot(&image.id, std::slice::from_ref(&name), &[])
+        .await?;
     println!("session: vm={} status={:?}", session.id(), session.status());
 
     let volume = name.clone();

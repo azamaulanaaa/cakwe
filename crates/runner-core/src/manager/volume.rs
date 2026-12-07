@@ -66,12 +66,12 @@ pub(crate) async fn attach(
             return Err(Error::VolumeNotFound(name.clone()));
         }
 
-        let path = directory.join(format!("volume-{index}.qcow2"));
+        let (id, path) = slot(directory, "volume", index)?;
         cache.materialize(&path).await?;
 
         attached.push(AttachedVolume {
             name: name.clone(),
-            id: device_id(index)?,
+            id,
             cache,
             path,
             _lock: lock,
@@ -89,29 +89,28 @@ pub(crate) fn disks(volumes: &[AttachedVolume]) -> Vec<DiskAttachment> {
         .collect()
 }
 
-/// Check that `mount` names a safe absolute path.
+/// Check that `path` is a safe absolute mount path.
 ///
 /// The manager passes the path to the agent as one argument, so this set is a
 /// policy, not a quoting rule: it rejects relative paths, NUL, and long paths
 /// before they reach the guest.
-pub(crate) fn validate(mount: &VolumeMount) -> Result<()> {
-    let path = &mount.path;
+pub(crate) fn validate_path(path: &str) -> Result<()> {
     if !path.starts_with('/')
         || path.len() > 512
         || !path.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':')
         })
     {
-        return Err(Error::InvalidVolumePath(path.clone()));
+        return Err(Error::InvalidMountPath(path.to_owned()));
     }
     Ok(())
 }
 
 /// The injected agent in the guest.
-const AGENT: &str = super::agent::PATH;
+pub(crate) const AGENT: &str = super::agent::PATH;
 
 /// The time limit for one agent command.
-const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Build the guest command that mounts `volume` at `mount.path`.
 ///
@@ -135,8 +134,17 @@ pub(crate) fn unmount_step(mount: &VolumeMount) -> Step {
 /// The maximum number of volumes that the device ids allow.
 const MAX_VOLUMES: usize = (LAST_DEVICE - FIRST_DEVICE + 1) as usize;
 
+/// Return the device id and local path for attachment `index`.
+///
+/// `kind` names the file, for example `volume` or `data`.
+pub(crate) fn slot(directory: &Path, kind: &str, index: usize) -> Result<(String, PathBuf)> {
+    let id = device_id(index)?;
+    let path = directory.join(format!("{kind}-{index}.qcow2"));
+    Ok((id, path))
+}
+
 /// Return the device id for the volume at `index`.
-fn device_id(index: usize) -> Result<String> {
+pub(crate) fn device_id(index: usize) -> Result<String> {
     let offset = u8::try_from(index).map_err(|_| Error::DeviceIdOverflow(index))?;
     let letter = FIRST_DEVICE
         .checked_add(offset)
@@ -193,23 +201,15 @@ mod tests {
     }
 
     #[test]
-    fn validates_mount_paths() -> Result<()> {
-        let name: VolumeName = "cache".parse()?;
-        validate(&VolumeMount {
-            volume: name.clone(),
-            path: "/work/target".to_owned(),
-        })?;
+    fn validates_mount_paths() {
+        assert!(validate_path("/work/target").is_ok());
 
         for path in ["relative", "/has space", "/quote'"] {
             assert!(matches!(
-                validate(&VolumeMount {
-                    volume: name.clone(),
-                    path: path.to_owned()
-                }),
-                Err(Error::InvalidVolumePath(_))
+                validate_path(path),
+                Err(Error::InvalidMountPath(_))
             ));
         }
-        Ok(())
     }
 
     #[test]
