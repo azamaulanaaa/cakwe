@@ -29,6 +29,10 @@ impl StoredDisk {
     ///
     /// The function writes the gzip archive into `workdir`, stores it, and
     /// returns the handle.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn store(store: Store, image: &QcowImage, workdir: &Path) -> Result<Self> {
         let archive = workdir.join("base.qcow2.gz");
         let stored_size = compress(image.path(), &archive)?;
@@ -64,6 +68,11 @@ impl StoredDisk {
     ///
     /// The function reads the artifact and decompresses it. It returns the
     /// number of bytes written.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DiskNotFound`] when the artifact is not in the store.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn write(&self, path: &Path) -> Result<u64> {
         let temporary = tempfile::tempdir()?;
         let archive = temporary.path().join("disk.qcow2.gz");

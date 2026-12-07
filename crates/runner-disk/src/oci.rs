@@ -93,6 +93,11 @@ impl PreparedLayers {
     /// Apply every layer to `disk`.
     ///
     /// Add the layers in the order that the caller supplied them.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when a layer file cannot be opened or read.
+    /// Returns [`crate::Error::Format`] when the formatter rejects a layer.
+    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
     pub fn inject(&self, disk: &mut Ext4Disk) -> Result<()> {
         for path in &self.files {
             disk.add_tar(File::open(path)?)?;
@@ -146,6 +151,12 @@ impl OciLayers {
     }
 
     /// Materialize and measure the layers.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::LayerDigest`] when layer bytes do not match a digest.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
     pub async fn prepare(self) -> Result<PreparedLayers> {
         let Self {
             store,
@@ -222,6 +233,10 @@ impl OciLayers {
 /// the same layer and the same base-disk key.
 ///
 /// `path` must be absolute. The tar entry drops the leading slash.
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidLayerPath`] when the path is not absolute.
+/// Returns [`crate::Error::Io`] when a tar write fails.
 pub fn file_layer(path: &str, mode: u32, bytes: &[u8]) -> Result<(Digest, Vec<u8>)> {
     if !path.starts_with('/') || path.len() < 2 {
         return Err(Error::InvalidLayerPath(PathBuf::from(path)));

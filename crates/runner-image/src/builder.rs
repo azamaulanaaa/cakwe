@@ -26,6 +26,9 @@ impl ImageBuilder {
     ///
     /// The guest platform defaults to [`Platform::guest`]. The registry auth
     /// defaults to anonymous.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Reference`] when the reference is not valid.
     pub fn new(reference: &str, store: Store) -> Result<Self> {
         Ok(Self {
             source: ImageSource::parse(reference, Platform::guest())?,
@@ -53,6 +56,17 @@ impl ImageBuilder {
     /// that is already in the store is not downloaded again. The returned
     /// handle owns the store, so the metadata cannot be paired with a different
     /// store.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Registry`] when a registry request fails.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Stream`] when a layer write fails.
+    /// Returns [`crate::Error::ManifestJson`] when a manifest is not valid JSON.
+    /// Returns [`crate::Error::ConfigJson`] when a config is not valid JSON.
+    /// Returns [`crate::Error::LayerCount`] when layer counts differ.
+    /// Returns [`crate::Error::PlatformNotFound`] when no index entry matches the platform.
+    /// Returns [`crate::Error::NestedIndex`] when an index entry points to another index.
+    /// Returns [`crate::Error::InvalidLayerSize`] when a layer size is not valid.
     pub async fn pull(self) -> Result<PulledImage> {
         let resolved = self.resolver.resolve(&self.source, &self.auth).await?;
         let metadata = resolved.metadata;

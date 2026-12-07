@@ -113,11 +113,17 @@ impl DiskCache {
     }
 
     /// Return `true` when the store has the cache image.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn exists(&self) -> Result<bool> {
         self.disk.exists().await
     }
 
     /// Return the stored size in bytes, or `None` when the image is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn stored_size(&self) -> Result<Option<u64>> {
         self.disk.stored_size().await
     }
@@ -127,6 +133,12 @@ impl DiskCache {
     /// When the named image is present, the function restores it. When it is
     /// absent, the function builds an empty ext4 image, makes it qcow2, and
     /// stores it under the name.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidSize`] when the size is not a multiple of one block group.
+    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
         if let Some(size) = self.disk.load(path).await? {
             return Ok(CachedDisk {
@@ -157,6 +169,10 @@ impl DiskCache {
     /// The function replaces the previous image. It returns the stored size in
     /// bytes. Call it after the guest has unmounted the disk and the VM no
     /// longer uses it, so the image is consistent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn save(&self, path: &Path) -> Result<u64> {
         self.disk.save(path).await
     }
@@ -164,6 +180,9 @@ impl DiskCache {
     /// Delete the cache image from the store.
     ///
     /// The function does nothing when the image is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn delete(&self) -> Result<()> {
         self.disk.delete().await
     }

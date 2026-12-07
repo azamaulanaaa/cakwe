@@ -107,6 +107,11 @@ impl Store {
     /// The function verifies the digest while it uploads the object. The
     /// function publishes the object only when the digest matches. The writer
     /// uses one PUT for a small object and a multipart upload for a large one.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match `digest`.
+    /// Returns [`crate::Error::Stream`] when a read, write, or close fails.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn put(&self, digest: &Digest, mut reader: impl AsyncRead + Unpin) -> Result<()> {
         let mut writer = self.writer(digest);
         let mut hasher = sha2::Sha256::new();
@@ -156,6 +161,10 @@ impl Store {
     ///
     /// The function verifies the digest before it publishes the object. Use
     /// [`Store::put`] for a large object.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match `digest`.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn put_bytes(&self, digest: &Digest, bytes: &[u8]) -> Result<()> {
         let actual = Digest::from_bytes(bytes);
         if actual != *digest {
@@ -175,6 +184,12 @@ impl Store {
     /// The function verifies the digest while it copies. The function writes
     /// the bytes before it checks the digest, so the caller must discard the
     /// output when the function returns an error.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] when the object is absent.
+    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match `digest`.
+    /// Returns [`crate::Error::Stream`] when a read, write, or flush fails.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn get(&self, digest: &Digest, mut writer: impl AsyncWrite + Unpin) -> Result<()> {
         let mut reader = self.reader(digest).await?;
         let mut hasher = sha2::Sha256::new();
@@ -218,6 +233,11 @@ impl Store {
     /// Read a small object.
     ///
     /// The function returns `None` when the object is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match the digest.
+    /// Returns [`crate::Error::Stream`] when a read, write, or flush fails.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
         let mut bytes = Vec::new();
         match self.get(digest, &mut bytes).await {
@@ -228,6 +248,9 @@ impl Store {
     }
 
     /// Return `true` when the object is in the store.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn has(&self, digest: &Digest) -> Result<bool> {
         let object = content_path(digest);
         match self.objects.head(&object).await {
@@ -241,6 +264,9 @@ impl Store {
     ///
     /// The function does nothing when the object is absent. The function does
     /// not check references.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn delete(&self, digest: &Digest) -> Result<()> {
         match self.objects.delete(&content_path(digest)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
@@ -260,6 +286,10 @@ impl Store {
     ///
     /// The reader does not verify the digest. Use [`Store::get`] for a verified
     /// copy.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] when the object is absent.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn reader(&self, digest: &Digest) -> Result<Reader> {
         let object = content_path(digest);
         let result = match self.objects.get(&object).await {
@@ -279,6 +309,10 @@ impl Store {
     /// Named objects are not content-addressed. The function replaces any
     /// object with the same name, and it does not verify the bytes. Use named
     /// objects for mutable caches, not for image content.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
+    /// Returns [`crate::Error::Stream`] when a read, write, or close fails.
     pub async fn put_named(&self, name: &str, mut reader: impl AsyncRead + Unpin) -> Result<()> {
         let object = named_path(name)?;
         let mut writer = Writer::new(self.objects.clone(), object);
@@ -316,6 +350,11 @@ impl Store {
     /// Copy a named object to a writer.
     ///
     /// The function returns `false` when the object is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
+    /// Returns [`crate::Error::Stream`] when a copy or flush fails.
     pub async fn get_named(&self, name: &str, mut writer: impl AsyncWrite + Unpin) -> Result<bool> {
         let object = named_path(name)?;
         let result = match self.objects.get(&object).await {
@@ -339,6 +378,10 @@ impl Store {
     }
 
     /// Return `true` when the named object is in the store.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn has_named(&self, name: &str) -> Result<bool> {
         let object = named_path(name)?;
         match self.objects.head(&object).await {
@@ -351,6 +394,10 @@ impl Store {
     /// Delete a named object.
     ///
     /// The function does nothing when the object is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn delete_named(&self, name: &str) -> Result<()> {
         let object = named_path(name)?;
         match self.objects.delete(&object).await {
@@ -362,6 +409,10 @@ impl Store {
     /// Return the size of a named object in bytes.
     ///
     /// The function returns `None` when the object is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn size_named(&self, name: &str) -> Result<Option<u64>> {
         let object = named_path(name)?;
         match self.objects.head(&object).await {
@@ -380,6 +431,10 @@ impl Store {
     /// function lists the `named/` directory and filters the names. A backend
     /// with many named objects returns them all to the caller's process; the
     /// manager keeps that set small.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidPrefix`] when the prefix is not valid.
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
     pub async fn list_named(&self, prefix: &str) -> Result<Vec<String>> {
         if !prefix
             .bytes()

@@ -21,6 +21,9 @@ pub enum RunnerConfig {
 
 impl RunnerConfig {
     /// Parse a runner configuration from YAML text.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Yaml`] when the YAML text is not valid.
     pub fn from_yaml(text: &str) -> Result<Self> {
         serde_norway::from_str(text).map_err(Into::into)
     }

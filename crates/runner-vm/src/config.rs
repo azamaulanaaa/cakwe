@@ -252,6 +252,9 @@ impl VmBuilder {
     /// Build the configuration.
     ///
     /// The control endpoint is required.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingControl`] when no control endpoint is set.
     pub fn build(self) -> Result<VmConfig> {
         let control = self.control.ok_or(Error::MissingControl)?;
 

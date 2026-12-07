@@ -21,6 +21,11 @@ impl Digest {
     ///
     /// The function converts the hex part to lowercase. An uppercase digest and
     /// its lowercase form compare equal.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidDigest`] when the text has no colon.
+    /// Returns [`crate::Error::InvalidDigest`] when the hex part is not 64 hex characters.
+    /// Returns [`crate::Error::UnsupportedDigest`] when the algorithm is not `sha256`.
     pub fn parse(text: &str) -> Result<Self> {
         let Some((algorithm, hex)) = text.split_once(':') else {
             return Err(Error::InvalidDigest(text.to_owned()));
@@ -44,6 +49,9 @@ impl Digest {
     /// Hash a reader and return the digest.
     ///
     /// The function reads the reader to the end and does not verify anything.
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] when the reader fails.
     pub fn from_reader(mut reader: impl std::io::Read) -> std::io::Result<Self> {
         let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0_u8; 1024 * 1024];

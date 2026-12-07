@@ -72,6 +72,9 @@ impl ImageSource {
     ///
     /// The function applies the OCI rules to the reference. For example,
     /// `alpine` becomes `docker.io/library/alpine:latest`.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Reference`] when the reference is not valid.
     pub fn parse(reference: &str, platform: Platform) -> Result<Self> {
         let reference: Reference = reference.parse()?;
         Ok(Self {

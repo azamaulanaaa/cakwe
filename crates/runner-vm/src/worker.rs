@@ -50,6 +50,12 @@ pub fn is_worker() -> bool {
 /// The function reads the configuration file named by `CONFIG_ENV`, boots
 /// the VM, and runs until it exits. Startup failures are written to the status
 /// file before the error is returned.
+/// # Errors
+///
+/// Returns [`crate::Error::MissingWorkerConfig`] when the config path is missing.
+/// Returns [`crate::Error::Io`] when the config file cannot be read.
+/// Returns [`crate::Error::Config`] when the config file is not valid JSON.
+/// Returns the validation and startup errors from the worker run.
 pub fn worker_main() -> Result<()> {
     match worker_start() {
         Ok(()) => Ok(()),

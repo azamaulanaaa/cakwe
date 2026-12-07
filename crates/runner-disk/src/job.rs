@@ -36,6 +36,10 @@ impl DiskBuilder<FromBase> {
     ///
     /// The function writes the absolute base path into the overlay header, so
     /// the base must stay at that path while the job runs.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidPath`] when the base path is not valid UTF-8.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn build(self) -> Result<JobDisk> {
         let FromBase { base, path } = self.mode;
         create_job(&base, &path)
@@ -71,6 +75,9 @@ impl JobDisk {
     ///
     /// The function does not delete the base image. The function succeeds when
     /// the file is already gone.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when the overlay file cannot be removed.
     pub fn remove(self) -> Result<()> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
@@ -84,6 +91,10 @@ impl JobDisk {
 ///
 /// The function writes the absolute base path into the overlay header, so the
 /// base must stay at that path while the job runs.
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidPath`] when the base path is not valid UTF-8.
+/// Returns [`crate::Error::Io`] when a file operation fails.
 pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
     let size = crate::qcow2::size(base)?;
     let canonical = std::fs::canonicalize(base)?;

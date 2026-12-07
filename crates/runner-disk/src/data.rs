@@ -49,11 +49,17 @@ impl DiskData {
     }
 
     /// Return `true` when the store has the data disk.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn exists(&self) -> Result<bool> {
         self.disk.exists().await
     }
 
     /// Return the stored size in bytes, or `None` when the disk is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn stored_size(&self) -> Result<Option<u64>> {
         self.disk.stored_size().await
     }
@@ -65,6 +71,13 @@ impl DiskData {
     ///
     /// The function blocks the async thread while it writes files. Use a
     /// multi-thread runtime, or call the function from a blocking task.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::LayerDigest`] when layer bytes do not match a digest.
+    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
+    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
     pub async fn create(&self, mut tar: impl AsyncRead + Send + Unpin) -> Result<u64> {
         let directory = tempfile::tempdir()?;
         let input = directory.path().join("data.tar");
@@ -83,6 +96,11 @@ impl DiskData {
     /// Write the data disk to `path` and return its virtual size.
     ///
     /// Fails with [`Error::DataDiskNotFound`] when the name is not stored.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DataDiskNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn materialize(&self, path: &Path) -> Result<u64> {
         self.disk
             .load(path)
@@ -93,6 +111,9 @@ impl DiskData {
     /// Delete the data disk from the store.
     ///
     /// The function does nothing when the image is absent.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn delete(&self) -> Result<()> {
         self.disk.delete().await
     }

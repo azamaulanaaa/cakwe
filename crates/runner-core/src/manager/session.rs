@@ -167,6 +167,17 @@ impl VmSession {
     ///
     /// Every volume that the step declares is mounted first and unmounted
     /// afterwards, in reverse order, even when the step fails or times out.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
+    /// Returns [`crate::Error::InvalidMountPath`] when a mount path is not valid.
+    /// Returns [`crate::Error::VolumeNotAttached`] when a volume is not attached.
+    /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
+    /// Returns [`crate::Error::VolumeMount`] when the guest cannot mount a volume.
+    /// Returns [`crate::Error::VolumeUnmount`] when the guest cannot unmount a volume.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
     pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
 
@@ -218,12 +229,20 @@ impl VmSession {
     }
 
     /// Pause the VM.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
     pub fn pause(&mut self) -> Result<()> {
         self.vm.as_mut().ok_or(Error::SessionStopped)?.pause()?;
         Ok(())
     }
 
     /// Resume a paused VM.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
     pub fn resume(&mut self) -> Result<()> {
         self.vm.as_mut().ok_or(Error::SessionStopped)?.resume()?;
         Ok(())
@@ -235,6 +254,11 @@ impl VmSession {
     /// the session is dropped or [`VmSession::delete`] is called. Volume
     /// changes are not saved; use [`crate::RunnerManager::run`] or
     /// [`crate::RunnerManager::run_image`] for a job that persists them.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
+    /// Returns [`crate::Error::DataUnmount`] when the guest cannot unmount a data disk.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
     pub fn stop(&mut self) -> Result<()> {
         let unmount = self.unmount_data();
         let stopped = match self.vm.take() {
@@ -245,6 +269,9 @@ impl VmSession {
     }
 
     /// Stop the VM and remove its directory.
+    /// # Errors
+    ///
+    /// Returns the errors that [`VmSession::stop`] returns.
     pub fn delete(mut self) -> Result<()> {
         self.stop()
     }

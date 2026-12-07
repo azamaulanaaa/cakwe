@@ -64,6 +64,16 @@ impl Resolver {
     /// The function reads the manifest. If the manifest is an image index, the
     /// function selects the manifest for the platform. The function reads the
     /// image config. The function does not download layer blobs.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Registry`] when a registry request fails.
+    /// Returns [`crate::Error::Store`] when a digest is not valid.
+    /// Returns [`crate::Error::ManifestJson`] when a manifest is not valid JSON.
+    /// Returns [`crate::Error::ConfigJson`] when a config is not valid JSON.
+    /// Returns [`crate::Error::LayerCount`] when layer counts differ.
+    /// Returns [`crate::Error::PlatformNotFound`] when no index entry matches the platform.
+    /// Returns [`crate::Error::NestedIndex`] when an index entry points to another index.
+    /// Returns [`crate::Error::InvalidLayerSize`] when a layer size is not valid.
     pub async fn resolve(
         &self,
         source: &ImageSource,

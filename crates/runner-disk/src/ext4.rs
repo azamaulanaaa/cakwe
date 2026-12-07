@@ -66,6 +66,10 @@ impl Ext4Disk {
     ///
     /// `seed` sets the filesystem UUID. The same seed gives the same UUID. The
     /// size must be a multiple of [`GROUP_ALIGN`].
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidSize`] when the size is not a multiple of one block group.
+    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
     pub fn create(path: &Path, size: u64, seed: &[u8]) -> Result<Self> {
         if !size.is_multiple_of(GROUP_ALIGN) {
             return Err(Error::InvalidSize(size));
@@ -95,12 +99,20 @@ impl Ext4Disk {
     ///
     /// The reader returns a compressed or uncompressed tar. The function reads
     /// the compression from the header. It applies OCI whiteouts.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Format`] when the formatter rejects the tar stream.
+    /// Returns [`crate::Error::Io`] when a read fails.
+    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
     pub fn add_tar<R: Read>(&mut self, reader: R) -> Result<()> {
         self.formatter.unpack_tar(decompressed(reader)?)?;
         Ok(())
     }
 
     /// Write the filesystem metadata and close the image.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Format`] when the ext4 formatter fails to close the image.
     pub fn finish(self) -> Result<Ext4Image> {
         let Self {
             formatter,

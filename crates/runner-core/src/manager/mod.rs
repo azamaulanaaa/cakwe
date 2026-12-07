@@ -90,6 +90,9 @@ impl RunnerManager {
     /// prepared base disks and per-VM temporary directories.
     ///
     /// Both directories are created when they are missing.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when a directory or store cannot be created.
     pub fn local(store_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Result<Self> {
         Self::builder()
             .store_dir(store_dir)
@@ -118,6 +121,11 @@ impl RunnerManager {
     /// The function resolves the reference, pulls the missing layers and the
     /// manifest, and writes the index record last. Pulling the same reference
     /// again replaces its record, so a moved tag points at its new manifest.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Image`] when the image stage fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn pull(&self, reference: &str) -> Result<Image> {
         Ok(image::pull(&self.store, reference).await?.image())
     }
@@ -125,11 +133,20 @@ impl RunnerManager {
     /// Return one image from the local index.
     ///
     /// Fails with [`Error::ImageNotFound`] when the id is not indexed.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
     pub async fn image(&self, id: &ImageId) -> Result<Image> {
         Ok(image::load(&self.store, id).await?.image())
     }
 
     /// Return every image in the local index, ordered by reference.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
     pub async fn images(&self) -> Result<Vec<Image>> {
         Ok(image::list(&self.store)
             .await?
@@ -142,6 +159,11 @@ impl RunnerManager {
     ///
     /// Image sizes come from the index, so the function does not scan the
     /// content-addressed store. Base-disk sizes come from the cache directory.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn stats(&self) -> Result<Stats> {
         let images = image::list(&self.store).await?;
         let volumes = self.volumes().await?;
@@ -175,6 +197,12 @@ impl RunnerManager {
     ///
     /// Do not remove an image while a session booted from it is running: the
     /// running overlay may still read the base disk.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn remove_image(&self, id: &ImageId) -> Result<()> {
         if !image::remove(&self.store, id).await? {
             return Err(Error::ImageNotFound(id.clone()));
@@ -202,6 +230,11 @@ impl RunnerManager {
     ///
     /// Do not remove an image and then prune while a session from that image is
     /// running: a running overlay may still read its backing file.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn prune(&self) -> Result<Pruned> {
         let bases = self.cache_dir.join("bases");
         let keep = image::list(&self.store)
@@ -213,6 +246,9 @@ impl RunnerManager {
     }
 
     /// Return every volume, ordered by name.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn volumes(&self) -> Result<Vec<Volume>> {
         let mut volumes = Vec::new();
         for (text, size) in self.named_sizes(CACHE_PREFIX).await? {
@@ -246,6 +282,10 @@ impl RunnerManager {
     /// Return one volume.
     ///
     /// Fails with [`Error::VolumeNotFound`] when the name is not stored.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
     pub async fn volume(&self, name: &VolumeName) -> Result<Volume> {
         let cache = DiskCache::new(self.store.clone(), name.as_str());
         let size = cache
@@ -263,6 +303,12 @@ impl RunnerManager {
     /// `size` is the virtual disk size and must be a multiple of 128 MiB; the
     /// disk builder rejects other values. Fails with [`Error::VolumeExists`]
     /// when the name is taken.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::VolumeExists`] when the name is taken.
+    /// Returns [`crate::Error::VolumeNotFound`] when the new volume is not stored.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn create_volume(&self, name: &VolumeName, size: u64) -> Result<Volume> {
         let cache = DiskCache::new(self.store.clone(), name.as_str()).size(size);
         if cache.exists().await? {
@@ -289,6 +335,10 @@ impl RunnerManager {
     ///
     /// Fails with [`Error::VolumeNotFound`] when the name is not stored. Do not
     /// remove a volume while a session has it mounted.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
     pub async fn remove_volume(&self, name: &VolumeName) -> Result<()> {
         let cache = DiskCache::new(self.store.clone(), name.as_str());
         if !cache.exists().await? {
@@ -309,6 +359,11 @@ impl RunnerManager {
     /// build passes.
     ///
     /// Fails with [`Error::DataDiskExists`] when the name is taken.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DataDiskExists`] when the name is taken.
+    /// Returns [`crate::Error::DataDiskCreate`] when the disk stage fails.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
     pub async fn create_data_disk(
         &self,
         name: &DataDiskName,
@@ -334,6 +389,9 @@ impl RunnerManager {
     }
 
     /// Return every data disk, ordered by name.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn data_disks(&self) -> Result<Vec<DataDisk>> {
         let mut disks = Vec::new();
         for (text, size) in self.named_sizes(DATA_PREFIX).await? {
@@ -352,6 +410,10 @@ impl RunnerManager {
     /// Return one data disk.
     ///
     /// Fails with [`Error::DataDiskNotFound`] when the name is not stored.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DataDiskNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
     pub async fn data_disk(&self, name: &DataDiskName) -> Result<DataDisk> {
         let disk = DiskData::new(self.store.clone(), name.as_str());
         let size = disk
@@ -368,6 +430,10 @@ impl RunnerManager {
     ///
     /// Fails with [`Error::DataDiskNotFound`] when the name is not stored. Do
     /// not remove a data disk while a session has it mounted.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::DataDiskNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
     pub async fn remove_data_disk(&self, name: &DataDiskName) -> Result<()> {
         let disk = DiskData::new(self.store.clone(), name.as_str());
         if !disk.exists().await? {
@@ -407,6 +473,17 @@ impl RunnerManager {
     /// once for the whole session at the path in each [`DataMount`], read-only
     /// by default. Mounting runs the injected agent in the guest. The image
     /// needs no shell and no mount tools, so a distroless image works.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
+    /// Returns [`crate::Error::VolumeNotFound`] when a volume is not stored.
+    /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
+    /// Returns [`crate::Error::DataDiskNotFound`] when a data disk is not stored.
+    /// Returns [`crate::Error::InvalidMountPath`] when a data mount path is not valid.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
     pub async fn boot(
         &self,
         id: &ImageId,
@@ -482,6 +559,13 @@ impl RunnerManager {
     ///
     /// Use [`RunnerManager::run_image`] to run an already indexed image without
     /// a registry request.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
+    /// Returns [`crate::Error::Image`] when the image stage fails.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
     pub async fn run(&self, job: &Job) -> Result<Outcome> {
         if job.image.trim().is_empty() {
             return Err(Error::MissingImage);
@@ -506,6 +590,12 @@ impl RunnerManager {
     /// [`RunnerManager::run`]. Every data disk in `data` is attached and mounted
     /// for the whole session, read-only unless the mount requests a writable
     /// copy.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
     pub async fn run_image(
         &self,
         id: &ImageId,
@@ -670,6 +760,11 @@ impl RunnerManagerBuilder {
     ///
     /// Fails when the store or the cache directory is missing. Creates the
     /// store directory and the cache directory when they do not exist.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingStore`] when no store is set.
+    /// Returns [`crate::Error::MissingCacheDir`] when no cache directory is set.
+    /// Returns [`crate::Error::Io`] when a directory cannot be created.
     pub fn build(self) -> Result<RunnerManager> {
         let source = self.source.ok_or(Error::MissingStore)?;
         let cache_dir = self.cache_dir.ok_or(Error::MissingCacheDir)?;

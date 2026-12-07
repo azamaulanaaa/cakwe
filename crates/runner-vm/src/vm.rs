@@ -43,6 +43,26 @@ impl Vm {
     /// The call returns as soon as the worker has built the VMM. A worker that
     /// fails during startup reports the error instead of blocking the caller
     /// for the whole control timeout.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidVcpus`] when the vCPU count is zero.
+    /// Returns [`crate::Error::InvalidMemory`] when the memory is zero.
+    /// Returns [`crate::Error::EmptyIdle`] when the idle command is empty.
+    /// Returns [`crate::Error::InvalidTimeout`] when a timeout is too large.
+    /// Returns [`crate::Error::MissingRootDisk`] when the root disk is not a file.
+    /// Returns [`crate::Error::MissingDisk`] when an attached disk is not a file.
+    /// Returns [`crate::Error::DiskIdEmpty`] when a disk id is empty.
+    /// Returns [`crate::Error::DiskIdIsRoot`] when a disk id names the root disk.
+    /// Returns [`crate::Error::DuplicateDiskId`] when a disk id repeats.
+    /// Returns [`crate::Error::NonUtf8Path`] when a path is not valid UTF-8.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Config`] when the worker config cannot be written.
+    /// Returns [`crate::Error::WorkerSpawn`] when the worker cannot start.
+    /// Returns [`crate::Error::MissingWorkerStdin`] when worker stdin is unavailable.
+    /// Returns [`crate::Error::WorkerStartup`] when the worker reports a startup failure.
+    /// Returns [`crate::Error::WorkerExitedBeforeStart`] when the worker exits first.
+    /// Returns [`crate::Error::StartupTimeout`] when the worker stays silent.
+    /// Returns [`crate::Error::Control`] when the control channel cannot open.
     pub fn start(config: VmConfig) -> Result<Self> {
         config.validate()?;
 
@@ -120,6 +140,11 @@ impl Vm {
     /// The returned [`GuestProcess`] carries a signal pipe. Use
     /// [`GuestProcess::signaler`] from another thread to deliver `SIGINT` or
     /// another signal while [`GuestProcess::wait`] is running.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
     pub fn exec(
         &self,
         request: &ExecRequest,
@@ -144,6 +169,10 @@ impl Vm {
     ///
     /// This stops the VM when the idle workload handles the signal. To signal a
     /// step process, use [`GuestProcess::signal`] instead.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
     pub fn signal_entrypoint(&self, signal: i32) -> Result<()> {
         self.ensure_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(signal)?)
@@ -155,6 +184,10 @@ impl Vm {
     /// init answers it only after it has mounted the standard filesystems,
     /// pivoted to the block root, and started the entrypoint. No guest binary is
     /// executed, so the check also works for images without a shell.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
     pub fn probe(&self) -> Result<()> {
         self.ensure_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(0)?)
@@ -165,6 +198,10 @@ impl Vm {
     /// This stops the guest vCPUs but keeps the worker process and guest RAM
     /// alive. It does not create a durable checkpoint. If the worker exits or
     /// the host reboots, the paused state is lost.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
+    /// Returns [`crate::Error::Io`] when the worker command write fails.
     pub fn pause(&mut self) -> Result<()> {
         self.ensure(VmState::Running, "running")?;
         self.write_command("pause")?;
@@ -176,6 +213,10 @@ impl Vm {
     ///
     /// This continues the same worker process. It does not restore a durable
     /// checkpoint.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM is not paused.
+    /// Returns [`crate::Error::Io`] when the worker command write fails.
     pub fn resume(&mut self) -> Result<()> {
         self.ensure(VmState::Paused, "paused")?;
         self.write_command("resume")?;
@@ -187,6 +228,11 @@ impl Vm {
     ///
     /// If the worker does not exit within the configured shutdown timeout, it
     /// is killed.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::Error::Io`] when the worker wait fails.
+    /// Returns [`crate::Error::WorkerExit`] when the worker exits with an error.
     pub fn stop(mut self) -> Result<()> {
         self.ensure_live("running or paused")?;
 
@@ -202,6 +248,11 @@ impl Vm {
     }
 
     /// Wait for the worker to exit without sending a signal.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::Error::Io`] when the worker wait fails.
+    /// Returns [`crate::Error::WorkerExit`] when the worker exits with an error.
     pub fn wait(mut self) -> Result<()> {
         self.ensure_live("running or paused")?;
         let result = self.wait_for_worker();
@@ -278,6 +329,10 @@ impl Drop for Vm {
 
 impl VmBuilder {
     /// Build the configuration and start the supervised VM.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingControl`] when no control endpoint is set.
+    /// Returns the errors that [`Vm::start`] returns.
     pub fn start(self) -> Result<Vm> {
         Vm::start(self.build()?)
     }
@@ -291,6 +346,11 @@ impl VmBuilder {
 ///
 /// The function blocks until the VM exits. Call it from a dedicated thread if
 /// the caller must remain responsive.
+/// # Errors
+///
+/// Returns the errors that [`Vm::start`] returns.
+/// Returns the error that the session returns.
+/// Returns the errors that [`Vm::stop`] returns after a successful session.
 pub fn run<T>(config: &VmConfig, session: impl FnOnce(&Controller) -> Result<T>) -> Result<T> {
     let vm = Vm::start(config.clone())?;
     let result = session(vm.controller());
@@ -416,6 +476,9 @@ impl GuestProcess {
     }
 
     /// Return a cloneable handle for sending signals.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe cannot be cloned.
     pub fn signaler(&self) -> Result<Signaler> {
         Ok(Signaler {
             sender: self.sender.try_clone().map_err(Error::SignalWrite)?,
@@ -425,6 +488,11 @@ impl GuestProcess {
     /// Send `signal` to this process.
     ///
     /// The signal is delivered while [`wait`](Self::wait) runs.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn signal(&self, signal: i32) -> Result<()> {
         if self.waited {
             return Err(Error::AlreadyWaited);
@@ -433,16 +501,31 @@ impl GuestProcess {
     }
 
     /// Send `SIGINT` to this process.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn interrupt(&self) -> Result<()> {
         self.signal(libc::SIGINT)
     }
 
     /// Send `SIGTERM` to this process.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn terminate(&self) -> Result<()> {
         self.signal(libc::SIGTERM)
     }
 
     /// Send `SIGKILL` to this process.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn kill(&self) -> Result<()> {
         self.signal(libc::SIGKILL)
     }
@@ -451,6 +534,10 @@ impl GuestProcess {
     ///
     /// Returns the shell-style exit code: the exit status, or `128 + signal`
     /// when the guest process was killed by a signal.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
     pub fn wait(&mut self) -> Result<i32> {
         if self.waited {
             return Err(Error::AlreadyWaited);
@@ -467,6 +554,13 @@ impl GuestProcess {
     ///
     /// The function consumes the process: after a timeout the guest process is
     /// gone and cannot be waited for again.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::Error::InvalidSignal`] when the kill signal is outside 0 to 255.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// Returns [`crate::Error::WaitTaskEnded`] when the wait task ends without a status.
     pub fn wait_timeout(self, timeout: Duration) -> Result<GuestExit> {
         if self.waited {
             return Err(Error::AlreadyWaited);
@@ -536,21 +630,41 @@ pub struct Signaler {
 
 impl Signaler {
     /// Send `signal` to the process.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn signal(&self, signal: i32) -> Result<()> {
         write_signal(&self.sender, signal)
     }
 
     /// Send `SIGINT` to the process.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn interrupt(&self) -> Result<()> {
         self.signal(libc::SIGINT)
     }
 
     /// Send `SIGTERM` to the process.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn terminate(&self) -> Result<()> {
         self.signal(libc::SIGTERM)
     }
 
     /// Send `SIGKILL` to the process.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn kill(&self) -> Result<()> {
         self.signal(libc::SIGKILL)
     }

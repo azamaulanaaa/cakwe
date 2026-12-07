@@ -114,6 +114,15 @@ impl DiskBuilder<FromLayers> {
     ///
     /// The function blocks the async thread while it writes files. Use a
     /// multi-thread runtime, or call the function from a blocking task.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::SizeTooSmall`] when the requested size is smaller than the planned size.
+    /// Returns [`crate::Error::InvalidSize`] when the size is not a multiple of one block group.
+    /// Returns [`crate::Error::LayerDigest`] when layer bytes do not match a digest.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
+    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
     pub async fn build(self) -> Result<StoredDisk> {
         let FromLayers {
             store,

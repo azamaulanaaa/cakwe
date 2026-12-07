@@ -35,6 +35,9 @@ impl QcowImage {
 /// Read the virtual size from a qcow2 image.
 ///
 /// The function reads the header only. It does not open a backing file.
+/// # Errors
+///
+/// Returns [`crate::Error::Io`] when the qcow2 image cannot be read.
 pub fn size(path: &Path) -> Result<u64> {
     let file = OpenOptions::new().read(true).open(path)?;
     let storage = ImagoFile::try_from(file)?;
@@ -49,6 +52,9 @@ pub fn size(path: &Path) -> Result<u64> {
 ///
 /// The function copies only non-zero chunks, so a sparse raw image stays
 /// sparse. The qcow2 image has no backing file.
+/// # Errors
+///
+/// Returns [`crate::Error::Io`] when a file operation fails.
 pub fn convert(source: &Path, target: &Path) -> Result<QcowImage> {
     let size = std::fs::metadata(source)?.len();
 
@@ -67,9 +73,7 @@ pub fn convert(source: &Path, target: &Path) -> Result<QcowImage> {
     let driver = Qcow2::<ImagoFile>::create_builder(target_storage)
         .size(size)
         .create_open(DenyImplicitOpenGate::default(), |image| {
-            Ok(Qcow2::<ImagoFile>::builder(image)
-                .backing(None)
-                .write(true))
+            Ok(Qcow2::<ImagoFile>::builder(image).backing(None).write(true))
         })?;
     let target_driver = FormatAccess::new(driver);
 
