@@ -61,11 +61,16 @@ pub use session::VmSession;
 /// agent at `/.runner/agent`, which keeps the VM alive without a shell, so a
 /// distroless image boots. Use [`RunnerBuilder::idle`] to run a
 /// different entrypoint.
+///
+/// Guest network access is a setting at VM boot. Use
+/// [`RunnerBuilder::network`] with `false` to disable network access for
+/// every VM. Code cannot change this value for a running VM.
 #[derive(Clone)]
 pub struct Runner {
     store: Store,
     cache_dir: PathBuf,
     idle: Option<Vec<String>>,
+    network: bool,
     agent: Arc<Agent>,
 }
 
@@ -74,6 +79,7 @@ impl std::fmt::Debug for Runner {
         f.debug_struct("Runner")
             .field("cache_dir", &self.cache_dir)
             .field("idle", &self.idle)
+            .field("network", &self.network)
             .field("agent", &self.agent.digest())
             .finish_non_exhaustive()
     }
@@ -115,6 +121,11 @@ impl Runner {
     /// as a location to measure or clean, not as a set of files to read.
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    /// Return `true` when a new VM gets guest network access at boot.
+    pub fn network(&self) -> bool {
+        self.network
     }
 
     /// Pull `reference` and add it to the local index.
@@ -529,6 +540,9 @@ impl Runner {
     /// its own variables with [`Step::env`] and removes variables with
     /// [`Step::env_unset`]. Use [`Runner::run`] with [`Job::env`] for
     /// variables that every step shares.
+    ///
+    /// The new VM gets guest network access only if the manager enables
+    /// network access. See [`Runner::network`].
     /// # Errors
     ///
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
@@ -550,16 +564,18 @@ impl Runner {
         let (directory, attached) = self.prepare_volumes(volumes).await?;
         let attached_data =
             data::attach(&self.store, directory.path(), data, attached.len()).await?;
+        let network = self.network;
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
-            manager.start_session(
-                &prepared,
+            manager.start_session(SessionStart {
+                prepared: &prepared,
                 directory,
-                attached,
-                attached_data,
-                SessionEnv::default(),
-            )
+                volumes: attached,
+                data: attached_data,
+                network,
+                env: SessionEnv::default(),
+            })
         })
         .await
         .map_err(Error::Join)?
@@ -579,14 +595,15 @@ impl Runner {
     }
 
     /// Start a VM on the current thread.
-    fn start_session(
-        &self,
-        prepared: &Prepared,
-        directory: tempfile::TempDir,
-        volumes: Vec<volume::AttachedVolume>,
-        data: Vec<data::AttachedData>,
-        env: SessionEnv,
-    ) -> Result<VmSession> {
+    fn start_session(&self, start: SessionStart<'_>) -> Result<VmSession> {
+        let SessionStart {
+            prepared,
+            directory,
+            volumes,
+            data,
+            network,
+            env,
+        } = start;
         let overlay = directory.path().join("job.qcow2");
         create_job(&prepared.base, &overlay)?;
 
@@ -596,7 +613,14 @@ impl Runner {
             .into_iter()
             .chain(data::disks(&data))
             .collect();
-        let vm = vm::start(&overlay, &socket, &console, self.idle.as_deref(), disks)?;
+        let vm = vm::start(
+            &overlay,
+            &socket,
+            &console,
+            self.idle.as_deref(),
+            network,
+            disks,
+        )?;
 
         // The image variables form the lowest layer. The caller layer that
         // `env` carries here sits above the image layer and below the step.
@@ -636,6 +660,9 @@ impl Runner {
     /// [`Step::env_unset`] removes the value below it for that step only.
     /// A name in [`Job::env_unset`] removes the value from every step.
     ///
+    /// The job VM gets guest network access only if the job enables network
+    /// access and the manager enables network access.
+    ///
     /// Use [`Runner::run_image`] to run an already indexed image without
     /// a registry request.
     /// # Errors
@@ -661,8 +688,9 @@ impl Runner {
             env: job.env.clone(),
             env_unset: job.env_unset.clone(),
         };
+        let network = self.network && job.network;
         let steps = self
-            .execute(prepared, job.steps.clone(), job.data.clone(), env)
+            .execute(prepared, job.steps.clone(), job.data.clone(), env, network)
             .await?;
 
         Ok(Outcome {
@@ -677,7 +705,8 @@ impl Runner {
     /// the image is in the local index. It stops at the first failing step, like
     /// [`Runner::run`]. Every data disk in `data` is attached and mounted
     /// for the whole session, read-only unless the mount requests a writable
-    /// copy.
+    /// copy. The session VM gets guest network access only if the manager
+    /// enables network access.
     /// # Errors
     ///
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
@@ -702,6 +731,7 @@ impl Runner {
                 steps.to_vec(),
                 data.to_vec(),
                 SessionEnv::default(),
+                self.network,
             )
             .await?;
 
@@ -719,6 +749,7 @@ impl Runner {
         steps: Vec<Step>,
         data: Vec<DataMount>,
         env: SessionEnv,
+        network: bool,
     ) -> Result<Vec<StepResult>> {
         let names = required_volumes(&steps);
         let (directory, attached) = self.prepare_volumes(&names).await?;
@@ -727,7 +758,17 @@ impl Runner {
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
-            manager.run_session(&prepared, directory, attached, attached_data, &steps, env)
+            manager.run_session(
+                SessionStart {
+                    prepared: &prepared,
+                    directory,
+                    volumes: attached,
+                    data: attached_data,
+                    network,
+                    env,
+                },
+                &steps,
+            )
         })
         .await
         .map_err(Error::Join)?
@@ -738,16 +779,8 @@ impl Runner {
     /// A successful job stops the VM and saves the attached volumes. A failed
     /// job stops the VM and discards them, so a broken build never overwrites a
     /// good cache.
-    fn run_session(
-        &self,
-        prepared: &Prepared,
-        directory: tempfile::TempDir,
-        volumes: Vec<volume::AttachedVolume>,
-        data: Vec<data::AttachedData>,
-        steps: &[Step],
-        env: SessionEnv,
-    ) -> Result<Vec<StepResult>> {
-        let mut session = self.start_session(prepared, directory, volumes, data, env)?;
+    fn run_session(&self, start: SessionStart<'_>, steps: &[Step]) -> Result<Vec<StepResult>> {
+        let mut session = self.start_session(start)?;
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;
 
@@ -792,6 +825,17 @@ struct Prepared {
     env: Vec<(String, String)>,
 }
 
+/// The inputs for a VM session start.
+struct SessionStart<'a> {
+    prepared: &'a Prepared,
+    directory: tempfile::TempDir,
+    volumes: Vec<volume::AttachedVolume>,
+    data: Vec<data::AttachedData>,
+    /// Enable guest network access in the VM at boot.
+    network: bool,
+    env: SessionEnv,
+}
+
 /// A builder for [`Runner`].
 ///
 /// The store and the cache directory are required. [`RunnerBuilder::build`]
@@ -801,6 +845,7 @@ pub struct RunnerBuilder {
     source: Option<Source>,
     cache_dir: Option<PathBuf>,
     idle: Option<Vec<String>>,
+    network: Option<bool>,
 }
 
 /// Where the object store comes from.
@@ -857,6 +902,18 @@ impl RunnerBuilder {
         self
     }
 
+    /// Set guest network access in every new VM.
+    ///
+    /// Guest network access is enabled by default. The VM reads this value
+    /// at boot. [`Job::network`] with `false` also disables network access
+    /// for one job. A `false` value on this manager wins against a `true`
+    /// value in [`Job`].
+    /// Code cannot change this value for a running VM. The last call wins.
+    pub fn network(mut self, network: bool) -> Self {
+        self.network = Some(network);
+        self
+    }
+
     /// Build the manager.
     ///
     /// Fails when the store or the cache directory is missing. Creates the
@@ -880,11 +937,13 @@ impl RunnerBuilder {
         let idle = self
             .idle
             .or_else(|| Some(vec![agent::PATH.to_owned(), "idle".to_owned()]));
+        let network = self.network.unwrap_or(true);
 
         Ok(Runner {
             store,
             cache_dir,
             idle,
+            network,
             agent,
         })
     }
@@ -940,6 +999,45 @@ mod tests {
         assert!(store_dir.is_dir());
         assert!(cache_dir.is_dir());
         assert_eq!(manager.cache_dir(), cache_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn network_is_enabled_by_default() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Runner::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+
+        assert!(manager.network());
+        Ok(())
+    }
+
+    #[test]
+    fn network_false_disables_network_for_new_vms() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Runner::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .network(false)
+            .build()?;
+
+        assert!(!manager.network());
+        Ok(())
+    }
+
+    #[test]
+    fn network_setters_last_call_wins() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Runner::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .network(false)
+            .network(true)
+            .build()?;
+
+        assert!(manager.network());
         Ok(())
     }
 

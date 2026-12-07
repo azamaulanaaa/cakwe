@@ -78,6 +78,15 @@
 //! no other variables, apart from a default `PATH` that no layer sets or
 //! unsets.
 //!
+//! # Network
+//!
+//! Guest network access is set at VM boot. The setting applies to every
+//! step in the VM. Code cannot change the setting for a running VM.
+//! [`RunnerBuilder::network`] with `false` disables network access for
+//! every VM on one manager. [`Job::network`] with `false` disables network
+//! access for one job.
+//! A VM has network access only if the manager and the job both enable it.
+//!
 //! # Terms
 //!
 //! - A *volume* is a named, durable cache disk that jobs can attach.

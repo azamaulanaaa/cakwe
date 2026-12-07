@@ -15,7 +15,7 @@ use crate::resource::{DataDiskName, ImageId, VolumeName};
 ///
 /// A job runs in one VM. The image becomes the base disk, the VM writes to a
 /// per-job overlay, and every step runs in the same guest.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Job {
     /// The OCI image reference, for example `alpine:3.20`.
@@ -36,6 +36,27 @@ pub struct Job {
     pub env_unset: Vec<String>,
     /// The data disks to mount for the whole job.
     pub data: Vec<DataMount>,
+    /// Enable guest network access in the job VM.
+    ///
+    /// The VM reads this value at boot. The value applies to every step.
+    /// Code cannot change this value for a running VM.
+    /// [`crate::RunnerBuilder::network`] with `false` sets the value to
+    /// `false` for every job. That setting wins against a `true` value in
+    /// this field.
+    pub network: bool,
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        Self {
+            image: String::new(),
+            steps: Vec::new(),
+            env: Vec::new(),
+            env_unset: Vec::new(),
+            data: Vec::new(),
+            network: true,
+        }
+    }
 }
 
 impl Job {
@@ -47,6 +68,7 @@ impl Job {
             env: Vec::new(),
             env_unset: Vec::new(),
             data: Vec::new(),
+            network: true,
         }
     }
 
@@ -88,6 +110,16 @@ impl Job {
     /// next job starts from the stored image.
     pub fn data_disk(mut self, mount: DataMount) -> Self {
         self.data.push(mount);
+        self
+    }
+
+    /// Set guest network access in the job VM.
+    ///
+    /// The VM reads this value at boot. The last call wins.
+    /// [`crate::Runner::run`] combines this value with the manager value.
+    /// The job VM has network access only if both values are `true`.
+    pub fn network(mut self, network: bool) -> Self {
+        self.network = network;
         self
     }
 }
@@ -448,5 +480,17 @@ mod tests {
             }
             .success()
         );
+    }
+
+    #[test]
+    fn job_enables_network_by_default() {
+        assert!(Job::new("alpine:3.20").network);
+        assert!(Job::default().network);
+    }
+
+    #[test]
+    fn job_network_setters_last_call_wins() {
+        assert!(!Job::new("alpine:3.20").network(false).network);
+        assert!(Job::new("alpine:3.20").network(false).network(true).network);
     }
 }

@@ -178,15 +178,17 @@ impl VmConfig {
         self
     }
 
-    /// Enable guest network access through libkrun TSI.
-    pub fn network(mut self) -> Self {
-        self.network = true;
-        self
+    /// Return `true` when the worker enables guest network access at VM boot.
+    pub fn network_enabled(&self) -> bool {
+        self.network
     }
 
-    /// Disable guest network access through libkrun TSI.
-    pub fn no_network(mut self) -> Self {
-        self.network = false;
+    /// Set guest network access through libkrun TSI.
+    ///
+    /// The worker reads this value at VM boot.
+    /// Code cannot change this value for a running VM.
+    pub fn network(mut self, network: bool) -> Self {
+        self.network = network;
         self
     }
 }
@@ -243,15 +245,12 @@ impl VmBuilder {
         self
     }
 
-    /// Enable guest network access through libkrun TSI.
-    pub fn network(mut self) -> Self {
-        self.network = true;
-        self
-    }
-
-    /// Disable guest network access through libkrun TSI.
-    pub fn no_network(mut self) -> Self {
-        self.network = false;
+    /// Set guest network access through libkrun TSI.
+    ///
+    /// The worker reads this value at VM boot.
+    /// Code cannot change this value for a running VM.
+    pub fn network(mut self, network: bool) -> Self {
+        self.network = network;
         self
     }
 
@@ -435,6 +434,39 @@ mod tests {
         assert_eq!(decoded.control(), config.control());
         assert_eq!(decoded.shutdown_timeout, config.shutdown_timeout);
         assert_eq!(decoded.disks[0].id(), "vdb");
+        Ok(())
+    }
+
+    #[test]
+    fn network_is_enabled_by_default() {
+        let config = VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock");
+        assert!(config.network_enabled());
+    }
+
+    #[test]
+    fn network_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmConfig::builder("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .network(false)
+            .network(true)
+            .build()?;
+
+        assert!(config.network_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_network_round_trips_through_the_worker_config()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmConfig::builder("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .network(false)
+            .build()?;
+
+        let json = serde_json::to_vec(&config)?;
+        let decoded: VmConfig = serde_json::from_slice(&json)?;
+
+        assert!(!decoded.network_enabled());
         Ok(())
     }
 }
