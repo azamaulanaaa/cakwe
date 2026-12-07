@@ -67,8 +67,11 @@ impl VmConfig {
         &self.disks
     }
 
-    /// Check the configuration before starting a worker.
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Check the configuration structure.
+    ///
+    /// The check does not touch the filesystem. File checks stay in
+    /// [`validate`](Self::validate).
+    pub(crate) fn validate_structure(&self) -> Result<()> {
         if self.vcpus == 0 {
             return Err(Error::InvalidVcpus);
         }
@@ -80,9 +83,6 @@ impl VmConfig {
         }
         if Instant::now().checked_add(self.shutdown_timeout).is_none() {
             return Err(Error::InvalidTimeout(self.shutdown_timeout));
-        }
-        if !self.root_disk.is_file() {
-            return Err(Error::MissingRootDisk(self.root_disk.clone()));
         }
 
         let mut ids = std::collections::BTreeSet::new();
@@ -98,6 +98,18 @@ impl VmConfig {
                     id: disk.id().to_owned(),
                 });
             }
+        }
+
+        Ok(())
+    }
+
+    /// Check the full configuration before starting a worker.
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_structure()?;
+        if !self.root_disk.is_file() {
+            return Err(Error::MissingRootDisk(self.root_disk.clone()));
+        }
+        for disk in &self.disks {
             if !disk.path().is_file() {
                 return Err(Error::MissingDisk {
                     path: disk.path().to_owned(),
@@ -255,10 +267,15 @@ impl VmBuilder {
     /// # Errors
     ///
     /// Returns [`crate::Error::MissingControl`] when no control endpoint is set.
+    /// Returns [`crate::Error::InvalidVcpus`] when the vCPU count is zero.
+    /// Returns [`crate::Error::InvalidMemory`] when the memory is zero.
+    /// Returns [`crate::Error::EmptyIdle`] when the idle command is empty.
+    /// Returns [`crate::Error::InvalidTimeout`] when a timeout is too large.
+    /// Returns disk id errors when an attachment id is not valid.
     pub fn build(self) -> Result<VmConfig> {
         let control = self.control.ok_or(Error::MissingControl)?;
 
-        Ok(VmConfig {
+        let config = VmConfig {
             root_disk: self.root_disk,
             control,
             vcpus: self.vcpus,
@@ -269,7 +286,9 @@ impl VmBuilder {
             network: self.network,
             console: self.console,
             disks: self.disks,
-        })
+        };
+        config.validate_structure()?;
+        Ok(config)
     }
 }
 
@@ -282,6 +301,15 @@ mod tests {
     fn builder_requires_a_control_endpoint() {
         let result = VmConfig::builder("/missing/job.qcow2").build();
         assert!(matches!(result, Err(Error::MissingControl)));
+    }
+
+    #[test]
+    fn the_builder_rejects_zero_vcpus() {
+        let result = VmConfig::builder("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/runner.sock"))
+            .vcpus(0)
+            .build();
+        assert!(matches!(result, Err(Error::InvalidVcpus)));
     }
 
     #[test]
@@ -338,12 +366,12 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::builder(root.path())
+        let result = VmConfig::builder(root.path())
             .control(Control::unix_socket("/tmp/runner.sock"))
             .disk(DiskAttachment::new("vda", disk.path()))
-            .build()?;
+            .build();
 
-        assert!(matches!(config.validate(), Err(Error::DiskIdIsRoot)));
+        assert!(matches!(result, Err(Error::DiskIdIsRoot)));
         Ok(())
     }
 
