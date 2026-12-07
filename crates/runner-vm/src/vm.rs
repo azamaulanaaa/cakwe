@@ -24,8 +24,11 @@ const STARTUP_POLL: Duration = Duration::from_millis(2);
 /// The VM runs in a supervised worker process. The parent owns the worker's
 /// stdin, the guest controller, and the lifecycle state.
 ///
-/// Dropping a running [`Vm`] kills the worker. Call [`Vm::stop`] for a
-/// graceful guest shutdown and to observe the exit.
+/// Dropping a running [`Vm`] kills the worker. Drop then waits for the
+/// worker process to exit. Drop does not send `SIGTERM`. Drop does not use
+/// the shutdown timeout. Call [`Vm::stop`] first for a graceful shutdown.
+/// The graceful stop sends `SIGTERM`. It waits up to the shutdown timeout.
+/// It then kills the worker when the timeout expires.
 pub struct Vm {
     controller: Controller,
     child: Child,
@@ -320,6 +323,9 @@ impl Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        // Drop kills the worker and waits for the reap. It sends no
+        // `SIGTERM` and it uses no shutdown timeout. Call `Vm::stop` first
+        // for a graceful guest shutdown.
         if self.state != VmState::Stopped {
             let _ = self.child.kill();
             let _ = self.child.wait();

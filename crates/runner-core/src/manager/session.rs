@@ -32,6 +32,12 @@ pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// The session is created by [`crate::RunnerManager::boot`]. Dropping it stops
 /// the VM when it is still running and removes the per-VM directory.
 ///
+/// Drop can block for a long time. Drop unmounts each mounted data disk.
+/// One unmount waits up to the agent timeout of 30 seconds. Drop then stops
+/// the VM. The stop waits up to the shutdown timeout before it kills the
+/// worker. Call [`VmSession::stop`] first to observe errors from these steps.
+/// Drop ignores errors from the unmount and stop steps.
+///
 /// A step that declares volumes mounts them for its duration, including when it
 /// fails or times out. Mounting runs the injected agent at `/.runner/agent` in
 /// the guest, so an image needs no shell and no mount tools. A distroless image
@@ -436,6 +442,9 @@ fn detail(bytes: &[u8]) -> String {
 
 impl Drop for VmSession {
     fn drop(&mut self) {
+        // Drop unmounts each data disk and then stops the VM. One unmount
+        // can wait up to the 30 second agent timeout. The stop can wait up
+        // to the VM shutdown timeout. Call `stop` first to observe errors.
         let _ = self.unmount_data();
         if let Some(vm) = self.vm.take() {
             let _ = vm.stop();
