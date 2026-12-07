@@ -98,6 +98,11 @@ pub(crate) struct ImageRecord {
     pub(crate) layers: Vec<Digest>,
     /// The size of the compressed layers in bytes.
     pub(crate) size: u64,
+    /// The environment variables from the OCI image config, in
+    /// `NAME=value` form. Records written before this field existed parse
+    /// with an empty list.
+    #[serde(default)]
+    pub(crate) env: Vec<String>,
 }
 
 impl ImageRecord {
@@ -117,6 +122,7 @@ impl ImageRecord {
                 .layers
                 .iter()
                 .fold(0_u64, |total, layer| total.saturating_add(layer.size)),
+            env: metadata.config.env.clone(),
         }
     }
 
@@ -153,6 +159,20 @@ impl ImageRecord {
     fn from_json(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes).map_err(Error::RecordJson)
     }
+}
+
+/// Split OCI `NAME=value` entries into name/value pairs.
+///
+/// The split uses the first `=`, so a value can contain `=` itself. An
+/// entry with no `=` names no value and drops out here. The pair model in
+/// the session layer then stays exact. Duplicate names stay in the list.
+/// The session layer keeps the last value for a repeated name.
+pub(crate) fn image_env(entries: &[String]) -> Vec<(String, String)> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
 }
 
 /// Serialize a digest as its OCI text form.
@@ -206,6 +226,7 @@ mod tests {
             manifest: digest(1),
             layers: vec![digest(3), digest(4)],
             size: 42,
+            env: vec!["PATH=/usr/bin".to_owned(), "GREETING=hi=there".to_owned()],
         }
     }
 
@@ -219,7 +240,42 @@ mod tests {
         assert_eq!(parsed.manifest, record.manifest);
         assert_eq!(parsed.layers, record.layers);
         assert_eq!(parsed.size, record.size);
+        assert_eq!(parsed.env, record.env);
         Ok(())
+    }
+
+    #[test]
+    fn a_record_without_env_parses_with_no_variables() -> Result<()> {
+        let mut value = serde_json::to_value(record()).map_err(Error::RecordJson)?;
+        value
+            .as_object_mut()
+            .ok_or_else(|| std::io::Error::other("the record must be a JSON object"))?
+            .remove("env");
+
+        let bytes = serde_json::to_vec(&value).map_err(Error::RecordJson)?;
+        let parsed = ImageRecord::from_json(&bytes)?;
+
+        assert_eq!(parsed.env, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn image_env_splits_on_the_first_equals_sign() {
+        let entries = vec![
+            "PATH=/usr/bin".to_owned(),
+            "GREETING=hi=there".to_owned(),
+            "EMPTY=".to_owned(),
+            "NO_VALUE".to_owned(),
+        ];
+
+        assert_eq!(
+            image_env(&entries),
+            [
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+                ("GREETING".to_owned(), "hi=there".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ]
+        );
     }
 
     #[test]

@@ -27,6 +27,22 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// bytes. The step result marks the stream as truncated.
 pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
+/// The environment variables below one step, in layer order.
+///
+/// The image layer comes from the OCI image config. The job layer comes
+/// from [`crate::Job::env`] and [`crate::Job::env_unset`]. A value in a
+/// higher layer replaces the value below it. An unset name in a higher
+/// layer removes the value below it. The step layer then applies on top.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionEnv {
+    /// The image environment variables, as name/value pairs.
+    pub(crate) image_env: Vec<(String, String)>,
+    /// The job environment variables, as name/value pairs.
+    pub(crate) env: Vec<(String, String)>,
+    /// The job environment variables to remove.
+    pub(crate) env_unset: Vec<String>,
+}
+
 /// A running VM and the directory that holds its disks.
 ///
 /// The session is created by [`crate::Runner::boot`]. Dropping it stops
@@ -58,6 +74,7 @@ pub struct VmSession {
     volumes: Vec<AttachedVolume>,
     data: Vec<AttachedData>,
     data_mounted: bool,
+    env: SessionEnv,
     _directory: tempfile::TempDir,
 }
 
@@ -70,7 +87,15 @@ impl VmSession {
         directory: tempfile::TempDir,
         volumes: Vec<AttachedVolume>,
         data: Vec<AttachedData>,
+        env: SessionEnv,
     ) -> Result<Self> {
+        // Check the image and session layers here. A job with no steps
+        // then still reports an invalid name or value instead of a silent
+        // success.
+        let mut variables = Vec::new();
+        apply_layer(&mut variables, &env.image_env, &[])?;
+        apply_layer(&mut variables, &env.env, &env.env_unset)?;
+
         let mut session = Self {
             id,
             image,
@@ -78,6 +103,7 @@ impl VmSession {
             volumes,
             data,
             data_mounted: false,
+            env,
             _directory: directory,
         };
         session.mount_data()?;
@@ -173,9 +199,21 @@ impl VmSession {
     ///
     /// Every volume that the step declares is mounted first and unmounted
     /// afterwards, in reverse order, even when the step fails or times out.
+    ///
+    /// The process environment contains the image variables, the session
+    /// variables above the image layer, and the step variables above the
+    /// session layer. A value in a higher layer replaces the value below
+    /// it. A name in an unset list removes the value below it. The runner
+    /// sets a default `PATH` when no layer sets or unsets `PATH`. Step
+    /// values apply only to this step. The next step receives the session
+    /// (and image) value again, and no step changes the session layer.
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a
+    /// variable name is not valid.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a
+    /// variable value contains a NUL byte.
     /// Returns [`crate::Error::InvalidMountPath`] when a mount path is not valid.
     /// Returns [`crate::Error::VolumeNotAttached`] when a volume is not attached.
     /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
@@ -186,6 +224,10 @@ impl VmSession {
     /// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
     pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
+
+        // Build the command before the mounts. An invalid variable name or
+        // value then fails the step without a mount or unmount cycle.
+        let command = command(&self.env, step)?;
 
         // Resolve every mount first. The loop must not fail after it mounts
         // the first volume.
@@ -224,7 +266,7 @@ impl VmSession {
             mounted.push(mount);
         }
 
-        let result = run_step(vm, step);
+        let result = run_step(vm, step, &command);
         let unmounted = unmount_all(vm, &mounted);
 
         match (result, unmounted) {
@@ -343,7 +385,11 @@ fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
 /// A timeout is a [`StepResult`] with `timed_out` set, not an error. An error
 /// here means the guest did not start the process.
 fn agent_step(vm: &Vm, step: &Step, disk: &str) -> Result<StepResult> {
-    run_step(vm, step).map_err(|error| Error::AgentNotStarted {
+    // Agent steps carry no variables of their own. The empty session layer
+    // keeps this path identical to a step with no job variables: the agent
+    // receives only the default `PATH`.
+    let command = command(&SessionEnv::default(), step)?;
+    run_step(vm, step, &command).map_err(|error| Error::AgentNotStarted {
         disk: disk.to_owned(),
         program: step.program.clone(),
         source: vm_error_source(error),
@@ -466,12 +512,12 @@ impl From<VmState> for VmStatus {
 }
 
 /// Run one step and capture its output.
-fn run_step(vm: &Vm, step: &Step) -> Result<StepResult> {
+fn run_step(vm: &Vm, step: &Step, command: &Command) -> Result<StepResult> {
     let (stdout_reader, stdout_writer) = std::io::pipe()?;
     let (stderr_reader, stderr_writer) = std::io::pipe()?;
 
     let mut process = vm.exec(
-        &request(step),
+        &request(command, &step.program),
         None,
         stdout_writer.as_fd(),
         stderr_writer.as_fd(),
@@ -533,30 +579,137 @@ struct Command {
 ///
 /// The guest protocol uses the first argument as `argv[0]`, so the program
 /// path is repeated as the first element.
-fn command(step: &Step) -> Command {
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a variable
+/// name is not valid.
+/// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a variable
+/// value contains a NUL byte.
+fn command(session_env: &SessionEnv, step: &Step) -> Result<Command> {
     let mut argv = Vec::with_capacity(step.args.len() + 1);
     argv.push(step.program.clone());
     argv.extend(step.args.iter().cloned());
 
-    let mut env = Vec::with_capacity(step.env.len() + 1);
-    if !step.env.iter().any(|(name, _)| name == "PATH") {
-        env.push(format!("PATH={DEFAULT_PATH}"));
-    }
-    for (name, value) in &step.env {
-        env.push(format!("{name}={value}"));
+    Ok(Command {
+        argv,
+        env: environment(session_env, step)?,
+        cwd: step.cwd.clone(),
+    })
+}
+
+/// Build the process environment for one step, in `NAME=value` form.
+///
+/// The image layer applies first. The job layer applies second. The step
+/// layer applies last, so a value in a higher layer replaces the value
+/// below it. Each unset list removes the names from the layers below it.
+/// Within one layer, a name in the unset list removes the layer values too.
+/// The builders keep a name in at most one list per layer, so this order
+/// only matters for a caller that builds the lists by hand.
+///
+/// A repeated name keeps the position of the first entry and takes the last
+/// value. The process receives each name once.
+///
+/// The default `PATH` appears first when no layer sets `PATH` and no unset
+/// list names `PATH`. An unset `PATH` clears the variable completely.
+fn environment(session_env: &SessionEnv, step: &Step) -> Result<Vec<String>> {
+    let mut variables: Vec<(String, String)> = Vec::new();
+    apply_layer(&mut variables, &session_env.image_env, &[])?;
+    apply_layer(&mut variables, &session_env.env, &session_env.env_unset)?;
+    apply_layer(&mut variables, &step.env, &step.env_unset)?;
+
+    let path_is_set = variables.iter().any(|(name, _)| name == "PATH");
+    let path_is_unset = session_env
+        .env_unset
+        .iter()
+        .chain(&step.env_unset)
+        .any(|name| name == "PATH");
+    if !path_is_set && !path_is_unset {
+        variables.insert(0, ("PATH".to_owned(), DEFAULT_PATH.to_owned()));
     }
 
-    Command {
-        argv,
-        env,
-        cwd: step.cwd.clone(),
+    Ok(variables
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect())
+}
+
+/// Apply one environment layer to the variables collected so far.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a variable
+/// name is not valid.
+/// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a variable
+/// value contains a NUL byte.
+fn apply_layer(
+    variables: &mut Vec<(String, String)>,
+    env: &[(String, String)],
+    env_unset: &[String],
+) -> Result<()> {
+    for (name, value) in env {
+        validate_environment_name(name)?;
+        validate_environment_value(name, value)?;
+        match variables.iter_mut().find(|(set_name, _)| set_name == name) {
+            Some(existing) => existing.1.clone_from(value),
+            None => variables.push((name.clone(), value.clone())),
+        }
+    }
+    for name in env_unset {
+        validate_environment_name(name)?;
+        variables.retain(|(set_name, _)| set_name != name);
+    }
+    Ok(())
+}
+
+/// Check that `name` is a valid environment variable name.
+///
+/// Valid names start with an ASCII letter or `_` and then hold ASCII
+/// letters, digits, or `_`. The check rejects a name with `=` or a NUL byte
+/// before the guest sees it, so the name cannot hide a second variable.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidEnvironmentVariableName`] when the name
+/// is not valid.
+fn validate_environment_name(name: &str) -> Result<()> {
+    let mut characters = name.chars();
+    let first_is_valid = matches!(
+        characters.next(),
+        Some(character) if character.is_ascii_alphabetic() || character == '_'
+    );
+    let rest_is_valid =
+        characters.all(|character| character.is_ascii_alphanumeric() || character == '_');
+
+    if first_is_valid && rest_is_valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidEnvironmentVariableName(name.to_owned()))
+    }
+}
+
+/// Check that `value` can travel in one `NAME=value` string to the guest.
+///
+/// A NUL byte ends the C string in the guest. The check rejects the value
+/// here so the caller gets a typed error, not a failed process start.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when the value
+/// contains a NUL byte.
+fn validate_environment_value(name: &str, value: &str) -> Result<()> {
+    if value.contains('\0') {
+        Err(Error::InvalidEnvironmentVariableValue {
+            name: name.to_owned(),
+        })
+    } else {
+        Ok(())
     }
 }
 
 /// Build the guest request for one step.
-fn request(step: &Step) -> ExecRequest {
-    let command = command(step);
-    let mut request = ExecRequest::new(&step.program);
+fn request(command: &Command, program: &str) -> ExecRequest {
+    let mut request = ExecRequest::new(program);
 
     for arg in &command.argv {
         request = request.arg(arg);
@@ -650,33 +803,268 @@ fn join_reader(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<(
 mod tests {
     use super::*;
 
+    fn session_env(env: &[(&str, &str)], env_unset: &[&str]) -> SessionEnv {
+        SessionEnv {
+            image_env: Vec::new(),
+            env: env
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            env_unset: env_unset.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn with_image_env(mut session: SessionEnv, image_env: &[(&str, &str)]) -> SessionEnv {
+        session.image_env = image_env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        session
+    }
+
     #[test]
-    fn command_puts_the_program_first() {
+    fn command_puts_the_program_first() -> Result<()> {
         let step = Step::new("/bin/sh").arg("-c").arg("true");
 
-        let command = command(&step);
+        let command = command(&SessionEnv::default(), &step)?;
 
         assert_eq!(command.argv, ["/bin/sh", "-c", "true"]);
         assert_eq!(command.env, [format!("PATH={DEFAULT_PATH}")]);
         assert_eq!(command.cwd, None);
+        Ok(())
     }
 
     #[test]
-    fn command_keeps_a_user_path_and_other_variables() {
+    fn command_keeps_a_user_path_and_other_variables() -> Result<()> {
         let step = Step::new("/bin/echo")
             .env("PATH", "/custom/bin")
             .env("LANG", "C");
 
-        let command = command(&step);
+        let command = command(&SessionEnv::default(), &step)?;
 
         assert_eq!(command.env, ["PATH=/custom/bin", "LANG=C"]);
+        Ok(())
     }
 
     #[test]
-    fn command_passes_the_working_directory() {
+    fn command_passes_the_working_directory() -> Result<()> {
         let step = Step::new("pwd").cwd("/work");
 
-        assert_eq!(command(&step).cwd.as_deref(), Some("/work"));
+        let command = command(&SessionEnv::default(), &step)?;
+
+        assert_eq!(command.cwd.as_deref(), Some("/work"));
+        Ok(())
+    }
+
+    #[test]
+    fn session_variables_apply_to_a_step_without_variables() -> Result<()> {
+        let session = session_env(&[("FOO", "job")], &[]);
+        let step = Step::new("/bin/true");
+
+        let command = command(&session, &step)?;
+
+        assert_eq!(
+            command.env,
+            [format!("PATH={DEFAULT_PATH}"), "FOO=job".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn image_variables_apply_under_the_job_and_step_variables() -> Result<()> {
+        let session = with_image_env(
+            session_env(&[("FOO", "job")], &[]),
+            &[
+                ("PATH", "/image/bin"),
+                ("FOO", "image"),
+                ("ONLY_IMAGE", "x"),
+            ],
+        );
+        let step = Step::new("/bin/true");
+
+        let built = command(&session, &step)?;
+
+        // The image `PATH` replaces the default `PATH`. The job value
+        // replaces the image value for the same name.
+        assert_eq!(built.env, ["PATH=/image/bin", "FOO=job", "ONLY_IMAGE=x"]);
+
+        // The image layer is fixed. A second step with the same inputs
+        // receives the identical environment, in the identical order.
+        let again = command(&session, &step)?;
+        assert_eq!(again.env, built.env);
+        assert_eq!(
+            session.image_env,
+            [
+                ("PATH".to_owned(), "/image/bin".to_owned()),
+                ("FOO".to_owned(), "image".to_owned()),
+                ("ONLY_IMAGE".to_owned(), "x".to_owned()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_unset_removes_an_image_variable() -> Result<()> {
+        let session = with_image_env(
+            session_env(&[], &["ONLY_IMAGE", "PATH"]),
+            &[("PATH", "/image/bin"), ("ONLY_IMAGE", "x")],
+        );
+        let step = Step::new("/bin/true");
+
+        let command = command(&session, &step)?;
+
+        assert_eq!(command.env, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_unset_removes_an_image_variable_for_that_step_only() -> Result<()> {
+        let session = with_image_env(
+            session_env(&[], &[]),
+            &[("PATH", "/image/bin"), ("ONLY_IMAGE", "x")],
+        );
+        let first = Step::new("/bin/true").env_unset("ONLY_IMAGE");
+        let second = Step::new("/bin/true");
+
+        let first_command = command(&session, &first)?;
+        let second_command = command(&session, &second)?;
+
+        assert_eq!(first_command.env, ["PATH=/image/bin"]);
+        assert_eq!(second_command.env, ["PATH=/image/bin", "ONLY_IMAGE=x"]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_image_value_wins_for_a_repeated_name() -> Result<()> {
+        let session = with_image_env(session_env(&[], &[]), &[("FOO", "first"), ("FOO", "last")]);
+        let step = Step::new("/bin/true");
+
+        let command = command(&session, &step)?;
+
+        assert_eq!(
+            command.env,
+            [format!("PATH={DEFAULT_PATH}"), "FOO=last".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn step_variables_replace_session_variables() -> Result<()> {
+        let session = session_env(&[("FOO", "job"), ("OTHER", "x")], &[]);
+        let step = Step::new("/bin/true").env("FOO", "step").env("FOO", "last");
+
+        let command = command(&session, &step)?;
+
+        assert_eq!(
+            command.env,
+            [
+                format!("PATH={DEFAULT_PATH}"),
+                "FOO=last".to_owned(),
+                "OTHER=x".to_owned(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn step_overrides_do_not_carry_to_the_next_step() -> Result<()> {
+        let session = session_env(&[("FOO", "job")], &[]);
+        let first = Step::new("/bin/true").env("FOO", "step").env_unset("PATH");
+        let second = Step::new("/bin/true").env("BAR", "removed-next");
+        let third = Step::new("/bin/true").env_unset("FOO");
+        let fourth = Step::new("/bin/true");
+
+        let first_command = command(&session, &first)?;
+        let second_command = command(&session, &second)?;
+        let third_command = command(&session, &third)?;
+        let fourth_command = command(&session, &fourth)?;
+
+        // The first step replaces the job value and clears `PATH`.
+        assert_eq!(first_command.env, ["FOO=step"]);
+        // The next step receives the job value and the default `PATH` again.
+        assert_eq!(
+            second_command.env,
+            [
+                format!("PATH={DEFAULT_PATH}"),
+                "FOO=job".to_owned(),
+                "BAR=removed-next".to_owned(),
+            ]
+        );
+        // An unset applies only to its own step too.
+        assert_eq!(third_command.env, [format!("PATH={DEFAULT_PATH}")]);
+        assert_eq!(
+            fourth_command.env,
+            [format!("PATH={DEFAULT_PATH}"), "FOO=job".to_owned()]
+        );
+        // No step changes the session layer for the steps after it.
+        assert_eq!(session.env, [("FOO".to_owned(), "job".to_owned())]);
+        assert_eq!(session.env_unset, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_unset_clears_session_variables_and_the_default_path() -> Result<()> {
+        let session = session_env(&[("FOO", "job")], &[]);
+        let step = Step::new("/bin/true").env_unset("FOO").env_unset("PATH");
+
+        let command = command(&session, &step)?;
+
+        assert_eq!(command.env, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_unset_clears_the_default_path() -> Result<()> {
+        let session = session_env(&[("FOO", "job")], &["PATH"]);
+        let step = Step::new("/bin/true");
+
+        let command = command(&session, &step)?;
+
+        assert_eq!(command.env, ["FOO=job"]);
+        Ok(())
+    }
+
+    #[test]
+    fn command_rejects_an_invalid_variable_name() {
+        for name in ["", "1FOO", "A-B", "A=B", "A B"] {
+            let step = Step::new("/bin/true").env(name, "x");
+
+            assert!(
+                matches!(command(&SessionEnv::default(), &step), Err(Error::InvalidEnvironmentVariableName(invalid)) if invalid == name),
+                "name {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_rejects_an_invalid_unset_name() {
+        let step = Step::new("/bin/true").env_unset("A=B");
+
+        assert!(matches!(
+            command(&SessionEnv::default(), &step),
+            Err(Error::InvalidEnvironmentVariableName(invalid)) if invalid == "A=B"
+        ));
+    }
+
+    #[test]
+    fn command_rejects_an_invalid_session_name() {
+        let session = session_env(&[("A=B", "x")], &[]);
+        let step = Step::new("/bin/true");
+
+        assert!(matches!(
+            command(&session, &step),
+            Err(Error::InvalidEnvironmentVariableName(invalid)) if invalid == "A=B"
+        ));
+    }
+
+    #[test]
+    fn command_rejects_a_value_with_a_nul_byte() {
+        let step = Step::new("/bin/true").env("FOO", "a\0b");
+
+        assert!(matches!(
+            command(&SessionEnv::default(), &step),
+            Err(Error::InvalidEnvironmentVariableValue { name }) if name == "FOO"
+        ));
     }
 
     #[test]

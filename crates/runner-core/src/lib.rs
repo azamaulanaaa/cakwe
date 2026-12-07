@@ -66,6 +66,18 @@
 //! manager never saves a data disk. Both modes discard the job's changes, so
 //! the next job starts from the stored image.
 //!
+//! # Environment variables
+//!
+//! The OCI image variables apply first. The image layer is the same for
+//! every run of the image, as with a container. A job sets shared variables
+//! with [`Job::env`]. A step sets its own variables with [`Step::env`]. A
+//! value in a higher layer replaces the value with the same name below it.
+//! A name in [`Step::env_unset`] removes the value below it for that step
+//! only. A name in [`Job::env_unset`] removes the variable from every step.
+//! Step variables never carry to the next step. The guest process receives
+//! no other variables, apart from a default `PATH` that no layer sets or
+//! unsets.
+//!
 //! # Terms
 //!
 //! - A *volume* is a named, durable cache disk that jobs can attach.

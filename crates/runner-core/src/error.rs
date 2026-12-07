@@ -166,6 +166,19 @@ pub enum Error {
         "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
     )]
     InvalidMountPath(String),
+    /// The environment variable name is not valid.
+    #[error(
+        "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`. Start the name with a letter or `_`."
+    )]
+    InvalidEnvironmentVariableName(String),
+    /// The environment variable value contains a NUL byte.
+    #[error(
+        "the environment variable `{name}` has a value with a NUL byte. Remove the NUL byte from the value."
+    )]
+    InvalidEnvironmentVariableValue {
+        /// The environment variable name.
+        name: String,
+    },
     /// A VM has more volumes than the virtio device names allow.
     #[error("the job requests {0} volumes, but the virtio block device names allow at most 25")]
     TooManyVolumes(usize),
@@ -221,6 +234,10 @@ impl Error {
             Self::DataMount { .. } => "core.data_mount",
             Self::DataUnmount { .. } => "core.data_unmount",
             Self::InvalidMountPath(_) => "core.invalid_mount_path",
+            Self::InvalidEnvironmentVariableName(_) => "core.invalid_environment_variable_name",
+            Self::InvalidEnvironmentVariableValue { .. } => {
+                "core.invalid_environment_variable_value"
+            }
             Self::TooManyVolumes(_) => "core.too_many_volumes",
             Self::DeviceIdOverflow(_) => "core.device_id_overflow",
             Self::SessionStopped => "core.session_stopped",
@@ -354,6 +371,10 @@ mod tests {
                 detail: "test failure".to_owned(),
             },
             Error::InvalidMountPath("relative".to_owned()),
+            Error::InvalidEnvironmentVariableName("1FOO".to_owned()),
+            Error::InvalidEnvironmentVariableValue {
+                name: "FOO".to_owned(),
+            },
             Error::TooManyVolumes(26),
             Error::DeviceIdOverflow(26),
             Error::SessionStopped,
@@ -366,6 +387,30 @@ mod tests {
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())
+    }
+
+    #[test]
+    fn environment_variable_errors_state_the_fix_without_a_semicolon() {
+        let name = Error::InvalidEnvironmentVariableName("1FOO".to_owned());
+        let value = Error::InvalidEnvironmentVariableValue {
+            name: "FOO".to_owned(),
+        };
+
+        assert_eq!(
+            name.to_string(),
+            "`1FOO` is not a valid environment variable name. \
+             Use ASCII letters, digits, or `_`. \
+             Start the name with a letter or `_`."
+        );
+        assert_eq!(name.code(), "core.invalid_environment_variable_name");
+        assert_eq!(
+            value.to_string(),
+            "the environment variable `FOO` has a value with a NUL byte. \
+             Remove the NUL byte from the value."
+        );
+        assert_eq!(value.code(), "core.invalid_environment_variable_value");
+        assert!(!name.to_string().contains(';'));
+        assert!(!value.to_string().contains(';'));
     }
 
     #[test]

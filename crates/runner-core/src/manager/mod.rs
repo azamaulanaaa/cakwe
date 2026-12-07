@@ -37,6 +37,7 @@ mod volume;
 
 use agent::Agent;
 use image::ImageRecord;
+use session::SessionEnv;
 pub use session::VmSession;
 
 /// Runs jobs against one store and one cache directory.
@@ -504,6 +505,7 @@ impl Runner {
         Ok(Prepared {
             info: record.image(),
             base,
+            env: image::image_env(&record.env),
         })
     }
 
@@ -521,6 +523,12 @@ impl Runner {
     /// once for the whole session at the path in each [`DataMount`], read-only
     /// by default. Mounting runs the injected agent in the guest. The image
     /// needs no shell and no mount tools, so a distroless image works.
+    ///
+    /// A manual session has no job environment variables. The OCI image
+    /// variables apply to every step as the lowest layer. Each step carries
+    /// its own variables with [`Step::env`] and removes variables with
+    /// [`Step::env_unset`]. Use [`Runner::run`] with [`Job::env`] for
+    /// variables that every step shares.
     /// # Errors
     ///
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
@@ -545,7 +553,13 @@ impl Runner {
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
-            manager.start_session(&prepared, directory, attached, attached_data)
+            manager.start_session(
+                &prepared,
+                directory,
+                attached,
+                attached_data,
+                SessionEnv::default(),
+            )
         })
         .await
         .map_err(Error::Join)?
@@ -571,6 +585,7 @@ impl Runner {
         directory: tempfile::TempDir,
         volumes: Vec<volume::AttachedVolume>,
         data: Vec<data::AttachedData>,
+        env: SessionEnv,
     ) -> Result<VmSession> {
         let overlay = directory.path().join("job.qcow2");
         create_job(&prepared.base, &overlay)?;
@@ -583,6 +598,14 @@ impl Runner {
             .collect();
         let vm = vm::start(&overlay, &socket, &console, self.idle.as_deref(), disks)?;
 
+        // The image variables form the lowest layer. The caller layer that
+        // `env` carries here sits above the image layer and below the step.
+        let env = SessionEnv {
+            image_env: prepared.env.clone(),
+            env: env.env,
+            env_unset: env.env_unset,
+        };
+
         VmSession::new(
             VmId::next(),
             prepared.info.id.clone(),
@@ -590,6 +613,7 @@ impl Runner {
             directory,
             volumes,
             data,
+            env,
         )
     }
 
@@ -605,11 +629,22 @@ impl Runner {
     /// for the whole job. The mount is read-only unless the job requests a
     /// writable copy.
     ///
+    /// Every step receives the OCI image variables first. The image layer
+    /// is the same for every run of the image, as with a container. Every
+    /// step then receives the job variables from [`Job::env`]. A step
+    /// variable with the same name replaces the value below it. A name in
+    /// [`Step::env_unset`] removes the value below it for that step only.
+    /// A name in [`Job::env_unset`] removes the value from every step.
+    ///
     /// Use [`Runner::run_image`] to run an already indexed image without
     /// a registry request.
     /// # Errors
     ///
     /// Returns [`crate::Error::MissingImage`] when the job image is empty.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
+    /// or step variable name is not valid.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
+    /// or step variable value contains a NUL byte.
     /// Returns [`crate::Error::Image`] when the image stage fails.
     /// Returns [`crate::Error::Disk`] when a disk operation fails.
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
@@ -621,8 +656,13 @@ impl Runner {
 
         let record = image::pull(&self.store, &job.image).await?;
         let prepared = self.prepare_record(&record).await?;
+        let env = SessionEnv {
+            image_env: Vec::new(),
+            env: job.env.clone(),
+            env_unset: job.env_unset.clone(),
+        };
         let steps = self
-            .execute(prepared, job.steps.clone(), job.data.clone())
+            .execute(prepared, job.steps.clone(), job.data.clone(), env)
             .await?;
 
         Ok(Outcome {
@@ -641,6 +681,10 @@ impl Runner {
     /// # Errors
     ///
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a step
+    /// variable name is not valid.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a step
+    /// variable value contains a NUL byte.
     /// Returns [`crate::Error::Disk`] when a disk operation fails.
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     /// Returns [`crate::Error::Join`] when the blocking task fails.
@@ -653,7 +697,12 @@ impl Runner {
         let record = image::load(&self.store, id).await?;
         let prepared = self.prepare_record(&record).await?;
         let results = self
-            .execute(prepared, steps.to_vec(), data.to_vec())
+            .execute(
+                prepared,
+                steps.to_vec(),
+                data.to_vec(),
+                SessionEnv::default(),
+            )
             .await?;
 
         Ok(Outcome {
@@ -669,6 +718,7 @@ impl Runner {
         prepared: Prepared,
         steps: Vec<Step>,
         data: Vec<DataMount>,
+        env: SessionEnv,
     ) -> Result<Vec<StepResult>> {
         let names = required_volumes(&steps);
         let (directory, attached) = self.prepare_volumes(&names).await?;
@@ -677,7 +727,7 @@ impl Runner {
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
-            manager.run_session(&prepared, directory, attached, attached_data, &steps)
+            manager.run_session(&prepared, directory, attached, attached_data, &steps, env)
         })
         .await
         .map_err(Error::Join)?
@@ -695,8 +745,9 @@ impl Runner {
         volumes: Vec<volume::AttachedVolume>,
         data: Vec<data::AttachedData>,
         steps: &[Step],
+        env: SessionEnv,
     ) -> Result<Vec<StepResult>> {
-        let mut session = self.start_session(prepared, directory, volumes, data)?;
+        let mut session = self.start_session(prepared, directory, volumes, data, env)?;
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;
 
@@ -737,6 +788,8 @@ fn required_volumes(steps: &[Step]) -> Vec<VolumeName> {
 struct Prepared {
     info: Image,
     base: PathBuf,
+    /// The OCI image environment variables, as name/value pairs.
+    env: Vec<(String, String)>,
 }
 
 /// A builder for [`Runner`].
@@ -943,6 +996,7 @@ mod tests {
             manifest: runner_store::Digest::from_bytes(b"image"),
             layers: Vec::new(),
             size: 0,
+            env: Vec::new(),
         };
         image::save(manager.store(), &record).await?;
         let id = record.id();

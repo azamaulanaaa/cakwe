@@ -22,6 +22,18 @@ pub struct Job {
     pub image: String,
     /// The steps to run, in order.
     pub steps: Vec<Step>,
+    /// The environment variables for every step, as name/value pairs.
+    ///
+    /// A step variable with the same name replaces the job value. A name in
+    /// [`Job::env_unset`] removes the variable from every step. The runner
+    /// sets a default `PATH` for a step when no layer sets or unsets `PATH`.
+    pub env: Vec<(String, String)>,
+    /// The environment variables to remove from every step.
+    ///
+    /// Each name removes the job value for every step. For `PATH`, the name
+    /// also removes the default `PATH`. A step can set the name again with
+    /// [`Step::env`] to restore its own value for that step.
+    pub env_unset: Vec<String>,
     /// The data disks to mount for the whole job.
     pub data: Vec<DataMount>,
 }
@@ -32,8 +44,34 @@ impl Job {
         Self {
             image: image.into(),
             steps: Vec::new(),
+            env: Vec::new(),
+            env_unset: Vec::new(),
             data: Vec::new(),
         }
+    }
+
+    /// Set one environment variable for every step.
+    ///
+    /// A step can replace the value with [`Step::env`] or remove the
+    /// variable with [`Step::env_unset`]. The last call for a name wins.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        self.env_unset.retain(|removed| removed != &name);
+        self.env.push((name, value.into()));
+        self
+    }
+
+    /// Remove one environment variable from every step.
+    ///
+    /// A step can set the variable again with [`Step::env`]. The last call
+    /// for a name wins.
+    pub fn env_unset(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.env.retain(|(set_name, _)| set_name != &name);
+        if !self.env_unset.contains(&name) {
+            self.env_unset.push(name);
+        }
+        self
     }
 
     /// Append one step.
@@ -69,9 +107,20 @@ pub struct Step {
     pub args: Vec<String>,
     /// The environment variables for the process, as name/value pairs.
     ///
-    /// The guest process receives exactly these variables plus a default
-    /// `PATH` when the list does not set one.
+    /// The guest process receives exactly these variables, the job variables
+    /// from [`Job::env`] that this list does not replace or unset, the OCI
+    /// image variables that no higher layer replaces or unsets, and a
+    /// default `PATH` when no layer sets or unsets `PATH`. If a name repeats,
+    /// the last value wins and the process receives the name once. The value
+    /// applies only to this step. The next step receives the job (or image)
+    /// value again. Step variables never leak to the next step.
     pub env: Vec<(String, String)>,
+    /// The environment variables to remove from the process environment.
+    ///
+    /// Each name removes the job value for this step. For `PATH`, the name
+    /// also removes the default `PATH`. The guest process does not receive
+    /// the name at all. Use this field to clear a variable that the job sets.
+    pub env_unset: Vec<String>,
     /// The working directory inside the guest.
     ///
     /// The guest init working directory, usually `/`, is used when unset.
@@ -105,8 +154,28 @@ impl Step {
     }
 
     /// Set one environment variable.
+    ///
+    /// The value replaces a job value with the same name. If a name repeats,
+    /// the last value wins. The last call for a name wins over
+    /// [`Step::env_unset`].
     pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.env.push((name.into(), value.into()));
+        let name = name.into();
+        self.env_unset.retain(|removed| removed != &name);
+        self.env.push((name, value.into()));
+        self
+    }
+
+    /// Remove one environment variable from the process environment.
+    ///
+    /// The name removes the job value for this step. For `PATH`, the name
+    /// also removes the default `PATH`. The last call for a name wins over
+    /// [`Step::env`].
+    pub fn env_unset(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.env.retain(|(set_name, _)| set_name != &name);
+        if !self.env_unset.contains(&name) {
+            self.env_unset.push(name);
+        }
         self
     }
 
@@ -259,7 +328,7 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataMount, ImageId, Outcome, Step, StepResult, VolumeName};
+    use super::{DataMount, ImageId, Job, Outcome, Step, StepResult, VolumeName};
     use crate::resource::DataDiskName;
 
     fn id() -> ImageId {
@@ -276,6 +345,37 @@ mod tests {
             stdout_truncated: false,
             stderr_truncated: false,
         }
+    }
+
+    #[test]
+    fn job_sets_and_unsets_environment_variables() {
+        let job = Job::new("alpine:3.20")
+            .env("CARGO_TERM_COLOR", "always")
+            .env_unset("PATH");
+
+        assert_eq!(
+            job.env,
+            [("CARGO_TERM_COLOR".to_owned(), "always".to_owned())]
+        );
+        assert_eq!(job.env_unset, ["PATH"]);
+
+        let job = job.env("PATH", "/bin");
+
+        assert_eq!(job.env_unset, Vec::<String>::new());
+        assert_eq!(job.env[1], ("PATH".to_owned(), "/bin".to_owned()));
+    }
+
+    #[test]
+    fn a_step_unset_removes_the_step_value() {
+        let step = Step::sh("true").env("FOO", "bar").env_unset("FOO");
+
+        assert_eq!(step.env, Vec::<(String, String)>::new());
+        assert_eq!(step.env_unset, ["FOO"]);
+
+        let step = step.env("FOO", "baz");
+
+        assert_eq!(step.env_unset, Vec::<String>::new());
+        assert_eq!(step.env, [("FOO".to_owned(), "baz".to_owned())]);
     }
 
     #[test]
