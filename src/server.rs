@@ -1,15 +1,15 @@
-//! The `runner serve` server.
+//! The `cakwe serve` server.
 //!
-//! The server owns one [`runner_core::Runner`]. The server runs jobs and resource
+//! The server owns one [`cakwe_core::Cakwe`]. The server runs jobs and resource
 //! commands for remote clients. The server sends one event per finished
 //! step. The server sends a structured error event for a setup failure
 //! after a stream starts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use runner_core::{DataDiskName, ImageId, Runner as CoreRunner, VolumeName};
-use runner_proto::pb;
-use runner_proto::{Runner as RunnerService, RunnerServer};
+use cakwe_core::{Cakwe as CoreCakwe, DataDiskName, ImageId, VolumeName};
+use cakwe_proto::pb;
+use cakwe_proto::{Cakwe as CakweService, CakweServer};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataMap;
@@ -52,18 +52,18 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         eprintln!("warning: the server has no token. Clients need no token.");
     }
 
-    let runner = CoreRunner::builder()
+    let cakwe = CoreCakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
         .network(!args.no_network)
         .build()?;
-    let service = Service { runner };
+    let service = Service { cakwe };
 
     crate::line(format!("listening on {}", args.listen))?;
     let result = tonic::transport::Server::builder()
         .serve_with_shutdown(
             args.listen,
-            RunnerServer::with_interceptor(service, Auth { token }),
+            CakweServer::with_interceptor(service, Auth { token }),
             shutdown_signal(),
         )
         .await;
@@ -145,7 +145,7 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 fn fail(error: Error) -> Status {
     let mut metadata = MetadataMap::new();
     if let Ok(value) = tonic::metadata::MetadataValue::try_from(error.code()) {
-        metadata.insert("x-runner-code", value);
+        metadata.insert("x-cakwe-code", value);
     }
     Status::with_metadata(Code::Unknown, error.to_string(), metadata)
 }
@@ -161,11 +161,11 @@ fn error_info(error: &Error) -> pb::ErrorInfo {
 /// The server service. The service owns one manager for every request.
 struct Service {
     /// The job manager that runs the jobs.
-    runner: CoreRunner,
+    cakwe: CoreCakwe,
 }
 
 #[tonic::async_trait]
-impl RunnerService for Service {
+impl CakweService for Service {
     type RunJobStream = ReceiverStream<std::result::Result<pb::RunJobEvent, Status>>;
     type PullImageStream = ReceiverStream<std::result::Result<pb::PullImageEvent, Status>>;
 
@@ -174,7 +174,7 @@ impl RunnerService for Service {
         _request: Request<pb::GetServerInfoRequest>,
     ) -> std::result::Result<Response<pb::ServerInfoReply>, Status> {
         Ok(Response::new(pb::ServerInfoReply {
-            api_version: "runner.v1".to_owned(),
+            api_version: "cakwe.v1".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }))
     }
@@ -191,12 +191,12 @@ impl RunnerService for Service {
 
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(16);
-        let runner = self.runner.clone();
+        let cakwe = self.cakwe.clone();
         tokio::spawn(async move {
             let mut index = 0_u32;
             let event_names = names;
             let step_events = events.clone();
-            let result = runner
+            let result = cakwe
                 .run_with_events(&job, move |step_result| {
                     index += 1;
                     let name = event_names
@@ -241,9 +241,9 @@ impl RunnerService for Service {
         let reference = request.into_inner().image;
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::PullImageEvent, Status>>(16);
-        let runner = self.runner.clone();
+        let cakwe = self.cakwe.clone();
         tokio::spawn(async move {
-            let event = match runner.pull(&reference).await {
+            let event = match cakwe.pull(&reference).await {
                 Ok(image) => pb::PullImageEvent {
                     event: Some(pb::pull_image_event::Event::Completed(pb::ImageReply {
                         image: Some(wire::image_to_proto(&image)),
@@ -267,7 +267,7 @@ impl RunnerService for Service {
         _request: Request<pb::ListImagesRequest>,
     ) -> std::result::Result<Response<pb::ListImagesReply>, Status> {
         let images = self
-            .runner
+            .cakwe
             .images()
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -286,7 +286,7 @@ impl RunnerService for Service {
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
         let image = self
-            .runner
+            .cakwe
             .image(&id)
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -304,7 +304,7 @@ impl RunnerService for Service {
             .id
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
-        self.runner
+        self.cakwe
             .remove_image(&id)
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -316,7 +316,7 @@ impl RunnerService for Service {
         _request: Request<pb::PruneRequest>,
     ) -> std::result::Result<Response<pb::PruneReply>, Status> {
         let pruned = self
-            .runner
+            .cakwe
             .prune()
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -331,7 +331,7 @@ impl RunnerService for Service {
         _request: Request<pb::StatsRequest>,
     ) -> std::result::Result<Response<pb::StatsReply>, Status> {
         let stats = self
-            .runner
+            .cakwe
             .stats()
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -352,7 +352,7 @@ impl RunnerService for Service {
         _request: Request<pb::ListVolumesRequest>,
     ) -> std::result::Result<Response<pb::ListVolumesReply>, Status> {
         let volumes = self
-            .runner
+            .cakwe
             .volumes()
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -371,7 +371,7 @@ impl RunnerService for Service {
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
         let volume = self
-            .runner
+            .cakwe
             .volume(&name)
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -390,7 +390,7 @@ impl RunnerService for Service {
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
         let volume = self
-            .runner
+            .cakwe
             .create_volume(&name, request.size)
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -408,7 +408,7 @@ impl RunnerService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
-        self.runner
+        self.cakwe
             .remove_volume(&name)
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -450,7 +450,7 @@ impl RunnerService for Service {
 
         let count = UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
         let spool = std::env::temp_dir().join(format!(
-            "runner-data-disk-upload-{}-{count}.tar",
+            "cakwe-data-disk-upload-{}-{count}.tar",
             std::process::id()
         ));
         let write_result = spool_stream(&spool, &mut stream).await;
@@ -463,7 +463,7 @@ impl RunnerService for Service {
         let file = tokio::fs::File::open(&spool)
             .await
             .map_err(|error| fail(Error::Io(error)))?;
-        let result = self.runner.create_data_disk(&name, file).await;
+        let result = self.cakwe.create_data_disk(&name, file).await;
         let removed = tokio::fs::remove_file(&spool).await;
         let _ = removed;
         let disk = result.map_err(|error| fail(Error::Core(error)))?;
@@ -477,7 +477,7 @@ impl RunnerService for Service {
         _request: Request<pb::ListDataDisksRequest>,
     ) -> std::result::Result<Response<pb::ListDataDisksReply>, Status> {
         let disks = self
-            .runner
+            .cakwe
             .data_disks()
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -496,7 +496,7 @@ impl RunnerService for Service {
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
         let disk = self
-            .runner
+            .cakwe
             .data_disk(&name)
             .await
             .map_err(|error| fail(Error::Core(error)))?;
@@ -514,7 +514,7 @@ impl RunnerService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
-        self.runner
+        self.cakwe
             .remove_data_disk(&name)
             .await
             .map_err(|error| fail(Error::Core(error)))?;

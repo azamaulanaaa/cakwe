@@ -1,0 +1,293 @@
+syntax = "proto3";
+
+package cakwe.v1;
+
+// The cakwe client and server protocol.
+//
+// The server runs jobs on the host that holds the store, the cache, and
+// the VM worker. The client sends a job description and reads step
+// results as the server produces the results.
+service Cakwe {
+  // Return the server version and the protocol version.
+  rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfoReply);
+
+  // Run one job. The server sends one event per finished step, then one
+  // final event. The server sends an error event for a setup failure
+  // after the stream starts.
+  rpc RunJob(RunJobRequest) returns (stream RunJobEvent);
+
+  // Pull one image. The server sends progress events, then a completed
+  // event with the image record.
+  rpc PullImage(PullImageRequest) returns (stream PullImageEvent);
+
+  // List every image in the local index.
+  rpc ListImages(ListImagesRequest) returns (ListImagesReply);
+
+  // Return one image from the local index.
+  rpc GetImage(GetImageRequest) returns (ImageReply);
+
+  // Remove one image and the prepared base disk for the image.
+  rpc RemoveImage(RemoveImageRequest) returns (RemoveImageReply);
+
+  // Remove the prepared base disks that no indexed image needs.
+  rpc Prune(PruneRequest) returns (PruneReply);
+
+  // Return the store and cache use that the server knows.
+  rpc Stats(StatsRequest) returns (StatsReply);
+
+  // List every volume.
+  rpc ListVolumes(ListVolumesRequest) returns (ListVolumesReply);
+
+  // Return one volume.
+  rpc GetVolume(GetVolumeRequest) returns (VolumeReply);
+
+  // Create one empty volume.
+  rpc CreateVolume(CreateVolumeRequest) returns (VolumeReply);
+
+  // Remove one volume and the data in the volume.
+  rpc RemoveVolume(RemoveVolumeRequest) returns (RemoveVolumeReply);
+
+  // Create one data disk from a tar stream. The first message carries
+  // the disk name. Each next message carries one data chunk.
+  rpc CreateDataDisk(stream CreateDataDiskMessage) returns (DataDiskReply);
+
+  // List every data disk.
+  rpc ListDataDisks(ListDataDisksRequest) returns (ListDataDisksReply);
+
+  // Return one data disk.
+  rpc GetDataDisk(GetDataDiskRequest) returns (DataDiskReply);
+
+  // Remove one data disk.
+  rpc RemoveDataDisk(RemoveDataDiskRequest) returns (RemoveDataDiskReply);
+}
+
+// One environment variable. The repeated entry form keeps the order of
+// the variables and keeps a repeated name in the list.
+message EnvEntry {
+  string name = 1;
+  string value = 2;
+}
+
+// One volume mounted into one step.
+message VolumeMount {
+  string name = 1;
+  string path = 2;
+}
+
+// One data disk mounted into the whole job.
+message DataMount {
+  string name = 1;
+  string path = 2;
+  bool read_only = 3;
+}
+
+// One process to run inside the guest.
+message Step {
+  string program = 1;
+  repeated string args = 2;
+  repeated EnvEntry env = 3;
+  repeated string env_unset = 4;
+  optional string cwd = 5;
+  optional uint64 timeout_millis = 6;
+  repeated VolumeMount volumes = 7;
+}
+
+// One step with the name from the client configuration. The name is
+// only for messages. The name can be empty for a client that sets no
+// name.
+message NamedStep {
+  string name = 1;
+  Step step = 2;
+}
+
+// One job: an image and the steps to run inside it.
+message Job {
+  string image = 1;
+  repeated NamedStep steps = 2;
+  repeated EnvEntry env = 3;
+  repeated string env_unset = 4;
+  repeated DataMount data = 5;
+  bool network = 6;
+}
+
+// The result of one step.
+message StepResult {
+  string program = 1;
+  int32 code = 2;
+  bool timed_out = 3;
+  bytes stdout = 4;
+  bytes stderr = 5;
+  bool stdout_truncated = 6;
+  bool stderr_truncated = 7;
+}
+
+// A structured error from the server. The code is a stable code such as
+// `config.zero_timeout` or `core.missing_image`. The message states the
+// problem and the fix.
+message ErrorInfo {
+  string code = 1;
+  string message = 2;
+}
+
+message GetServerInfoRequest {}
+
+message ServerInfoReply {
+  string api_version = 1;
+  string version = 2;
+}
+
+message RunJobRequest {
+  Job job = 1;
+}
+
+message RunJobEvent {
+  oneof event {
+    StepFinished step_finished = 1;
+    JobFinished job_finished = 2;
+    ErrorInfo error = 3;
+  }
+}
+
+// One finished step. The index is the 1-based step position.
+message StepFinished {
+  uint32 index = 1;
+  string name = 2;
+  StepResult result = 3;
+}
+
+// The end of a job. The exit code is the first failing step code, 124
+// for a timed out step with a zero code, or 0 for a successful job.
+message JobFinished {
+  string image_id = 1;
+  int32 exit_code = 2;
+}
+
+message PullImageRequest {
+  string image = 1;
+}
+
+message PullImageEvent {
+  oneof event {
+    ImageReply completed = 1;
+    ErrorInfo error = 2;
+  }
+}
+
+message ListImagesRequest {}
+
+message ListImagesReply {
+  repeated Image images = 1;
+}
+
+message Image {
+  string id = 1;
+  string reference = 2;
+  string platform = 3;
+  uint64 layer_bytes = 4;
+}
+
+message ImageReply {
+  Image image = 1;
+}
+
+message GetImageRequest {
+  string id = 1;
+}
+
+message RemoveImageRequest {
+  string id = 1;
+}
+
+message RemoveImageReply {
+  string id = 1;
+}
+
+message PruneRequest {}
+
+message PruneReply {
+  uint64 base_disks = 1;
+  uint64 base_bytes = 2;
+}
+
+message StatsRequest {}
+
+message StatsReply {
+  uint64 images = 1;
+  uint64 layer_bytes = 2;
+  uint64 base_disks = 3;
+  uint64 base_bytes = 4;
+  uint64 volumes = 5;
+  uint64 volume_bytes = 6;
+  uint64 data_disks = 7;
+  uint64 data_bytes = 8;
+}
+
+message Volume {
+  string name = 1;
+  uint64 stored_bytes = 2;
+}
+
+message ListVolumesRequest {}
+
+message ListVolumesReply {
+  repeated Volume volumes = 1;
+}
+
+message GetVolumeRequest {
+  string name = 1;
+}
+
+message VolumeReply {
+  Volume volume = 1;
+}
+
+message CreateVolumeRequest {
+  string name = 1;
+  uint64 size = 2;
+}
+
+message RemoveVolumeRequest {
+  string name = 1;
+}
+
+message RemoveVolumeReply {
+  string name = 1;
+}
+
+message CreateDataDiskMessage {
+  oneof chunk {
+    CreateDataDiskMetadata metadata = 1;
+    bytes data = 2;
+  }
+}
+
+message CreateDataDiskMetadata {
+  string name = 1;
+}
+
+message DataDisk {
+  string name = 1;
+  uint64 stored_bytes = 2;
+}
+
+message ListDataDisksRequest {}
+
+message ListDataDisksReply {
+  repeated DataDisk data_disks = 1;
+}
+
+message GetDataDiskRequest {
+  string name = 1;
+}
+
+message DataDiskReply {
+  DataDisk data_disk = 1;
+}
+
+message RemoveDataDiskRequest {
+  string name = 1;
+}
+
+message RemoveDataDiskReply {
+  string name = 1;
+}

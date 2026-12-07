@@ -1,20 +1,20 @@
-//! Errors returned by the `runner` command line interface.
+//! Errors returned by the `cakwe` command line interface.
 //!
 //! A validation message states one problem and one fix. A wrapped error
 //! keeps the text of the wrapped error. A message contains no semicolon.
 
-/// An error from the `runner` command line interface.
+/// An error from the `cakwe` command line interface.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     /// A local file operation failed.
-    #[error("runner could not read or write a local file: {0}")]
+    #[error("cakwe could not read or write a local file: {0}")]
     Io(#[from] std::io::Error),
-    /// The runner configuration returned an error.
+    /// The cakwe configuration returned an error.
     #[error(transparent)]
-    Config(#[from] runner_config::Error),
+    Config(#[from] cakwe_config::Error),
     /// The job orchestration returned an error.
     #[error(transparent)]
-    Core(#[from] runner_core::Error),
+    Core(#[from] cakwe_core::Error),
     /// The run command has no image and no configuration file.
     #[error(
         "the run command has no image. Add an image name after `run`. Or use `--file` to read a configuration file."
@@ -31,9 +31,9 @@ pub(crate) enum Error {
     /// The configuration version is not supported.
     #[error("the configuration version is not supported. Use version `1` in the configuration.")]
     UnsupportedConfigVersion,
-    /// The configuration sets a resource limit that runner cannot apply yet.
+    /// The configuration sets a resource limit that cakwe cannot apply yet.
     #[error(
-        "the resource `{field}` has the value {value}. Runner cannot apply this value yet. Remove the field from `resources`."
+        "the resource `{field}` has the value {value}. Cakwe cannot apply this value yet. Remove the field from `resources`."
     )]
     UnsupportedResource {
         /// The resource field name.
@@ -220,7 +220,7 @@ mod tests {
                 value: "4".to_owned(),
             }
             .to_string(),
-            "the resource `vcpus` has the value 4. Runner cannot apply this value yet. \
+            "the resource `vcpus` has the value 4. Cakwe cannot apply this value yet. \
              Remove the field from `resources`."
         );
         assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");

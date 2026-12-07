@@ -1,9 +1,9 @@
 [package]
-name = "runner"
+name = "cakwe"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "A runner based on smolvm"
+description = "Runs OCI images and multi-step jobs in lightweight libkrun VMs through a Docker-style CLI, locally or via a server"
 license = "MIT OR Apache-2.0"
 
 [lints]
@@ -35,10 +35,10 @@ clap = { version = "4", default-features = false, features = [
     "error-context",
     "env",
 ] }
-runner-config = { path = "crates/runner-config" }
-runner-core = { path = "crates/runner-core" }
-runner-proto = { path = "crates/runner-proto" }
-runner-vm = { path = "crates/runner-vm" }
+cakwe-config = { path = "crates/cakwe-config" }
+cakwe-core = { path = "crates/cakwe-core" }
+cakwe-proto = { path = "crates/cakwe-proto" }
+cakwe-vm = { path = "crates/cakwe-vm" }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "rt-multi-thread", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

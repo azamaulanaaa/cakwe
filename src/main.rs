@@ -1,4 +1,4 @@
-//! `runner` binary entry point.
+//! `cakwe` binary entry point.
 
 mod cli;
 mod convert;
@@ -11,17 +11,17 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
+use cakwe_config::CakweConfig;
+use cakwe_core::{Cakwe, DataDiskName, ImageId, Job, VolumeName};
 use clap::Parser;
-use runner_config::RunnerConfig;
-use runner_core::{DataDiskName, ImageId, Job, Runner, VolumeName};
 
 use cli::{Cli, Command, DataDiskCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
 
 fn main() -> ExitCode {
-    if runner_vm::is_worker() {
-        if let Err(error) = runner_vm::worker_main() {
-            eprintln!("runner-vm: {}: {error}", error.code());
+    if cakwe_vm::is_worker() {
+        if let Err(error) = cakwe_vm::worker_main() {
+            eprintln!("cakwe-vm: {}: {error}", error.code());
             return exit_code(error.exit_code());
         }
         return ExitCode::SUCCESS;
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => {
             let error = Error::Io(error);
-            eprintln!("runner: {}: {error}", error.code());
+            eprintln!("cakwe: {}: {error}", error.code());
             return ExitCode::FAILURE;
         }
     };
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     match runtime.block_on(dispatch(&cli)) {
         Ok(code) => exit_code(code),
         Err(error) => {
-            eprintln!("runner: {}: {error}", error.code());
+            eprintln!("cakwe: {}: {error}", error.code());
             ExitCode::FAILURE
         }
     }
@@ -84,8 +84,8 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
     match &cli.command {
         Command::Run(args) => run(cli, args).await,
         Command::Pull { image } => {
-            let runner = runner(cli)?;
-            let image = runner.pull(image).await?;
+            let cakwe = cakwe(cli)?;
+            let image = cakwe.pull(image).await?;
             line(format!(
                 "pulled {} {} {} {}",
                 image.id, image.reference, image.platform, image.layer_bytes
@@ -96,8 +96,8 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Image { command } => match command {
             ImageCommand::Ls => list_images(cli).await,
             ImageCommand::Inspect { id } => {
-                let runner = runner(cli)?;
-                let image = runner.image(&parse_image_id(id)?).await?;
+                let cakwe = cakwe(cli)?;
+                let image = cakwe.image(&parse_image_id(id)?).await?;
                 line(format!("id: {}", image.id))?;
                 line(format!("reference: {}", image.reference))?;
                 line(format!("platform: {}", image.platform))?;
@@ -105,16 +105,16 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
                 Ok(0)
             }
             ImageCommand::Rm { id } => {
-                let runner = runner(cli)?;
+                let cakwe = cakwe(cli)?;
                 let id = parse_image_id(id)?;
-                runner.remove_image(&id).await?;
+                cakwe.remove_image(&id).await?;
                 line(format!("removed image {id}"))?;
                 Ok(0)
             }
         },
         Command::Prune => {
-            let runner = runner(cli)?;
-            let pruned = runner.prune().await?;
+            let cakwe = cakwe(cli)?;
+            let pruned = cakwe.prune().await?;
             line(format!(
                 "removed {} base disks ({} bytes)",
                 pruned.base_disks, pruned.base_bytes
@@ -122,8 +122,8 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Stats => {
-            let runner = runner(cli)?;
-            let stats = runner.stats().await?;
+            let cakwe = cakwe(cli)?;
+            let stats = cakwe.stats().await?;
             line(format!("images: {}", stats.images))?;
             line(format!("layer_bytes: {}", stats.layer_bytes))?;
             line(format!("base_disks: {}", stats.base_disks))?;
@@ -140,7 +140,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Validate { file } => {
             let _config = read_config(file).await?;
             line(format!(
-                "{} is a valid runner configuration.",
+                "{} is a valid cakwe configuration.",
                 file.display()
             ))?;
             Ok(0)
@@ -152,20 +152,20 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
 /// Build a manager for one command. Guest network access is enabled.
 ///
 /// The guest network setting has no effect on commands that boot no guest.
-/// The setting matters only for `run`, which uses [`job_runner`].
-fn runner(cli: &Cli) -> Result<Runner> {
-    build_runner(cli, true)
+/// The setting matters only for `run`, which uses [`job_cakwe`].
+fn cakwe(cli: &Cli) -> Result<Cakwe> {
+    build_cakwe(cli, true)
 }
 
 /// Build a manager for one job. The network setting in the job applies at
 /// VM boot.
-fn job_runner(cli: &Cli, job: &Job) -> Result<Runner> {
-    build_runner(cli, job.network)
+fn job_cakwe(cli: &Cli, job: &Job) -> Result<Cakwe> {
+    build_cakwe(cli, job.network)
 }
 
 /// Build a manager with one guest network setting.
-fn build_runner(cli: &Cli, network: bool) -> Result<Runner> {
-    Ok(Runner::builder()
+fn build_cakwe(cli: &Cli, network: bool) -> Result<Cakwe> {
+    Ok(Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
         .network(network)
@@ -185,8 +185,8 @@ async fn text_from_file(path: &Path) -> Result<String> {
 }
 
 /// Read and check one configuration file.
-async fn read_config(path: &Path) -> Result<RunnerConfig> {
-    Ok(RunnerConfig::from_yaml(&text_from_file(path).await?)?)
+async fn read_config(path: &Path) -> Result<CakweConfig> {
+    Ok(CakweConfig::from_yaml(&text_from_file(path).await?)?)
 }
 
 /// Parse an image id.
@@ -209,7 +209,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         convert::job_from_run_args(args)?
     };
 
-    let outcome = job_runner(cli, &job)?.run(&job).await?;
+    let outcome = job_cakwe(cli, &job)?.run(&job).await?;
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     for (index, step) in outcome.steps.iter().enumerate() {
@@ -249,7 +249,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
 
 /// List images in the local store.
 async fn list_images(cli: &Cli) -> Result<i32> {
-    let images = runner(cli)?.images().await?;
+    let images = cakwe(cli)?.images().await?;
     line("ID REFERENCE PLATFORM LAYER_BYTES")?;
     for image in images {
         line(format!(
@@ -269,7 +269,7 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
                 Some(spec) => convert::parse_volume_size(spec)?,
                 None => convert::DEFAULT_VOLUME_SIZE,
             };
-            let volume = runner(cli)?.create_volume(&name, size).await?;
+            let volume = cakwe(cli)?.create_volume(&name, size).await?;
             line(format!(
                 "created volume {name} ({} bytes stored)",
                 volume.stored_bytes
@@ -279,14 +279,14 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
         VolumeCommand::Ls => list_volumes(cli).await,
         VolumeCommand::Inspect { name } => {
             let name: VolumeName = name.parse()?;
-            let volume = runner(cli)?.volume(&name).await?;
+            let volume = cakwe(cli)?.volume(&name).await?;
             line(format!("name: {}", volume.name))?;
             line(format!("stored_bytes: {}", volume.stored_bytes))?;
             Ok(0)
         }
         VolumeCommand::Rm { name } => {
             let name: VolumeName = name.parse()?;
-            runner(cli)?.remove_volume(&name).await?;
+            cakwe(cli)?.remove_volume(&name).await?;
             line(format!("removed volume {name}"))?;
             Ok(0)
         }
@@ -295,7 +295,7 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
 
 /// List volumes.
 async fn list_volumes(cli: &Cli) -> Result<i32> {
-    let volumes = runner(cli)?.volumes().await?;
+    let volumes = cakwe(cli)?.volumes().await?;
     line("NAME STORED_BYTES")?;
     for volume in volumes {
         line(format!("{} {}", volume.name, volume.stored_bytes))?;
@@ -308,12 +308,12 @@ async fn data_disk(cli: &Cli, command: &DataDiskCommand) -> Result<i32> {
     match command {
         DataDiskCommand::Create { name, tar } => {
             let name: DataDiskName = name.parse()?;
-            let runner = runner(cli)?;
+            let cakwe = cakwe(cli)?;
             let disk = if tar == Path::new("-") {
-                runner.create_data_disk(&name, tokio::io::stdin()).await?
+                cakwe.create_data_disk(&name, tokio::io::stdin()).await?
             } else {
                 let file = tokio::fs::File::open(tar).await?;
-                runner.create_data_disk(&name, file).await?
+                cakwe.create_data_disk(&name, file).await?
             };
             line(format!(
                 "created data disk {name} ({} bytes stored)",
@@ -322,7 +322,7 @@ async fn data_disk(cli: &Cli, command: &DataDiskCommand) -> Result<i32> {
             Ok(0)
         }
         DataDiskCommand::Ls => {
-            let disks = runner(cli)?.data_disks().await?;
+            let disks = cakwe(cli)?.data_disks().await?;
             line("NAME STORED_BYTES")?;
             for disk in disks {
                 line(format!("{} {}", disk.name, disk.stored_bytes))?;
@@ -331,14 +331,14 @@ async fn data_disk(cli: &Cli, command: &DataDiskCommand) -> Result<i32> {
         }
         DataDiskCommand::Inspect { name } => {
             let name: DataDiskName = name.parse()?;
-            let disk = runner(cli)?.data_disk(&name).await?;
+            let disk = cakwe(cli)?.data_disk(&name).await?;
             line(format!("name: {}", disk.name))?;
             line(format!("stored_bytes: {}", disk.stored_bytes))?;
             Ok(0)
         }
         DataDiskCommand::Rm { name } => {
             let name: DataDiskName = name.parse()?;
-            runner(cli)?.remove_data_disk(&name).await?;
+            cakwe(cli)?.remove_data_disk(&name).await?;
             line(format!("removed data disk {name}"))?;
             Ok(0)
         }

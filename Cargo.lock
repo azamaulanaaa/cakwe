@@ -231,6 +231,125 @@ dependencies = [
 ]
 
 [[package]]
+name = "cakwe"
+version = "0.1.0"
+dependencies = [
+ "cakwe-config",
+ "cakwe-core",
+ "cakwe-proto",
+ "cakwe-vm",
+ "clap",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
+name = "cakwe-agent"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "rustix",
+]
+
+[[package]]
+name = "cakwe-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_norway",
+ "thiserror",
+]
+
+[[package]]
+name = "cakwe-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cakwe-disk",
+ "cakwe-image",
+ "cakwe-store",
+ "cakwe-vm",
+ "object_store",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "cakwe-disk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arcbox-ext4",
+ "cakwe-image",
+ "cakwe-store",
+ "flate2",
+ "imago",
+ "object_store",
+ "ruzstd",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "cakwe-image"
+version = "0.1.0"
+dependencies = [
+ "cakwe-store",
+ "object_store",
+ "oci-client",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "cakwe-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "protoc-bin-vendored",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "cakwe-store"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "hex",
+ "object_store",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "cakwe-vm"
+version = "0.1.0"
+dependencies = [
+ "krun-init-blob",
+ "libc",
+ "libkrun",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "caps"
 version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2269,125 +2388,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "runner"
-version = "0.1.0"
-dependencies = [
- "clap",
- "runner-config",
- "runner-core",
- "runner-proto",
- "runner-vm",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tonic",
-]
-
-[[package]]
-name = "runner-agent"
-version = "0.1.0"
-dependencies = [
- "clap",
- "rustix",
-]
-
-[[package]]
-name = "runner-config"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_norway",
- "thiserror",
-]
-
-[[package]]
-name = "runner-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "object_store",
- "runner-disk",
- "runner-image",
- "runner-store",
- "runner-vm",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "runner-disk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arcbox-ext4",
- "flate2",
- "imago",
- "object_store",
- "runner-image",
- "runner-store",
- "ruzstd",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "runner-image"
-version = "0.1.0"
-dependencies = [
- "object_store",
- "oci-client",
- "runner-store",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "runner-proto"
-version = "0.1.0"
-dependencies = [
- "prost",
- "protoc-bin-vendored",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
-name = "runner-store"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "hex",
- "object_store",
- "sha2 0.11.3",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "runner-vm"
-version = "0.1.0"
-dependencies = [
- "krun-init-blob",
- "libc",
- "libkrun",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
 ]
 
 [[package]]

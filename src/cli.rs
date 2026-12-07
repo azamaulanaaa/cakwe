@@ -1,7 +1,7 @@
-//! The command line interface for `runner`.
+//! The command line interface for `cakwe`.
 //!
 //! The commands follow the Docker command line style. The interface adds
-//! runner features that Docker does not have: a configuration file mode, a
+//! cakwe features that Docker does not have: a configuration file mode, a
 //! job environment layer, step timeouts, and named data disks.
 
 use std::path::PathBuf;
@@ -11,36 +11,36 @@ use clap::{Parser, Subcommand};
 
 /// Run jobs in lightweight virtual machines.
 #[derive(Debug, Parser)]
-#[command(name = "runner", version, about, arg_required_else_help = true)]
+#[command(name = "cakwe", version, about, arg_required_else_help = true)]
 pub(crate) struct Cli {
     /// The directory for the local object store.
     ///
-    /// The environment variable `RUNNER_STORE_DIR` sets the same value.
-    #[arg(long, env = "RUNNER_STORE_DIR", value_name = "DIR")]
+    /// The environment variable `CAKWE_STORE_DIR` sets the same value.
+    #[arg(long, env = "CAKWE_STORE_DIR", value_name = "DIR")]
     pub(crate) store_dir: Option<PathBuf>,
 
     /// The directory for the local disk cache.
     ///
-    /// The environment variable `RUNNER_CACHE_DIR` sets the same value.
-    #[arg(long, env = "RUNNER_CACHE_DIR", value_name = "DIR")]
+    /// The environment variable `CAKWE_CACHE_DIR` sets the same value.
+    #[arg(long, env = "CAKWE_CACHE_DIR", value_name = "DIR")]
     pub(crate) cache_dir: Option<PathBuf>,
 
-    /// Send commands to a runner server instead of a local store.
+    /// Send commands to a cakwe server instead of a local store.
     ///
     /// Use a value such as `http://127.0.0.1:50051`. The environment
-    /// variable `RUNNER_SERVER` sets the same value. Without this
+    /// variable `CAKWE_SERVER` sets the same value. Without this
     /// option, the commands run in this process against the local store.
-    #[arg(long, env = "RUNNER_SERVER", value_name = "URL")]
+    #[arg(long, env = "CAKWE_SERVER", value_name = "URL")]
     pub(crate) server: Option<String>,
 
-    /// The bearer token for the runner server.
+    /// The bearer token for the cakwe server.
     ///
-    /// The environment variable `RUNNER_TOKEN` sets the same value. For
+    /// The environment variable `CAKWE_TOKEN` sets the same value. For
     /// the `serve` command, this value is the token that clients must
     /// send. The `serve` command also accepts `--token` after `serve`.
     #[arg(
         long,
-        env = "RUNNER_TOKEN",
+        env = "CAKWE_TOKEN",
         value_name = "TOKEN",
         hide_env_values = true
     )]
@@ -51,7 +51,7 @@ pub(crate) struct Cli {
     pub(crate) command: Command,
 }
 
-/// One command for `runner`.
+/// One command for `cakwe`.
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum Command {
     /// Run a configuration file, or run one command in an image.
@@ -105,7 +105,7 @@ pub(crate) enum Command {
         file: PathBuf,
     },
 
-    /// Start a runner server on this host.
+    /// Start a cakwe server on this host.
     ///
     /// The server holds the store, the cache, and the VM worker. Clients
     /// connect with `--server`.
@@ -130,12 +130,12 @@ pub(crate) struct ServeArgs {
     /// The bearer token that clients must send in the `Authorization`
     /// header.
     ///
-    /// The environment variable `RUNNER_TOKEN` sets the same value. Set
+    /// The environment variable `CAKWE_TOKEN` sets the same value. Set
     /// the token here or with the global `--token` option. Do not set
     /// two different values.
     #[arg(
         long = "token",
-        env = "RUNNER_TOKEN",
+        env = "CAKWE_TOKEN",
         value_name = "TOKEN",
         hide_env_values = true
     )]
@@ -158,8 +158,8 @@ pub(crate) struct RunArgs {
 
     /// The program and the arguments to run in the guest.
     ///
-    /// The first value is the program. The runner passes the rest of the
-    /// values as arguments. The runner uses no shell for this form.
+    /// The first value is the program. The cakwe passes the rest of the
+    /// values as arguments. The cakwe uses no shell for this form.
     #[arg(
         value_name = "COMMAND",
         trailing_var_arg = true,
@@ -338,13 +338,13 @@ impl Cli {
 
 /// Read a timeout value such as `300s`, `5m`, or `1h` as a duration.
 ///
-/// The parsing rule lives in `runner-config`, so the command line and the
+/// The parsing rule lives in `cakwe-config`, so the command line and the
 /// configuration file read the same values. The function also rejects a
 /// zero duration. The value must contain one number and one suffix. The
 /// suffix `s` means seconds. The suffix `m` means minutes. The suffix `h`
 /// means hours.
 pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
-    let duration = runner_config::parse_timeout(text)?;
+    let duration = cakwe_config::parse_timeout(text)?;
     if duration.is_zero() {
         return Err(format!(
             "`{text}` is not a valid timeout. Use a timeout greater than zero."
@@ -355,17 +355,17 @@ pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
 
 /// Return the default store directory.
 fn default_store_dir() -> PathBuf {
-    xdg_dir("XDG_DATA_HOME", ".local/share").join("runner/store")
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("cakwe/store")
 }
 
 /// Return the default cache directory.
 fn default_cache_dir() -> PathBuf {
-    xdg_dir("XDG_CACHE_HOME", ".cache").join("runner/cache")
+    xdg_dir("XDG_CACHE_HOME", ".cache").join("cakwe/cache")
 }
 
 /// Return the base directory for `variable`. Return the home directory
 /// plus `fallback_suffix` when the variable has no value. Return a local
-/// `.runner` directory when the process has no home directory.
+/// `.cakwe` directory when the process has no home directory.
 fn xdg_dir(variable: &str, fallback_suffix: &str) -> PathBuf {
     if let Some(value) = std::env::var_os(variable)
         && !value.is_empty()
@@ -377,7 +377,7 @@ fn xdg_dir(variable: &str, fallback_suffix: &str) -> PathBuf {
     {
         return PathBuf::from(home).join(fallback_suffix);
     }
-    PathBuf::from(".runner")
+    PathBuf::from(".cakwe")
 }
 
 #[cfg(test)]
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn parses_global_directories() -> Result<(), clap::Error> {
         let cli = Cli::try_parse_from([
-            "runner",
+            "cakwe",
             "--store-dir",
             "/tmp/store",
             "--cache-dir",
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn parses_a_run_command_with_trailing_arguments() -> Result<(), clap::Error> {
-        let cli = Cli::try_parse_from(["runner", "run", "alpine:3.20", "echo", "-n", "hello"])?;
+        let cli = Cli::try_parse_from(["cakwe", "run", "alpine:3.20", "echo", "-n", "hello"])?;
 
         let Command::Run(args) = &cli.command else {
             return Err(clap::Error::raw(
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn parses_a_run_shell_script() -> Result<(), clap::Error> {
         let cli = Cli::try_parse_from([
-            "runner",
+            "cakwe",
             "run",
             "--run",
             "echo hello",
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn parses_volume_and_data_disk_commands() -> Result<(), clap::Error> {
         let volume = Cli::try_parse_from([
-            "runner",
+            "cakwe",
             "volume",
             "create",
             "build-cache",
@@ -461,10 +461,10 @@ mod tests {
         ])?;
         assert!(matches!(volume.command, Command::Volume { .. }));
 
-        let data = Cli::try_parse_from(["runner", "data-disk", "create", "fixtures", "-"])?;
+        let data = Cli::try_parse_from(["cakwe", "data-disk", "create", "fixtures", "-"])?;
         assert!(matches!(data.command, Command::DataDisk { .. }));
 
-        let images = Cli::try_parse_from(["runner", "image", "ls"])?;
+        let images = Cli::try_parse_from(["cakwe", "image", "ls"])?;
         assert!(matches!(images.command, Command::Image { .. }));
 
         Ok(())
@@ -473,23 +473,23 @@ mod tests {
     #[test]
     fn rejects_unknown_and_incomplete_commands() {
         for values in [
-            &["runner"][..],
-            &["runner", "unknown"][..],
-            &["runner", "run"][..],
-            &["runner", "pull"][..],
-            &["runner", "volume"][..],
+            &["cakwe"][..],
+            &["cakwe", "unknown"][..],
+            &["cakwe", "run"][..],
+            &["cakwe", "pull"][..],
+            &["cakwe", "volume"][..],
             &[
-                "runner", "run", "--run", "echo hi", "alpine", "echo", "hello",
+                "cakwe", "run", "--run", "echo hi", "alpine", "echo", "hello",
             ][..],
             &[
-                "runner",
+                "cakwe",
                 "run",
                 "--network",
                 "--no-network",
                 "alpine",
                 "true",
             ][..],
-            &["runner", "run", "--timeout", "later", "alpine", "true"][..],
+            &["cakwe", "run", "--timeout", "later", "alpine", "true"][..],
         ] {
             assert!(
                 Cli::try_parse_from(values).is_err(),
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn parses_server_globals_and_the_serve_command() -> Result<(), clap::Error> {
         let client = Cli::try_parse_from([
-            "runner",
+            "cakwe",
             "--server",
             "http://127.0.0.1:50051",
             "--token",
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(client.server.as_deref(), Some("http://127.0.0.1:50051"));
         assert_eq!(client.token.as_deref(), Some("secret"));
 
-        let server = Cli::try_parse_from(["runner", "serve", "--token", "secret"])?;
+        let server = Cli::try_parse_from(["cakwe", "serve", "--token", "secret"])?;
         let Command::Serve(args) = server.command else {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::WrongNumberOfValues,

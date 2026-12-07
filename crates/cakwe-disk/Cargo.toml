@@ -1,0 +1,29 @@
+[package]
+name = "cakwe-disk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Builds bootable root filesystems in qcow2 format from OCI layers in pure Rust, plus job overlays and cache and data disks"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+arcbox-ext4 = { git = "https://github.com/arcboxlabs/ext4-rs", rev = "9e715f6911d31656e960dc1cabe543930de82724" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+imago = { version = "0.2.6", default-features = false, features = ["sync"] }
+cakwe-store = { path = "../cakwe-store" }
+ruzstd = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util"] }
+uuid = { version = "1", default-features = false }
+
+[dev-dependencies]
+anyhow = "1"
+object_store = "0.14"
+cakwe-image = { path = "../cakwe-image" }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }

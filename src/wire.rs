@@ -1,4 +1,4 @@
-//! Conversion between `runner-core` values and gRPC wire values.
+//! Conversion between `cakwe-core` values and gRPC wire values.
 //!
 //! The conversion keeps the job and step environment layers separate.
 //! The conversion also keeps the step names from a configuration file.
@@ -7,8 +7,8 @@
 
 use std::time::Duration;
 
-use runner_config::RunnerConfig;
-use runner_core::{
+use cakwe_config::CakweConfig;
+use cakwe_core::{
     DataDisk, DataDiskName, DataMount, Image, Job, Outcome, Step, StepResult, Volume, VolumeName,
 };
 
@@ -33,9 +33,9 @@ pub(crate) fn job_exit_code(outcome: &Outcome) -> i32 {
 ///
 /// Return an empty list for a configuration version that this binary
 /// does not know. The job conversion reports that version as an error.
-pub(crate) fn config_step_names(config: &RunnerConfig) -> Vec<String> {
+pub(crate) fn config_step_names(config: &CakweConfig) -> Vec<String> {
     match config {
-        RunnerConfig::V1 { steps, .. } => steps.iter().map(|step| step.name.clone()).collect(),
+        CakweConfig::V1 { steps, .. } => steps.iter().map(|step| step.name.clone()).collect(),
         _ => Vec::new(),
     }
 }
@@ -44,14 +44,14 @@ pub(crate) fn config_step_names(config: &RunnerConfig) -> Vec<String> {
 ///
 /// The `step_names` list carries the name for each step, in step order.
 /// The list can be short. A missing name converts to an empty string.
-pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> runner_proto::pb::Job {
-    runner_proto::pb::Job {
+pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb::Job {
+    cakwe_proto::pb::Job {
         image: job.image.clone(),
         steps: job
             .steps
             .iter()
             .enumerate()
-            .map(|(index, step)| runner_proto::pb::NamedStep {
+            .map(|(index, step)| cakwe_proto::pb::NamedStep {
                 name: step_names.get(index).cloned().unwrap_or_default(),
                 step: Some(step_to_proto(step)),
             })
@@ -61,7 +61,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> runner_proto::pb
         data: job
             .data
             .iter()
-            .map(|mount| runner_proto::pb::DataMount {
+            .map(|mount| cakwe_proto::pb::DataMount {
                 name: mount.disk.as_str().to_owned(),
                 path: mount.path.clone(),
                 read_only: mount.read_only,
@@ -72,7 +72,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> runner_proto::pb
 }
 
 /// Convert a wire job to a core job and the step names, in step order.
-pub(crate) fn job_from_proto(job: runner_proto::pb::Job) -> Result<(Job, Vec<String>)> {
+pub(crate) fn job_from_proto(job: cakwe_proto::pb::Job) -> Result<(Job, Vec<String>)> {
     let mut core = Job::new(job.image);
     for entry in job.env {
         core = core.env(entry.name, entry.value);
@@ -102,8 +102,8 @@ pub(crate) fn job_from_proto(job: runner_proto::pb::Job) -> Result<(Job, Vec<Str
 }
 
 /// Convert one core step to a wire step.
-fn step_to_proto(step: &Step) -> runner_proto::pb::Step {
-    runner_proto::pb::Step {
+fn step_to_proto(step: &Step) -> cakwe_proto::pb::Step {
+    cakwe_proto::pb::Step {
         program: step.program.clone(),
         args: step.args.clone(),
         env: env_to_proto(&step.env),
@@ -113,7 +113,7 @@ fn step_to_proto(step: &Step) -> runner_proto::pb::Step {
         volumes: step
             .volumes
             .iter()
-            .map(|mount| runner_proto::pb::VolumeMount {
+            .map(|mount| cakwe_proto::pb::VolumeMount {
                 name: mount.volume.as_str().to_owned(),
                 path: mount.path.clone(),
             })
@@ -122,7 +122,7 @@ fn step_to_proto(step: &Step) -> runner_proto::pb::Step {
 }
 
 /// Convert one wire step to a core step.
-fn step_from_proto(step: runner_proto::pb::Step) -> Result<Step> {
+fn step_from_proto(step: cakwe_proto::pb::Step) -> Result<Step> {
     if step.program.is_empty() {
         return Err(Error::MissingRunCommand);
     }
@@ -150,9 +150,9 @@ fn step_from_proto(step: runner_proto::pb::Step) -> Result<Step> {
 }
 
 /// Convert env pairs to wire entries. The order stays as in the list.
-fn env_to_proto(env: &[(String, String)]) -> Vec<runner_proto::pb::EnvEntry> {
+fn env_to_proto(env: &[(String, String)]) -> Vec<cakwe_proto::pb::EnvEntry> {
     env.iter()
-        .map(|(name, value)| runner_proto::pb::EnvEntry {
+        .map(|(name, value)| cakwe_proto::pb::EnvEntry {
             name: name.clone(),
             value: value.clone(),
         })
@@ -166,8 +166,8 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// Convert one step result to a wire step result.
-pub(crate) fn step_result_to_proto(result: &StepResult) -> runner_proto::pb::StepResult {
-    runner_proto::pb::StepResult {
+pub(crate) fn step_result_to_proto(result: &StepResult) -> cakwe_proto::pb::StepResult {
+    cakwe_proto::pb::StepResult {
         program: result.program.clone(),
         code: result.code,
         timed_out: result.timed_out,
@@ -179,8 +179,8 @@ pub(crate) fn step_result_to_proto(result: &StepResult) -> runner_proto::pb::Ste
 }
 
 /// Convert one image record to a wire image.
-pub(crate) fn image_to_proto(image: &Image) -> runner_proto::pb::Image {
-    runner_proto::pb::Image {
+pub(crate) fn image_to_proto(image: &Image) -> cakwe_proto::pb::Image {
+    cakwe_proto::pb::Image {
         id: image.id.as_str().to_owned(),
         reference: image.reference.clone(),
         platform: image.platform.clone(),
@@ -189,16 +189,16 @@ pub(crate) fn image_to_proto(image: &Image) -> runner_proto::pb::Image {
 }
 
 /// Convert one volume record to a wire volume.
-pub(crate) fn volume_to_proto(volume: &Volume) -> runner_proto::pb::Volume {
-    runner_proto::pb::Volume {
+pub(crate) fn volume_to_proto(volume: &Volume) -> cakwe_proto::pb::Volume {
+    cakwe_proto::pb::Volume {
         name: volume.name.as_str().to_owned(),
         stored_bytes: volume.stored_bytes,
     }
 }
 
 /// Convert one data disk record to a wire data disk.
-pub(crate) fn data_disk_to_proto(disk: &DataDisk) -> runner_proto::pb::DataDisk {
-    runner_proto::pb::DataDisk {
+pub(crate) fn data_disk_to_proto(disk: &DataDisk) -> cakwe_proto::pb::DataDisk {
+    cakwe_proto::pb::DataDisk {
         name: disk.name.as_str().to_owned(),
         stored_bytes: disk.stored_bytes,
     }
@@ -208,8 +208,8 @@ pub(crate) fn data_disk_to_proto(disk: &DataDisk) -> runner_proto::pb::DataDisk 
 mod tests {
     use super::{config_step_names, job_from_proto, job_to_proto};
     use crate::error::Result;
-    use runner_config::RunnerConfig;
-    use runner_core::{DataMount, Job, Step, VolumeName};
+    use cakwe_config::CakweConfig;
+    use cakwe_core::{DataMount, Job, Step, VolumeName};
 
     #[test]
     fn job_round_trips_through_the_wire() -> Result<()> {
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn config_step_names_come_from_the_configuration() -> Result<()> {
-        let config = RunnerConfig::from_yaml(
+        let config = CakweConfig::from_yaml(
             "version: \"1\"\nimage: alpine\nsteps:\n  - name: one\n    cmd: [\"true\"]\n  - name: two\n    cmd: [\"true\"]\n",
         )?;
 

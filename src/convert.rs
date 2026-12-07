@@ -1,14 +1,14 @@
-//! Conversion from user input to a `runner-core` job.
+//! Conversion from user input to a `cakwe-core` job.
 //!
 //! The config file path and the ad-hoc command line path both produce a
 //! plain [`Job`]. The conversion keeps the environment layers separate:
 //! the config job layer stays on the job, and a step layer stays on the
-//! step. `runner-core` combines the layers when a step runs.
+//! step. `cakwe-core` combines the layers when a step runs.
 
 use std::time::Duration;
 
-use runner_config::{Resources, RunnerConfig, RunnerConfigStep};
-use runner_core::{DataDiskName, DataMount, Job, Step, VolumeName};
+use cakwe_config::{CakweConfig, CakweConfigStep, Resources};
+use cakwe_core::{DataDiskName, DataMount, Job, Step, VolumeName};
 
 use crate::cli::RunArgs;
 use crate::error::{Error, Result};
@@ -16,17 +16,17 @@ use crate::error::{Error, Result};
 /// The default volume size, in bytes.
 ///
 /// The value is 1 GiB. The value is a multiple of
-/// [`runner_core::GROUP_ALIGN`], so the disk builder accepts the size.
-pub(crate) const DEFAULT_VOLUME_SIZE: u64 = 8 * runner_core::GROUP_ALIGN;
+/// [`cakwe_core::GROUP_ALIGN`], so the disk builder accepts the size.
+pub(crate) const DEFAULT_VOLUME_SIZE: u64 = 8 * cakwe_core::GROUP_ALIGN;
 
 /// Convert a parsed configuration to a job.
 ///
 /// The network setting applies to the manager and to the job. A config
 /// that sets a `vcpus` or `memory_mib` value other than the default
-/// returns an error. `runner-core` has no per-job setting for those
+/// returns an error. `cakwe-core` has no per-job setting for those
 /// fields yet.
-pub(crate) fn job_from_config(config: RunnerConfig) -> Result<Job> {
-    let RunnerConfig::V1 {
+pub(crate) fn job_from_config(config: CakweConfig) -> Result<Job> {
+    let CakweConfig::V1 {
         image,
         env,
         env_unset,
@@ -72,7 +72,7 @@ pub(crate) fn job_from_config(config: RunnerConfig) -> Result<Job> {
 /// that sets both fields or no field. A step without `cwd` or `timeout`
 /// receives the config default for the field.
 fn step_from_config(
-    step: RunnerConfigStep,
+    step: CakweConfigStep,
     default_cwd: Option<&str>,
     default_timeout: Option<Duration>,
 ) -> Result<Step> {
@@ -168,7 +168,7 @@ pub(crate) fn job_from_run_args(args: &RunArgs) -> Result<Job> {
 /// Read the network setting from config resources.
 ///
 /// Return an error for a `vcpus` or `memory_mib` value that differs from
-/// the default. `runner-core` cannot apply those values yet.
+/// the default. `cakwe-core` cannot apply those values yet.
 fn network_from_resources(resources: &Resources) -> Result<bool> {
     let defaults = Resources::default();
     if resources.vcpus != defaults.vcpus {
@@ -197,25 +197,25 @@ fn parse_env_spec(spec: &str) -> Result<(String, String)> {
 
 /// Check one environment variable name.
 ///
-/// The name rule lives in `runner-config`. The name must start with an
+/// The name rule lives in `cakwe-config`. The name must start with an
 /// ASCII letter or `_`. The rest of the name must contain ASCII letters,
 /// digits, or `_`.
 fn validate_env_name(name: &str) -> Result<()> {
-    runner_config::validate_env_name(name)
+    cakwe_config::validate_env_name(name)
         .map_err(|_| Error::InvalidEnvironmentVariableName(name.to_owned()))
 }
 
 /// Check a working directory path.
 ///
-/// The path rule lives in `runner-config`.
+/// The path rule lives in `cakwe-config`.
 fn validate_cwd(cwd: &str) -> Result<()> {
-    runner_config::validate_cwd(cwd).map_err(|_| Error::InvalidWorkingDirectory(cwd.to_owned()))
+    cakwe_config::validate_cwd(cwd).map_err(|_| Error::InvalidWorkingDirectory(cwd.to_owned()))
 }
 
 /// Split a volume value into a volume name and a guest path.
 ///
 /// The value has the form `NAME:/path`. A name can contain `:` in
-/// `runner-core`. The split uses the first `:/` in the value, so a name
+/// `cakwe-core`. The split uses the first `:/` in the value, so a name
 /// with `:` stays intact. A name cannot contain `/`.
 fn parse_volume_spec(spec: &str) -> Result<(VolumeName, String)> {
     let (name, rest) = spec
@@ -277,10 +277,10 @@ pub(crate) fn parse_size(spec: &str) -> Result<u64> {
 }
 
 /// Read a volume size text as a number of bytes. Reject a size that is
-/// not a multiple of [`runner_core::GROUP_ALIGN`] (128 MiB).
+/// not a multiple of [`cakwe_core::GROUP_ALIGN`] (128 MiB).
 pub(crate) fn parse_volume_size(spec: &str) -> Result<u64> {
     let size = parse_size(spec)?;
-    if size % runner_core::GROUP_ALIGN != 0 {
+    if size % cakwe_core::GROUP_ALIGN != 0 {
         return Err(Error::SizeNotMultiple(spec.to_owned()));
     }
     Ok(size)
@@ -290,8 +290,8 @@ pub(crate) fn parse_volume_size(spec: &str) -> Result<u64> {
 mod tests {
     use std::time::Duration;
 
+    use cakwe_config::CakweConfig;
     use clap::Parser;
-    use runner_config::RunnerConfig;
 
     use super::{
         parse_data_spec, parse_env_spec, parse_size, parse_volume_size, parse_volume_spec,
@@ -302,7 +302,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn run_args(values: &[&str]) -> Result<RunArgs, clap::Error> {
-        let mut full = vec!["runner", "run"];
+        let mut full = vec!["cakwe", "run"];
         full.extend(values);
         let cli = Cli::try_parse_from(full)?;
         let Command::Run(args) = cli.command else {
@@ -335,7 +335,7 @@ steps:
   - name: lint
     cmd: ["cargo", "clippy"]
 "#;
-        let job = super::job_from_config(RunnerConfig::from_yaml(yaml)?)?;
+        let job = super::job_from_config(CakweConfig::from_yaml(yaml)?)?;
 
         assert!(!job.network);
         assert_eq!(job.env, [("CI".to_owned(), "true".to_owned())]);
@@ -374,7 +374,7 @@ steps:
       - name: cargo-cache
         path: /cache
 "#;
-        let job = super::job_from_config(RunnerConfig::from_yaml(yaml)?)?;
+        let job = super::job_from_config(CakweConfig::from_yaml(yaml)?)?;
 
         assert_eq!(job.steps[0].cwd.as_deref(), Some("/work"));
         assert_eq!(job.steps[0].timeout, Some(Duration::from_secs(600)));
@@ -398,7 +398,7 @@ steps:
   - name: test
     cmd: ["true"]
 "#;
-        let config = RunnerConfig::from_yaml(yaml)?;
+        let config = CakweConfig::from_yaml(yaml)?;
         assert!(matches!(
             super::job_from_config(config),
             Err(Error::UnsupportedResource { .. })
@@ -476,7 +476,7 @@ steps:
 
     #[test]
     fn adhoc_run_rejects_conflicting_modes() -> TestResult {
-        let args = run_args(&["--file", "runner.yaml", "alpine", "true"])?;
+        let args = run_args(&["--file", "cakwe.yaml", "alpine", "true"])?;
         assert!(matches!(
             super::job_from_run_args(&args),
             Err(Error::ConflictingRunMode)

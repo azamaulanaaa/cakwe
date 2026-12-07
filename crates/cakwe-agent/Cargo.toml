@@ -1,0 +1,20 @@
+[package]
+name = "cakwe-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Static in-guest agent that mounts and unmounts volumes and keeps the VM alive without guest tools"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4", default-features = false, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+] }
+rustix = { version = "1", features = ["mount"] }

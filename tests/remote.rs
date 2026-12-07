@@ -1,6 +1,6 @@
 //! End-to-end tests for the remote client and server modes.
 //!
-//! Each test starts a real `runner serve` process on a loopback port.
+//! Each test starts a real `cakwe serve` process on a loopback port.
 //! The commands in the tests use only the local store. The tests boot
 //! no virtual machine.
 
@@ -24,17 +24,17 @@ impl Drop for Server {
     }
 }
 
-/// Run the `runner` binary with the given arguments.
-fn run_runner(
+/// Run the `cakwe` binary with the given arguments.
+fn run_cakwe(
     args: &[&str],
     stdin_text: Option<&str>,
 ) -> Result<Output, Box<dyn std::error::Error>> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_runner"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cakwe"));
     command
         .args(args)
-        .env_remove("RUNNER_VM_WORKER")
-        .env_remove("RUNNER_SERVER")
-        .env_remove("RUNNER_TOKEN")
+        .env_remove("CAKWE_VM_WORKER")
+        .env_remove("CAKWE_SERVER")
+        .env_remove("CAKWE_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -51,8 +51,7 @@ fn run_runner(
 
 /// Return a fresh directory for one test.
 fn test_dir(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let dir =
-        std::env::temp_dir().join(format!("runner-remote-test-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cakwe-remote-test-{}-{name}", std::process::id()));
     let _removed = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -76,7 +75,7 @@ fn start_server(
     let port = free_port()?;
     let url = format!("http://127.0.0.1:{port}");
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_runner"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cakwe"));
     command
         .arg("--store-dir")
         .arg(&store)
@@ -90,9 +89,9 @@ fn start_server(
     let child = command
         .arg("--listen")
         .arg(format!("127.0.0.1:{port}"))
-        .env_remove("RUNNER_VM_WORKER")
-        .env_remove("RUNNER_SERVER")
-        .env_remove("RUNNER_TOKEN")
+        .env_remove("CAKWE_VM_WORKER")
+        .env_remove("CAKWE_SERVER")
+        .env_remove("CAKWE_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -106,7 +105,7 @@ fn start_server(
             args.push(token);
         }
         args.push("images");
-        let output = run_runner(&args, None)?;
+        let output = run_cakwe(&args, None)?;
         if output.status.success() {
             return Ok((server, dir, url));
         }
@@ -119,14 +118,14 @@ fn start_server(
 fn remote_images_volume_and_stats() -> TestResult {
     let (_server, dir, url) = start_server("ops", None)?;
 
-    let images = run_runner(&["--server", &url, "images"], None)?;
+    let images = run_cakwe(&["--server", &url, "images"], None)?;
     assert!(images.status.success(), "stderr: {images:?}");
     assert_eq!(
         String::from_utf8_lossy(&images.stdout).trim(),
         "ID REFERENCE PLATFORM LAYER_BYTES"
     );
 
-    let created = run_runner(
+    let created = run_cakwe(
         &[
             "--server",
             &url,
@@ -144,14 +143,14 @@ fn remote_images_volume_and_stats() -> TestResult {
         "stdout: {created:?}"
     );
 
-    let volumes = run_runner(&["--server", &url, "volumes"], None)?;
+    let volumes = run_cakwe(&["--server", &url, "volumes"], None)?;
     assert!(volumes.status.success(), "stderr: {volumes:?}");
     assert!(
         String::from_utf8_lossy(&volumes.stdout).contains("build-cache"),
         "stdout: {volumes:?}"
     );
 
-    let stats = run_runner(&["--server", &url, "stats"], None)?;
+    let stats = run_cakwe(&["--server", &url, "stats"], None)?;
     assert!(stats.status.success(), "stderr: {stats:?}");
     assert!(
         String::from_utf8_lossy(&stats.stdout).contains("volumes: 1"),
@@ -166,12 +165,12 @@ fn remote_images_volume_and_stats() -> TestResult {
 fn remote_requires_the_token() -> TestResult {
     let (_server, dir, url) = start_server("token", Some("secret"))?;
 
-    let denied = run_runner(&["--server", &url, "images"], None)?;
+    let denied = run_cakwe(&["--server", &url, "images"], None)?;
     assert!(!denied.status.success());
     let stderr = String::from_utf8_lossy(&denied.stderr);
     assert!(stderr.contains("no valid token"), "stderr: {stderr}");
 
-    let allowed = run_runner(&["--server", &url, "--token", "secret", "images"], None)?;
+    let allowed = run_cakwe(&["--server", &url, "--token", "secret", "images"], None)?;
     assert!(allowed.status.success(), "stderr: {allowed:?}");
 
     let _removed = std::fs::remove_dir_all(&dir);

@@ -1,4 +1,4 @@
-//! The remote client for `runner`.
+//! The remote client for `cakwe`.
 //!
 //! Each command that the local mode runs in this process, the remote mode
 //! sends to a server. The client parses and converts a configuration
@@ -8,8 +8,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use runner_proto::RunnerClient;
-use runner_proto::pb;
+use cakwe_proto::CakweClient;
+use cakwe_proto::pb;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
@@ -100,7 +100,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
 }
 
 /// The connected client type with the token interceptor.
-type Client = RunnerClient<
+type Client = CakweClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, AuthInterceptor>,
 >;
 
@@ -137,7 +137,7 @@ async fn connect(cli: &Cli) -> Result<Client> {
         .connect()
         .await
         .map_err(|error| Error::RemoteUnavailable(format!("{endpoint}: {error}")))?;
-    Ok(RunnerClient::with_interceptor(
+    Ok(CakweClient::with_interceptor(
         channel,
         AuthInterceptor(cli.token.clone()),
     ))
@@ -150,12 +150,12 @@ fn call<T>(result: std::result::Result<tonic::Response<T>, Status>) -> Result<T>
 
 /// Convert a gRPC status to a CLI error.
 ///
-/// The server sets the `x-runner-code` metadata value from the stable
+/// The server sets the `x-cakwe-code` metadata value from the stable
 /// error code. The client keeps that code and the server message.
 fn remote_error(status: Status) -> Error {
     if let Some(code) = status
         .metadata()
-        .get("x-runner-code")
+        .get("x-cakwe-code")
         .and_then(|value| value.to_str().ok())
     {
         return Error::Remote {

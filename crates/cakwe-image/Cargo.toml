@@ -1,0 +1,21 @@
+[package]
+name = "cakwe-image"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Resolves OCI image references and pulls manifests, configs, and layers into a content-addressed store, skipping cached layers"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
+cakwe-store = { path = "../cakwe-store" }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util"] }
+
+[dev-dependencies]
+object_store = "0.14"
+tokio = { version = "1", features = ["macros", "rt"] }
