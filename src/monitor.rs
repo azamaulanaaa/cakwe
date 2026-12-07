@@ -10,6 +10,10 @@ use cakwe_core::{JobReport, StepReport, VmMonitorSample};
 
 /// The bytes in one GiB for display conversion.
 const GIB_BYTES: f64 = 1_073_741_824.0;
+/// The bytes in one MiB for display conversion.
+const MIB_BYTES: f64 = 1_048_576.0;
+/// The bytes in one KiB for display conversion.
+const KIB_BYTES: f64 = 1_024.0;
 
 /// Format one realtime sample as one line.
 ///
@@ -44,14 +48,14 @@ pub(crate) fn format_sample(sample: &VmMonitorSample) -> String {
         format!(" storage: {}", parts.join(", "))
     };
     format!(
-        "[vm] {step} {elapsed}s cpu={:.1}% ram={:.2}/{:.2}GiB net-rx={} net-tx={} disk-r={}/s disk-w={}/s{storage}",
+        "[vm] {step} {elapsed}s cpu={:.1}% ram={:.2}/{:.2}GiB net-rx={} net-tx={} disk-r={} disk-w={}{storage}",
         sample.cpu_percent,
         gib(sample.ram_used_bytes),
         gib(alloc),
-        sample.net_rx_total_bytes,
-        sample.net_tx_total_bytes,
-        sample.disk_read_bytes_per_second as u64,
-        sample.disk_written_bytes_per_second as u64,
+        human_bytes(sample.net_rx_total_bytes),
+        human_bytes(sample.net_tx_total_bytes),
+        human_rate(sample.disk_read_bytes_per_second),
+        human_rate(sample.disk_written_bytes_per_second),
     )
 }
 
@@ -130,6 +134,40 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB_BYTES
 }
 
+/// Format a byte count in human units.
+///
+/// Counts under one KiB stay exact. Larger counts use two decimals.
+fn human_bytes(bytes: u64) -> String {
+    let value = bytes as f64;
+    if bytes >= 1_073_741_824 {
+        format!("{:.2}GiB", value / GIB_BYTES)
+    } else if bytes >= 1_048_576 {
+        format!("{:.2}MiB", value / MIB_BYTES)
+    } else if bytes >= 1_024 {
+        format!("{:.2}KiB", value / KIB_BYTES)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// Format a byte rate in human units per second.
+///
+/// A negative or non-finite rate reports as zero.
+fn human_rate(bytes_per_second: f64) -> String {
+    if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
+        return "0B/s".to_owned();
+    }
+    if bytes_per_second >= GIB_BYTES {
+        format!("{:.2}GiB/s", bytes_per_second / GIB_BYTES)
+    } else if bytes_per_second >= MIB_BYTES {
+        format!("{:.2}MiB/s", bytes_per_second / MIB_BYTES)
+    } else if bytes_per_second >= KIB_BYTES {
+        format!("{:.2}KiB/s", bytes_per_second / KIB_BYTES)
+    } else {
+        format!("{bytes_per_second:.0}B/s")
+    }
+}
+
 /// Format a signed byte delta in GiB with a sign.
 fn signed_gib(delta: i64) -> String {
     let sign = if delta < 0 { "-" } else { "+" };
@@ -143,7 +181,7 @@ mod tests {
     use cakwe_core::{JobReport, StepReport, VmMonitorSample};
     use cakwe_proto::pb;
 
-    use super::{format_job_report, format_sample, format_step_report};
+    use super::{format_job_report, format_sample, format_step_report, human_bytes, human_rate};
     use crate::wire::{job_report_from_proto, monitor_sample_from_proto, step_report_from_proto};
 
     fn pb_sample() -> pb::MonitorSample {
@@ -223,7 +261,7 @@ mod tests {
     fn formats_a_realtime_sample_line() {
         assert_eq!(
             format_sample(&sample()),
-            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s"
+            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000B net-tx=1.95KiB disk-r=513B/s disk-w=1.00KiB/s"
         );
     }
 
@@ -234,7 +272,7 @@ mod tests {
         idle.ram_alloc_bytes = None;
         assert_eq!(
             format_sample(&idle),
-            "[vm] - 30s cpu=42.5% ram=1.00/1.00GiB net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s"
+            "[vm] - 30s cpu=42.5% ram=1.00/1.00GiB net-rx=1000B net-tx=1.95KiB disk-r=513B/s disk-w=1.00KiB/s"
         );
     }
 
@@ -292,7 +330,7 @@ mod tests {
         let with_storage = monitor_sample_from_proto(wire_sample);
         assert_eq!(
             format_sample(&with_storage),
-            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s storage: / 1.00/2.00GiB, /cache 0.50/1.00GiB"
+            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000B net-tx=1.95KiB disk-r=513B/s disk-w=1.00KiB/s storage: / 1.00/2.00GiB, /cache 0.50/1.00GiB"
         );
     }
 
@@ -324,5 +362,26 @@ mod tests {
             format_job_report(&without_storage),
             "[vm] job time=30.0s cpu=60.00s (50.0%) ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB)"
         );
+    }
+
+    #[test]
+    fn human_bytes_picks_one_unit() {
+        assert_eq!(human_bytes(0), "0B");
+        assert_eq!(human_bytes(1023), "1023B");
+        assert_eq!(human_bytes(1024), "1.00KiB");
+        assert_eq!(human_bytes(1536), "1.50KiB");
+        assert_eq!(human_bytes(1024 * 1024), "1.00MiB");
+        assert_eq!(human_bytes(1024 * 1024 * 1024), "1.00GiB");
+    }
+
+    #[test]
+    fn human_rate_picks_one_unit() {
+        assert_eq!(human_rate(0.0), "0B/s");
+        assert_eq!(human_rate(-1.0), "0B/s");
+        assert_eq!(human_rate(f64::INFINITY), "0B/s");
+        assert_eq!(human_rate(512.9), "513B/s");
+        assert_eq!(human_rate(2048.0), "2.00KiB/s");
+        assert_eq!(human_rate(3.0 * 1024.0 * 1024.0), "3.00MiB/s");
+        assert_eq!(human_rate(1024.0 * 1024.0 * 1024.0), "1.00GiB/s");
     }
 }
