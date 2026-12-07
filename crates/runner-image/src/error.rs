@@ -150,33 +150,63 @@ mod tests {
 
     use super::{Error, PlatformError};
 
+    fn json_error() -> Result<serde_json::Error, Box<dyn std::error::Error>> {
+        serde_json::from_str::<serde_json::Value>("{")
+            .err()
+            .ok_or("the json parse must fail".into())
+    }
+
     #[test]
-    fn error_codes_are_unique() {
-        let codes = [
-            "image.reference",
-            "image.invalid_platform",
-            "image.platform_not_found",
-            "image.nested_index",
-            "image.registry",
-            "image.store",
-            "image.manifest_json",
-            "image.config_json",
-            "image.stream",
-            "image.layer_count",
+    fn error_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let reference = crate::ImageSource::parse(" ", crate::Platform::guest())
+            .err()
+            .ok_or("the reference parse must fail")?;
+        let store = crate::Digest::parse("bad")
+            .err()
+            .ok_or("the digest parse must fail")?;
+        let errors = [
+            reference,
+            Error::InvalidPlatform {
+                text: "linux".to_owned(),
+                reason: PlatformError::PartCount { parts: 1 },
+            },
+            Error::PlatformNotFound {
+                platform: "linux/amd64".to_owned(),
+                available: "none".to_owned(),
+            },
+            Error::NestedIndex {
+                digest: "sha256:index".to_owned(),
+            },
+            Error::Registry(Box::new(
+                oci_client::errors::OciDistributionError::GenericError(None),
+            )),
+            Error::Store(store),
+            Error::ManifestJson(json_error()?),
+            Error::ConfigJson(json_error()?),
+            Error::Stream(std::io::Error::other("test failure")),
+            Error::InvalidLayerSize {
+                digest: "sha256:layer".to_owned(),
+                size: "-1".to_owned(),
+            },
+            Error::LayerCount {
+                manifest: 1,
+                config: 2,
+            },
         ];
-        let unique: BTreeSet<_> = codes.iter().collect();
-        assert_eq!(unique.len(), codes.len());
+        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
     }
 
     #[test]
     fn platform_codes_are_unique() {
-        let codes = [
-            "image.platform.part_count",
-            "image.platform.empty_part",
-            "image.platform.whitespace",
+        let errors = [
+            PlatformError::PartCount { parts: 1 },
+            PlatformError::EmptyPart { part: 1 },
+            PlatformError::Whitespace { part: 1 },
         ];
-        let unique: BTreeSet<_> = codes.iter().collect();
-        assert_eq!(unique.len(), codes.len());
+        let codes: BTreeSet<_> = errors.iter().map(PlatformError::code).collect();
+        assert_eq!(codes.len(), errors.len());
     }
 
     #[test]

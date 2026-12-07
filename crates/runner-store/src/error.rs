@@ -80,18 +80,29 @@ mod tests {
 
     #[test]
     fn codes_are_unique() {
-        let codes = [
-            "store.object_store",
-            "store.stream",
-            "store.digest_mismatch",
-            "store.invalid_digest",
-            "store.unsupported_digest",
-            "store.not_found",
-            "store.invalid_name",
-            "store.invalid_prefix",
+        let errors = [
+            Error::ObjectStore(object_store::Error::Generic {
+                store: "test",
+                source: Box::new(std::io::Error::other("test failure")),
+            }),
+            Error::Stream {
+                operation: "read",
+                source: std::io::Error::other("test failure"),
+            },
+            Error::DigestMismatch {
+                expected: "expected".to_owned(),
+                actual: "actual".to_owned(),
+            },
+            Error::InvalidDigest("bad".to_owned()),
+            Error::UnsupportedDigest("md5".to_owned()),
+            Error::NotFound {
+                key: "key".to_owned(),
+            },
+            Error::InvalidName(String::new()),
+            Error::InvalidPrefix(String::new()),
         ];
-        let unique: BTreeSet<_> = codes.iter().collect();
-        assert_eq!(unique.len(), codes.len());
+        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
     }
 
     #[test]

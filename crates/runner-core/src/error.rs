@@ -241,7 +241,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::Error;
-    use crate::resource::VolumeName;
+    use crate::resource::{DataDiskName, ImageId, VmId, VolumeName};
 
     #[test]
     fn error_is_send_and_sync() {
@@ -249,45 +249,123 @@ mod tests {
         assert_bounds::<Error>();
     }
 
+    fn vm_error() -> Result<runner_vm::Error, Box<dyn std::error::Error>> {
+        let config = runner_vm::VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock").vcpus(0);
+        match runner_vm::Vm::start(config) {
+            Err(error) => Ok(error),
+            Ok(_) => Err("the vm start must fail".into()),
+        }
+    }
+
+    fn json_error() -> Result<serde_json::Error, Box<dyn std::error::Error>> {
+        serde_json::from_str::<serde_json::Value>("{")
+            .err()
+            .ok_or("the json parse must fail".into())
+    }
+
+    fn join_error() -> Result<tokio::task::JoinError, Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime
+            .block_on(async {
+                let task = tokio::spawn(async {
+                    std::future::pending::<()>().await;
+                });
+                task.abort();
+                task.await
+            })
+            .err()
+            .ok_or("the task join must fail".into())
+    }
+
+    fn disk_error() -> Result<runner_disk::Error, Box<dyn std::error::Error>> {
+        runner_disk::file_layer("relative", 0o644, b"")
+            .err()
+            .ok_or("the layer path must fail".into())
+    }
+
     #[test]
-    fn codes_are_unique() {
-        let codes = [
-            "core.image",
-            "core.disk",
-            "core.vm",
-            "core.store",
-            "core.image_record_json",
-            "core.io",
-            "core.missing_image",
-            "core.invalid_image_id",
-            "core.image_not_found",
-            "core.volume_not_found",
-            "core.volume_exists",
-            "core.invalid_volume_name",
-            "core.volume_busy",
-            "core.volume_not_attached",
-            "core.agent_not_started",
-            "core.volume_mount",
-            "core.volume_unmount",
-            "core.volume_save",
-            "core.data_disk_create",
-            "core.data_disk_not_found",
-            "core.data_disk_exists",
-            "core.invalid_data_disk_name",
-            "core.data_mount",
-            "core.data_unmount",
-            "core.invalid_mount_path",
-            "core.too_many_volumes",
-            "core.device_id_overflow",
-            "core.session_stopped",
-            "core.missing_store",
-            "core.missing_cache_dir",
-            "core.task_join",
-            "core.runtime",
-            "core.reader_panicked",
+    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let image = runner_image::ImageSource::parse(" ", runner_image::Platform::guest())
+            .err()
+            .ok_or("the reference parse must fail")?;
+        let store = runner_store::Digest::parse("bad")
+            .err()
+            .ok_or("the digest parse must fail")?;
+        let volume: VolumeName = "cache".parse()?;
+        let data: DataDiskName = "data".parse()?;
+        let errors = [
+            Error::Image(image),
+            Error::Disk(disk_error()?),
+            Error::Vm(vm_error()?),
+            Error::Store(store),
+            Error::RecordJson(json_error()?),
+            Error::Io(std::io::Error::other("test failure")),
+            Error::MissingImage,
+            Error::InvalidImageId("bad".to_owned()),
+            Error::ImageNotFound(ImageId::new("0".repeat(64))),
+            Error::VolumeNotFound(volume.clone()),
+            Error::VolumeExists(volume.clone()),
+            Error::InvalidVolumeName("bad name".to_owned()),
+            Error::VolumeBusy(volume.clone()),
+            Error::VolumeNotAttached {
+                volume: volume.clone(),
+                vm: VmId::next(),
+            },
+            Error::AgentNotStarted {
+                disk: "cache".to_owned(),
+                program: "/.runner/agent".to_owned(),
+                source: vm_error()?,
+            },
+            Error::VolumeMount {
+                volume: volume.clone(),
+                path: "/cache".to_owned(),
+                code: 1,
+                detail: "test failure".to_owned(),
+            },
+            Error::VolumeUnmount {
+                volume: volume.clone(),
+                path: "/cache".to_owned(),
+                code: 1,
+                detail: "test failure".to_owned(),
+            },
+            Error::VolumeSave {
+                volume: volume.clone(),
+                source: disk_error()?,
+            },
+            Error::DataDiskCreate {
+                disk: data.clone(),
+                source: disk_error()?,
+            },
+            Error::DataDiskNotFound(data.clone()),
+            Error::DataDiskExists(data.clone()),
+            Error::InvalidDataDiskName("bad name".to_owned()),
+            Error::DataMount {
+                disk: data.clone(),
+                path: "/data".to_owned(),
+                code: 1,
+                detail: "test failure".to_owned(),
+            },
+            Error::DataUnmount {
+                disk: data,
+                path: "/data".to_owned(),
+                code: 1,
+                detail: "test failure".to_owned(),
+            },
+            Error::InvalidMountPath("relative".to_owned()),
+            Error::TooManyVolumes(26),
+            Error::DeviceIdOverflow(26),
+            Error::SessionStopped,
+            Error::MissingStore,
+            Error::MissingCacheDir,
+            Error::Join(join_error()?),
+            Error::Runtime(std::io::Error::other("test failure")),
+            Error::ReaderPanicked,
         ];
-        let unique: BTreeSet<_> = codes.iter().collect();
-        assert_eq!(unique.len(), codes.len());
+        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
     }
 
     #[test]

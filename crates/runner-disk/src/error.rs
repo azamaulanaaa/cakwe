@@ -100,22 +100,34 @@ mod tests {
     use super::Error;
 
     #[test]
-    fn codes_are_unique() {
-        let codes = [
-            "disk.store",
-            "disk.io",
-            "disk.format",
-            "disk.zstd",
-            "disk.not_found",
-            "disk.data_not_found",
-            "disk.invalid_size",
-            "disk.size_too_small",
-            "disk.invalid_path",
-            "disk.invalid_layer_path",
-            "disk.layer_digest",
+    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = Digest::parse("bad")
+            .err()
+            .ok_or("the digest parse must fail")?;
+        let errors = [
+            Error::Store(store),
+            Error::Io(std::io::Error::other("test failure")),
+            Error::Format(arcbox_ext4::error::FormatError::NotFound(
+                std::path::PathBuf::from("missing"),
+            )),
+            Error::Zstd(ruzstd::decoding::errors::FrameDecoderError::NotYetInitialized),
+            Error::DiskNotFound(Digest::from_bytes(b"disk")),
+            Error::DataDiskNotFound("disk".to_owned()),
+            Error::InvalidSize(1),
+            Error::SizeTooSmall {
+                planned: 2,
+                requested: 1,
+            },
+            Error::InvalidPath(std::path::PathBuf::from("path")),
+            Error::InvalidLayerPath(std::path::PathBuf::from("path")),
+            Error::LayerDigest {
+                expected: Digest::from_bytes(b"expected"),
+                actual: Digest::from_bytes(b"actual"),
+            },
         ];
-        let unique: BTreeSet<_> = codes.iter().collect();
-        assert_eq!(unique.len(), codes.len());
+        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
     }
 
     #[test]

@@ -191,45 +191,116 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::process::{Command, ExitStatus, Stdio};
     use std::time::Duration;
 
     use super::Error;
+    use crate::state::VmState;
+
+    fn exited_status() -> Result<ExitStatus, Box<dyn std::error::Error>> {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(child.wait()?)
+    }
+
+    fn json_error() -> Result<serde_json::Error, Box<dyn std::error::Error>> {
+        serde_json::from_str::<serde_json::Value>("{")
+            .err()
+            .ok_or("the json parse must fail".into())
+    }
+
+    fn recv_error() -> Result<std::sync::mpsc::RecvError, Box<dyn std::error::Error>> {
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        drop(sender);
+        receiver.recv().err().ok_or("the recv must fail".into())
+    }
+
+    fn krun_error() -> Result<krun::VmmError, Box<dyn std::error::Error>> {
+        krun::Payload::load_external(
+            "/missing/kernel",
+            krun::KernelFormat::Raw,
+            Some("/missing/initrd"),
+            "",
+        )
+        .err()
+        .ok_or("the payload load must fail".into())
+    }
+
+    fn init_error() -> Result<krun_init_blob::ConfigError, Box<dyn std::error::Error>> {
+        krun_init_blob::Builder::from_oci_json("{")
+            .err()
+            .ok_or("the init parse must fail".into())
+    }
+
+    fn apply_error() -> Result<krun_init_blob::ApplyError, Box<dyn std::error::Error>> {
+        let config = krun_init_blob::Config::builder()
+            .control_socket("/tmp/runner.sock")
+            .build();
+        let mut overlay = krun::FsOverlay::new();
+        let mut payload = krun::Payload::load_firmware("/missing/firmware", "")?;
+        config
+            .apply(&mut overlay, &mut payload)
+            .err()
+            .ok_or("the apply must fail".into())
+    }
+
+    fn control_error() -> Result<krun_init_blob::ControlError, Box<dyn std::error::Error>> {
+        krun_init_blob::Controller::open("/missing/runner.sock", 1)
+            .err()
+            .ok_or("the control open must fail".into())
+    }
 
     #[test]
-    fn codes_are_unique() {
-        let codes = [
-            "vm.missing_root_disk",
-            "vm.non_utf8_path",
-            "vm.invalid_vcpus",
-            "vm.invalid_memory",
-            "vm.empty_idle",
-            "vm.missing_control",
-            "vm.missing_worker_stdin",
-            "vm.missing_worker_config",
-            "vm.disk_id_empty",
-            "vm.disk_id_is_root",
-            "vm.duplicate_disk_id",
-            "vm.missing_disk",
-            "vm.invalid_timeout",
-            "vm.invalid_state",
-            "vm.io",
-            "vm.config",
-            "vm.worker_spawn",
-            "vm.signal_write",
-            "vm.invalid_signal",
-            "vm.already_waited",
-            "vm.wait_task_ended",
-            "vm.worker_startup",
-            "vm.worker_exited_before_start",
-            "vm.startup_timeout",
-            "vm.worker_exit",
-            "vm.krun",
-            "vm.init",
-            "vm.apply",
-            "vm.control",
+    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let errors = [
+            Error::MissingRootDisk(std::path::PathBuf::from("disk")),
+            Error::NonUtf8Path(std::path::PathBuf::from("path")),
+            Error::InvalidVcpus,
+            Error::InvalidMemory,
+            Error::EmptyIdle,
+            Error::MissingControl,
+            Error::MissingWorkerStdin,
+            Error::MissingWorkerConfig,
+            Error::DiskIdEmpty,
+            Error::DiskIdIsRoot,
+            Error::DuplicateDiskId {
+                id: "vdb".to_owned(),
+            },
+            Error::MissingDisk {
+                path: std::path::PathBuf::from("disk"),
+            },
+            Error::InvalidTimeout(Duration::from_secs(1)),
+            Error::InvalidState {
+                expected: "running",
+                actual: VmState::Running,
+            },
+            Error::Io(std::io::Error::other("test failure")),
+            Error::Config(json_error()?),
+            Error::WorkerSpawn(std::io::Error::other("test failure")),
+            Error::SignalWrite(std::io::Error::other("test failure")),
+            Error::InvalidSignal(300),
+            Error::AlreadyWaited,
+            Error::WaitTaskEnded(recv_error()?),
+            Error::WorkerStartup {
+                code: "vm.test".to_owned(),
+                message: "test failure".to_owned(),
+            },
+            Error::WorkerExitedBeforeStart(exited_status()?),
+            Error::StartupTimeout(Duration::from_secs(1)),
+            Error::WorkerExit(exited_status()?),
+            Error::Krun(krun_error()?),
+            Error::Init(init_error()?),
+            Error::Apply(apply_error()?),
+            Error::Control(control_error()?),
         ];
-        let unique: BTreeSet<_> = codes.iter().collect();
-        assert_eq!(unique.len(), codes.len());
+        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
     }
 
     #[test]

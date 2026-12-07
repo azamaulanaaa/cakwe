@@ -20,3 +20,22 @@ impl Error {
 
 /// A result with [`Error`] as the error type.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::Error;
+    use crate::runner::RunnerConfig;
+
+    #[test]
+    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = RunnerConfig::from_yaml("version: [")
+            .err()
+            .ok_or("the yaml parse must fail")?;
+        let errors = [yaml];
+        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
+    }
+}
