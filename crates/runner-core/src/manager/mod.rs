@@ -319,7 +319,15 @@ impl Runner {
             .prefix("volume-")
             .tempdir_in(&self.cache_dir)?;
         let path = directory.path().join("volume.qcow2");
-        cache.materialize(&path).await?;
+        let store = self.store.clone();
+        let name_text = name.as_str().to_owned();
+        cache::build_on_blocking_thread(move || async move {
+            DiskCache::new(store, name_text)
+                .size(size)
+                .materialize(&path)
+                .await
+        })
+        .await?;
 
         let size = cache
             .stored_size()
@@ -367,20 +375,60 @@ impl Runner {
     pub async fn create_data_disk(
         &self,
         name: &DataDiskName,
-        tar: impl AsyncRead + Send + Unpin,
+        mut tar: impl AsyncRead + Send + Unpin,
     ) -> Result<DataDisk> {
         let disk = DiskData::new(self.store.clone(), name.as_str());
         if disk.exists().await? {
             return Err(Error::DataDiskExists(name.clone()));
         }
 
-        let stored = disk
-            .create(tar)
+        // Spool the tar first. The reader has no `'static` bound, so the
+        // blocking build needs an owned file instead of the reader.
+        let spool = tempfile::Builder::new()
+            .prefix("data-")
+            .tempdir_in(&self.cache_dir)?;
+        let spool_path = spool.path().join("data.tar");
+        let mut output = tokio::fs::File::create(&spool_path)
             .await
             .map_err(|source| Error::DataDiskCreate {
                 disk: name.clone(),
-                source,
+                source: source.into(),
             })?;
+        tokio::io::copy(&mut tar, &mut output)
+            .await
+            .map_err(|source| Error::DataDiskCreate {
+                disk: name.clone(),
+                source: source.into(),
+            })?;
+        output
+            .sync_all()
+            .await
+            .map_err(|source| Error::DataDiskCreate {
+                disk: name.clone(),
+                source: source.into(),
+            })?;
+        drop(output);
+        let file =
+            tokio::fs::File::open(&spool_path)
+                .await
+                .map_err(|source| Error::DataDiskCreate {
+                    disk: name.clone(),
+                    source: source.into(),
+                })?;
+
+        let store = self.store.clone();
+        let name_text = name.as_str().to_owned();
+        let stored = cache::build_on_blocking_thread(move || async move {
+            DiskData::new(store, name_text).create(file).await
+        })
+        .await
+        .map_err(|error| match error {
+            Error::Disk(source) => Error::DataDiskCreate {
+                disk: name.clone(),
+                source,
+            },
+            error => error,
+        })?;
 
         Ok(DataDisk {
             name: name.clone(),
@@ -911,6 +959,24 @@ mod tests {
 
         assert!(!base.exists());
         assert!(manager.images().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn creates_a_data_disk() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Runner::local(root.path().join("objects"), root.path().join("cache"))?;
+        let name: DataDiskName = "fixture".parse()?;
+        let (_, bytes) = runner_disk::file_layer("/hello.txt", 0o644, b"hello")?;
+
+        let disk = manager.create_data_disk(&name, bytes.as_slice()).await?;
+
+        assert_eq!(disk.name, name);
+        assert!(disk.stored_bytes > 0);
+        assert_eq!(
+            manager.data_disk(&name).await?.stored_bytes,
+            disk.stored_bytes
+        );
         Ok(())
     }
 

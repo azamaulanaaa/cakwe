@@ -8,11 +8,32 @@ use runner_store::{Digest, Store};
 
 use super::agent::Agent;
 use super::image::ImageRecord;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::resource::{ImageId, Pruned};
 
 /// The suffix of a finished base disk.
 const SUFFIX: &str = ".qcow2";
+
+/// Run one disk build on a blocking thread.
+///
+/// The disk builder does synchronous file and format work. The helper runs
+/// the build future on a fresh runtime in a blocking thread.
+pub(crate) async fn build_on_blocking_thread<F, Fut, T>(build: F) -> Result<T>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = runner_disk::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let built = tokio::task::spawn_blocking(move || -> runner_disk::Result<T> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(build())
+    })
+    .await
+    .map_err(Error::Join)?;
+    Ok(built?)
+}
 
 /// Return the base-disk key for `image` built with `agent`.
 ///
@@ -48,11 +69,16 @@ pub(crate) async fn base_disk(
     }
 
     let (bytes, digest) = agent.layer();
-    let disk = DiskBuilder::new(store.clone())
-        .stored_layers(image.layers.iter().cloned())
-        .layer(bytes, digest)
-        .build()
-        .await?;
+    let store = store.clone();
+    let layers = image.layers.clone();
+    let disk = build_on_blocking_thread(move || async move {
+        DiskBuilder::new(store)
+            .stored_layers(layers)
+            .layer(bytes, digest)
+            .build()
+            .await
+    })
+    .await?;
 
     // The temporary suffix is not `.qcow2`, so `base_stats` and `prune` never
     // mistake an in-flight build (or a crashed one) for a finished base.
