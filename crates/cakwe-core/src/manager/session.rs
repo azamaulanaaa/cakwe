@@ -517,7 +517,7 @@ fn run_step(vm: &Vm, step: &Step, command: &Command) -> Result<StepResult> {
     let (stderr_reader, stderr_writer) = std::io::pipe()?;
 
     let mut process = vm.exec(
-        &request(command, &step.program),
+        &request(command),
         None,
         stdout_writer.as_fd(),
         stderr_writer.as_fd(),
@@ -568,6 +568,10 @@ fn run_step(vm: &Vm, step: &Step, command: &Command) -> Result<StepResult> {
 
 /// The parts of one guest command.
 struct Command {
+    /// The executable the guest execs. This is the step program when it
+    /// contains a slash; for a bare name it is `/bin/sh`, which resolves
+    /// the name through the step `PATH` (see [`command`]).
+    program: String,
     /// `argv[0]` followed by the step arguments.
     argv: Vec<String>,
     /// Environment variables in `NAME=value` form.
@@ -580,6 +584,18 @@ struct Command {
 /// The guest protocol uses the first argument as `argv[0]`, so the program
 /// path is repeated as the first element.
 ///
+/// A program without a slash is wrapped as
+/// `/bin/sh -c 'exec "$@"' sh <program> <args...>`: the guest control
+/// server execs the program verbatim with no `PATH` search, so a bare
+/// name like `echo` would fail with ENOENT. The shell resolves it
+/// through the step environment's `PATH`, and `exec` replaces the shell
+/// with the program, preserving argv, signals, and exit codes exactly.
+/// Quoting is not involved: arguments travel as separate argv elements
+/// and `"$@"` forwards them untouched. A program that names no file on
+/// that `PATH` fails in the shell (exit code 127) instead of at execve.
+/// Programs containing a slash, including the injected agent's absolute
+/// path, run unwrapped and need no shell in the image.
+///
 /// # Errors
 ///
 /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a variable
@@ -587,11 +603,24 @@ struct Command {
 /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a variable
 /// value contains a NUL byte.
 fn command(session_env: &SessionEnv, step: &Step) -> Result<Command> {
-    let mut argv = Vec::with_capacity(step.args.len() + 1);
-    argv.push(step.program.clone());
-    argv.extend(step.args.iter().cloned());
+    let (program, argv) = if step.program.contains('/') {
+        let mut argv = Vec::with_capacity(step.args.len() + 1);
+        argv.push(step.program.clone());
+        argv.extend(step.args.iter().cloned());
+        (step.program.clone(), argv)
+    } else {
+        let mut argv = Vec::with_capacity(step.args.len() + 5);
+        argv.push("/bin/sh".to_owned());
+        argv.push("-c".to_owned());
+        argv.push("exec \"$@\"".to_owned());
+        argv.push("sh".to_owned());
+        argv.push(step.program.clone());
+        argv.extend(step.args.iter().cloned());
+        ("/bin/sh".to_owned(), argv)
+    };
 
     Ok(Command {
+        program,
         argv,
         env: environment(session_env, step)?,
         cwd: step.cwd.clone(),
@@ -708,8 +737,8 @@ fn validate_environment_value(name: &str, value: &str) -> Result<()> {
 }
 
 /// Build the guest request for one step.
-fn request(command: &Command, program: &str) -> ExecRequest {
-    let mut request = ExecRequest::new(program);
+fn request(command: &Command) -> ExecRequest {
+    let mut request = ExecRequest::new(&command.program);
 
     for arg in &command.argv {
         request = request.arg(arg);
@@ -828,9 +857,49 @@ mod tests {
 
         let command = command(&SessionEnv::default(), &step)?;
 
+        assert_eq!(command.program, "/bin/sh");
         assert_eq!(command.argv, ["/bin/sh", "-c", "true"]);
         assert_eq!(command.env, [format!("PATH={DEFAULT_PATH}")]);
         assert_eq!(command.cwd, None);
+        Ok(())
+    }
+
+    #[test]
+    fn bare_program_names_resolve_through_the_shell() -> Result<()> {
+        let step = Step::new("echo").arg("hello").arg("a b").arg("$HOME");
+
+        let command = command(&SessionEnv::default(), &step)?;
+
+        // The guest execs no `PATH` search, so the shell resolves the
+        // bare name. Arguments stay separate argv elements (`"$@"`), so
+        // spaces and shell metacharacters in them are data, not syntax.
+        assert_eq!(command.program, "/bin/sh");
+        assert_eq!(
+            command.argv,
+            [
+                "/bin/sh",
+                "-c",
+                "exec \"$@\"",
+                "sh",
+                "echo",
+                "hello",
+                "a b",
+                "$HOME"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slash_programs_run_unwrapped() -> Result<()> {
+        for program in ["/bin/echo", "./tool", "../tool", "a/b"] {
+            let step = Step::new(program).arg("x");
+
+            let command = command(&SessionEnv::default(), &step)?;
+
+            assert_eq!(command.program, program, "program {program:?}");
+            assert_eq!(command.argv, [program, "x"], "program {program:?}");
+        }
         Ok(())
     }
 
