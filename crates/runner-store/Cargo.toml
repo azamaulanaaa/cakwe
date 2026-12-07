@@ -2,6 +2,7 @@
 name = "runner-store"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Content-addressed object storage for runner, a runner based on smolvm"
 license = "MIT OR Apache-2.0"
 
