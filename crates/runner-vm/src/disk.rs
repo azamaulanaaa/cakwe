@@ -25,9 +25,15 @@ impl DiskAttachment {
         }
     }
 
-    /// Set whether the guest sees the disk as read-only.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+    /// Mark the guest view of the disk as read-only.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// Mark the guest view of the disk as read-write.
+    pub fn read_write(mut self) -> Self {
+        self.read_only = false;
         self
     }
 

@@ -178,9 +178,15 @@ impl VmConfig {
         self
     }
 
-    /// Enable or disable guest network access through libkrun TSI.
-    pub fn network(mut self, enabled: bool) -> Self {
-        self.network = enabled;
+    /// Enable guest network access through libkrun TSI.
+    pub fn network(mut self) -> Self {
+        self.network = true;
+        self
+    }
+
+    /// Disable guest network access through libkrun TSI.
+    pub fn no_network(mut self) -> Self {
+        self.network = false;
         self
     }
 }
@@ -237,9 +243,15 @@ impl VmBuilder {
         self
     }
 
-    /// Enable or disable guest network access through libkrun TSI.
-    pub fn network(mut self, enabled: bool) -> Self {
-        self.network = enabled;
+    /// Enable guest network access through libkrun TSI.
+    pub fn network(mut self) -> Self {
+        self.network = true;
+        self
+    }
+
+    /// Disable guest network access through libkrun TSI.
+    pub fn no_network(mut self) -> Self {
+        self.network = false;
         self
     }
 

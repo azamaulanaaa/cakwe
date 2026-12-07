@@ -75,7 +75,14 @@ pub(crate) async fn attach(
 /// Build the block devices for `data`.
 pub(crate) fn disks(data: &[AttachedData]) -> Vec<DiskAttachment> {
     data.iter()
-        .map(|data| DiskAttachment::new(&data.id, &data.path).read_only(data.mount.read_only))
+        .map(|data| {
+            let disk = DiskAttachment::new(&data.id, &data.path);
+            if data.mount.read_only {
+                disk.read_only()
+            } else {
+                disk.read_write()
+            }
+        })
         .collect()
 }
 
