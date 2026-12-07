@@ -226,7 +226,6 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
 
     let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
     let progress_sink = renderer.sink();
-    let mut stdout = std::io::stdout().lock();
     while let Some(item) = stream.next().await {
         let event = item.map_err(remote_error)?;
         match event.event {
@@ -244,26 +243,18 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 } else {
                     format!("{} ({})", finished.name, result.program)
                 };
-                if result.timed_out {
-                    renderer.print_line(&format!(
-                        "step {} ({label}): timed out (exit code {})",
-                        finished.index, result.code
-                    ));
-                } else {
-                    renderer.print_line(&format!(
-                        "step {} ({label}): exit code {}",
-                        finished.index, result.code
-                    ));
-                }
-                stdout.write_all(&result.stdout)?;
-                std::io::stderr().lock().write_all(&result.stderr)?;
-                if result.stdout_truncated || result.stderr_truncated {
-                    renderer.print_line(&format!(
-                        "step {} ({label}): output was truncated",
-                        finished.index
-                    ));
-                }
-                stdout.flush()?;
+                crate::output::print_step_output(
+                    &renderer,
+                    crate::output::StepOutput {
+                        index: finished.index,
+                        label: &label,
+                        timed_out: result.timed_out,
+                        code: result.code,
+                        stdout: &result.stdout,
+                        stderr: &result.stderr,
+                        truncated: result.stdout_truncated || result.stderr_truncated,
+                    },
+                )?;
             }
             Some(pb::run_job_event::Event::MonitorSample(sample)) => {
                 let sample = wire::monitor_sample_from_proto(sample);

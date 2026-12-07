@@ -425,10 +425,10 @@ fn transient_line(
             total_bytes,
         } => {
             let suffix = format!("{}/{}", human(*done_bytes), human(*total_bytes));
-            let placeholder = format!("[base] Converting [] {suffix}");
+            let placeholder = format!("[cakwe] Converting [] {suffix}");
             let without_bar = line_cells(&placeholder);
             let bar_text = bar_text(*done_bytes, *total_bytes, width, without_bar);
-            Some(format!("[base] Converting {bar_text}{suffix}"))
+            Some(format!("[cakwe] Converting {bar_text}{suffix}"))
         }
         _ => None,
     }
@@ -472,7 +472,7 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
             if verbose {
                 let noun = if *layers == 1 { "layer" } else { "layers" };
                 vec![format!(
-                    "[pull] {layers} {noun} ({})",
+                    "[cakwe] Resolved {layers} {noun} ({})",
                     human(*total_layer_bytes)
                 )]
             } else {
@@ -513,7 +513,7 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
         } => {
             state.base_layers = Some(*layers);
             vec![format!(
-                "[base] Building rootfs for {}",
+                "[cakwe] Building rootfs for {}",
                 display_reference(reference)
             )]
         }
@@ -522,7 +522,7 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
         ProgressEvent::LayerExtracted { index, digest, .. } => {
             if is_internal_layer(state, *index) {
                 if verbose {
-                    vec!["[base] Added agent layer".to_owned()]
+                    vec!["[cakwe] Added agent layer".to_owned()]
                 } else {
                     Vec::new()
                 }
@@ -537,7 +537,7 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
         } => {
             if verbose {
                 vec![format!(
-                    "[base] Stored {} ({} virtual)",
+                    "[cakwe] Stored {} ({} virtual)",
                     human(*stored_bytes),
                     human(*virtual_bytes)
                 )]
@@ -545,10 +545,10 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
                 Vec::new()
             }
         }
-        ProgressEvent::BaseDiskReady { .. } => vec!["[base] Base disk cached".to_owned()],
+        ProgressEvent::BaseDiskReady { .. } => vec!["[cakwe] Base disk cached".to_owned()],
         ProgressEvent::BaseDiskCached { .. } => {
             if verbose {
-                vec!["[base] Base disk already cached".to_owned()]
+                vec!["[cakwe] Base disk already cached".to_owned()]
             } else {
                 Vec::new()
             }
@@ -711,7 +711,7 @@ mod tests {
         );
         assert_eq!(
             pinned_lines(&agent, &mut state, true),
-            ["[base] Added agent layer"]
+            ["[cakwe] Added agent layer"]
         );
         assert_eq!(
             transient_line(

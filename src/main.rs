@@ -4,6 +4,7 @@ mod cli;
 mod convert;
 mod error;
 mod monitor;
+mod output;
 mod progress;
 mod remote;
 mod server;
@@ -195,11 +196,13 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
     Ok(text.parse()?)
 }
 
-/// Run one job and print the step results.
+/// Run one job and print the step results as each step finishes.
 ///
-/// Guest standard output goes to standard output. Guest standard error
-/// goes to standard error. A status line for each step goes to standard
-/// error. Realtime sample lines go to standard error during the run.
+/// Guest standard output and guest standard error go to standard
+/// output. They are program output, not app errors. App lines go to
+/// standard error with the `[cakwe]` prefix. Realtime sample lines go
+/// to standard error during the run. Step reports and the job report
+/// print at the end.
 /// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let job = if let Some(file) = &args.file {
@@ -219,54 +222,49 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .progress(renderer.sink())
         .build()?;
     let sample_renderer = renderer.clone();
+    let step_renderer = renderer.clone();
+    let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let callback_error = print_error.clone();
+    let mut live_index = 0_u32;
     let outcome = manager
         .run_with_monitor_events(
             &job,
-            |_result| {},
+            move |result| {
+                live_index += 1;
+                let printed = output::print_step_output(
+                    &step_renderer,
+                    output::StepOutput {
+                        index: live_index,
+                        label: &result.program,
+                        timed_out: result.timed_out,
+                        code: result.code,
+                        stdout: &result.stdout,
+                        stderr: &result.stderr,
+                        truncated: result.stdout_truncated || result.stderr_truncated,
+                    },
+                );
+                if let Err(error) = printed
+                    && let Ok(mut slot) = callback_error.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(error);
+                }
+            },
             move |sample| {
                 sample_renderer.print_line(&monitor::format_sample(&sample));
             },
         )
         .await?;
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
-    for (index, step) in outcome.steps.iter().enumerate() {
-        if step.timed_out {
-            writeln!(
-                stderr,
-                "step {} ({}): timed out (exit code {})",
-                index + 1,
-                step.program,
-                step.code
-            )?;
-        } else {
-            writeln!(
-                stderr,
-                "step {} ({}): exit code {}",
-                index + 1,
-                step.program,
-                step.code
-            )?;
-        }
-        stdout.write_all(&step.stdout)?;
-        stderr.write_all(&step.stderr)?;
-        if step.stdout_truncated || step.stderr_truncated {
-            writeln!(
-                stderr,
-                "step {} ({}): output was truncated",
-                index + 1,
-                step.program
-            )?;
-        }
-        if let Some(report) = outcome.step_reports.get(index) {
-            writeln!(stderr, "{}", monitor::format_step_report(report))?;
-        }
+    if let Some(error) = print_error.lock().ok().and_then(|mut slot| slot.take()) {
+        return Err(error);
+    }
+    for report in &outcome.step_reports {
+        renderer.print_line(&monitor::format_step_report(report));
     }
     if let Some(report) = &outcome.job_report {
-        writeln!(stderr, "{}", monitor::format_job_report(report))?;
+        renderer.print_line(&monitor::format_job_report(report));
     }
-    stdout.flush()?;
-    stderr.flush()?;
 
     Ok(wire::job_exit_code(&outcome))
 }
