@@ -504,8 +504,8 @@ fn run_step(vm: &Vm, step: &Step) -> Result<StepResult> {
         program: step.program.clone(),
         code: exit.code(),
         timed_out: exit.timed_out(),
-        stdout: stdout.snapshot(),
-        stderr: stderr.snapshot(),
+        stdout: stdout.snapshot()?,
+        stderr: stderr.snapshot()?,
         stdout_truncated: stdout.truncated(),
         stderr_truncated: stderr.truncated(),
     })
@@ -583,15 +583,18 @@ impl Capture {
     }
 
     /// Append one chunk up to the capture cap.
-    fn push(&self, chunk: &[u8]) {
-        if let Ok(mut bytes) = self.bytes.lock() {
-            let room = MAX_CAPTURE_BYTES.saturating_sub(bytes.len());
-            let kept = room.min(chunk.len());
-            bytes.extend_from_slice(&chunk[..kept]);
-            if kept < chunk.len() {
-                self.truncated.store(true, Ordering::Relaxed);
-            }
+    fn push(&self, chunk: &[u8]) -> std::io::Result<()> {
+        let mut bytes = self
+            .bytes
+            .lock()
+            .map_err(|_| std::io::Error::other("the capture lock is poisoned"))?;
+        let room = MAX_CAPTURE_BYTES.saturating_sub(bytes.len());
+        let kept = room.min(chunk.len());
+        bytes.extend_from_slice(&chunk[..kept]);
+        if kept < chunk.len() {
+            self.truncated.store(true, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// Return `true` when the cap dropped bytes.
@@ -600,11 +603,11 @@ impl Capture {
     }
 
     /// Return a copy of the captured bytes.
-    fn snapshot(&self) -> Vec<u8> {
+    fn snapshot(&self) -> Result<Vec<u8>> {
         self.bytes
             .lock()
             .map(|bytes| bytes.clone())
-            .unwrap_or_default()
+            .map_err(|_| Error::Io(std::io::Error::other("the capture lock is poisoned")))
     }
 
     /// Stop appending new chunks.
@@ -622,7 +625,7 @@ fn read_into(mut reader: impl Read, capture: Arc<Capture>) -> std::io::Result<()
         if read == 0 || capture.stopped.load(Ordering::Relaxed) {
             return Ok(());
         }
-        capture.push(&buffer[..read]);
+        capture.push(&buffer[..read])?;
     }
 }
 
@@ -671,7 +674,7 @@ mod tests {
     fn reads_a_stream() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let capture = Capture::new();
         read_into(b"hello".as_slice(), capture.clone())?;
-        assert_eq!(capture.snapshot(), b"hello");
+        assert_eq!(capture.snapshot()?, b"hello");
         Ok(())
     }
 
@@ -681,8 +684,24 @@ mod tests {
         let capture = Capture::new();
         let input = vec![b'x'; MAX_CAPTURE_BYTES + 10];
         read_into(input.as_slice(), capture.clone())?;
-        assert_eq!(capture.snapshot().len(), MAX_CAPTURE_BYTES);
+        assert_eq!(capture.snapshot()?.len(), MAX_CAPTURE_BYTES);
         assert!(capture.truncated());
+        Ok(())
+    }
+
+    #[test]
+    fn a_poisoned_capture_reports_an_error() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let capture = Capture::new();
+        let holder = capture.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = holder.bytes.lock();
+            let values: Vec<u8> = Vec::new();
+            let _value = values[0];
+        });
+        assert!(handle.join().is_err());
+        assert!(matches!(capture.snapshot(), Err(Error::Io(_))));
+        assert!(capture.push(b"x").is_err());
         Ok(())
     }
 
@@ -692,7 +711,7 @@ mod tests {
         let capture = Capture::new();
         capture.stop();
         read_into(b"hello".as_slice(), capture.clone())?;
-        assert!(capture.snapshot().is_empty());
+        assert!(capture.snapshot()?.is_empty());
         Ok(())
     }
 }
