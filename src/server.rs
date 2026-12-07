@@ -6,6 +6,7 @@
 //! after a stream starts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cakwe_core::{Cakwe as CoreCakwe, DataDiskName, ImageId, VolumeName};
 use cakwe_proto::pb;
@@ -57,7 +58,10 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         .cache_dir(cli.cache_dir())
         .network(!args.no_network)
         .build()?;
-    let service = Service { cakwe };
+    let service = Service {
+        cakwe,
+        live: Arc::new(Mutex::new(None)),
+    };
 
     crate::line(format!("listening on {}", args.listen))?;
     let result = tonic::transport::Server::builder()
@@ -158,16 +162,22 @@ fn error_info(error: &Error) -> pb::ErrorInfo {
     }
 }
 
+/// The broadcast sender for realtime monitor samples.
+type LiveSender = tokio::sync::broadcast::Sender<pb::MonitorSample>;
+
 /// The server service. The service owns one manager for every request.
 struct Service {
     /// The job manager that runs the jobs.
     cakwe: CoreCakwe,
+    /// The active job sample sender. The value is `None` without a job.
+    live: Arc<Mutex<Option<LiveSender>>>,
 }
 
 #[tonic::async_trait]
 impl CakweService for Service {
     type RunJobStream = ReceiverStream<std::result::Result<pb::RunJobEvent, Status>>;
     type PullImageStream = ReceiverStream<std::result::Result<pb::PullImageEvent, Status>>;
+    type WatchMonitorStream = ReceiverStream<std::result::Result<pb::MonitorSample, Status>>;
 
     async fn get_server_info(
         &self,
@@ -192,33 +202,62 @@ impl CakweService for Service {
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(16);
         let cakwe = self.cakwe.clone();
+        let live = self.live.clone();
         tokio::spawn(async move {
+            let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<pb::MonitorSample>(256);
+            if let Ok(mut slot) = live.lock() {
+                *slot = Some(live_tx);
+            }
             let mut index = 0_u32;
             let event_names = names;
             let step_events = events.clone();
+            let sample_events = events.clone();
+            let live_sample = live.clone();
             let result = cakwe
-                .run_with_events(&job, move |step_result| {
-                    index += 1;
-                    let name = event_names
-                        .get(usize::try_from(index - 1).unwrap_or(usize::MAX))
-                        .cloned()
-                        .unwrap_or_default();
-                    let event = pb::RunJobEvent {
-                        event: Some(pb::run_job_event::Event::StepFinished(pb::StepFinished {
-                            index,
-                            name,
-                            result: Some(wire::step_result_to_proto(&step_result)),
-                        })),
-                    };
-                    let sent = step_events.blocking_send(Ok(event));
-                    let _ = sent;
-                })
+                .run_with_monitor_events(
+                    &job,
+                    move |step_result| {
+                        index += 1;
+                        let name = event_names
+                            .get(usize::try_from(index - 1).unwrap_or(usize::MAX))
+                            .cloned()
+                            .unwrap_or_default();
+                        let event = pb::RunJobEvent {
+                            event: Some(pb::run_job_event::Event::StepFinished(pb::StepFinished {
+                                index,
+                                name,
+                                result: Some(wire::step_result_to_proto(&step_result)),
+                            })),
+                        };
+                        let sent = step_events.blocking_send(Ok(event));
+                        let _ = sent;
+                    },
+                    move |sample| {
+                        let proto_sample = wire::monitor_sample_to_proto(&sample);
+                        let sender = match live_sample.lock() {
+                            Ok(slot) => slot.clone(),
+                            Err(_) => None,
+                        };
+                        if let Some(sender) = sender {
+                            let _ = sender.send(proto_sample.clone());
+                        }
+                        let event = pb::RunJobEvent {
+                            event: Some(pb::run_job_event::Event::MonitorSample(proto_sample)),
+                        };
+                        let sent = sample_events.blocking_send(Ok(event));
+                        let _ = sent;
+                    },
+                )
                 .await;
+            if let Ok(mut slot) = live.lock() {
+                *slot = None;
+            }
             let event = match result {
                 Ok(outcome) => pb::RunJobEvent {
                     event: Some(pb::run_job_event::Event::JobFinished(pb::JobFinished {
                         image_id: outcome.image_id.as_str().to_owned(),
                         exit_code: wire::job_exit_code(&outcome),
+                        report: outcome.job_report.as_ref().map(wire::job_report_to_proto),
                     })),
                 },
                 Err(error) => pb::RunJobEvent {
@@ -231,6 +270,35 @@ impl CakweService for Service {
             let _ = sent;
         });
 
+        Ok(Response::new(ReceiverStream::new(receiver)))
+    }
+
+    async fn watch_monitor(
+        &self,
+        _request: Request<pb::WatchMonitorRequest>,
+    ) -> std::result::Result<Response<Self::WatchMonitorStream>, Status> {
+        let sender = match self.live.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        let (events, receiver) =
+            tokio::sync::mpsc::channel::<std::result::Result<pb::MonitorSample, Status>>(64);
+        if let Some(sender) = sender {
+            let mut samples = sender.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    match samples.recv().await {
+                        Ok(sample) => {
+                            if events.send(Ok(sample)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
         Ok(Response::new(ReceiverStream::new(receiver)))
     }
 

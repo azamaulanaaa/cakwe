@@ -35,6 +35,10 @@ service Cakwe {
   // Return the store and cache use that the server knows.
   rpc Stats(StatsRequest) returns (StatsReply);
 
+  // Stream realtime monitor samples from the active job. The stream
+  // ends when no job runs or when the active job ends.
+  rpc WatchMonitor(WatchMonitorRequest) returns (stream MonitorSample);
+
   // List every volume.
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesReply);
 
@@ -145,6 +149,7 @@ message RunJobEvent {
     StepFinished step_finished = 1;
     JobFinished job_finished = 2;
     ErrorInfo error = 3;
+    MonitorSample monitor_sample = 4;
   }
 }
 
@@ -156,11 +161,107 @@ message StepFinished {
 }
 
 // The end of a job. The exit code is the first failing step code, 124
-// for a timed out step with a zero code, or 0 for a successful job.
+// for a timed out step with a zero code, or 0 for a successful job. The
+// report carries the measured step and job values. An old server sends
+// no report.
 message JobFinished {
   string image_id = 1;
   int32 exit_code = 2;
+  optional JobReport report = 3;
 }
+
+// One host disk file at the report time.
+message HostDiskUsage {
+  string role = 1;
+  string name = 2;
+  string file_name = 3;
+  optional uint64 size_bytes = 4;
+  optional int64 delta_bytes = 5;
+}
+
+// One mount at one point in time.
+message MountUsage {
+  string path = 1;
+  uint64 total_bytes = 2;
+  uint64 free_bytes = 3;
+  uint64 available_bytes = 4;
+  uint64 used_bytes = 5;
+  uint64 total_files = 6;
+  uint64 free_files = 7;
+}
+
+// One mount in one step report.
+message MountStepReport {
+  string path = 1;
+  uint64 used_bytes = 2;
+  uint64 peak_used_bytes = 3;
+  uint64 delta_used_bytes = 4;
+  uint64 total_bytes = 5;
+  uint64 available_bytes = 6;
+}
+
+// The measured report for one step. Durations use milliseconds.
+message StepReport {
+  string step_name = 1;
+  uint64 time_taken_millis = 2;
+  uint64 cpu_seconds_millis = 3;
+  double cpu_percent_avg = 4;
+  uint64 ram_peak_bytes = 5;
+  uint64 swap_peak_bytes = 6;
+  uint64 net_rx_bytes = 7;
+  uint64 net_tx_bytes = 8;
+  uint64 disk_read_bytes = 9;
+  uint64 disk_written_bytes = 10;
+  repeated MountStepReport mounts = 11;
+}
+
+// The measured report for the whole job. Durations use milliseconds.
+message JobReport {
+  uint64 time_taken_millis = 1;
+  repeated StepReport steps = 2;
+  uint64 cpu_seconds_millis = 3;
+  double cpu_percent_avg = 4;
+  uint64 ram_peak_bytes = 5;
+  optional string ram_peak_step = 6;
+  uint64 swap_peak_bytes = 7;
+  uint64 net_rx_bytes = 8;
+  uint64 net_tx_bytes = 9;
+  uint64 net_total_bytes = 10;
+  uint64 disk_read_bytes = 11;
+  uint64 disk_written_bytes = 12;
+  uint64 disk_total_bytes = 13;
+  repeated MountUsage mounts = 14;
+  repeated HostDiskUsage host_disks = 15;
+  uint64 host_total_bytes = 16;
+  optional int64 host_delta_bytes = 17;
+}
+
+// One realtime monitor sample. Durations use milliseconds. The step
+// name is empty outside a step.
+message MonitorSample {
+  optional string step_name = 1;
+  uint64 elapsed_in_step_millis = 2;
+  uint64 elapsed_in_job_millis = 3;
+  double cpu_percent = 4;
+  uint64 cpu_seconds_since_previous_millis = 5;
+  uint64 ram_used_bytes = 6;
+  optional uint64 ram_alloc_bytes = 7;
+  optional double ram_percent = 8;
+  uint64 ram_peak_bytes = 9;
+  uint64 swap_used_bytes = 10;
+  uint64 swap_peak_bytes = 11;
+  uint64 net_rx_total_bytes = 12;
+  uint64 net_tx_total_bytes = 13;
+  double net_rx_bytes_per_second = 14;
+  double net_tx_bytes_per_second = 15;
+  uint64 disk_read_total_bytes = 16;
+  uint64 disk_written_total_bytes = 17;
+  double disk_read_bytes_per_second = 18;
+  double disk_written_bytes_per_second = 19;
+  repeated MountUsage mounts = 20;
+}
+
+message WatchMonitorRequest {}
 
 message PullImageRequest {
   string image = 1;

@@ -9,6 +9,7 @@
 //! candidates for a shared protocol crate: it can take this module verbatim and
 //! [`crate`] can re-export it, so `cakwe_core::Job` keeps working for callers.
 
+use crate::monitoring::{JobReport, StepReport};
 use crate::resource::{DataDiskName, ImageId, VolumeName};
 
 /// One job: an image and the steps to run inside it.
@@ -344,6 +345,10 @@ pub struct Outcome {
     pub image_id: ImageId,
     /// The steps that ran, in order.
     pub steps: Vec<StepResult>,
+    /// The measured reports of the steps that ran, in order.
+    pub step_reports: Vec<StepReport>,
+    /// The measured report of the whole job.
+    pub job_report: Option<JobReport>,
 }
 
 impl Outcome {
@@ -438,21 +443,27 @@ mod tests {
         assert!(
             Outcome {
                 image_id: id(),
-                steps: vec![result(0), result(0)]
+                steps: vec![result(0), result(0)],
+                step_reports: Vec::new(),
+                job_report: None,
             }
             .success()
         );
         assert!(
             !Outcome {
                 image_id: id(),
-                steps: vec![result(0), result(3)]
+                steps: vec![result(0), result(3)],
+                step_reports: Vec::new(),
+                job_report: None,
             }
             .success()
         );
         assert!(
             Outcome {
                 image_id: id(),
-                steps: Vec::new()
+                steps: Vec::new(),
+                step_reports: Vec::new(),
+                job_report: None,
             }
             .success()
         );
@@ -463,6 +474,8 @@ mod tests {
         let outcome = Outcome {
             image_id: id(),
             steps: vec![result(0), result(2), result(3)],
+            step_reports: Vec::new(),
+            job_report: None,
         };
 
         assert_eq!(outcome.failed().map(|step| step.code), Some(2));
@@ -476,7 +489,9 @@ mod tests {
         assert!(
             !Outcome {
                 image_id: id(),
-                steps: vec![step]
+                steps: vec![step],
+                step_reports: Vec::new(),
+                job_report: None,
             }
             .success()
         );

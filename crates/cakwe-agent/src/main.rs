@@ -10,15 +10,19 @@
 //! - `mount <device> <path>` creates `path` and mounts `device` on it
 //! - `umount <path>` unmounts `path`
 //! - `idle` keeps the process alive until the VM stops
+//! - `stats [paths...]` prints one JSON monitor snapshot
+//! - `reset-peaks` writes zero to the cgroup peak files
 //!
 //! The binary is statically linked, so it runs in a musl image and in a glibc
 //! image.
 
 use std::ffi::CString;
+use std::io::Write;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+use serde::Serialize;
 
 /// Mount volumes and keep a VM alive without guest tools.
 #[derive(Debug, Parser)]
@@ -49,6 +53,14 @@ enum Command {
     },
     /// Keep the process alive until the VM stops.
     Idle,
+    /// Print one JSON monitor snapshot to standard output.
+    Stats {
+        /// The mount paths to measure. The default path is `/` when the list is empty.
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+    },
+    /// Write zero to the cgroup peak files when the files exist.
+    ResetPeaks,
 }
 
 fn main() -> ExitCode {
@@ -62,6 +74,8 @@ fn main() -> ExitCode {
         } => mount_volume(&device, &path, read_only),
         Command::Umount { path } => unmount_volume(&path),
         Command::Idle => return idle(),
+        Command::Stats { paths } => print_stats(&paths),
+        Command::ResetPeaks => reset_peaks(),
     };
 
     match result {
@@ -98,6 +112,413 @@ fn unmount_volume(path: &str) -> std::io::Result<()> {
     unmount(&path, UnmountFlags::empty()).map_err(std::io::Error::from)
 }
 
+/// Reset the guest cgroup peaks in the default cgroup directory.
+///
+/// A missing or unwritable peak file is not an error.
+fn reset_peaks() -> std::io::Result<()> {
+    reset_peak_files(std::path::Path::new("/sys/fs/cgroup"));
+    Ok(())
+}
+
+/// Write zero to the peak files in `directory` when the files exist.
+///
+/// A missing or unwritable peak file is not an error.
+fn reset_peak_files(directory: &std::path::Path) {
+    for name in ["memory.peak", "memory.swap.peak"] {
+        let path = directory.join(name);
+        if path.exists() {
+            let _ = std::fs::write(&path, "0");
+        }
+    }
+}
+
+/// The divisor for sysinfo load values. The kernel scales loads by 65536.
+const LOAD_SCALE: f64 = 65536.0;
+
+/// One monitor snapshot for the JSON output.
+#[derive(Debug, Default, Serialize)]
+struct Snapshot {
+    /// The clock ticks per second in the guest.
+    ticks_per_second: u64,
+    /// The guest uptime in seconds.
+    uptime_secs: u64,
+    /// The load averages for one, five, and fifteen minutes.
+    load_avg: [f64; 3],
+    /// The total RAM in bytes.
+    mem_total_bytes: u64,
+    /// The free RAM in bytes.
+    mem_free_bytes: u64,
+    /// The available RAM in bytes.
+    mem_available_bytes: Option<u64>,
+    /// The total swap space in bytes.
+    swap_total_bytes: u64,
+    /// The free swap space in bytes.
+    swap_free_bytes: u64,
+    /// The CPU counters from the proc file.
+    cpu: CpuSnapshot,
+    /// The network counters per interface.
+    net: Vec<NetSnapshot>,
+    /// The disk counters per virtual disk.
+    disks: Vec<DiskSnapshot>,
+    /// The mount usage per path.
+    mounts: Vec<MountSnapshot>,
+    /// The optional cgroup v2 values.
+    cgroup: CgroupSnapshot,
+}
+
+/// The CPU tick counters from one snapshot.
+#[derive(Debug, Default, Serialize)]
+struct CpuSnapshot {
+    /// The sum of all tick fields on the aggregate line.
+    total_ticks: u64,
+    /// The sum of all tick fields minus idle and iowait.
+    busy_ticks: u64,
+    /// The total ticks per CPU, in CPU order.
+    per_cpu_total_ticks: Vec<u64>,
+    /// The busy ticks per CPU, in CPU order.
+    per_cpu_busy_ticks: Vec<u64>,
+}
+
+/// The network counters for one interface.
+#[derive(Debug, Default, Serialize)]
+struct NetSnapshot {
+    /// The interface name.
+    name: String,
+    /// The received bytes.
+    rx_bytes: u64,
+    /// The received packets.
+    rx_packets: u64,
+    /// The receive errors.
+    rx_errors: u64,
+    /// The receive drops.
+    rx_drops: u64,
+    /// The sent bytes.
+    tx_bytes: u64,
+    /// The sent packets.
+    tx_packets: u64,
+    /// The send errors.
+    tx_errors: u64,
+    /// The send drops.
+    tx_drops: u64,
+}
+
+/// The disk counters for one virtual disk.
+#[derive(Debug, Default, Serialize)]
+struct DiskSnapshot {
+    /// The device name, for example `vdb`.
+    name: String,
+    /// The reads that completed.
+    reads_completed: u64,
+    /// The sectors that the guest read.
+    sectors_read: u64,
+    /// The writes that completed.
+    writes_completed: u64,
+    /// The sectors that the guest wrote.
+    sectors_written: u64,
+}
+
+/// The usage of one mount path.
+#[derive(Debug, Default, Serialize)]
+struct MountSnapshot {
+    /// The mount path inside the guest.
+    path: String,
+    /// The block size in bytes.
+    block_size_bytes: u64,
+    /// The total bytes on the mount.
+    total_bytes: u64,
+    /// The free bytes on the mount.
+    free_bytes: u64,
+    /// The bytes that an unprivileged user can use.
+    available_bytes: u64,
+    /// The total files on the mount.
+    total_files: u64,
+    /// The free files on the mount.
+    free_files: u64,
+}
+
+/// The optional cgroup v2 values from one snapshot.
+#[derive(Debug, Default, Serialize)]
+struct CgroupSnapshot {
+    /// The current memory use in bytes.
+    memory_current_bytes: Option<u64>,
+    /// The peak memory use in bytes since guest boot.
+    memory_peak_bytes: Option<u64>,
+    /// The peak swap use in bytes since guest boot.
+    swap_peak_bytes: Option<u64>,
+    /// The CPU usage in microseconds.
+    cpu_usage_usec: Option<u64>,
+    /// The sum of read bytes over all io cgroup lines.
+    io_read_bytes: Option<u64>,
+    /// The sum of written bytes over all io cgroup lines.
+    io_written_bytes: Option<u64>,
+}
+
+/// Print one JSON monitor snapshot to standard output.
+///
+/// A missing proc file gives empty or zero fields.
+/// A missing proc file does not fail the snapshot.
+fn print_stats(paths: &[String]) -> std::io::Result<()> {
+    let snapshot = collect_snapshot(paths);
+    let text = serde_json::to_string(&snapshot).map_err(std::io::Error::other)?;
+    let mut output = std::io::stdout().lock();
+    output.write_all(text.as_bytes())?;
+    output.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Collect one monitor snapshot for `paths`.
+///
+/// The default path is `/` when the list is empty.
+fn collect_snapshot(paths: &[String]) -> Snapshot {
+    let wanted: Vec<String> = if paths.is_empty() {
+        vec!["/".to_owned()]
+    } else {
+        paths.to_vec()
+    };
+    let info = rustix::system::sysinfo();
+    let unit = u64::from(info.mem_unit);
+    let io_text = read_optional_file("/sys/fs/cgroup/io.stat");
+    let (io_read, io_written) = io_text.as_deref().map_or((None, None), parse_cgroup_io);
+    Snapshot {
+        ticks_per_second: rustix::param::clock_ticks_per_second(),
+        uptime_secs: u64::try_from(info.uptime).unwrap_or(0),
+        load_avg: info.loads.map(|load| load as f64 / LOAD_SCALE),
+        mem_total_bytes: info.totalram.saturating_mul(unit),
+        mem_free_bytes: info.freeram.saturating_mul(unit),
+        mem_available_bytes: parse_mem_available(&read_text_or_empty("/proc/meminfo")),
+        swap_total_bytes: info.totalswap.saturating_mul(unit),
+        swap_free_bytes: info.freeswap.saturating_mul(unit),
+        cpu: parse_cpu_stat(&read_text_or_empty("/proc/stat")),
+        net: parse_net_dev(&read_text_or_empty("/proc/net/dev")),
+        disks: parse_disk_stats(&read_text_or_empty("/proc/diskstats")),
+        mounts: wanted
+            .iter()
+            .filter_map(|path| mount_snapshot(path))
+            .collect(),
+        cgroup: CgroupSnapshot {
+            memory_current_bytes: read_value_file("/sys/fs/cgroup/memory.current"),
+            memory_peak_bytes: read_value_file("/sys/fs/cgroup/memory.peak"),
+            swap_peak_bytes: read_value_file("/sys/fs/cgroup/memory.swap.peak"),
+            cpu_usage_usec: read_optional_file("/sys/fs/cgroup/cpu.stat")
+                .and_then(|text| parse_cgroup_cpu_usage(&text)),
+            io_read_bytes: io_read,
+            io_written_bytes: io_written,
+        },
+    }
+}
+
+/// Measure one mount path with statfs. Return `None` for a failed path.
+fn mount_snapshot(path: &str) -> Option<MountSnapshot> {
+    let stat = rustix::fs::statfs(std::path::Path::new(path)).ok()?;
+    Some(mount_from_fields(
+        path,
+        u64::try_from(stat.f_bsize).unwrap_or(0),
+        stat.f_blocks,
+        stat.f_bfree,
+        stat.f_bavail,
+        stat.f_files,
+        stat.f_ffree,
+    ))
+}
+
+/// Build one mount snapshot from statfs fields.
+fn mount_from_fields(
+    path: &str,
+    block_size: u64,
+    blocks: u64,
+    free_blocks: u64,
+    available_blocks: u64,
+    files: u64,
+    free_files: u64,
+) -> MountSnapshot {
+    MountSnapshot {
+        path: path.to_owned(),
+        block_size_bytes: block_size,
+        total_bytes: blocks.saturating_mul(block_size),
+        free_bytes: free_blocks.saturating_mul(block_size),
+        available_bytes: available_blocks.saturating_mul(block_size),
+        total_files: files,
+        free_files,
+    }
+}
+
+/// Read a text file. Return `None` when the file is missing.
+fn read_optional_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Read a text file. Return an empty string when the file is missing.
+fn read_text_or_empty(path: &str) -> String {
+    read_optional_file(path).unwrap_or_default()
+}
+
+/// Read one numeric cgroup value file. Return `None` when the file is missing.
+fn read_value_file(path: &str) -> Option<u64> {
+    read_optional_file(path).and_then(|text| parse_cgroup_value(&text))
+}
+
+/// Parse one numeric cgroup value. Return `None` for bad text.
+fn parse_cgroup_value(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+/// Parse CPU ticks from the proc stat text.
+///
+/// The busy count excludes idle and iowait ticks.
+fn parse_cpu_stat(text: &str) -> CpuSnapshot {
+    let mut result = CpuSnapshot::default();
+    let mut per_cpu: Vec<(u64, u64, u64)> = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let per_index = if name == "cpu" {
+            None
+        } else {
+            name.strip_prefix("cpu")
+                .and_then(|suffix| suffix.parse::<u64>().ok())
+        };
+        if name != "cpu" && per_index.is_none() {
+            continue;
+        }
+        let values: Vec<u64> = parts.map(parse_u64).collect();
+        if values.is_empty() {
+            continue;
+        }
+        let total = values
+            .iter()
+            .fold(0_u64, |sum, value| sum.saturating_add(*value));
+        let idle = values.get(3).copied().unwrap_or(0);
+        let iowait = values.get(4).copied().unwrap_or(0);
+        let busy = total.saturating_sub(idle).saturating_sub(iowait);
+        match per_index {
+            Some(index) => per_cpu.push((index, total, busy)),
+            None => {
+                result.total_ticks = total;
+                result.busy_ticks = busy;
+            }
+        }
+    }
+    per_cpu.sort_by_key(|entry| entry.0);
+    result.per_cpu_total_ticks = per_cpu.iter().map(|entry| entry.1).collect();
+    result.per_cpu_busy_ticks = per_cpu.iter().map(|entry| entry.2).collect();
+    result
+}
+
+/// Parse the MemAvailable value in bytes from the proc meminfo text.
+fn parse_mem_available(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kibibytes = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kibibytes.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Parse network counters from the proc net dev text.
+fn parse_net_dev(text: &str) -> Vec<NetSnapshot> {
+    let mut interfaces = Vec::new();
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || name.contains(' ') || name.contains('|') {
+            continue;
+        }
+        let values: Vec<u64> = rest.split_whitespace().map(parse_u64).collect();
+        if values.len() < 16 {
+            continue;
+        }
+        interfaces.push(NetSnapshot {
+            name: name.to_owned(),
+            rx_bytes: field(&values, 0),
+            rx_packets: field(&values, 1),
+            rx_errors: field(&values, 2),
+            rx_drops: field(&values, 3),
+            tx_bytes: field(&values, 8),
+            tx_packets: field(&values, 9),
+            tx_errors: field(&values, 10),
+            tx_drops: field(&values, 11),
+        });
+    }
+    interfaces
+}
+
+/// Parse virtual disk counters from the proc diskstats text.
+///
+/// The function keeps devices with a name that starts with `vd`.
+fn parse_disk_stats(text: &str) -> Vec<DiskSnapshot> {
+    let mut disks = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let name = fields[2];
+        if !name.starts_with("vd") {
+            continue;
+        }
+        disks.push(DiskSnapshot {
+            name: name.to_owned(),
+            reads_completed: parse_u64(fields[3]),
+            sectors_read: parse_u64(fields[5]),
+            writes_completed: parse_u64(fields[7]),
+            sectors_written: parse_u64(fields[9]),
+        });
+    }
+    disks
+}
+
+/// Parse the cpu usage value in microseconds from cgroup cpu.stat text.
+fn parse_cgroup_cpu_usage(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("usage_usec") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Sum the read bytes and the written bytes from cgroup io.stat text.
+fn parse_cgroup_io(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut read_total = 0_u64;
+    let mut written_total = 0_u64;
+    let mut read_found = false;
+    let mut written_found = false;
+    for line in text.lines() {
+        for token in line.split_whitespace() {
+            if let Some(value) = token.strip_prefix("rbytes=") {
+                read_found = true;
+                read_total = read_total.saturating_add(parse_u64(value));
+            } else if let Some(value) = token.strip_prefix("wbytes=") {
+                written_found = true;
+                written_total = written_total.saturating_add(parse_u64(value));
+            }
+        }
+    }
+    (
+        if read_found { Some(read_total) } else { None },
+        if written_found {
+            Some(written_total)
+        } else {
+            None
+        },
+    )
+}
+
+/// Parse one unsigned number. Bad text gives zero.
+fn parse_u64(text: &str) -> u64 {
+    text.parse::<u64>().unwrap_or(0)
+}
+
+/// Return one field from `values` at `index`. A missing field gives zero.
+fn field(values: &[u64], index: usize) -> u64 {
+    values.get(index).copied().unwrap_or(0)
+}
+
 /// Keep the process alive until the VM stops.
 ///
 /// The default `SIGTERM` action ends the process. That is the same contract as
@@ -115,7 +536,10 @@ fn cstring(text: &str) -> std::io::Result<CString> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command};
+    use super::{
+        Cli, Command, mount_from_fields, parse_cgroup_cpu_usage, parse_cgroup_io, parse_cpu_stat,
+        parse_disk_stats, parse_mem_available, parse_net_dev, reset_peak_files,
+    };
     use clap::Parser;
 
     #[test]
@@ -164,6 +588,157 @@ mod tests {
         let cli = Cli::try_parse_from(["cakwe-agent", "idle"])?;
         assert_eq!(cli.command, Command::Idle);
         Ok(())
+    }
+
+    #[test]
+    fn parses_stats_paths() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe-agent", "stats"])?;
+        assert_eq!(cli.command, Command::Stats { paths: Vec::new() });
+
+        let cli = Cli::try_parse_from(["cakwe-agent", "stats", "/", "/data"])?;
+        assert_eq!(
+            cli.command,
+            Command::Stats {
+                paths: vec!["/".to_owned(), "/data".to_owned()]
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_reset_peaks() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe-agent", "reset-peaks"])?;
+        assert_eq!(cli.command, Command::ResetPeaks);
+        Ok(())
+    }
+
+    fn peak_test_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("cakwe-agent-{label}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn reset_peaks_writes_zero_to_existing_files() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = peak_test_dir("reset");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(directory.join("memory.peak"), "4096")?;
+        std::fs::write(directory.join("memory.swap.peak"), "2048")?;
+
+        reset_peak_files(&directory);
+
+        assert_eq!(std::fs::read_to_string(directory.join("memory.peak"))?, "0");
+        assert_eq!(
+            std::fs::read_to_string(directory.join("memory.swap.peak"))?,
+            "0"
+        );
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reset_peaks_ignores_missing_files() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = peak_test_dir("reset-missing");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+
+        reset_peak_files(&directory);
+
+        assert!(!directory.join("memory.peak").exists());
+        assert!(!directory.join("memory.swap.peak").exists());
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn parses_cpu_stat_lines() {
+        let text = "cpu 100 0 100 700 100 0 0 0 0 0\n\
+            cpu1 30 0 30 30 10 0 0 0 0 0\n\
+            cpu0 10 0 10 70 10 0 0 0 0 0\n\
+            intr 1\n";
+        let cpu = parse_cpu_stat(text);
+        assert_eq!(cpu.total_ticks, 1000);
+        assert_eq!(cpu.busy_ticks, 200);
+        assert_eq!(cpu.per_cpu_total_ticks, [100, 100]);
+        assert_eq!(cpu.per_cpu_busy_ticks, [20, 60]);
+    }
+
+    #[test]
+    fn reads_mem_available_value() {
+        assert_eq!(
+            parse_mem_available("MemTotal: 2048 kB\nMemAvailable: 512 kB\n"),
+            Some(512 * 1024)
+        );
+        assert_eq!(parse_mem_available("MemTotal: 2048 kB\n"), None);
+    }
+
+    #[test]
+    fn parses_net_device_lines() {
+        let text = "Inter-|   Receive                                                |  Transmit\n\
+            face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+             eth0: 1000 10 1 2 0 0 0 0 2000 20 3 4 0 0 0 0\n";
+        let net = parse_net_dev(text);
+        assert_eq!(net.len(), 1);
+        assert_eq!(net[0].name, "eth0");
+        assert_eq!(net[0].rx_bytes, 1000);
+        assert_eq!(net[0].rx_packets, 10);
+        assert_eq!(net[0].rx_errors, 1);
+        assert_eq!(net[0].rx_drops, 2);
+        assert_eq!(net[0].tx_bytes, 2000);
+        assert_eq!(net[0].tx_packets, 20);
+        assert_eq!(net[0].tx_errors, 3);
+        assert_eq!(net[0].tx_drops, 4);
+    }
+
+    #[test]
+    fn keeps_only_virtual_disks() {
+        let text = " 254 0 vda 10 0 100 0 20 0 200 0 0 0 0\n\
+            8 0 sda 99 0 999 0 99 0 999 0 0 0 0\n\
+            254 16 vdb 1 0 5 0 2 0 6 0 0 0 0\n";
+        let disks = parse_disk_stats(text);
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].name, "vda");
+        assert_eq!(disks[0].reads_completed, 10);
+        assert_eq!(disks[0].sectors_read, 100);
+        assert_eq!(disks[0].writes_completed, 20);
+        assert_eq!(disks[0].sectors_written, 200);
+        assert_eq!(disks[1].name, "vdb");
+    }
+
+    #[test]
+    fn reads_cgroup_cpu_usage() {
+        assert_eq!(
+            parse_cgroup_cpu_usage("nr_periods 1\nusage_usec 12345\n"),
+            Some(12345)
+        );
+        assert_eq!(parse_cgroup_cpu_usage("nr_periods 1\n"), None);
+    }
+
+    #[test]
+    fn sums_cgroup_io_bytes() {
+        let text = "254:0 rbytes=100 wbytes=200 rios=1 wios=2\n\
+            254:16 rbytes=50 wbytes=70 rios=1 wios=1\n";
+        assert_eq!(parse_cgroup_io(text), (Some(150), Some(270)));
+        assert_eq!(parse_cgroup_io(""), (None, None));
+    }
+
+    #[test]
+    fn mount_bytes_use_block_size() {
+        let mount = mount_from_fields("/", 4096, 100, 25, 20, 10, 8);
+        assert_eq!(mount.total_bytes, 4096 * 100);
+        assert_eq!(mount.free_bytes, 4096 * 25);
+        assert_eq!(mount.available_bytes, 4096 * 20);
+        assert_eq!(mount.total_files, 10);
+        assert_eq!(mount.free_files, 8);
+    }
+
+    #[test]
+    fn empty_input_gives_zero_counters() {
+        let cpu = parse_cpu_stat("");
+        assert_eq!(cpu.total_ticks, 0);
+        assert_eq!(cpu.busy_ticks, 0);
+        assert!(cpu.per_cpu_total_ticks.is_empty());
+        assert!(parse_net_dev("").is_empty());
+        assert!(parse_disk_stats("").is_empty());
     }
 
     #[test]

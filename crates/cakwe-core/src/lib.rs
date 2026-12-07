@@ -153,12 +153,18 @@
 pub mod error;
 pub mod job;
 pub mod manager;
+pub mod monitoring;
 pub mod resource;
 
 pub use cakwe_disk::GROUP_ALIGN;
 pub use error::{Error, Result};
 pub use job::{DataMount, Job, Outcome, Step, StepResult};
 pub use manager::{Cakwe, CakweBuilder, VmSession};
+pub use monitoring::{
+    CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,
+    MountSnapshot, MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation,
+    VmMonitorSample,
+};
 pub use resource::{
     DataDisk, DataDiskName, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume, VolumeName,
 };

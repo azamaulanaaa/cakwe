@@ -9,14 +9,19 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use cakwe_vm::{ExecRequest, GuestExit, Vm, VmState};
+use cakwe_vm::{ExecRequest, GuestExit, Vm, VmState, exec_capture_with};
 
 use super::data::{self, AttachedData};
 use super::volume::{self, AttachedVolume};
 use crate::error::{Error, Result};
 use crate::job::{Step, StepResult, VolumeMount};
+use crate::monitoring::{
+    GuestSnapshot, HostDiskStart, JobReport, MonitorAccumulator, SampleLineKey, StepReport,
+    TakenSnapshot, VmAllocation, VmMonitorSample, sample_line_key,
+};
 use crate::resource::{ImageId, VmId, VmStatus};
 
 /// The `PATH` given to a step that does not set one.
@@ -27,6 +32,15 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// The reader keeps draining the stream past the cap. It drops the extra
 /// bytes. The step result marks the stream as truncated.
 pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+
+/// The interval between two intra-step sampler polls.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The deadline for one intra-step sampler poll.
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The sink that receives measured samples for display by the caller.
+pub(crate) type SampleSink = Arc<dyn Fn(&VmMonitorSample) + Send + Sync>;
 
 /// The environment variables below one step, in layer order.
 ///
@@ -76,11 +90,19 @@ pub struct VmSession {
     data: Vec<AttachedData>,
     data_mounted: bool,
     env: SessionEnv,
+    monitor: MonitorAccumulator,
+    sample_sink: Option<SampleSink>,
+    last_emitted_key: Option<SampleLineKey>,
     _directory: tempfile::TempDir,
 }
 
 impl VmSession {
     /// Create a session around a running VM and mount its data disks.
+    ///
+    /// The session resets the guest cgroup peaks before the data mounts.
+    /// The reset makes the cgroup peaks cover the job only.
+    /// A failed reset does not fail the session.
+    /// The session captures host disk sizes at start for the job report.
     pub(crate) fn new(
         id: VmId,
         image: ImageId,
@@ -97,6 +119,29 @@ impl VmSession {
         apply_layer(&mut variables, &env.image_env, &[])?;
         apply_layer(&mut variables, &env.env, &env.env_unset)?;
 
+        let allocation = VmAllocation {
+            vcpus: Some(u64::from(vm.vcpus())),
+            memory_bytes: Some(vm.memory_bytes()),
+        };
+        let mut host_starts = vec![HostDiskStart::capture(
+            "root",
+            "root",
+            &directory.path().join("job.qcow2"),
+        )];
+        for volume in &volumes {
+            host_starts.push(HostDiskStart::capture(
+                "volume",
+                volume.name.as_str(),
+                &volume.path,
+            ));
+        }
+        for entry in &data {
+            host_starts.push(HostDiskStart::capture(
+                "data",
+                entry.name.as_str(),
+                &entry.path,
+            ));
+        }
         let mut session = Self {
             id,
             image,
@@ -105,8 +150,15 @@ impl VmSession {
             data,
             data_mounted: false,
             env,
+            monitor: MonitorAccumulator::new(Instant::now(), allocation),
+            sample_sink: None,
+            last_emitted_key: None,
             _directory: directory,
         };
+        session.monitor.set_host_disks(host_starts);
+        if let Some(vm) = session.vm.as_ref() {
+            let _ = agent_step(vm, &reset_peaks_step(), "monitor");
+        }
         session.mount_data()?;
         Ok(session)
     }
@@ -193,6 +245,62 @@ impl VmSession {
         }
     }
 
+    /// Take one realtime monitor sample from the guest.
+    ///
+    /// The sample paths are `/` and the data disk mount paths.
+    /// The sample paths also include the current step volume paths.
+    /// The function prints nothing.
+    /// The function updates the peaks and the sample history.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
+    /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
+    /// Returns [`crate::Error::MonitorSnapshot`] when the agent output is not one JSON object.
+    /// Returns [`crate::Error::MonitorSnapshotExit`] when the agent exits with an error code.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
+    pub fn sample(&mut self) -> Result<VmMonitorSample> {
+        let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
+        let mut paths = vec!["/".to_owned()];
+        for entry in &self.data {
+            if !paths.contains(&entry.mount.path) {
+                paths.push(entry.mount.path.clone());
+            }
+        }
+        for path in self.monitor.current_step_paths() {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        let snapshot = fetch_snapshot(vm, &paths)?;
+        let sample = self.monitor.record(snapshot, Instant::now());
+        emit_sample(&self.sample_sink, &mut self.last_emitted_key, &sample);
+        Ok(sample)
+    }
+
+    /// Set the sink that receives each measured sample.
+    pub(crate) fn set_sample_sink(&mut self, sink: Option<SampleSink>) {
+        self.sample_sink = sink;
+    }
+
+    /// Return the completed step reports, in order.
+    pub fn step_reports(&self) -> &[StepReport] {
+        self.monitor.step_reports()
+    }
+
+    /// Return the realtime samples that the session took, in order.
+    pub fn samples(&self) -> &[VmMonitorSample] {
+        self.monitor.samples()
+    }
+
+    /// Return the measured report for the whole job.
+    ///
+    /// The time taken runs from session creation to this call.
+    /// The totals use the first-to-last counter delta.
+    pub fn job_report(&self) -> JobReport {
+        self.monitor.job_report(Instant::now())
+    }
+
     /// Run one step and capture its output.
     ///
     /// The call blocks until the process exits or its timeout expires. A
@@ -208,6 +316,13 @@ impl VmSession {
     /// sets a default `PATH` when no layer sets or unsets `PATH`. Step
     /// values apply only to this step. The next step receives the session
     /// (and image) value again, and no step changes the session layer.
+    ///
+    /// Monitoring takes one snapshot before the mounts.
+    /// Monitoring takes one snapshot after the step run and before the unmounts.
+    /// A sampler polls guest stats during the step run on a second control handle.
+    /// The sampler stops and joins before the call returns.
+    /// A failed snapshot never changes the step result.
+    /// The report keeps the last known values or zero values for a failed snapshot.
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
@@ -224,6 +339,7 @@ impl VmSession {
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     /// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
     pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
+        let step_started_at = Instant::now();
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
 
         // Build the command before the mounts. An invalid variable name or
@@ -247,6 +363,35 @@ impl VmSession {
             resolved.push((mount, attached));
         }
 
+        // The monitor paths are the root path, the data disk paths, and the
+        // step volume paths. A failed before snapshot keeps the step result.
+        let mut paths = vec!["/".to_owned()];
+        for entry in &self.data {
+            if !paths.contains(&entry.mount.path) {
+                paths.push(entry.mount.path.clone());
+            }
+        }
+        for mount in &step.volumes {
+            if !paths.contains(&mount.path) {
+                paths.push(mount.path.clone());
+            }
+        }
+        self.monitor
+            .begin_step(step.program.clone(), step_started_at, paths.clone());
+        let before = match fetch_snapshot(vm, &paths) {
+            Ok(snapshot) => {
+                let taken = TakenSnapshot {
+                    snapshot,
+                    received_at: Instant::now(),
+                };
+                // The step report needs the taken snapshot after recording.
+                let sample = self.monitor.record_taken(taken.clone());
+                emit_sample(&self.sample_sink, &mut self.last_emitted_key, &sample);
+                Some(taken)
+            }
+            Err(_) => None,
+        };
+
         let mut mounted: Vec<&VolumeMount> = Vec::with_capacity(step.volumes.len());
         for (mount, attached) in resolved {
             let result = match agent_step(
@@ -257,18 +402,59 @@ impl VmSession {
                 Ok(result) => result,
                 Err(error) => {
                     let _ = unmount_all(vm, &mounted);
+                    self.monitor.clear_current_step();
                     return Err(error);
                 }
             };
             if result.code != 0 {
                 let _ = unmount_all(vm, &mounted);
+                self.monitor.clear_current_step();
                 return Err(mount_error(mount, &result));
             }
             mounted.push(mount);
         }
 
+        let sampler = start_sampler(
+            vm,
+            &paths,
+            self.monitor.allocation(),
+            self.monitor.started_at(),
+            self.sample_sink.clone(),
+            step.program.clone(),
+            step_started_at,
+        );
         let result = run_step(vm, step, &command);
+        stop_sampler(sampler, &mut self.monitor);
+        self.last_emitted_key = self.monitor.samples().last().map(sample_line_key);
+
+        // The after snapshot runs while the step mounts stay mounted.
+        // A failed after snapshot keeps the step result.
+        let after = if result.is_ok() {
+            match fetch_snapshot(vm, &paths) {
+                Ok(snapshot) => {
+                    let taken = TakenSnapshot {
+                        snapshot,
+                        received_at: Instant::now(),
+                    };
+                    // The step report needs the taken snapshot after recording.
+                    let sample = self.monitor.record_taken(taken.clone());
+                    emit_sample(&self.sample_sink, &mut self.last_emitted_key, &sample);
+                    Some(taken)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         let unmounted = unmount_all(vm, &mounted);
+
+        if matches!((&result, &unmounted), (Ok(_), Ok(()))) {
+            let time_taken = step_started_at.elapsed();
+            self.monitor
+                .finish_step(&step.program, before.as_ref(), after.as_ref(), time_taken);
+        }
+        self.monitor.clear_current_step();
 
         match (result, unmounted) {
             (Ok(result), Ok(())) => Ok(result),
@@ -378,6 +564,172 @@ fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Build the guest stats step for `paths`.
+fn stats_step(paths: &[String]) -> Step {
+    let mut step = Step::new(volume::AGENT).arg("stats");
+    for path in paths {
+        step = step.arg(path);
+    }
+    step.timeout(volume::TOOL_TIMEOUT)
+}
+
+/// Build the guest reset-peaks step.
+fn reset_peaks_step() -> Step {
+    Step::new(volume::AGENT)
+        .arg("reset-peaks")
+        .timeout(volume::TOOL_TIMEOUT)
+}
+
+/// Fetch one guest snapshot with the agent stats command.
+///
+/// The agent prints one JSON object to standard output.
+/// The host parses that byte stream as internal data transport.
+/// # Errors
+///
+/// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
+/// Returns [`crate::Error::MonitorSnapshot`] when the agent output is not one JSON object.
+/// Returns [`crate::Error::MonitorSnapshotExit`] when the agent exits with an error code.
+/// Returns [`crate::Error::Vm`] when the VM stage fails.
+/// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
+fn fetch_snapshot(vm: &Vm, paths: &[String]) -> Result<GuestSnapshot> {
+    let result = agent_step(vm, &stats_step(paths), "monitor")?;
+    if result.code != 0 || result.timed_out {
+        return Err(Error::MonitorSnapshotExit {
+            code: result.code,
+            detail: detail(&result.stderr),
+        });
+    }
+    serde_json::from_slice(&result.stdout).map_err(Error::MonitorSnapshot)
+}
+
+/// Send one sample to the sink when the display identity changed.
+fn emit_sample(
+    sink: &Option<SampleSink>,
+    last_key: &mut Option<SampleLineKey>,
+    sample: &VmMonitorSample,
+) {
+    let key = sample_line_key(sample);
+    if last_key.as_ref() == Some(&key) {
+        return;
+    }
+    *last_key = Some(key);
+    if let Some(sink) = sink {
+        sink(sample);
+    }
+}
+
+/// A stop flag with a timed wait for the sampler thread.
+struct StopFlag {
+    stopped: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl StopFlag {
+    /// Create a clear stop flag.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: Mutex::new(false),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Wait for one interval. Return `true` when the stop call happened.
+    fn wait_interval(&self, interval: Duration) -> bool {
+        let Ok(guard) = self.stopped.lock() else {
+            return true;
+        };
+        if *guard {
+            return true;
+        }
+        match self.changed.wait_timeout(guard, interval) {
+            Ok((guard, _)) => *guard,
+            Err(_) => true,
+        }
+    }
+
+    /// Set the stop flag and wake the sampler thread.
+    fn stop(&self) {
+        if let Ok(mut guard) = self.stopped.lock() {
+            *guard = true;
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// One running intra-step sampler thread.
+struct Sampler {
+    stop: Arc<StopFlag>,
+    handle: Option<std::thread::JoinHandle<MonitorAccumulator>>,
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        // Stop the thread and join the handle on every exit path.
+        self.stop.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Start the intra-step sampler on a second controller handle.
+///
+/// Return `None` when the second handle or the request cannot start.
+/// A `None` result never changes the step result.
+fn start_sampler(
+    vm: &Vm,
+    paths: &[String],
+    allocation: VmAllocation,
+    session_started_at: Instant,
+    sink: Option<SampleSink>,
+    step_name: String,
+    step_started_at: Instant,
+) -> Option<Sampler> {
+    let controller = vm.open_additional_controller().ok()?;
+    let exec_request = request(&command(&SessionEnv::default(), &stats_step(paths)).ok()?);
+    let owned_paths = paths.to_vec();
+    let stop = StopFlag::new();
+    let thread_stop = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let mut monitor = MonitorAccumulator::new(session_started_at, allocation);
+        monitor.begin_step(step_name, step_started_at, owned_paths);
+        loop {
+            if thread_stop.wait_interval(SAMPLE_INTERVAL) {
+                break;
+            }
+            match exec_capture_with(&controller, &exec_request, SAMPLE_TIMEOUT) {
+                Ok(capture) if capture.code == 0 && !capture.timed_out => {
+                    if let Ok(snapshot) = serde_json::from_slice::<GuestSnapshot>(&capture.stdout) {
+                        let sample = monitor.record(snapshot, Instant::now());
+                        if let Some(sink) = &sink {
+                            sink(&sample);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        monitor
+    });
+    Some(Sampler {
+        stop,
+        handle: Some(handle),
+    })
+}
+
+/// Stop the sampler, join the thread, and merge the sampled data.
+fn stop_sampler(sampler: Option<Sampler>, monitor: &mut MonitorAccumulator) {
+    let Some(mut sampler) = sampler else {
+        return;
+    };
+    sampler.stop.stop();
+    if let Some(handle) = sampler.handle.take()
+        && let Ok(other) = handle.join()
+    {
+        monitor.merge_from(other);
     }
 }
 
@@ -1146,6 +1498,16 @@ mod tests {
             command(&SessionEnv::default(), &step),
             Err(Error::InvalidEnvironmentVariableValue { name }) if name == "FOO"
         ));
+    }
+
+    #[test]
+    fn stopped_flag_reports_stop_without_waiting() {
+        let flag = StopFlag::new();
+        flag.stop();
+        assert!(
+            flag.wait_interval(std::time::Duration::from_secs(60)),
+            "a stopped flag must return at once"
+        );
     }
 
     #[test]

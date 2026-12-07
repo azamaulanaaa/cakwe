@@ -193,6 +193,16 @@ impl VmConfig {
         self.network
     }
 
+    /// Return the number of vCPUs in the configuration.
+    pub fn vcpu_count(&self) -> u8 {
+        self.vcpus
+    }
+
+    /// Return the guest memory in MiB in the configuration.
+    pub fn guest_memory_mib(&self) -> u32 {
+        self.memory_mib
+    }
+
     /// Set guest network access through libkrun TSI.
     ///
     /// The worker reads this value at VM boot.

@@ -3,6 +3,7 @@
 mod cli;
 mod convert;
 mod error;
+mod monitor;
 mod remote;
 mod server;
 mod wire;
@@ -121,7 +122,10 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             ))?;
             Ok(0)
         }
-        Command::Stats => {
+        Command::Stats { live } => {
+            if *live {
+                return Err(Error::LiveStatsNeedsServer);
+            }
             let cakwe = cakwe(cli)?;
             let stats = cakwe.stats().await?;
             line(format!("images: {}", stats.images))?;
@@ -198,7 +202,8 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
 ///
 /// Guest standard output goes to standard output. Guest standard error
 /// goes to standard error. A status line for each step goes to standard
-/// error. Return the first failing step code, or 124 for a timed out step.
+/// error. Realtime sample lines go to standard error during the run.
+/// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let job = if let Some(file) = &args.file {
         if args.has_adhoc_options() {
@@ -209,7 +214,16 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         convert::job_from_run_args(args)?
     };
 
-    let outcome = job_cakwe(cli, &job)?.run(&job).await?;
+    let outcome = job_cakwe(cli, &job)?
+        .run_with_monitor_events(
+            &job,
+            |_result| {},
+            |sample| {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "{}", monitor::format_sample(&sample));
+            },
+        )
+        .await?;
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     for (index, step) in outcome.steps.iter().enumerate() {
@@ -240,6 +254,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                 step.program
             )?;
         }
+        if let Some(report) = outcome.step_reports.get(index) {
+            writeln!(stderr, "{}", monitor::format_step_report(report))?;
+        }
+    }
+    if let Some(report) = &outcome.job_report {
+        writeln!(stderr, "{}", monitor::format_job_report(report))?;
     }
     stdout.flush()?;
     stderr.flush()?;

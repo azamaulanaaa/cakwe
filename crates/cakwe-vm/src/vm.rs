@@ -1,13 +1,11 @@
 //! Build, boot, and control a supervised job VM.
 
-#[cfg(windows)]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -51,6 +49,10 @@ pub struct Vm {
     command: ChildStdin,
     state: VmState,
     shutdown_timeout: Duration,
+    vcpus: u8,
+    memory_mib: u32,
+    control_socket: PathBuf,
+    control_timeout: Duration,
 }
 
 impl Vm {
@@ -154,6 +156,10 @@ impl Vm {
             command,
             state: VmState::Running,
             shutdown_timeout,
+            vcpus: config.vcpus,
+            memory_mib: config.memory_mib,
+            control_socket: PathBuf::from(&socket),
+            control_timeout,
         })
     }
 
@@ -165,6 +171,37 @@ impl Vm {
     /// Return the guest controller.
     pub fn controller(&self) -> &crate::Controller {
         &self.controller
+    }
+
+    /// Open a new controller handle for the same guest.
+    ///
+    /// Each operation on a controller opens a new connection.
+    /// One guest serves any number of controllers.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NonUtf8Path`] when the socket path is not valid UTF-8.
+    /// Returns [`crate::Error::InvalidTimeout`] when the timeout is too large.
+    /// Returns [`crate::Error::Control`] when the control channel cannot open.
+    pub fn open_additional_controller(&self) -> Result<crate::Controller> {
+        let path = path_str(&self.control_socket)?;
+        let timeout_ms = u32::try_from(self.control_timeout.as_millis())
+            .map_err(|_| Error::InvalidTimeout(self.control_timeout))?;
+        Ok(crate::Controller::open(path, timeout_ms)?)
+    }
+
+    /// Return the number of vCPUs in the running VM.
+    pub fn vcpus(&self) -> u8 {
+        self.vcpus
+    }
+
+    /// Return the guest memory in MiB in the running VM.
+    pub fn memory_mib(&self) -> u32 {
+        self.memory_mib
+    }
+
+    /// Return the guest memory in bytes in the running VM.
+    pub fn memory_bytes(&self) -> u64 {
+        u64::from(self.memory_mib).saturating_mul(1024 * 1024)
     }
 
     /// Start a guest process with pipe stdio.
@@ -706,6 +743,179 @@ impl GuestProcess {
                 Ok(result) => Ok(GuestExit::Exited(result?)),
             },
         }
+    }
+}
+
+/// The captured result of one guest process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExecCapture {
+    /// The shell-style exit code.
+    pub code: i32,
+    /// Return `true` when the deadline expired.
+    pub timed_out: bool,
+    /// The captured standard output.
+    pub stdout: Vec<u8>,
+    /// The captured standard error.
+    pub stderr: Vec<u8>,
+}
+
+/// The maximum captured bytes for one stream in one capture run.
+const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+
+/// Run `request` on `controller` and capture the exit code and the stdio.
+///
+/// The function uses the given controller handle only.
+/// The caller can run the function on a thread that owns a second handle.
+/// Each exec operation opens a new guest connection.
+/// # Errors
+///
+/// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+/// Returns [`crate::Error::Control`] when the guest control channel fails.
+/// Returns [`crate::Error::Io`] when a stream operation fails.
+pub fn exec_capture_with(
+    controller: &crate::Controller,
+    request: &ExecRequest,
+    timeout: Duration,
+) -> Result<ExecCapture> {
+    let (stdout_reader, stdout_writer) = std::io::pipe()?;
+    let (stderr_reader, stderr_writer) = std::io::pipe()?;
+
+    #[cfg(unix)]
+    let process = start_with_controller(
+        controller,
+        request,
+        stdout_writer.as_fd(),
+        stderr_writer.as_fd(),
+    )?;
+    #[cfg(windows)]
+    let process = start_with_controller(
+        controller,
+        request,
+        Box::new(stdout_writer),
+        Box::new(stderr_writer),
+    )?;
+
+    #[cfg(unix)]
+    {
+        drop(stdout_writer);
+        drop(stderr_writer);
+    }
+
+    let stdout = Capture::new();
+    let stderr = Capture::new();
+    let stdout_thread = std::thread::spawn({
+        let capture = stdout.clone();
+        move || read_capture(stdout_reader, capture)
+    });
+    let stderr_thread = std::thread::spawn({
+        let capture = stderr.clone();
+        move || read_capture(stderr_reader, capture)
+    });
+
+    let exit = process.wait_timeout(timeout)?;
+    if !exit.timed_out() {
+        join_capture(stdout_thread)?;
+        join_capture(stderr_thread)?;
+    }
+
+    Ok(ExecCapture {
+        code: exit.code(),
+        timed_out: exit.timed_out(),
+        stdout: stdout.snapshot()?,
+        stderr: stderr.snapshot()?,
+    })
+}
+
+/// Start one guest process on `controller` with pipe stdio.
+#[cfg(unix)]
+fn start_with_controller(
+    controller: &crate::Controller,
+    request: &ExecRequest,
+    stdout: BorrowedFd<'_>,
+    stderr: BorrowedFd<'_>,
+) -> Result<GuestProcess> {
+    let (signals, sender) = UnixStream::pair().map_err(Error::SignalWrite)?;
+    let process = controller.exec_pipes(&request.to_upstream(), None, stdout, stderr)?;
+    Ok(GuestProcess {
+        process,
+        signals,
+        sender,
+        waited: false,
+    })
+}
+
+/// Start one guest process on `controller` with pipe stdio.
+#[cfg(windows)]
+fn start_with_controller(
+    controller: &crate::Controller,
+    request: &ExecRequest,
+    stdout: Box<dyn Write + Send>,
+    stderr: Box<dyn Write + Send>,
+) -> Result<GuestProcess> {
+    let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
+    let process = controller.exec_pipes(request, None, stdout, stderr)?;
+    Ok(GuestProcess {
+        process,
+        signal_tx,
+        signal_rx: Some(signal_rx),
+        waited: false,
+    })
+}
+
+/// Output captured from one guest stream during one capture run.
+struct Capture {
+    bytes: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Capture {
+    /// Create an empty capture.
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            bytes: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Append one chunk up to the capture cap. Extra bytes are dropped.
+    fn push(&self, chunk: &[u8]) -> std::io::Result<()> {
+        let mut bytes = self
+            .bytes
+            .lock()
+            .map_err(|_| std::io::Error::other("the capture lock is poisoned"))?;
+        let room = MAX_CAPTURE_BYTES.saturating_sub(bytes.len());
+        let kept = room.min(chunk.len());
+        bytes.extend_from_slice(&chunk[..kept]);
+        Ok(())
+    }
+
+    /// Return a copy of the captured bytes.
+    fn snapshot(&self) -> Result<Vec<u8>> {
+        self.bytes
+            .lock()
+            .map(|bytes| bytes.clone())
+            .map_err(|_| Error::Io(std::io::Error::other("the capture lock is poisoned")))
+    }
+}
+
+/// Read one guest stream into `capture` until the stream ends.
+fn read_capture(mut reader: impl Read, capture: std::sync::Arc<Capture>) -> std::io::Result<()> {
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        capture.push(&buffer[..read])?;
+    }
+}
+
+/// Join one capture reader thread.
+fn join_capture(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<()> {
+    match handle.join() {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(Error::Io(std::io::Error::other(
+            "the capture reader thread stopped",
+        ))),
     }
 }
 

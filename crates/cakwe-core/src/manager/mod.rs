@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cakwe_disk::{CACHE_PREFIX, DATA_PREFIX, DiskCache, DiskData, create_job};
 use cakwe_store::Store;
@@ -708,6 +708,63 @@ impl Cakwe {
         job: &Job,
         on_step: impl FnMut(StepResult) + Send + 'static,
     ) -> Result<Outcome> {
+        self.run_job(job, Some(Box::new(on_step)), None).await
+    }
+
+    /// Pull `job.image`, prepare it, and run the steps in one VM. Call
+    /// `on_step` after each step finishes. Call `on_sample` for each
+    /// measured realtime sample during the run.
+    ///
+    /// The function behaves like [`Cakwe::run_with_events`]. The sample
+    /// callback runs on the sampler thread and on the session thread. The
+    /// callback must not block for long and must not panic. A panic in a
+    /// callback stops the blocking task and returns [`Error::Join`].
+    ///
+    /// The job VM gets guest network access only if the job enables network
+    /// access and the manager enables network access.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
+    /// or step variable name is not valid.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
+    /// or step variable value contains a NUL byte.
+    /// Returns [`crate::Error::Image`] when the image stage fails.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    pub async fn run_with_monitor_events(
+        &self,
+        job: &Job,
+        on_step: impl FnMut(StepResult) + Send + 'static,
+        on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
+    ) -> Result<Outcome> {
+        let cell = Arc::new(Mutex::new(Some(on_sample)));
+        let sink: SampleSink = Arc::new(move |sample| {
+            let mut callback = match cell.lock() {
+                Ok(mut slot) => slot.take(),
+                Err(_) => None,
+            };
+            if let Some(callback_ref) = callback.as_mut() {
+                callback_ref(sample.clone());
+            }
+            if let Some(callback_inner) = callback.take()
+                && let Ok(mut slot) = cell.lock()
+                && slot.is_none()
+            {
+                *slot = Some(callback_inner);
+            }
+        });
+        self.run_job(job, Some(Box::new(on_step)), Some(sink)).await
+    }
+
+    /// Run one job with the step sink and the sample sink.
+    async fn run_job(
+        &self,
+        job: &Job,
+        on_step: Option<StepSink>,
+        on_sample: Option<SampleSink>,
+    ) -> Result<Outcome> {
         if job.image.trim().is_empty() {
             return Err(Error::MissingImage);
         }
@@ -720,20 +777,22 @@ impl Cakwe {
             env_unset: job.env_unset.clone(),
         };
         let network = self.network && job.network;
-        let steps = self
+        let (steps, step_reports, job_report) = self
             .execute(
                 prepared,
                 job.steps.clone(),
                 job.data.clone(),
                 env,
                 network,
-                Some(Box::new(on_step)),
+                JobSinks { on_step, on_sample },
             )
             .await?;
 
         Ok(Outcome {
             image_id: record.id(),
             steps,
+            step_reports,
+            job_report: Some(job_report),
         })
     }
 
@@ -763,20 +822,22 @@ impl Cakwe {
     ) -> Result<Outcome> {
         let record = image::load(&self.store, id).await?;
         let prepared = self.prepare_record(&record).await?;
-        let results = self
+        let (results, step_reports, job_report) = self
             .execute(
                 prepared,
                 steps.to_vec(),
                 data.to_vec(),
                 SessionEnv::default(),
                 self.network,
-                None,
+                JobSinks::default(),
             )
             .await?;
 
         Ok(Outcome {
             image_id: record.id(),
             steps: results,
+            step_reports,
+            job_report: Some(job_report),
         })
     }
 
@@ -789,8 +850,12 @@ impl Cakwe {
         data: Vec<DataMount>,
         env: SessionEnv,
         network: bool,
-        on_step: Option<StepSink>,
-    ) -> Result<Vec<StepResult>> {
+        sinks: JobSinks,
+    ) -> Result<(
+        Vec<StepResult>,
+        Vec<crate::monitoring::StepReport>,
+        crate::monitoring::JobReport,
+    )> {
         let names = required_volumes(&steps);
         let (directory, attached) = self.prepare_volumes(&names).await?;
         let attached_data =
@@ -808,7 +873,7 @@ impl Cakwe {
                     env,
                 },
                 &steps,
-                on_step,
+                sinks,
             )
         })
         .await
@@ -824,9 +889,14 @@ impl Cakwe {
         &self,
         start: SessionStart<'_>,
         steps: &[Step],
-        mut on_step: Option<StepSink>,
-    ) -> Result<Vec<StepResult>> {
+        mut sinks: JobSinks,
+    ) -> Result<(
+        Vec<StepResult>,
+        Vec<crate::monitoring::StepReport>,
+        crate::monitoring::JobReport,
+    )> {
         let mut session = self.start_session(start)?;
+        session.set_sample_sink(sinks.on_sample);
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;
 
@@ -834,7 +904,7 @@ impl Cakwe {
             let result = session.exec(step)?;
             let step_failed = !result.success();
             results.push(result.clone());
-            if let Some(on_step) = on_step.as_mut() {
+            if let Some(on_step) = sinks.on_step.as_mut() {
                 on_step(result);
             }
             if step_failed {
@@ -843,12 +913,15 @@ impl Cakwe {
             }
         }
 
+        let step_reports = session.step_reports().to_vec();
+        let job_report = session.job_report();
+
         session.stop()?;
         if !failed {
             session.save_volumes()?;
         }
 
-        Ok(results)
+        Ok((results, step_reports, job_report))
     }
 }
 
@@ -867,6 +940,18 @@ fn required_volumes(steps: &[Step]) -> Vec<VolumeName> {
 
 /// The callback that receives each step result as the step finishes.
 type StepSink = Box<dyn FnMut(StepResult) + Send>;
+
+/// The sink that receives each measured sample during a run.
+type SampleSink = session::SampleSink;
+
+/// The two optional callbacks for one job run.
+#[derive(Default)]
+struct JobSinks {
+    /// The callback for each finished step.
+    on_step: Option<StepSink>,
+    /// The callback for each measured sample.
+    on_sample: Option<SampleSink>,
+}
 
 /// An image whose base disk is ready to boot.
 #[derive(Clone)]
@@ -1021,6 +1106,9 @@ mod tests {
         assert_bounds::<Prepared>();
         assert_bounds::<Job>();
         assert_bounds::<Outcome>();
+        assert_bounds::<crate::monitoring::JobReport>();
+        assert_bounds::<crate::monitoring::StepReport>();
+        assert_bounds::<crate::monitoring::VmMonitorSample>();
         assert_send::<VmSession>();
     }
 
@@ -1120,6 +1208,19 @@ mod tests {
         let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
 
         let result = manager.run_with_events(&Job::new(""), |_result| {}).await;
+
+        assert!(matches!(result, Err(Error::MissingImage)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monitor_events_reject_an_empty_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+
+        let result = manager
+            .run_with_monitor_events(&Job::new(""), |_result| {}, |_sample| {})
+            .await;
 
         assert!(matches!(result, Err(Error::MissingImage)));
         Ok(())

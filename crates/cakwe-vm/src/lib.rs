@@ -153,7 +153,7 @@ pub use krun_init_blob::ControlError as ControllerError;
 #[cfg(unix)]
 pub use krun_init_blob::Controller;
 pub use state::VmState;
-pub use vm::{GuestExit, GuestProcess, Signaler, Vm, run};
+pub use vm::{ExecCapture, GuestExit, GuestProcess, Signaler, Vm, exec_capture_with, run};
 #[cfg(windows)]
 pub use winclient::ControlError as ControllerError;
 #[cfg(windows)]

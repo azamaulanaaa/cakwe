@@ -78,7 +78,14 @@ pub(crate) enum Command {
     Prune,
 
     /// Print local store and cache use.
-    Stats,
+    Stats {
+        /// Stream realtime monitor samples from a server job.
+        ///
+        /// The option needs a server address from `--server`.
+        /// The command prints one sample line per received sample.
+        #[arg(long = "live")]
+        live: bool,
+    },
 
     /// Manage durable volumes.
     Volume {
@@ -467,6 +474,16 @@ mod tests {
         let images = Cli::try_parse_from(["cakwe", "image", "ls"])?;
         assert!(matches!(images.command, Command::Image { .. }));
 
+        Ok(())
+    }
+
+    #[test]
+    fn parses_stats_live_flag() -> Result<(), clap::Error> {
+        let plain = Cli::try_parse_from(["cakwe", "stats"])?;
+        assert_eq!(plain.command, Command::Stats { live: false });
+
+        let live = Cli::try_parse_from(["cakwe", "stats", "--live"])?;
+        assert_eq!(live.command, Command::Stats { live: true });
         Ok(())
     }
 

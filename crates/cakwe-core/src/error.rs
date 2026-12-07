@@ -203,6 +203,19 @@ pub enum Error {
     /// A step output reader thread panicked.
     #[error("the step output reader thread stopped before it finished")]
     ReaderPanicked,
+    /// The guest agent returned output that is not valid JSON.
+    #[error(
+        "the guest monitor snapshot is not valid. The agent must print one JSON object to standard output: {0}"
+    )]
+    MonitorSnapshot(#[source] serde_json::Error),
+    /// The guest agent exited with an error code.
+    #[error("the guest monitor snapshot failed. The agent exited with code {code}: {detail}")]
+    MonitorSnapshotExit {
+        /// The agent exit code.
+        code: i32,
+        /// The captured standard error, trimmed.
+        detail: String,
+    },
 }
 
 impl Error {
@@ -246,6 +259,8 @@ impl Error {
             Self::Join(_) => "core.task_join",
             Self::Runtime(_) => "core.runtime",
             Self::ReaderPanicked => "core.reader_panicked",
+            Self::MonitorSnapshot(_) => "core.monitor_snapshot",
+            Self::MonitorSnapshotExit { .. } => "core.monitor_snapshot_exit",
         }
     }
 }
@@ -383,6 +398,11 @@ mod tests {
             Error::Join(join_error()?),
             Error::Runtime(std::io::Error::other("test failure")),
             Error::ReaderPanicked,
+            Error::MonitorSnapshot(json_error()?),
+            Error::MonitorSnapshotExit {
+                code: 2,
+                detail: "test failure".to_owned(),
+            },
         ];
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
