@@ -94,6 +94,11 @@ pub(crate) enum Error {
         "the serve command conflicts with the `--server` option. Remove `--server` to start a server."
     )]
     ConflictingServeOptions,
+    /// The server token is set in two places with two different values.
+    #[error(
+        "the server token is set two times. Use `--token` in one place. Remove the other token."
+    )]
+    ConflictingTokens,
     /// A remote listen address has no token.
     #[error(
         "the listen address `{0}` is not a loopback address. Set `--token` for a remote address. Or use a loopback address."
@@ -126,6 +131,7 @@ impl Error {
             Self::Remote { code, .. } => code.as_str(),
             Self::Transport(_) => "cli.transport",
             Self::ConflictingServeOptions => "cli.conflicting_serve_options",
+            Self::ConflictingTokens => "cli.conflicting_tokens",
             Self::InsecureServerBind(_) => "cli.insecure_server_bind",
         }
         .to_owned()
@@ -166,6 +172,7 @@ mod tests {
             },
             Error::Transport("transport closed".to_owned()),
             Error::ConflictingServeOptions,
+            Error::ConflictingTokens,
             Error::InsecureServerBind("0.0.0.0:50051".to_owned()),
         ]
     }

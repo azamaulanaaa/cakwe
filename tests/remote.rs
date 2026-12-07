@@ -83,10 +83,11 @@ fn start_server(
         .arg("--cache-dir")
         .arg(&cache);
     if let Some(token) = token {
-        command.arg("--token").arg(token);
+        command.arg("serve").arg("--token").arg(token);
+    } else {
+        command.arg("serve");
     }
     let child = command
-        .arg("serve")
         .arg("--listen")
         .arg(format!("127.0.0.1:{port}"))
         .env_remove("RUNNER_VM_WORKER")

@@ -22,18 +22,33 @@ use crate::wire;
 /// The counter for temporary upload files.
 static UPLOAD_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Return the server token from the global and serve-local options.
+///
+/// The two options can each set the token. The same value in both
+/// places is valid. Two different values return an error.
+pub(crate) fn server_token(global: Option<&str>, serve: Option<&str>) -> Result<Option<String>> {
+    match (global, serve) {
+        (Some(global), Some(serve)) if global != serve => Err(Error::ConflictingTokens),
+        (Some(global), _) => Ok(Some(global.to_owned())),
+        (None, Some(serve)) => Ok(Some(serve.to_owned())),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Start the server and serve until a shutdown signal arrives.
 ///
 /// Return an error for a remote listen address with no token. Return an
 /// error for a listen address conflict with the client `--server` option.
+/// Return an error for two different server token values.
 pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if cli.server.is_some() {
         return Err(Error::ConflictingServeOptions);
     }
-    if !args.listen.ip().is_loopback() && cli.token.is_none() {
+    let token = server_token(cli.token.as_deref(), args.token.as_deref())?;
+    if !args.listen.ip().is_loopback() && token.is_none() {
         return Err(Error::InsecureServerBind(args.listen.to_string()));
     }
-    if cli.token.is_none() {
+    if token.is_none() {
         eprintln!("warning: the server has no token. Clients need no token.");
     }
 
@@ -48,12 +63,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let result = tonic::transport::Server::builder()
         .serve_with_shutdown(
             args.listen,
-            RunnerServer::with_interceptor(
-                service,
-                Auth {
-                    token: cli.token.clone(),
-                },
-            ),
+            RunnerServer::with_interceptor(service, Auth { token }),
             shutdown_signal(),
         )
         .await;
@@ -547,7 +557,29 @@ async fn spool_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::token_matches;
+    use super::{server_token, token_matches};
+    use crate::error::Error;
+
+    #[test]
+    fn server_token_resolves_the_global_and_serve_values() {
+        assert_eq!(server_token(None, None).ok(), Some(None));
+        assert_eq!(
+            server_token(Some("secret"), None).ok(),
+            Some(Some("secret".to_owned()))
+        );
+        assert_eq!(
+            server_token(None, Some("secret")).ok(),
+            Some(Some("secret".to_owned()))
+        );
+        assert_eq!(
+            server_token(Some("secret"), Some("secret")).ok(),
+            Some(Some("secret".to_owned()))
+        );
+        assert!(matches!(
+            server_token(Some("one"), Some("two")),
+            Err(Error::ConflictingTokens)
+        ));
+    }
 
     #[test]
     fn token_matches_requires_the_exact_value() {

@@ -37,7 +37,7 @@ pub(crate) struct Cli {
     ///
     /// The environment variable `RUNNER_TOKEN` sets the same value. For
     /// the `serve` command, this value is the token that clients must
-    /// send.
+    /// send. The `serve` command also accepts `--token` after `serve`.
     #[arg(
         long,
         env = "RUNNER_TOKEN",
@@ -126,6 +126,20 @@ pub(crate) struct ServeArgs {
     /// Disable guest network access in every job VM.
     #[arg(long = "no-network")]
     pub(crate) no_network: bool,
+
+    /// The bearer token that clients must send in the `Authorization`
+    /// header.
+    ///
+    /// The environment variable `RUNNER_TOKEN` sets the same value. Set
+    /// the token here or with the global `--token` option. Do not set
+    /// two different values.
+    #[arg(
+        long = "token",
+        env = "RUNNER_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
+    pub(crate) token: Option<String>,
 }
 
 /// The arguments for the `run` command.
@@ -508,7 +522,7 @@ mod tests {
         assert_eq!(client.server.as_deref(), Some("http://127.0.0.1:50051"));
         assert_eq!(client.token.as_deref(), Some("secret"));
 
-        let server = Cli::try_parse_from(["runner", "serve"])?;
+        let server = Cli::try_parse_from(["runner", "serve", "--token", "secret"])?;
         let Command::Serve(args) = server.command else {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::WrongNumberOfValues,
@@ -517,6 +531,7 @@ mod tests {
         };
         assert_eq!(args.listen.to_string(), "127.0.0.1:50051");
         assert!(!args.no_network);
+        assert_eq!(args.token.as_deref(), Some("secret"));
         Ok(())
     }
 
