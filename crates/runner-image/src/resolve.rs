@@ -121,10 +121,14 @@ impl Resolver {
         layer: &LayerMetadata,
         out: &mut runner_store::Writer,
     ) -> Result<()> {
+        let size = i64::try_from(layer.size).map_err(|_| Error::InvalidLayerSize {
+            digest: layer.digest.to_string(),
+            size: layer.size.to_string(),
+        })?;
         let descriptor = OciDescriptor {
             media_type: layer.media_type.to_string(),
             digest: layer.digest.to_string(),
-            size: i64::try_from(layer.size).unwrap_or(0),
+            size,
             urls: if layer.urls.is_empty() {
                 None
             } else {
@@ -184,11 +188,16 @@ impl Resolver {
 
 /// Build the layer metadata from a manifest descriptor and a config diff ID.
 fn layer_metadata(descriptor: &OciDescriptor, diff_id: &str) -> Result<LayerMetadata> {
+    let digest = Digest::parse(&descriptor.digest)?;
+    let size = u64::try_from(descriptor.size).map_err(|_| Error::InvalidLayerSize {
+        digest: digest.to_string(),
+        size: descriptor.size.to_string(),
+    })?;
     Ok(LayerMetadata {
-        digest: Digest::parse(&descriptor.digest)?,
+        digest,
         diff_id: Digest::parse(diff_id)?,
         media_type: MediaType::parse(&descriptor.media_type),
-        size: u64::try_from(descriptor.size).unwrap_or(0),
+        size,
         urls: descriptor.urls.clone().unwrap_or_default(),
     })
 }
@@ -400,5 +409,22 @@ mod tests {
         let layer = layer_metadata(&descriptor, digest)?;
         assert_eq!(layer.urls, vec!["https://example.com/layer".to_owned()]);
         Ok(())
+    }
+
+    #[test]
+    fn rejects_a_negative_layer_size() {
+        let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let descriptor = OciDescriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+            digest: digest.to_owned(),
+            size: -1,
+            urls: None,
+            ..OciDescriptor::default()
+        };
+
+        assert!(matches!(
+            layer_metadata(&descriptor, digest),
+            Err(crate::Error::InvalidLayerSize { .. })
+        ));
     }
 }

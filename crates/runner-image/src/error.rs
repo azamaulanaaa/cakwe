@@ -93,6 +93,15 @@ pub enum Error {
     #[error("the image transfer stopped with an I/O error: {0}")]
     Stream(#[source] std::io::Error),
 
+    /// A layer size is not valid.
+    #[error("the layer `{digest}` has an invalid size `{size}`")]
+    InvalidLayerSize {
+        /// The layer digest.
+        digest: String,
+        /// The invalid size value.
+        size: String,
+    },
+
     /// The manifest and the config have different layer counts.
     #[error(
         "the manifest has {manifest} layers. The config has {config} layers. The counts must be equal."
@@ -118,6 +127,7 @@ impl Error {
             Self::ManifestJson(_) => "image.manifest_json",
             Self::ConfigJson(_) => "image.config_json",
             Self::Stream(_) => "image.stream",
+            Self::InvalidLayerSize { .. } => "image.invalid_layer_size",
             Self::LayerCount { .. } => "image.layer_count",
         }
     }
