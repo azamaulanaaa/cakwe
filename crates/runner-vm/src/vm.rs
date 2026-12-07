@@ -66,7 +66,7 @@ impl Vm {
     /// Returns [`crate::Error::WorkerExitedBeforeStart`] when the worker exits first.
     /// Returns [`crate::Error::StartupTimeout`] when the worker stays silent.
     /// Returns [`crate::Error::Control`] when the control channel cannot open.
-    pub fn start(config: VmConfig) -> Result<Self> {
+    pub fn start(config: &VmConfig) -> Result<Self> {
         config.validate()?;
 
         let socket = match &config.control {
@@ -340,7 +340,8 @@ impl VmBuilder {
     /// Returns [`crate::Error::MissingControl`] when no control endpoint is set.
     /// Returns the errors that [`Vm::start`] returns.
     pub fn start(self) -> Result<Vm> {
-        Vm::start(self.build()?)
+        let config = self.build()?;
+        Vm::start(&config)
     }
 }
 
@@ -358,7 +359,7 @@ impl VmBuilder {
 /// Returns the error that the session returns.
 /// Returns the errors that [`Vm::stop`] returns after a successful session.
 pub fn run<T>(config: &VmConfig, session: impl FnOnce(&Controller) -> Result<T>) -> Result<T> {
-    let vm = Vm::start(config.clone())?;
+    let vm = Vm::start(config)?;
     let result = session(vm.controller());
     let stopped = vm.stop();
 

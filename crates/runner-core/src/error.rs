@@ -251,7 +251,7 @@ mod tests {
 
     fn vm_error() -> Result<runner_vm::Error, Box<dyn std::error::Error>> {
         let config = runner_vm::VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock").vcpus(0);
-        match runner_vm::Vm::start(config) {
+        match runner_vm::Vm::start(&config) {
             Err(error) => Ok(error),
             Ok(_) => Err("the vm start must fail".into()),
         }
@@ -382,7 +382,7 @@ mod tests {
         // The VM error type is non-exhaustive. Get one instance from a
         // start that validation rejects.
         let config = runner_vm::VmConfig::new("/missing/job.qcow2", "/tmp/runner.sock").vcpus(0);
-        let Err(source) = runner_vm::Vm::start(config) else {
+        let Err(source) = runner_vm::Vm::start(&config) else {
             return Err("the start must fail".into());
         };
         let error = Error::AgentNotStarted {
