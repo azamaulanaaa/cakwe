@@ -1,7 +1,7 @@
 //! Configuration for one job VM.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,9 @@ impl VmConfig {
         }
         if self.idle.is_empty() {
             return Err(Error::EmptyIdle);
+        }
+        if Instant::now().checked_add(self.shutdown_timeout).is_none() {
+            return Err(Error::InvalidTimeout(self.shutdown_timeout));
         }
         if !self.root_disk.is_file() {
             return Err(Error::MissingRootDisk(self.root_disk.clone()));
@@ -352,6 +355,15 @@ mod tests {
         let file = tempfile::NamedTempFile::new()?;
         let config = VmConfig::new(file.path(), "/tmp/runner.sock").vcpus(0);
         assert!(matches!(config.validate(), Err(Error::InvalidVcpus)));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_shutdown_timeout_that_overflows_an_instant()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        let config = VmConfig::new(file.path(), "/tmp/runner.sock").shutdown_timeout(Duration::MAX);
+        assert!(matches!(config.validate(), Err(Error::InvalidTimeout(_))));
         Ok(())
     }
 

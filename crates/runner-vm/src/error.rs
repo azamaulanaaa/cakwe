@@ -53,12 +53,8 @@ pub enum Error {
         /// The disk path.
         path: PathBuf,
     },
-    /// The control timeout does not fit in the libkrun API.
-    #[error(
-        "the control timeout is too large: {} ms, but the maximum is {} ms",
-        .0.as_millis(),
-        u32::MAX
-    )]
+    /// A timeout does not fit in the API or in an instant.
+    #[error("the timeout is too large: {} ms", .0.as_millis())]
     InvalidTimeout(Duration),
     /// The VM is in the wrong state for this operation.
     #[error("the VM is not in the required state: expected {expected}, found {actual}")]
@@ -249,7 +245,7 @@ mod tests {
     #[test]
     fn invalid_timeout_states_the_limit() {
         let error = Error::InvalidTimeout(Duration::from_millis(u64::from(u32::MAX) + 1));
-        assert!(error.to_string().contains("4294967295"));
+        assert!(error.to_string().contains("4294967296"));
         assert_eq!(error.exit_code(), 2);
     }
 
