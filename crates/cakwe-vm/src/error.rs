@@ -1,5 +1,6 @@
 //! VM errors.
 
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -112,8 +113,16 @@ pub enum Error {
     #[error("the guest init overlay returned an error: {0}")]
     Apply(#[from] krun_init_blob::ApplyError),
     /// The guest control channel failed.
+    #[cfg(unix)]
     #[error("the guest control channel returned an error: {0}")]
     Control(#[from] krun_init_blob::ControlError),
+    /// The guest control channel failed.
+    #[cfg(windows)]
+    #[error("the guest control channel returned an error: {0}")]
+    Control(#[from] crate::winclient::ControlError),
+    /// The control socket path is too long for the host socket address.
+    #[error("the control socket path `{0}` exceeds the host address limit")]
+    InvalidControlPath(PathBuf),
 }
 
 impl Error {
@@ -149,6 +158,7 @@ impl Error {
             Self::Init(_) => "vm.init",
             Self::Apply(_) => "vm.apply",
             Self::Control(_) => "vm.control",
+            Self::InvalidControlPath(_) => "vm.invalid_control_path",
         }
     }
 
@@ -168,6 +178,7 @@ impl Error {
             | Self::DuplicateDiskId { .. }
             | Self::MissingDisk { .. }
             | Self::InvalidTimeout(_)
+            | Self::InvalidControlPath(_)
             | Self::Config(_) => 2,
             _ => 1,
         }
@@ -175,10 +186,24 @@ impl Error {
 }
 
 /// Format an exit status without Rust debug syntax.
+#[cfg(unix)]
 fn exit_status_text(status: &ExitStatus) -> String {
     if let Some(signal) = status.signal() {
         format!("signal {signal}")
     } else if let Some(code) = status.code() {
+        format!("exit code {code}")
+    } else {
+        "an unknown status".to_owned()
+    }
+}
+
+/// Format an exit status without Rust debug syntax.
+///
+/// Windows has no signal termination for a child process handle in `std`,
+/// so only the exit code is reported.
+#[cfg(not(unix))]
+fn exit_status_text(status: &ExitStatus) -> String {
+    if let Some(code) = status.code() {
         format!("exit code {code}")
     } else {
         "an unknown status".to_owned()
@@ -198,8 +223,17 @@ mod tests {
     use crate::state::VmState;
 
     fn exited_status() -> Result<ExitStatus, Box<dyn std::error::Error>> {
+        #[cfg(unix)]
         let mut child = Command::new("sh")
             .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .arg("/C")
             .arg("exit 3")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -237,6 +271,7 @@ mod tests {
             .ok_or("the init parse must fail".into())
     }
 
+    #[cfg(unix)]
     fn apply_error() -> Result<krun_init_blob::ApplyError, Box<dyn std::error::Error>> {
         let config = krun_init_blob::Config::builder()
             .control_socket("/tmp/cakwe.sock")
@@ -249,15 +284,19 @@ mod tests {
             .ok_or("the apply must fail".into())
     }
 
-    fn control_error() -> Result<krun_init_blob::ControlError, Box<dyn std::error::Error>> {
-        krun_init_blob::Controller::open("/missing/cakwe.sock", 1)
+    fn control_error() -> Result<crate::ControllerError, Box<dyn std::error::Error>> {
+        crate::Controller::open("/missing/cakwe.sock", 1)
             .err()
             .ok_or("the control open must fail".into())
     }
 
     #[test]
+    #[cfg_attr(
+        not(unix),
+        expect(unused_mut, reason = "the Apply entry is only pushed on Unix")
+    )]
     fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
-        let errors = [
+        let mut errors = vec![
             Error::MissingRootDisk(std::path::PathBuf::from("disk")),
             Error::NonUtf8Path(std::path::PathBuf::from("path")),
             Error::InvalidVcpus,
@@ -295,9 +334,11 @@ mod tests {
             Error::WorkerExit(exited_status()?),
             Error::Krun(krun_error()?),
             Error::Init(init_error()?),
-            Error::Apply(apply_error()?),
             Error::Control(control_error()?),
+            Error::InvalidControlPath(std::path::PathBuf::from("control.sock")),
         ];
+        #[cfg(unix)]
+        errors.push(Error::Apply(apply_error()?));
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())

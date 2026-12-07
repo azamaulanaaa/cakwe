@@ -85,6 +85,16 @@ impl VmConfig {
             return Err(Error::InvalidTimeout(self.shutdown_timeout));
         }
 
+        // The host AF_UNIX address (`sun_path`) holds at most 107 path
+        // bytes on Unix hosts and on Windows. libkrun truncates longer
+        // Windows paths instead of failing, so reject them here where
+        // the caller can still pick a shorter socket path.
+        if let Control::UnixSocket(path) = &self.control
+            && path.to_str().is_some_and(|path| path.len() > 107)
+        {
+            return Err(Error::InvalidControlPath(path.clone()));
+        }
+
         let mut ids = std::collections::BTreeSet::new();
         for disk in &self.disks {
             if disk.id().is_empty() {
@@ -435,6 +445,18 @@ mod tests {
         assert_eq!(decoded.shutdown_timeout, config.shutdown_timeout);
         assert_eq!(decoded.disks[0].id(), "vdb");
         Ok(())
+    }
+
+    #[test]
+    fn rejects_an_overlong_control_socket_path() {
+        let long = format!("/{}.sock", "x".repeat(108));
+        let result = VmConfig::builder("/missing/job.qcow2")
+            .control(Control::unix_socket(long))
+            .build();
+        assert!(
+            matches!(result, Err(Error::InvalidControlPath(_))),
+            "a 108+ byte socket path must be rejected"
+        );
     }
 
     #[test]

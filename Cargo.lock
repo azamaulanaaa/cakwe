@@ -341,10 +341,12 @@ name = "cakwe-vm"
 version = "0.1.0"
 dependencies = [
  "krun-init-blob",
+ "krun-init-common",
  "libc",
  "libkrun",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "thiserror",
 ]

@@ -1,20 +1,36 @@
 //! Build, boot, and control a supervised job VM.
 
+#[cfg(windows)]
+use std::io::Read;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use krun_init_blob::{Controller, ExecRequest, Process};
+#[cfg(unix)]
+use krun_init_blob::Process;
 
 use crate::config::{VmBuilder, VmConfig};
 use crate::console::ConsoleOutput;
 use crate::control::Control;
 use crate::error::{Error, Result};
+use crate::exec::ExecRequest;
 use crate::state::VmState;
 use crate::worker::{CONFIG_ENV, STATUS_ENV, WORKER_ENV};
+
+/// Guest signal numbers.
+///
+/// Signals go to the Linux guest init, so the numbers are the guest's,
+/// not the host C library's. The values match Linux (and libkrun's guest).
+pub(crate) const SIGINT: i32 = 2;
+/// Guest signal numbers. See [`SIGINT`].
+pub(crate) const SIGKILL: i32 = 9;
+/// Guest signal numbers. See [`SIGINT`].
+pub(crate) const SIGTERM: i32 = 15;
 
 /// How long to wait between startup status checks.
 const STARTUP_POLL: Duration = Duration::from_millis(2);
@@ -30,7 +46,7 @@ const STARTUP_POLL: Duration = Duration::from_millis(2);
 /// The graceful stop sends `SIGTERM`. It waits up to the shutdown timeout.
 /// It then kills the worker when the timeout expires.
 pub struct Vm {
-    controller: Controller,
+    controller: crate::Controller,
     child: Child,
     command: ChildStdin,
     state: VmState,
@@ -124,7 +140,7 @@ impl Vm {
         // The timeout is validated above, so the remaining budget fits.
         let remaining = deadline.saturating_duration_since(Instant::now());
         let remaining_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
-        let controller = match Controller::open(&socket, remaining_ms) {
+        let controller = match crate::Controller::open(&socket, remaining_ms) {
             Ok(controller) => controller,
             Err(error) => {
                 stop_worker(&mut child);
@@ -147,7 +163,7 @@ impl Vm {
     }
 
     /// Return the guest controller.
-    pub fn controller(&self) -> &Controller {
+    pub fn controller(&self) -> &crate::Controller {
         &self.controller
     }
 
@@ -161,6 +177,7 @@ impl Vm {
     /// Returns [`crate::Error::InvalidState`] when the VM is not running.
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    #[cfg(unix)]
     pub fn exec(
         &self,
         request: &ExecRequest,
@@ -171,12 +188,47 @@ impl Vm {
         self.ensure(VmState::Running, "running")?;
 
         let (signals, sender) = UnixStream::pair().map_err(Error::SignalWrite)?;
-        let process = self.controller.exec_pipes(request, stdin, stdout, stderr)?;
+        let process = self
+            .controller
+            .exec_pipes(&request.to_upstream(), stdin, stdout, stderr)?;
 
         Ok(GuestProcess {
             process,
             signals,
             sender,
+            waited: false,
+        })
+    }
+
+    /// Start a guest process with pipe stdio.
+    ///
+    /// The returned [`GuestProcess`] carries a signal channel. Use
+    /// [`GuestProcess::signaler`] from another thread to deliver `SIGINT` or
+    /// another signal while [`GuestProcess::wait`] is running. Windows has
+    /// no `poll(2)` over pipe handles, so the stdio streams are owned
+    /// `Read`/`Write` objects instead of borrowed descriptors.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
+    /// Returns [`crate::Error::SignalWrite`] when the signal channel fails.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    #[cfg(windows)]
+    pub fn exec(
+        &self,
+        request: &ExecRequest,
+        stdin: Option<Box<dyn Read + Send>>,
+        stdout: Box<dyn Write + Send>,
+        stderr: Box<dyn Write + Send>,
+    ) -> Result<GuestProcess> {
+        self.ensure(VmState::Running, "running")?;
+
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
+        let process = self.controller.exec_pipes(request, stdin, stdout, stderr)?;
+
+        Ok(GuestProcess {
+            process,
+            signal_tx,
+            signal_rx: Some(signal_rx),
             waited: false,
         })
     }
@@ -257,7 +309,7 @@ impl Vm {
             self.state = VmState::Running;
         }
 
-        let _ = self.controller.signal_entrypoint(libc::SIGTERM);
+        let _ = self.controller.signal_entrypoint(SIGTERM);
         let result = self.shutdown();
         self.state = VmState::Stopped;
         result
@@ -361,7 +413,7 @@ impl VmBuilder {
 /// Boot a VM, run `session`, and shut the VM down.
 ///
 /// This is a convenience wrapper around [`Vm::start`]. The session receives a
-/// [`Controller`] for the guest. When the session returns, [`run`] signals the
+/// [`crate::Controller`] for the guest. When the session returns, [`run`] signals the
 /// idle workload, which stops the VM.
 ///
 /// The function blocks until the VM exits. Call it from a dedicated thread if
@@ -371,7 +423,10 @@ impl VmBuilder {
 /// Returns the errors that [`Vm::start`] returns.
 /// Returns the error that the session returns.
 /// Returns the errors that [`Vm::stop`] returns after a successful session.
-pub fn run<T>(config: &VmConfig, session: impl FnOnce(&Controller) -> Result<T>) -> Result<T> {
+pub fn run<T>(
+    config: &VmConfig,
+    session: impl FnOnce(&crate::Controller) -> Result<T>,
+) -> Result<T> {
     let vm = Vm::start(config)?;
     let result = session(vm.controller());
     let stopped = vm.stop();
@@ -483,9 +538,18 @@ fn console_stdio(output: &ConsoleOutput) -> Result<Stdio> {
 /// Signal delivery happens while [`wait`](GuestProcess::wait) is running.
 /// Clone a [`Signaler`] from another thread to deliver a signal.
 pub struct GuestProcess {
+    #[cfg(unix)]
     process: Process,
+    #[cfg(windows)]
+    process: crate::winclient::Process,
+    #[cfg(unix)]
     signals: UnixStream,
+    #[cfg(unix)]
     sender: UnixStream,
+    #[cfg(windows)]
+    signal_tx: std::sync::mpsc::Sender<u8>,
+    #[cfg(windows)]
+    signal_rx: Option<std::sync::mpsc::Receiver<u8>>,
     waited: bool,
 }
 
@@ -500,9 +564,11 @@ impl GuestProcess {
     ///
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe cannot be cloned.
     pub fn signaler(&self) -> Result<Signaler> {
-        Ok(Signaler {
-            sender: self.sender.try_clone().map_err(Error::SignalWrite)?,
-        })
+        #[cfg(unix)]
+        let sender = self.sender.try_clone().map_err(Error::SignalWrite)?;
+        #[cfg(windows)]
+        let sender = self.signal_tx.clone();
+        Ok(Signaler { sender })
     }
 
     /// Send `signal` to this process.
@@ -517,7 +583,11 @@ impl GuestProcess {
         if self.waited {
             return Err(Error::AlreadyWaited);
         }
-        write_signal(&self.sender, signal)
+        #[cfg(unix)]
+        write_signal(&self.sender, signal)?;
+        #[cfg(windows)]
+        write_signal(&self.signal_tx, signal)?;
+        Ok(())
     }
 
     /// Send `SIGINT` to this process.
@@ -527,7 +597,7 @@ impl GuestProcess {
     /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn interrupt(&self) -> Result<()> {
-        self.signal(libc::SIGINT)
+        self.signal(SIGINT)
     }
 
     /// Send `SIGTERM` to this process.
@@ -537,7 +607,7 @@ impl GuestProcess {
     /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn terminate(&self) -> Result<()> {
-        self.signal(libc::SIGTERM)
+        self.signal(SIGTERM)
     }
 
     /// Send `SIGKILL` to this process.
@@ -547,7 +617,7 @@ impl GuestProcess {
     /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn kill(&self) -> Result<()> {
-        self.signal(libc::SIGKILL)
+        self.signal(SIGKILL)
     }
 
     /// Relay stdio and wait for the process to exit.
@@ -563,7 +633,14 @@ impl GuestProcess {
             return Err(Error::AlreadyWaited);
         }
         self.waited = true;
-        Ok(self.process.wait(Some(self.signals.as_fd()))?)
+        #[cfg(unix)]
+        {
+            Ok(self.process.wait(Some(self.signals.as_fd()))?)
+        }
+        #[cfg(windows)]
+        {
+            Ok(self.process.wait(self.signal_rx.take())?)
+        }
     }
 
     /// Relay stdio and wait for the process, killing it after `timeout`.
@@ -587,15 +664,28 @@ impl GuestProcess {
         }
 
         let signaler = self.signaler()?;
+        #[cfg(unix)]
         let GuestProcess {
             mut process,
             signals,
             ..
         } = self;
+        #[cfg(windows)]
+        let GuestProcess {
+            mut process,
+            signal_rx,
+            ..
+        } = self;
         let (sender, receiver) = std::sync::mpsc::channel();
 
+        #[cfg(unix)]
         std::thread::spawn(move || {
             let result = process.wait(Some(signals.as_fd()));
+            let _ = sender.send(result);
+        });
+        #[cfg(windows)]
+        std::thread::spawn(move || {
+            let result = process.wait(signal_rx);
             let _ = sender.send(result);
         });
 
@@ -645,7 +735,10 @@ impl GuestExit {
 
 /// A cloneable handle for signaling a [`GuestProcess`].
 pub struct Signaler {
+    #[cfg(unix)]
     sender: UnixStream,
+    #[cfg(windows)]
+    sender: std::sync::mpsc::Sender<u8>,
 }
 
 impl Signaler {
@@ -666,7 +759,7 @@ impl Signaler {
     /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn interrupt(&self) -> Result<()> {
-        self.signal(libc::SIGINT)
+        self.signal(SIGINT)
     }
 
     /// Send `SIGTERM` to the process.
@@ -676,7 +769,7 @@ impl Signaler {
     /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn terminate(&self) -> Result<()> {
-        self.signal(libc::SIGTERM)
+        self.signal(SIGTERM)
     }
 
     /// Send `SIGKILL` to the process.
@@ -686,14 +779,27 @@ impl Signaler {
     /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
     /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
     pub fn kill(&self) -> Result<()> {
-        self.signal(libc::SIGKILL)
+        self.signal(SIGKILL)
     }
 }
 
 /// Write one signal number to the process signal pipe.
+#[cfg(unix)]
 fn write_signal(mut stream: &UnixStream, signal: i32) -> Result<()> {
     let signal = u8::try_from(signal).map_err(|_| Error::InvalidSignal(signal))?;
     stream.write_all(&[signal]).map_err(Error::SignalWrite)
+}
+
+/// Write one signal number to the process signal channel.
+#[cfg(windows)]
+fn write_signal(sender: &std::sync::mpsc::Sender<u8>, signal: i32) -> Result<()> {
+    let signal = u8::try_from(signal).map_err(|_| Error::InvalidSignal(signal))?;
+    sender.send(signal).map_err(|_| {
+        Error::SignalWrite(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "the guest process signal channel is closed",
+        ))
+    })
 }
 
 /// Return a path as UTF-8.
@@ -706,23 +812,28 @@ fn path_str(path: &Path) -> Result<&str> {
 ///
 /// libkrun loads libkrunfw by bare soname, so the directory holding
 /// the extracted embedded copy must win the search: `LD_LIBRARY_PATH`
-/// on Linux and `DYLD_LIBRARY_PATH` on macOS.
+/// on Linux, `DYLD_LIBRARY_PATH` on macOS, and `PATH` on Windows
+/// (LoadLibrary searches PATH after the executable directory, and the
+/// worker is a re-exec of this executable, whose directory normally
+/// holds no libkrunfw.dll).
 fn prepend_loader_search_path(command: &mut Command, dir: &Path) {
-    #[cfg(not(target_os = "macos"))]
-    let key = "LD_LIBRARY_PATH";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (key, separator) = ("LD_LIBRARY_PATH", ":");
     #[cfg(target_os = "macos")]
-    let key = "DYLD_LIBRARY_PATH";
+    let (key, separator) = ("DYLD_LIBRARY_PATH", ":");
+    #[cfg(windows)]
+    let (key, separator) = ("PATH", ";");
 
     let value = match std::env::var_os(key) {
         Some(existing) if !existing.is_empty() => {
-            format!("{}:{}", dir.display(), existing.to_string_lossy())
+            format!("{}{separator}{}", dir.display(), existing.to_string_lossy())
         }
         _ => dir.display().to_string(),
     };
     command.env(key, value);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::Read;
 
@@ -858,11 +969,11 @@ mod tests {
     #[test]
     fn writes_signal_bytes() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (mut reader, writer) = UnixStream::pair()?;
-        write_signal(&writer, libc::SIGINT)?;
+        write_signal(&writer, SIGINT)?;
 
         let mut byte = [0_u8; 1];
         reader.read_exact(&mut byte)?;
-        assert_eq!(byte[0], libc::SIGINT as u8);
+        assert_eq!(byte[0], SIGINT as u8);
         Ok(())
     }
 

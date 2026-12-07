@@ -1,8 +1,10 @@
 //! Reject hosts that libkrun cannot run on, and embed libkrunfw when asked.
 //!
-//! Supported hosts are Unix (KVM on Linux, HVF on macOS). The guest
-//! control transport is the AF_UNIX socket the VMM maps to the guest
-//! control vsock port.
+//! Supported hosts are Unix (KVM on Linux, HVF on macOS) and Windows
+//! (Windows Hypervisor Platform). The guest control transport is the
+//! AF_UNIX socket the VMM maps to the guest control vsock port: a real
+//! Unix socket on Unix hosts, and WinSock AF_UNIX (Windows 10 1809+) on
+//! Windows hosts.
 //!
 //! When `CAKWE_LIBKRUNFW_BIN` names a libkrunfw shared library for the
 //! target (`libkrunfw.so.6.x` on Linux, `libkrunfw.dll` on Windows,
@@ -16,10 +18,12 @@
 use std::path::PathBuf;
 
 fn main() -> Result<(), String> {
-    if std::env::var_os("CARGO_CFG_UNIX").is_none() {
+    if std::env::var_os("CARGO_CFG_UNIX").is_none()
+        && std::env::var_os("CARGO_CFG_WINDOWS").is_none()
+    {
         return Err(
-            "cakwe-vm currently requires a Unix host: the guest control \
-             transport is a Unix socket."
+            "cakwe-vm requires a Unix or Windows host: libkrun boots VMs \
+             through KVM/HVF or the Windows Hypervisor Platform."
                 .to_owned(),
         );
     }

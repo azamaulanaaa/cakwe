@@ -10,11 +10,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Control {
-    /// A Unix domain socket.
+    /// An AF_UNIX domain socket.
     ///
-    /// libkrun maps the guest control vsock port to this host path. The
-    /// caller creates the parent directory and removes a stale socket before
-    /// starting the VM.
+    /// libkrun maps the guest control vsock port to this host path: a
+    /// Unix socket on Unix hosts, a WinSock AF_UNIX socket on Windows
+    /// hosts (Windows 10 1809+). The caller creates the parent
+    /// directory and removes a stale socket before starting the VM.
+    /// The path must fit the host socket address (at most 107 bytes);
+    /// see [`crate::Error::InvalidControlPath`].
     UnixSocket(PathBuf),
 }
 

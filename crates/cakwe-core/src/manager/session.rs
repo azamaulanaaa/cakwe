@@ -6,6 +6,7 @@
 //! commands over a channel.
 
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -516,17 +517,28 @@ fn run_step(vm: &Vm, step: &Step, command: &Command) -> Result<StepResult> {
     let (stdout_reader, stdout_writer) = std::io::pipe()?;
     let (stderr_reader, stderr_writer) = std::io::pipe()?;
 
+    #[cfg(unix)]
     let mut process = vm.exec(
         &request(command),
         None,
         stdout_writer.as_fd(),
         stderr_writer.as_fd(),
     )?;
+    #[cfg(windows)]
+    let mut process = vm.exec(
+        &request(command),
+        None,
+        Box::new(stdout_writer),
+        Box::new(stderr_writer),
+    )?;
 
     // The controller duplicates the descriptors, so the parent must drop its
     // copies to let the reader threads see EOF.
-    drop(stdout_writer);
-    drop(stderr_writer);
+    #[cfg(unix)]
+    {
+        drop(stdout_writer);
+        drop(stderr_writer);
+    }
 
     let stdout = Capture::new();
     let stderr = Capture::new();

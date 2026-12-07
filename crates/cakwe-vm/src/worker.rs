@@ -9,13 +9,17 @@
 //! returns at once instead of burning the control timeout.
 
 use std::io::{BufRead, ErrorKind, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 use std::path::Path;
 
 use krun::{
     BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, Payload,
     TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
 };
+#[cfg(unix)]
 use krun_init_blob::Config as InitConfig;
 
 use crate::config::VmConfig;
@@ -159,15 +163,27 @@ fn run(config: VmConfig) -> Result<()> {
         },
     )?;
 
+    #[cfg(unix)]
     let init = InitConfig::builder()
         .args(&idle)
         .control_socket(socket)
         .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None)
         .build();
+    #[cfg(windows)]
+    let guest_config = guest_config_json(&idle)?;
 
     let mut overlay = FsOverlay::new();
     add_mount_points(&mut overlay)?;
+    #[cfg(unix)]
     init.apply_with_vsock(&mut overlay, &mut payload, &mut vsock)?;
+    #[cfg(windows)]
+    apply_init_windows(
+        &mut overlay,
+        &mut payload,
+        &mut vsock,
+        &guest_config,
+        socket,
+    )?;
 
     let mut init_fs = FsDevice::new_null("/dev/root")?;
     init_fs.set_overlay(overlay);
@@ -188,7 +204,10 @@ fn run(config: VmConfig) -> Result<()> {
     }
 
     let mut console = ConsoleDevice::builder();
+    #[cfg(unix)]
     console.add_default_console(None, Some(stdout.as_fd()), Some(stderr.as_fd()))?;
+    #[cfg(windows)]
+    console.add_default_console(None, Some(stdout.as_handle()), Some(stderr.as_handle()))?;
     let console = console.build()?;
 
     devices.add(console);
@@ -265,6 +284,57 @@ fn add_mount_points(overlay: &mut FsOverlay<'_>) -> Result<()> {
         overlay.add_dir(dir, 0o040_755)?;
     }
     Ok(())
+}
+
+/// Apply the guest init on a Windows host.
+///
+/// Upstream's `Builder::control_socket` and `Config::apply_with_vsock`
+/// are `#[cfg(unix)]`, so a Windows host cannot ask the builder for a
+/// control server. The guest-side contract is only files plus a vsock
+/// port mapping, both public: add the embedded init binary and a
+/// hand-built `/.krun_config.json` to the overlay, append the init
+/// kernel argument, and map the control vsock port to the host AF_UNIX
+/// socket (libkrun's Windows vsock proxy binds it with WinSock AF_UNIX).
+#[cfg(windows)]
+fn apply_init_windows<'a>(
+    overlay: &mut FsOverlay<'a>,
+    payload: &mut Payload,
+    vsock: &mut VsockDevice,
+    guest_config: &'a [u8],
+    socket: &str,
+) -> Result<()> {
+    vsock.add_unix_port(krun_init_common::control::DEFAULT_VSOCK_PORT, socket, true);
+    overlay.add_file(
+        krun_init_blob::INIT_PATH,
+        krun_init_blob::INIT_BINARY,
+        0o755,
+        true,
+    )?;
+    overlay.add_file("/.krun_config.json", guest_config, 0o644, true)?;
+    payload.append_cmdline(krun_init_blob::KERNEL_INIT_ARG);
+    Ok(())
+}
+
+/// Build the guest `/.krun_config.json` for the Windows worker path.
+///
+/// Mirrors what upstream's builder serializes on Unix: the idle workload
+/// as the process args, the root-disk remount env for `/dev/vda` (ext4),
+/// and the control server on the default vsock port.
+#[cfg(windows)]
+fn guest_config_json(idle: &[&str]) -> Result<Vec<u8>> {
+    let json = serde_json::json!({
+        "process": {
+            "args": idle,
+            "env": [
+                format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
+                "KRUN_BLOCK_ROOT_FSTYPE=ext4",
+            ],
+        },
+        "control_server": {
+            "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,
+        },
+    });
+    Ok(serde_json::to_vec(&json)?)
 }
 
 /// Read pause/resume commands from the parent.
@@ -389,6 +459,36 @@ mod tests {
         assert!(line.starts_with("failed: a b c"));
         assert!(line.ends_with('\n'));
         assert!(!line.trim_end().contains('\n'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_guest_config_carries_idle_root_and_control() -> Result<()> {
+        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"])?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            value["process"]["args"][0], "/bin/sh",
+            "idle program is the first arg"
+        );
+        assert_eq!(
+            value["process"]["args"][2], "exec sleep 3600",
+            "idle command is the third arg"
+        );
+        assert_eq!(
+            value["process"]["env"][0],
+            format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
+            "root disk remount env names the root device"
+        );
+        assert_eq!(
+            value["process"]["env"][1], "KRUN_BLOCK_ROOT_FSTYPE=ext4",
+            "root disk remount env names the filesystem"
+        );
+        assert_eq!(
+            value["control_server"]["vsock_port"],
+            krun_init_common::control::DEFAULT_VSOCK_PORT,
+            "control server listens on the default vsock port"
+        );
+        Ok(())
     }
 
     #[test]

@@ -12,12 +12,14 @@
 //! # Example
 //!
 //! ```no_run
+//! # #[cfg(unix)]
+//! # fn example() -> Result<(), cakwe_vm::Error> {
 //! use std::os::fd::AsFd;
 //! use std::time::Duration;
 //!
 //! use cakwe_vm::{Control, ExecRequest, VmBuilder};
 //!
-//! # fn example(socket: std::path::PathBuf) -> Result<(), cakwe_vm::Error> {
+//! let socket = std::path::PathBuf::from("/tmp/cakwe.sock");
 //! let vm = VmBuilder::new("/work/job.qcow2")
 //!     .control(Control::unix_socket(socket))
 //!     .vcpus(2)
@@ -35,18 +37,30 @@
 //! vm.stop()?;
 //! # Ok(())
 //! # }
+//! # #[cfg(not(unix))]
+//! # fn example() -> Result<(), cakwe_vm::Error> { Ok(()) }
 //! ```
 //!
 //! # Control endpoint
 //!
-//! [`Control`] currently has one variant, [`Control::UnixSocket`]: libkrun maps
-//! the guest control vsock port to a Unix socket on the host. The type is
-//! `#[non_exhaustive]`, so another transport can be added without breaking
-//! callers.
+//! [`Control`] has one variant, [`Control::UnixSocket`]: libkrun maps
+//! the guest control vsock port to an AF_UNIX socket on the host. On
+//! Unix hosts that is a real Unix socket; on Windows hosts it is a
+//! WinSock AF_UNIX socket (Windows 10 1809+), which upstream libkrun's
+//! Windows vsock proxy binds and connects with the same path string.
+//! The type is `#[non_exhaustive]`, so another transport can be added
+//! without breaking callers.
 //!
 //! [`VmConfig::new`] keeps the original Unix-socket constructor. Use
 //! [`VmBuilder::new`] with [`VmBuilder::control`] to choose the control
 //! endpoint explicitly. The builder is transport-agnostic.
+//!
+//! The host client behind [`Vm::exec`] differs by host: on Unix it is
+//! upstream's `krun-init-blob` controller; on Windows it is this
+//! crate's own client speaking the same wire protocol over `socket2`
+//! AF_UNIX, because upstream's controller is `#[cfg(unix)]`. Both are
+//! re-exported as [`Controller`], and [`ExecRequest`] is this crate's
+//! own type on every host.
 //!
 //! # Lifecycle
 //!
@@ -94,15 +108,16 @@
 //!
 //! # Requirements
 //!
-//! The host needs KVM and `libkrunfw`. The guest image must contain the idle
-//! command, by default `/bin/sh` and `sleep`.
+//! The host needs KVM and `libkrunfw` on Linux, HVF on macOS, or the
+//! Windows Hypervisor Platform on Windows. The guest image must contain
+//! the idle command, by default `/bin/sh` and `sleep`.
 //!
 //! A build can embed libkrunfw instead of requiring it on the host.
 //! Set `CAKWE_LIBKRUNFW_BIN` to a libkrunfw shared library (ABI 6) at
 //! build time. [`Vm::start`] extracts it to a cache directory and
 //! points the worker's loader search path at it. The resulting binary
 //! needs no system libkrunfw. Build that library with the libkrunfw
-//! project's `make`.
+//! project's `make` (cross-compile `make OS=Windows` for the DLL).
 //!
 //! # Terms
 //!
@@ -114,16 +129,17 @@
 //! - An *entrypoint* is the idle process that keeps the guest alive.
 //! - *vsock* is the virtual socket that carries guest control messages.
 
-#![cfg(unix)]
-
 pub mod config;
 pub mod console;
 pub mod control;
 pub mod disk;
 pub mod error;
+pub mod exec;
 mod kernel;
 pub mod state;
 pub mod vm;
+#[cfg(windows)]
+pub mod winclient;
 pub mod worker;
 
 pub use config::{VmBuilder, VmConfig};
@@ -131,7 +147,15 @@ pub use console::{Console, ConsoleOutput};
 pub use control::Control;
 pub use disk::DiskAttachment;
 pub use error::{Error, Result};
-pub use krun_init_blob::{Controller, ExecRequest, Process};
+pub use exec::{ExecRequest, WindowSize};
+#[cfg(unix)]
+pub use krun_init_blob::ControlError as ControllerError;
+#[cfg(unix)]
+pub use krun_init_blob::Controller;
 pub use state::VmState;
 pub use vm::{GuestExit, GuestProcess, Signaler, Vm, run};
+#[cfg(windows)]
+pub use winclient::ControlError as ControllerError;
+#[cfg(windows)]
+pub use winclient::Controller;
 pub use worker::{is_worker, worker_main};
