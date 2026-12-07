@@ -50,11 +50,18 @@ pub fn is_worker() -> bool {
 /// The function reads the configuration file named by `CONFIG_ENV`, boots
 /// the VM, and runs until it exits. Startup failures are written to the status
 /// file before the error is returned.
+///
+/// libkrun reports some setup failures by panicking instead of returning
+/// an error (for example, creating the KVM object when `/dev/kvm` is
+/// unusable). Those panics are caught and reported through the same
+/// status file as a typed startup failure, so the parent sees the cause
+/// instead of a bare process exit.
 /// # Errors
 ///
 /// Returns [`crate::Error::MissingWorkerConfig`] when the config path is missing.
 /// Returns [`crate::Error::Io`] when the config file cannot be read.
 /// Returns [`crate::Error::Config`] when the config file is not valid JSON.
+/// Returns [`crate::Error::WorkerStartup`] when libkrun panics during setup.
 /// Returns the validation and startup errors from the worker run.
 pub fn worker_main() -> Result<()> {
     match worker_start() {
@@ -72,7 +79,64 @@ fn worker_start() -> Result<()> {
     let bytes = std::fs::read(path)?;
     let config: VmConfig = serde_json::from_slice(&bytes)?;
 
-    run(config)
+    catch_startup_panic(|| run(config))
+}
+
+/// Run `work`, converting a libkrun panic into a typed startup failure.
+///
+/// The panic is reported with code `vm.krun`, the same code the worker
+/// uses for errors returned from libkrun calls, and its message text is
+/// kept in the report. The worker process exits right after reporting,
+/// so unwinding through half-built VMM state cannot leak into a later
+/// run: this process only ever builds one VM.
+///
+/// Recent Rust versions give `panic!` an opaque payload type that cannot
+/// be downcast to `&str`/`String`, so the message is captured through a
+/// panic hook installed on first use: the hook records the panic message
+/// for the panicking thread, then chains to the previous hook so the
+/// usual stderr report (and test output) is unchanged.
+fn catch_startup_panic(work: impl FnOnce() -> Result<()>) -> Result<()> {
+    install_panic_capture();
+    LAST_PANIC_MESSAGE.with(|slot| *slot.borrow_mut() = None);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(_) => Err(Error::WorkerStartup {
+            code: "vm.krun".to_owned(),
+            message: format!(
+                "libkrun panicked during VM startup: {}",
+                LAST_PANIC_MESSAGE
+                    .with(|slot| slot.borrow_mut().take())
+                    .unwrap_or_else(|| "unknown panic payload".to_owned())
+            ),
+        }),
+    }
+}
+
+// The last panic message recorded on this thread by the capture hook.
+thread_local! {
+    static LAST_PANIC_MESSAGE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install the panic-message capture hook exactly once per process.
+fn install_panic_capture() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // The Display form is `panicked at <location>:\n<message>`;
+            // keep only the message. Parsing the rendered form instead
+            // of `payload_as_str` (stable in 1.91) keeps the crate's
+            // 1.89 MSRV.
+            let rendered = info.to_string();
+            let message = match rendered.split_once(":\n") {
+                Some((_, message)) => message.to_owned(),
+                None => rendered,
+            };
+            LAST_PANIC_MESSAGE.with(|slot| *slot.borrow_mut() = Some(message));
+            previous(info);
+        }));
+    });
 }
 
 /// Build and run the VMM on the current thread.
@@ -335,5 +399,45 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(file.path())?, "ready\n");
         Ok(())
+    }
+
+    // These tests panic on purpose: the guard under test converts panics.
+    #[expect(
+        clippy::panic,
+        reason = "the guard under test converts panics to errors"
+    )]
+    #[test]
+    fn startup_panic_becomes_a_typed_startup_error() {
+        let result = catch_startup_panic(|| {
+            std::panic::panic_any("Error creating the Kvm object: Error(19)")
+        });
+
+        assert!(matches!(
+            result,
+            Err(Error::WorkerStartup { ref code, ref message })
+                if code == "vm.krun" && message.contains("Error creating the Kvm object")
+        ));
+    }
+
+    #[expect(
+        clippy::panic,
+        reason = "the guard under test converts panics to errors"
+    )]
+    #[test]
+    fn startup_panic_keeps_string_payloads() {
+        let result = catch_startup_panic(|| std::panic::panic_any("owned failure".to_owned()));
+
+        assert!(matches!(
+            result,
+            Err(Error::WorkerStartup { ref message, .. }) if message.contains("owned failure")
+        ));
+    }
+
+    #[test]
+    fn startup_results_pass_through_the_guard() {
+        assert!(catch_startup_panic(|| Ok(())).is_ok());
+
+        let missing = catch_startup_panic(|| Err(Error::MissingWorkerConfig));
+        assert!(matches!(missing, Err(Error::MissingWorkerConfig)));
     }
 }

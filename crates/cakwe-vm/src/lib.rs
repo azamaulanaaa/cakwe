@@ -97,6 +97,13 @@
 //! The host needs KVM and `libkrunfw`. The guest image must contain the idle
 //! command, by default `/bin/sh` and `sleep`.
 //!
+//! A build can embed libkrunfw instead of requiring it on the host.
+//! Set `CAKWE_LIBKRUNFW_BIN` to a libkrunfw shared library (ABI 6) at
+//! build time. [`Vm::start`] extracts it to a cache directory and
+//! points the worker's loader search path at it. The resulting binary
+//! needs no system libkrunfw. Build that library with the libkrunfw
+//! project's `make`.
+//!
 //! # Terms
 //!
 //! - A *VM* is one virtual machine with its own guest kernel.
@@ -114,6 +121,7 @@ pub mod console;
 pub mod control;
 pub mod disk;
 pub mod error;
+mod kernel;
 pub mod state;
 pub mod vm;
 pub mod worker;

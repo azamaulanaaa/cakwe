@@ -83,15 +83,28 @@ impl Vm {
         let status_file = tempfile::NamedTempFile::new()?;
 
         let executable = std::env::current_exe()?;
-        let mut child = Command::new(executable)
+        // Publish an embedded libkrunfw (when the build embedded one) to
+        // the worker's dynamic-loader search path, so the worker's
+        // by-soname load finds it without a system installation.
+        let libkrunfw_dir = match crate::kernel::embedded() {
+            Some(bytes) => Some(crate::kernel::ensure_extracted(
+                bytes,
+                crate::kernel::LIBKRUNFW_SONAME,
+            )?),
+            None => None,
+        };
+        let mut command_builder = Command::new(executable);
+        command_builder
             .env(WORKER_ENV, "1")
             .env(CONFIG_ENV, config_file.path())
             .env(STATUS_ENV, status_file.path())
             .stdin(Stdio::piped())
             .stdout(console_stdio(config.console.stdout_output())?)
-            .stderr(console_stdio(config.console.stderr_output())?)
-            .spawn()
-            .map_err(Error::WorkerSpawn)?;
+            .stderr(console_stdio(config.console.stderr_output())?);
+        if let Some(dir) = &libkrunfw_dir {
+            prepend_loader_search_path(&mut command_builder, dir);
+        }
+        let mut child = command_builder.spawn().map_err(Error::WorkerSpawn)?;
 
         let Some(command) = child.stdin.take() else {
             stop_worker(&mut child);
@@ -687,6 +700,26 @@ fn write_signal(mut stream: &UnixStream, signal: i32) -> Result<()> {
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::NonUtf8Path(path.to_owned()))
+}
+
+/// Put `dir` first on the worker child's loader search path.
+///
+/// libkrun loads libkrunfw by bare soname, so the directory holding
+/// the extracted embedded copy must win the search: `LD_LIBRARY_PATH`
+/// on Linux and `DYLD_LIBRARY_PATH` on macOS.
+fn prepend_loader_search_path(command: &mut Command, dir: &Path) {
+    #[cfg(not(target_os = "macos"))]
+    let key = "LD_LIBRARY_PATH";
+    #[cfg(target_os = "macos")]
+    let key = "DYLD_LIBRARY_PATH";
+
+    let value = match std::env::var_os(key) {
+        Some(existing) if !existing.is_empty() => {
+            format!("{}:{}", dir.display(), existing.to_string_lossy())
+        }
+        _ => dir.display().to_string(),
+    };
+    command.env(key, value);
 }
 
 #[cfg(test)]

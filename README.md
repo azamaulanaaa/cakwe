@@ -17,7 +17,7 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 
 ## Requirements
 
-- Your host must run Linux with KVM and `libkrunfw`.
+- Your host must run Linux with KVM and `libkrunfw`. Or build with `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw.so.6.x` set to a libkrunfw ABI 6 library (built with upstream libkrunfw's `make`) and cakwe embeds it — no system libkrunfw needed at runtime.
 - You need Rust 1.89 or newer to build cakwe.
 - Add the musl target for the embedded guest agent: `rustup target add x86_64-unknown-linux-musl`.
 - Use your host architecture in the target name.
