@@ -163,7 +163,10 @@ impl VmSession {
     pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
 
-        let mut mounted: Vec<&VolumeMount> = Vec::with_capacity(step.volumes.len());
+        // Resolve every mount first. The loop must not fail after it mounts
+        // the first volume.
+        let mut resolved: Vec<(&VolumeMount, &AttachedVolume)> =
+            Vec::with_capacity(step.volumes.len());
         for mount in &step.volumes {
             volume::validate_path(&mount.path)?;
             let attached = self
@@ -174,14 +177,24 @@ impl VmSession {
                     volume: mount.volume.clone(),
                     vm: self.id,
                 })?;
+            resolved.push((mount, attached));
+        }
 
-            let result = agent_step(
+        let mut mounted: Vec<&VolumeMount> = Vec::with_capacity(step.volumes.len());
+        for (mount, attached) in resolved {
+            let result = match agent_step(
                 vm,
                 &volume::mount_step(attached, mount),
                 mount.volume.as_str(),
-            )?;
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = unmount_all(vm, &mounted);
+                    return Err(error);
+                }
+            };
             if result.code != 0 {
-                unmount_all(vm, &mounted)?;
+                let _ = unmount_all(vm, &mounted);
                 return Err(mount_error(mount, &result));
             }
             mounted.push(mount);
