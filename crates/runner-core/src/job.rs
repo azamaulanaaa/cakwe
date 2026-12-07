@@ -213,6 +213,10 @@ pub struct StepResult {
     pub stdout: Vec<u8>,
     /// The captured standard error.
     pub stderr: Vec<u8>,
+    /// The runner dropped standard output past the capture cap.
+    pub stdout_truncated: bool,
+    /// The runner dropped standard error past the capture cap.
+    pub stderr_truncated: bool,
 }
 
 impl StepResult {
@@ -269,6 +273,8 @@ mod tests {
             timed_out: false,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
         }
     }
 

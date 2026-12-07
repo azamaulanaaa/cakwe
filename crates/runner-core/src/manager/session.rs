@@ -21,6 +21,12 @@ use crate::resource::{ImageId, VmId, VmStatus};
 /// The `PATH` given to a step that does not set one.
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// The maximum captured bytes for one stream.
+///
+/// The reader keeps draining the stream past the cap. It drops the extra
+/// bytes. The step result marks the stream as truncated.
+pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+
 /// A running VM and the directory that holds its disks.
 ///
 /// The session is created by [`crate::RunnerManager::boot`]. Dropping it stops
@@ -460,6 +466,8 @@ fn run_step(vm: &Vm, step: &Step) -> Result<StepResult> {
         timed_out: exit.timed_out(),
         stdout: stdout.snapshot(),
         stderr: stderr.snapshot(),
+        stdout_truncated: stdout.truncated(),
+        stderr_truncated: stderr.truncated(),
     })
 }
 
@@ -521,6 +529,7 @@ fn request(step: &Step) -> ExecRequest {
 struct Capture {
     bytes: Mutex<Vec<u8>>,
     stopped: AtomicBool,
+    truncated: AtomicBool,
 }
 
 impl Capture {
@@ -529,14 +538,25 @@ impl Capture {
         Arc::new(Self {
             bytes: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
+            truncated: AtomicBool::new(false),
         })
     }
 
-    /// Append one chunk.
+    /// Append one chunk up to the capture cap.
     fn push(&self, chunk: &[u8]) {
         if let Ok(mut bytes) = self.bytes.lock() {
-            bytes.extend_from_slice(chunk);
+            let room = MAX_CAPTURE_BYTES.saturating_sub(bytes.len());
+            let kept = room.min(chunk.len());
+            bytes.extend_from_slice(&chunk[..kept]);
+            if kept < chunk.len() {
+                self.truncated.store(true, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Return `true` when the cap dropped bytes.
+    fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
     }
 
     /// Return a copy of the captured bytes.
@@ -612,6 +632,17 @@ mod tests {
         let capture = Capture::new();
         read_into(b"hello".as_slice(), capture.clone())?;
         assert_eq!(capture.snapshot(), b"hello");
+        Ok(())
+    }
+
+    #[test]
+    fn the_capture_caps_bytes_and_marks_truncation()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let capture = Capture::new();
+        let input = vec![b'x'; MAX_CAPTURE_BYTES + 10];
+        read_into(input.as_slice(), capture.clone())?;
+        assert_eq!(capture.snapshot().len(), MAX_CAPTURE_BYTES);
+        assert!(capture.truncated());
         Ok(())
     }
 
