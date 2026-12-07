@@ -14,6 +14,8 @@ use crate::resolve::Resolver;
 ///
 /// The caller chooses the store backend. A local filesystem, a temp-backed
 /// filesystem, or a remote store all use the same code.
+///
+/// Pass one [`Resolver`] to many builders to reuse its client and pool.
 pub struct ImageBuilder {
     source: ImageSource,
     auth: RegistryAuth,
@@ -47,6 +49,15 @@ impl ImageBuilder {
     /// Set the registry credentials.
     pub fn auth(mut self, auth: RegistryAuth) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Use `resolver` for registry requests.
+    ///
+    /// The caller can reuse one resolver across pulls. The connection pool
+    /// stays warm across those pulls.
+    pub fn resolver(mut self, resolver: Resolver) -> Self {
+        self.resolver = resolver;
         self
     }
 
