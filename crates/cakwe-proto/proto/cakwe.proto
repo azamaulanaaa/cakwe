@@ -250,12 +250,11 @@ message StepReport {
   uint64 cpu_seconds_millis = 3;
   double cpu_percent_avg = 4;
   uint64 ram_peak_bytes = 5;
-  uint64 swap_peak_bytes = 6;
-  uint64 net_rx_bytes = 7;
-  uint64 net_tx_bytes = 8;
-  uint64 disk_read_bytes = 9;
-  uint64 disk_written_bytes = 10;
-  repeated MountStepReport mounts = 11;
+  uint64 net_rx_bytes = 6;
+  uint64 net_tx_bytes = 7;
+  uint64 disk_read_bytes = 8;
+  uint64 disk_written_bytes = 9;
+  repeated MountStepReport mounts = 10;
 }
 
 // The measured report for the whole job. Durations use milliseconds.
@@ -266,17 +265,16 @@ message JobReport {
   double cpu_percent_avg = 4;
   uint64 ram_peak_bytes = 5;
   optional string ram_peak_step = 6;
-  uint64 swap_peak_bytes = 7;
-  uint64 net_rx_bytes = 8;
-  uint64 net_tx_bytes = 9;
-  uint64 net_total_bytes = 10;
-  uint64 disk_read_bytes = 11;
-  uint64 disk_written_bytes = 12;
-  uint64 disk_total_bytes = 13;
-  repeated MountUsage mounts = 14;
-  repeated HostDiskUsage host_disks = 15;
-  uint64 host_total_bytes = 16;
-  optional int64 host_delta_bytes = 17;
+  uint64 net_rx_bytes = 7;
+  uint64 net_tx_bytes = 8;
+  uint64 net_total_bytes = 9;
+  uint64 disk_read_bytes = 10;
+  uint64 disk_written_bytes = 11;
+  uint64 disk_total_bytes = 12;
+  repeated MountUsage mounts = 13;
+  repeated HostDiskUsage host_disks = 14;
+  uint64 host_total_bytes = 15;
+  optional int64 host_delta_bytes = 16;
 }
 
 // One realtime monitor sample. Durations use milliseconds. The step
@@ -291,17 +289,15 @@ message MonitorSample {
   optional uint64 ram_alloc_bytes = 7;
   optional double ram_percent = 8;
   uint64 ram_peak_bytes = 9;
-  uint64 swap_used_bytes = 10;
-  uint64 swap_peak_bytes = 11;
-  uint64 net_rx_total_bytes = 12;
-  uint64 net_tx_total_bytes = 13;
-  double net_rx_bytes_per_second = 14;
-  double net_tx_bytes_per_second = 15;
-  uint64 disk_read_total_bytes = 16;
-  uint64 disk_written_total_bytes = 17;
-  double disk_read_bytes_per_second = 18;
-  double disk_written_bytes_per_second = 19;
-  repeated MountUsage mounts = 20;
+  uint64 net_rx_total_bytes = 10;
+  uint64 net_tx_total_bytes = 11;
+  double net_rx_bytes_per_second = 12;
+  double net_tx_bytes_per_second = 13;
+  uint64 disk_read_total_bytes = 14;
+  uint64 disk_written_total_bytes = 15;
+  double disk_read_bytes_per_second = 16;
+  double disk_written_bytes_per_second = 17;
+  repeated MountUsage mounts = 18;
 }
 
 message WatchMonitorRequest {}

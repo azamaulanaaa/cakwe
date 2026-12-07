@@ -44,11 +44,10 @@ pub(crate) fn format_sample(sample: &VmMonitorSample) -> String {
         format!(" storage: {}", parts.join(", "))
     };
     format!(
-        "[vm] {step} {elapsed}s cpu={:.1}% ram={:.2}/{:.2}GiB swap={} net-rx={} net-tx={} disk-r={}/s disk-w={}/s{storage}",
+        "[vm] {step} {elapsed}s cpu={:.1}% ram={:.2}/{:.2}GiB net-rx={} net-tx={} disk-r={}/s disk-w={}/s{storage}",
         sample.cpu_percent,
         gib(sample.ram_used_bytes),
         gib(alloc),
-        sample.swap_used_bytes,
         sample.net_rx_total_bytes,
         sample.net_tx_total_bytes,
         sample.disk_read_bytes_per_second as u64,
@@ -102,12 +101,11 @@ pub(crate) fn format_job_report(report: &JobReport) -> String {
         }
     };
     format!(
-        "[vm] job time={}s cpu={}s ({:.1}%) ram-peak={:.2}GiB swap-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB (r {:.2}GiB / w {:.2}GiB){storage}",
+        "[vm] job time={}s cpu={}s ({:.1}%) ram-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB (r {:.2}GiB / w {:.2}GiB){storage}",
         seconds(report.time_taken),
         cpu_seconds(report.cpu_seconds_total),
         report.cpu_percent_avg,
         gib(report.ram_peak_bytes),
-        gib(report.swap_peak_bytes),
         gib(report.net_total_bytes),
         gib(report.disk_total_bytes),
         gib(report.disk_read_bytes),
@@ -159,8 +157,6 @@ mod tests {
             ram_alloc_bytes: Some(2 * 1024 * 1024 * 1024),
             ram_percent: Some(50.0),
             ram_peak_bytes: 1536 * 1024 * 1024,
-            swap_used_bytes: 12345,
-            swap_peak_bytes: 999,
             net_rx_total_bytes: 1000,
             net_tx_total_bytes: 2000,
             net_rx_bytes_per_second: 100.0,
@@ -184,7 +180,6 @@ mod tests {
             cpu_seconds_millis: 3000,
             cpu_percent_avg: 25.0,
             ram_peak_bytes: 1024 * 1024 * 1024,
-            swap_peak_bytes: 999,
             net_rx_bytes: 1000,
             net_tx_bytes: 2000,
             disk_read_bytes: 512,
@@ -205,7 +200,6 @@ mod tests {
             cpu_percent_avg: 50.0,
             ram_peak_bytes: 1024 * 1024 * 1024,
             ram_peak_step: Some("build".to_owned()),
-            swap_peak_bytes: 999,
             net_rx_bytes: 1000,
             net_tx_bytes: 2000,
             net_total_bytes: 3000,
@@ -229,7 +223,7 @@ mod tests {
     fn formats_a_realtime_sample_line() {
         assert_eq!(
             format_sample(&sample()),
-            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB swap=12345 net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s"
+            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s"
         );
     }
 
@@ -240,7 +234,7 @@ mod tests {
         idle.ram_alloc_bytes = None;
         assert_eq!(
             format_sample(&idle),
-            "[vm] - 30s cpu=42.5% ram=1.00/1.00GiB swap=12345 net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s"
+            "[vm] - 30s cpu=42.5% ram=1.00/1.00GiB net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s"
         );
     }
 
@@ -256,7 +250,7 @@ mod tests {
     fn formats_a_job_report_line() {
         assert_eq!(
             format_job_report(&job_report()),
-            "[vm] job time=30.0s cpu=60.00s (50.0%) ram-peak=1.00GiB swap-peak=0.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
+            "[vm] job time=30.0s cpu=60.00s (50.0%) ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
         );
     }
 
@@ -268,7 +262,7 @@ mod tests {
         tiny.cpu_percent_avg = 60.0;
         assert_eq!(
             format_job_report(&tiny),
-            "[vm] job time=0.1s cpu=0.06s (60.0%) ram-peak=1.00GiB swap-peak=0.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
+            "[vm] job time=0.1s cpu=0.06s (60.0%) ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
         );
     }
 
@@ -298,7 +292,7 @@ mod tests {
         let with_storage = monitor_sample_from_proto(wire_sample);
         assert_eq!(
             format_sample(&with_storage),
-            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB swap=12345 net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s storage: / 1.00/2.00GiB, /cache 0.50/1.00GiB"
+            "[vm] build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000 net-tx=2000 disk-r=512/s disk-w=1024/s storage: / 1.00/2.00GiB, /cache 0.50/1.00GiB"
         );
     }
 
@@ -328,7 +322,7 @@ mod tests {
         without_storage.host_delta_bytes = None;
         assert_eq!(
             format_job_report(&without_storage),
-            "[vm] job time=30.0s cpu=60.00s (50.0%) ram-peak=1.00GiB swap-peak=0.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB)"
+            "[vm] job time=30.0s cpu=60.00s (50.0%) ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB)"
         );
     }
 }

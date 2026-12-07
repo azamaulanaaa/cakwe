@@ -35,12 +35,6 @@ pub struct GuestSnapshot {
     /// The available RAM in bytes. The value is `None` when the guest omits it.
     #[serde(default)]
     pub mem_available_bytes: Option<u64>,
-    /// The total swap space in bytes.
-    #[serde(default)]
-    pub swap_total_bytes: u64,
-    /// The free swap space in bytes.
-    #[serde(default)]
-    pub swap_free_bytes: u64,
     /// The CPU counters from the proc file.
     #[serde(default)]
     pub cpu: CpuSnapshot,
@@ -68,11 +62,6 @@ impl GuestSnapshot {
             Some(available) => self.mem_total_bytes.saturating_sub(available),
             None => self.mem_total_bytes.saturating_sub(self.mem_free_bytes),
         }
-    }
-
-    /// Return the swap space that the guest uses in bytes.
-    pub fn swap_used_bytes(&self) -> u64 {
-        self.swap_total_bytes.saturating_sub(self.swap_free_bytes)
     }
 
     /// Return the total received bytes over all interfaces.
@@ -220,9 +209,6 @@ pub struct CgroupSnapshot {
     /// The peak memory use in bytes since the session reset.
     #[serde(default)]
     pub memory_peak_bytes: Option<u64>,
-    /// The peak swap use in bytes since the session reset.
-    #[serde(default)]
-    pub swap_peak_bytes: Option<u64>,
     /// The CPU usage in microseconds.
     #[serde(default)]
     pub cpu_usage_usec: Option<u64>,
@@ -276,10 +262,6 @@ pub struct VmMonitorSample {
     pub ram_percent: Option<f64>,
     /// The peak RAM in bytes over all samples so far.
     pub ram_peak_bytes: u64,
-    /// The swap used at this sample in bytes.
-    pub swap_used_bytes: u64,
-    /// The peak swap in bytes over all samples so far.
-    pub swap_peak_bytes: u64,
     /// The total received bytes over all interfaces.
     pub net_rx_total_bytes: u64,
     /// The total sent bytes over all interfaces.
@@ -338,8 +320,6 @@ pub struct StepReport {
     pub cpu_percent_avg: f64,
     /// The peak RAM in bytes during the step.
     pub ram_peak_bytes: u64,
-    /// The peak swap in bytes during the step.
-    pub swap_peak_bytes: u64,
     /// The received bytes during the step.
     pub net_rx_bytes: u64,
     /// The sent bytes during the step.
@@ -386,8 +366,6 @@ pub struct JobReport {
     pub ram_peak_bytes: u64,
     /// The step name at the peak RAM sample. The value is `None` outside a step.
     pub ram_peak_step: Option<String>,
-    /// The peak swap in bytes over all samples.
-    pub swap_peak_bytes: u64,
     /// The received bytes over the whole job.
     pub net_rx_bytes: u64,
     /// The sent bytes over the whole job.
@@ -481,15 +459,6 @@ fn ram_peak_candidate(snapshot: &GuestSnapshot) -> u64 {
         .max(snapshot.cgroup.memory_peak_bytes.unwrap_or(0))
 }
 
-/// Return the peak swap candidate from one snapshot.
-///
-/// The candidate is the true maximum of the sampled use and the cgroup peak.
-fn swap_peak_candidate(snapshot: &GuestSnapshot) -> u64 {
-    snapshot
-        .swap_used_bytes()
-        .max(snapshot.cgroup.swap_peak_bytes.unwrap_or(0))
-}
-
 /// Convert mount snapshots to mount usages.
 fn mount_usages(snapshot: &GuestSnapshot) -> Vec<MountUsage> {
     snapshot
@@ -521,7 +490,7 @@ fn mount_used(snapshot: &GuestSnapshot, path: &str) -> u64 {
 /// The display identity of one sample for duplicate suppression.
 ///
 /// The fields follow the realtime line fields in order.
-pub(crate) type SampleLineKey = (String, u64, u64, Option<u64>, u64, u64, u64, u64, u64, u64);
+pub(crate) type SampleLineKey = (String, u64, u64, Option<u64>, u64, u64, u64, u64, u64);
 
 /// Return the display identity of `sample` at realtime line precision.
 pub(crate) fn sample_line_key(sample: &VmMonitorSample) -> SampleLineKey {
@@ -536,7 +505,6 @@ pub(crate) fn sample_line_key(sample: &VmMonitorSample) -> SampleLineKey {
         (sample.cpu_percent * 10.0).round() as u64,
         sample.ram_alloc_bytes,
         sample.ram_used_bytes,
-        sample.swap_used_bytes,
         sample.net_rx_total_bytes,
         sample.net_tx_total_bytes,
         sample.disk_read_bytes_per_second as u64,
@@ -615,7 +583,6 @@ pub(crate) struct MonitorAccumulator {
     last: Option<TakenSnapshot>,
     samples: Vec<VmMonitorSample>,
     ram_peak_bytes: u64,
-    swap_peak_bytes: u64,
     ram_peak_step: Option<String>,
     mount_peaks: BTreeMap<String, u64>,
     step_reports: Vec<StepReport>,
@@ -623,7 +590,6 @@ pub(crate) struct MonitorAccumulator {
     current_step_started_at: Option<Instant>,
     current_step_paths: Vec<String>,
     step_ram_peak_bytes: u64,
-    step_swap_peak_bytes: u64,
     step_mount_peaks: BTreeMap<String, u64>,
     host_starts: Vec<HostDiskStart>,
 }
@@ -638,7 +604,6 @@ impl MonitorAccumulator {
             last: None,
             samples: Vec::new(),
             ram_peak_bytes: 0,
-            swap_peak_bytes: 0,
             ram_peak_step: None,
             mount_peaks: BTreeMap::new(),
             step_reports: Vec::new(),
@@ -646,7 +611,6 @@ impl MonitorAccumulator {
             current_step_started_at: None,
             current_step_paths: Vec::new(),
             step_ram_peak_bytes: 0,
-            step_swap_peak_bytes: 0,
             step_mount_peaks: BTreeMap::new(),
             host_starts: Vec::new(),
         }
@@ -680,7 +644,6 @@ impl MonitorAccumulator {
         self.current_step_started_at = Some(started_at);
         self.current_step_paths = paths;
         self.step_ram_peak_bytes = 0;
-        self.step_swap_peak_bytes = 0;
         self.step_mount_peaks.clear();
     }
 
@@ -707,20 +670,14 @@ impl MonitorAccumulator {
     pub(crate) fn record_taken(&mut self, taken: TakenSnapshot) -> VmMonitorSample {
         let previous = self.last.clone();
         let ram_used = taken.snapshot.ram_used_bytes();
-        let swap_used = taken.snapshot.swap_used_bytes();
         let ram_candidate = ram_peak_candidate(&taken.snapshot);
-        let swap_candidate = swap_peak_candidate(&taken.snapshot);
 
         if ram_candidate > self.ram_peak_bytes {
             self.ram_peak_bytes = ram_candidate;
             self.ram_peak_step = self.current_step.clone();
         }
-        if swap_candidate > self.swap_peak_bytes {
-            self.swap_peak_bytes = swap_candidate;
-        }
         if self.current_step.is_some() {
             self.step_ram_peak_bytes = self.step_ram_peak_bytes.max(ram_candidate);
-            self.step_swap_peak_bytes = self.step_swap_peak_bytes.max(swap_candidate);
         }
         for mount in &taken.snapshot.mounts {
             let used = mount.total_bytes.saturating_sub(mount.free_bytes);
@@ -805,8 +762,6 @@ impl MonitorAccumulator {
             ram_alloc_bytes: self.allocation.memory_bytes,
             ram_percent,
             ram_peak_bytes: self.ram_peak_bytes,
-            swap_used_bytes: swap_used,
-            swap_peak_bytes: self.swap_peak_bytes,
             net_rx_total_bytes: taken.snapshot.net_rx_total_bytes(),
             net_tx_total_bytes: taken.snapshot.net_tx_total_bytes(),
             net_rx_bytes_per_second: bytes_per_second(net_rx_delta, elapsed),
@@ -859,14 +814,11 @@ impl MonitorAccumulator {
         };
 
         let mut ram_peak = self.step_ram_peak_bytes;
-        let mut swap_peak = self.step_swap_peak_bytes;
         if let Some(taken) = before {
             ram_peak = ram_peak.max(ram_peak_candidate(&taken.snapshot));
-            swap_peak = swap_peak.max(swap_peak_candidate(&taken.snapshot));
         }
         if let Some(taken) = after {
             ram_peak = ram_peak.max(ram_peak_candidate(&taken.snapshot));
-            swap_peak = swap_peak.max(swap_peak_candidate(&taken.snapshot));
         }
 
         let base_mounts: &[MountSnapshot] = match after {
@@ -907,7 +859,6 @@ impl MonitorAccumulator {
             cpu_seconds: ticks_to_duration(busy_delta, rate),
             cpu_percent_avg: percent_from_deltas(busy_delta, total_delta),
             ram_peak_bytes: ram_peak,
-            swap_peak_bytes: swap_peak,
             net_rx_bytes: match (before, after) {
                 (Some(before), Some(after)) => after
                     .snapshot
@@ -948,18 +899,13 @@ impl MonitorAccumulator {
     /// The peaks take the true maximum of the two accumulators.
     pub(crate) fn merge_from(&mut self, mut other: MonitorAccumulator) {
         let base_ram_peak = self.ram_peak_bytes;
-        let base_swap_peak = self.swap_peak_bytes;
         let other_first = other.first.take();
         let other_last = other.last.take();
         if other.ram_peak_bytes > self.ram_peak_bytes {
             self.ram_peak_bytes = other.ram_peak_bytes;
             self.ram_peak_step = std::mem::take(&mut other.ram_peak_step);
         }
-        if other.swap_peak_bytes > self.swap_peak_bytes {
-            self.swap_peak_bytes = other.swap_peak_bytes;
-        }
         self.step_ram_peak_bytes = self.step_ram_peak_bytes.max(other.step_ram_peak_bytes);
-        self.step_swap_peak_bytes = self.step_swap_peak_bytes.max(other.step_swap_peak_bytes);
         for (path, peak) in &other.mount_peaks {
             let entry = self.mount_peaks.entry(path.clone()).or_insert(0);
             *entry = (*entry).max(*peak);
@@ -970,7 +916,6 @@ impl MonitorAccumulator {
         }
         for mut sample in other.samples {
             sample.ram_peak_bytes = sample.ram_peak_bytes.max(base_ram_peak);
-            sample.swap_peak_bytes = sample.swap_peak_bytes.max(base_swap_peak);
             self.samples.push(sample);
         }
         self.samples.sort_by_key(|sample| sample.received_at);
@@ -1061,7 +1006,6 @@ impl MonitorAccumulator {
             cpu_percent_avg,
             ram_peak_bytes: self.ram_peak_bytes,
             ram_peak_step: self.ram_peak_step.clone(),
-            swap_peak_bytes: self.swap_peak_bytes,
             net_rx_bytes: net_rx,
             net_tx_bytes: net_tx,
             net_total_bytes: net_rx.saturating_add(net_tx),
@@ -1108,8 +1052,6 @@ mod tests {
             mem_total_bytes: 2048 * 1024 * 1024,
             mem_free_bytes: 1024 * 1024 * 1024,
             mem_available_bytes: Some(1536 * 1024 * 1024),
-            swap_total_bytes: 1024 * 1024,
-            swap_free_bytes: 512 * 1024,
             cpu: CpuSnapshot {
                 total_ticks: 1000,
                 busy_ticks: 200,
@@ -1161,11 +1103,8 @@ mod tests {
         let mut monitor = MonitorAccumulator::new(start, allocation());
         let mut snap = snapshot();
         snap.cgroup.memory_peak_bytes = Some(900 * 1024 * 1024);
-        snap.cgroup.swap_peak_bytes = Some(800 * 1024);
         let sample = monitor.record(snap, start + Duration::from_secs(1));
         assert_eq!(sample.ram_peak_bytes, 900 * 1024 * 1024);
-        assert_eq!(sample.swap_peak_bytes, 800 * 1024);
-        assert_eq!(sample.swap_used_bytes, 512 * 1024);
     }
 
     #[test]
@@ -1358,8 +1297,6 @@ mod tests {
             ram_alloc_bytes: Some(2048 * 1024 * 1024),
             ram_percent: None,
             ram_peak_bytes: ram_used_bytes,
-            swap_used_bytes: 0,
-            swap_peak_bytes: 0,
             net_rx_total_bytes: 1000,
             net_tx_total_bytes: 2000,
             net_rx_bytes_per_second: 0.0,
@@ -1475,8 +1412,6 @@ mod tests {
             "mem_total_bytes": 2048,
             "mem_free_bytes": 1024,
             "mem_available_bytes": 1536,
-            "swap_total_bytes": 100,
-            "swap_free_bytes": 40,
             "cpu": {"total_ticks": 1000, "busy_ticks": 200},
             "net": [{"name": "eth0", "rx_bytes": 7, "tx_bytes": 8}],
             "disks": [{"name": "vdb", "sectors_read": 3, "sectors_written": 4}],
@@ -1485,7 +1420,6 @@ mod tests {
         let parsed: GuestSnapshot = serde_json::from_str(text)?;
         assert_eq!(parsed.ticks_per_second, 100);
         assert_eq!(parsed.ram_used_bytes(), 512);
-        assert_eq!(parsed.swap_used_bytes(), 60);
         assert_eq!(parsed.net[0].rx_bytes, 7);
         assert_eq!(parsed.disk_read_total_bytes(), 3 * 512);
         Ok(())

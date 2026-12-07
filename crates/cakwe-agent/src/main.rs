@@ -124,11 +124,9 @@ fn reset_peaks() -> std::io::Result<()> {
 ///
 /// A missing or unwritable peak file is not an error.
 fn reset_peak_files(directory: &std::path::Path) {
-    for name in ["memory.peak", "memory.swap.peak"] {
-        let path = directory.join(name);
-        if path.exists() {
-            let _ = std::fs::write(&path, "0");
-        }
+    let path = directory.join("memory.peak");
+    if path.exists() {
+        let _ = std::fs::write(&path, "0");
     }
 }
 
@@ -150,10 +148,6 @@ struct Snapshot {
     mem_free_bytes: u64,
     /// The available RAM in bytes.
     mem_available_bytes: Option<u64>,
-    /// The total swap space in bytes.
-    swap_total_bytes: u64,
-    /// The free swap space in bytes.
-    swap_free_bytes: u64,
     /// The CPU counters from the proc file.
     cpu: CpuSnapshot,
     /// The network counters per interface.
@@ -243,8 +237,6 @@ struct CgroupSnapshot {
     memory_current_bytes: Option<u64>,
     /// The peak memory use in bytes since guest boot.
     memory_peak_bytes: Option<u64>,
-    /// The peak swap use in bytes since guest boot.
-    swap_peak_bytes: Option<u64>,
     /// The CPU usage in microseconds.
     cpu_usage_usec: Option<u64>,
     /// The sum of read bytes over all io cgroup lines.
@@ -286,8 +278,6 @@ fn collect_snapshot(paths: &[String]) -> Snapshot {
         mem_total_bytes: info.totalram.saturating_mul(unit),
         mem_free_bytes: info.freeram.saturating_mul(unit),
         mem_available_bytes: parse_mem_available(&read_text_or_empty("/proc/meminfo")),
-        swap_total_bytes: info.totalswap.saturating_mul(unit),
-        swap_free_bytes: info.freeswap.saturating_mul(unit),
         cpu: parse_cpu_stat(&read_text_or_empty("/proc/stat")),
         net: parse_net_dev(&read_text_or_empty("/proc/net/dev")),
         disks: parse_disk_stats(&read_text_or_empty("/proc/diskstats")),
@@ -298,7 +288,6 @@ fn collect_snapshot(paths: &[String]) -> Snapshot {
         cgroup: CgroupSnapshot {
             memory_current_bytes: read_value_file("/sys/fs/cgroup/memory.current"),
             memory_peak_bytes: read_value_file("/sys/fs/cgroup/memory.peak"),
-            swap_peak_bytes: read_value_file("/sys/fs/cgroup/memory.swap.peak"),
             cpu_usage_usec: read_optional_file("/sys/fs/cgroup/cpu.stat")
                 .and_then(|text| parse_cgroup_cpu_usage(&text)),
             io_read_bytes: io_read,
@@ -622,15 +611,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
         std::fs::write(directory.join("memory.peak"), "4096")?;
-        std::fs::write(directory.join("memory.swap.peak"), "2048")?;
 
         reset_peak_files(&directory);
 
         assert_eq!(std::fs::read_to_string(directory.join("memory.peak"))?, "0");
-        assert_eq!(
-            std::fs::read_to_string(directory.join("memory.swap.peak"))?,
-            "0"
-        );
         std::fs::remove_dir_all(&directory)?;
         Ok(())
     }
@@ -644,7 +628,6 @@ mod tests {
         reset_peak_files(&directory);
 
         assert!(!directory.join("memory.peak").exists());
-        assert!(!directory.join("memory.swap.peak").exists());
         std::fs::remove_dir_all(&directory)?;
         Ok(())
     }
