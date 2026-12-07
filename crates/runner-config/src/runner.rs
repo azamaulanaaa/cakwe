@@ -422,7 +422,7 @@ where
 ///
 /// The text must contain one number and one suffix. The suffix `s` means
 /// seconds. The suffix `m` means minutes. The suffix `h` means hours.
-fn parse_timeout(text: &str) -> std::result::Result<Duration, String> {
+pub fn parse_timeout(text: &str) -> std::result::Result<Duration, String> {
     let trimmed = text.trim();
     let message =
         format!("`{text}` is not a valid timeout. Use a value such as `300s`, `5m`, or `1h`.");
@@ -478,7 +478,7 @@ fn validate_env(env: &[(String, String)], env_unset: &[String]) -> Result<()> {
 /// The check follows the name rules in `runner-core`. The name must start
 /// with an ASCII letter or `_`. The rest of the name must contain ASCII
 /// letters, digits, or `_`.
-fn validate_env_name(name: &str) -> Result<()> {
+pub fn validate_env_name(name: &str) -> Result<()> {
     let mut characters = name.chars();
     let first_is_valid = matches!(
         characters.next(),
@@ -495,7 +495,7 @@ fn validate_env_name(name: &str) -> Result<()> {
 }
 
 /// Check a working directory path.
-fn validate_cwd(cwd: &str) -> Result<()> {
+pub fn validate_cwd(cwd: &str) -> Result<()> {
     if cwd.starts_with('/') && !cwd.contains('\0') {
         Ok(())
     } else {

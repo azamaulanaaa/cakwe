@@ -1,0 +1,178 @@
+//! Errors returned by the `runner` command line interface.
+//!
+//! Each message states one problem. Each message then states one fix.
+//! A message contains no semicolon.
+
+/// An error from the `runner` command line interface.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    /// A local file operation failed.
+    #[error("runner could not read or write a local file: {0}")]
+    Io(#[from] std::io::Error),
+    /// The runner configuration returned an error.
+    #[error(transparent)]
+    Config(#[from] runner_config::Error),
+    /// The job orchestration returned an error.
+    #[error(transparent)]
+    Core(#[from] runner_core::Error),
+    /// The run command has no image and no configuration file.
+    #[error(
+        "the run command has no image. Add an image name after `run`. Or use `--file` to read a configuration file."
+    )]
+    MissingImage,
+    /// The run command has no command to run in the guest.
+    #[error("the run command has no command. Add a command after the image name.")]
+    MissingRunCommand,
+    /// The run command sets a configuration file and ad-hoc options.
+    #[error(
+        "the run command has both a configuration file and ad-hoc options. Use one mode. Remove the options from the other mode."
+    )]
+    ConflictingRunMode,
+    /// The configuration version is not supported.
+    #[error("the configuration version is not supported. Use version `1` in the configuration.")]
+    UnsupportedConfigVersion,
+    /// The configuration sets a resource limit that runner cannot apply yet.
+    #[error(
+        "the resource `{field}` has the value {value}. Runner cannot apply this value yet. Remove the field from `resources`."
+    )]
+    UnsupportedResource {
+        /// The resource field name.
+        field: String,
+        /// The value from the configuration.
+        value: String,
+    },
+    /// The environment assignment has no `=` separator.
+    #[error("`{0}` is not a valid environment assignment. Set the value as `NAME=value`.")]
+    InvalidEnvironmentAssignment(String),
+    /// The environment variable name is not valid.
+    #[error(
+        "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`. Start the name with a letter or `_`."
+    )]
+    InvalidEnvironmentVariableName(String),
+    /// The volume value is not valid.
+    #[error(
+        "`{0}` is not a valid volume value. Use `NAME:/path` as the value. Start the path with `/`."
+    )]
+    InvalidVolumeSpec(String),
+    /// The data disk value is not valid.
+    #[error(
+        "`{0}` is not a valid data value. Use `NAME:/path`, `NAME:/path:ro`, or `NAME:/path:rw` as the value."
+    )]
+    InvalidDataSpec(String),
+    /// The working directory path is not valid.
+    #[error(
+        "`{0}` is not a valid working directory. Use an absolute path. Start the path with `/`."
+    )]
+    InvalidWorkingDirectory(String),
+    /// The size text is not valid.
+    #[error(
+        "`{0}` is not a valid size. Use a number with `KiB`, `MiB`, or `GiB`. Use a plain number for bytes."
+    )]
+    InvalidSize(String),
+    /// The size is not a multiple of 128 MiB.
+    #[error("`{0}` is not a multiple of 128 MiB. Set `--size` to a multiple of 128 MiB.")]
+    SizeNotMultiple(String),
+}
+
+impl Error {
+    /// Return a stable code for this error.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "cli.io",
+            Self::Config(error) => error.code(),
+            Self::Core(error) => error.code(),
+            Self::MissingImage => "cli.missing_image",
+            Self::MissingRunCommand => "cli.missing_run_command",
+            Self::ConflictingRunMode => "cli.conflicting_run_mode",
+            Self::UnsupportedConfigVersion => "cli.unsupported_config_version",
+            Self::UnsupportedResource { .. } => "cli.unsupported_resource",
+            Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
+            Self::InvalidEnvironmentVariableName(_) => "cli.invalid_environment_variable_name",
+            Self::InvalidVolumeSpec(_) => "cli.invalid_volume_spec",
+            Self::InvalidDataSpec(_) => "cli.invalid_data_spec",
+            Self::InvalidWorkingDirectory(_) => "cli.invalid_working_directory",
+            Self::InvalidSize(_) => "cli.invalid_size",
+            Self::SizeNotMultiple(_) => "cli.size_not_multiple",
+        }
+    }
+}
+
+/// A result with [`Error`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::Error;
+
+    fn all_errors() -> Vec<Error> {
+        vec![
+            Error::Io(std::io::Error::other("test failure")),
+            Error::MissingImage,
+            Error::MissingRunCommand,
+            Error::ConflictingRunMode,
+            Error::UnsupportedConfigVersion,
+            Error::UnsupportedResource {
+                field: "vcpus".to_owned(),
+                value: "4".to_owned(),
+            },
+            Error::InvalidEnvironmentAssignment("FOO".to_owned()),
+            Error::InvalidEnvironmentVariableName("1FOO".to_owned()),
+            Error::InvalidVolumeSpec("cache".to_owned()),
+            Error::InvalidDataSpec("data".to_owned()),
+            Error::InvalidWorkingDirectory("relative".to_owned()),
+            Error::InvalidSize("large".to_owned()),
+            Error::SizeNotMultiple("1KiB".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn codes_are_unique() {
+        let errors = all_errors();
+        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            Error::MissingImage.to_string(),
+            "the run command has no image. Add an image name after `run`. \
+             Or use `--file` to read a configuration file."
+        );
+        assert_eq!(
+            Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
+            "`1FOO` is not a valid environment variable name. \
+             Use ASCII letters, digits, or `_`. \
+             Start the name with a letter or `_`."
+        );
+        assert_eq!(
+            Error::UnsupportedResource {
+                field: "vcpus".to_owned(),
+                value: "4".to_owned(),
+            }
+            .to_string(),
+            "the resource `vcpus` has the value 4. Runner cannot apply this value yet. \
+             Remove the field from `resources`."
+        );
+        assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");
+    }
+}

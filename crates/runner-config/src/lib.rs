@@ -48,4 +48,7 @@ pub mod error;
 /// The runner configuration model.
 pub mod runner;
 pub use error::{Error, Result};
-pub use runner::{DataMount, Resources, RunnerConfig, RunnerConfigStep, VolumeMount};
+pub use runner::{
+    DataMount, Resources, RunnerConfig, RunnerConfigStep, VolumeMount, parse_timeout, validate_cwd,
+    validate_env_name,
+};

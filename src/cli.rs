@@ -1,0 +1,467 @@
+//! The command line interface for `runner`.
+//!
+//! The commands follow the Docker command line style. The interface adds
+//! runner features that Docker does not have: a configuration file mode, a
+//! job environment layer, step timeouts, and named data disks.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+
+/// Run jobs in lightweight virtual machines.
+#[derive(Debug, Parser)]
+#[command(name = "runner", version, about, arg_required_else_help = true)]
+pub(crate) struct Cli {
+    /// The directory for the local object store.
+    ///
+    /// The environment variable `RUNNER_STORE_DIR` sets the same value.
+    #[arg(long, env = "RUNNER_STORE_DIR", value_name = "DIR")]
+    pub(crate) store_dir: Option<PathBuf>,
+
+    /// The directory for the local disk cache.
+    ///
+    /// The environment variable `RUNNER_CACHE_DIR` sets the same value.
+    #[arg(long, env = "RUNNER_CACHE_DIR", value_name = "DIR")]
+    pub(crate) cache_dir: Option<PathBuf>,
+
+    /// The command to run.
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+/// One command for `runner`.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum Command {
+    /// Run a configuration file, or run one command in an image.
+    Run(RunArgs),
+
+    /// Pull an OCI image into the local store.
+    Pull {
+        /// The image reference, for example `alpine:3.20`.
+        image: String,
+    },
+
+    /// List images in the local store.
+    #[command(alias = "image-ls")]
+    Images,
+
+    /// Manage images in the local store.
+    Image {
+        /// The image command to run.
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
+
+    /// Remove prepared base disks that no image uses.
+    Prune,
+
+    /// Print local store and cache use.
+    Stats,
+
+    /// Manage durable volumes.
+    Volume {
+        /// The volume command to run.
+        #[command(subcommand)]
+        command: VolumeCommand,
+    },
+
+    /// List volumes.
+    Volumes,
+
+    /// Manage data disks.
+    #[command(alias = "data-disks")]
+    DataDisk {
+        /// The data disk command to run.
+        #[command(subcommand)]
+        command: DataDiskCommand,
+    },
+
+    /// Read and check a configuration file. The command runs no job.
+    Validate {
+        /// The configuration file path. Use `-` to read the standard input.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
+}
+
+/// The arguments for the `run` command.
+#[derive(Debug, PartialEq, Eq, clap::Args)]
+pub(crate) struct RunArgs {
+    /// Read the job from a configuration file. Use `-` to read the standard input.
+    ///
+    /// This option is one mode. The mode conflicts with the image name,
+    /// the command, and the ad-hoc options.
+    #[arg(short = 'f', long = "file", value_name = "FILE")]
+    pub(crate) file: Option<PathBuf>,
+
+    /// The image reference, for example `alpine:3.20`.
+    #[arg(value_name = "IMAGE", required_unless_present = "file")]
+    pub(crate) image: Option<String>,
+
+    /// The program and the arguments to run in the guest.
+    ///
+    /// The first value is the program. The runner passes the rest of the
+    /// values as arguments. The runner uses no shell for this form.
+    #[arg(
+        value_name = "COMMAND",
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        conflicts_with = "run"
+    )]
+    pub(crate) command: Vec<String>,
+
+    /// Run a shell script in the guest with `/bin/sh -c`.
+    ///
+    /// The image must contain `/bin/sh`. This option conflicts with the
+    /// command position.
+    #[arg(long = "run", value_name = "SCRIPT", conflicts_with = "command")]
+    pub(crate) run: Option<String>,
+
+    /// Set an environment variable for the step. Repeat the option for
+    /// more variables. Use the form `NAME=value`.
+    #[arg(short = 'e', long = "env", value_name = "NAME=value")]
+    pub(crate) env: Vec<String>,
+
+    /// Remove an environment variable for the step. Repeat the option
+    /// for more names.
+    #[arg(long = "env-unset", value_name = "NAME")]
+    pub(crate) env_unset: Vec<String>,
+
+    /// Set the working directory in the guest.
+    #[arg(short = 'w', long = "workdir", value_name = "PATH")]
+    pub(crate) workdir: Option<String>,
+
+    /// Set the step time limit. Use a value such as `300s`, `5m`, or `1h`.
+    #[arg(long = "timeout", value_name = "DURATION", value_parser = parse_timeout)]
+    pub(crate) timeout: Option<Duration>,
+
+    /// Mount a volume in the step. Repeat the option for more volumes.
+    /// Use the form `NAME:/path`.
+    #[arg(short = 'v', long = "volume", value_name = "NAME:/path")]
+    pub(crate) volumes: Vec<String>,
+
+    /// Mount a data disk for the whole job. Repeat the option for more
+    /// disks. Use `NAME:/path`, `NAME:/path:ro`, or `NAME:/path:rw`.
+    /// The default mode is `ro`.
+    #[arg(long = "data", value_name = "NAME:/path[:ro|:rw]")]
+    pub(crate) data: Vec<String>,
+
+    /// Enable guest network access. Network access is enabled by default.
+    #[arg(long = "network", conflicts_with = "no_network")]
+    pub(crate) network: bool,
+
+    /// Disable guest network access.
+    #[arg(long = "no-network")]
+    pub(crate) no_network: bool,
+}
+
+impl RunArgs {
+    /// Return `true` when the ad-hoc options name a mode that conflicts
+    /// with the configuration file mode.
+    pub(crate) fn has_adhoc_options(&self) -> bool {
+        self.image.is_some()
+            || !self.command.is_empty()
+            || self.run.is_some()
+            || !self.env.is_empty()
+            || !self.env_unset.is_empty()
+            || self.workdir.is_some()
+            || self.timeout.is_some()
+            || !self.volumes.is_empty()
+            || !self.data.is_empty()
+            || self.network
+            || self.no_network
+    }
+
+    /// Return the guest network setting for the job.
+    pub(crate) fn network_enabled(&self) -> bool {
+        !self.no_network
+    }
+}
+
+/// One image command.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum ImageCommand {
+    /// List images in the local store.
+    #[command(alias = "list")]
+    Ls,
+
+    /// Print the record for one image.
+    Inspect {
+        /// The image id. The id is the manifest digest.
+        id: String,
+    },
+
+    /// Remove an image from the local index.
+    #[command(alias = "remove")]
+    Rm {
+        /// The image id. The id is the manifest digest.
+        id: String,
+    },
+}
+
+/// One volume command.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum VolumeCommand {
+    /// Create an empty volume.
+    Create {
+        /// The volume name.
+        name: String,
+
+        /// The volume size. Use a number with `KiB`, `MiB`, or `GiB`. Use
+        /// a plain number for bytes. The size must be a multiple of
+        /// 128 MiB. The default is `1GiB`.
+        #[arg(long = "size", value_name = "SIZE")]
+        size: Option<String>,
+    },
+
+    /// List volumes.
+    #[command(alias = "list")]
+    Ls,
+
+    /// Print the record for one volume.
+    Inspect {
+        /// The volume name.
+        name: String,
+    },
+
+    /// Remove a volume and the data in the volume.
+    #[command(alias = "remove")]
+    Rm {
+        /// The volume name.
+        name: String,
+    },
+}
+
+/// One data disk command.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum DataDiskCommand {
+    /// Create a data disk from a tar file.
+    Create {
+        /// The data disk name.
+        name: String,
+
+        /// The tar file path. Use `-` to read the standard input. The tar
+        /// file can use gzip or zstd compression.
+        #[arg(value_name = "TAR")]
+        tar: PathBuf,
+    },
+
+    /// List data disks.
+    #[command(alias = "list")]
+    Ls,
+
+    /// Print the record for one data disk.
+    Inspect {
+        /// The data disk name.
+        name: String,
+    },
+
+    /// Remove a data disk.
+    #[command(alias = "remove")]
+    Rm {
+        /// The data disk name.
+        name: String,
+    },
+}
+
+impl Cli {
+    /// Return the store directory. Return the default directory when the
+    /// command line and the environment set no directory.
+    pub(crate) fn store_dir(&self) -> PathBuf {
+        self.store_dir.clone().unwrap_or_else(default_store_dir)
+    }
+
+    /// Return the cache directory. Return the default directory when the
+    /// command line and the environment set no directory.
+    pub(crate) fn cache_dir(&self) -> PathBuf {
+        self.cache_dir.clone().unwrap_or_else(default_cache_dir)
+    }
+}
+
+/// Read a timeout value such as `300s`, `5m`, or `1h` as a duration.
+///
+/// The parsing rule lives in `runner-config`, so the command line and the
+/// configuration file read the same values. The function also rejects a
+/// zero duration. The value must contain one number and one suffix. The
+/// suffix `s` means seconds. The suffix `m` means minutes. The suffix `h`
+/// means hours.
+pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
+    let duration = runner_config::parse_timeout(text)?;
+    if duration.is_zero() {
+        return Err(format!(
+            "`{text}` is not a valid timeout. Use a timeout greater than zero."
+        ));
+    }
+    Ok(duration)
+}
+
+/// Return the default store directory.
+fn default_store_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("runner/store")
+}
+
+/// Return the default cache directory.
+fn default_cache_dir() -> PathBuf {
+    xdg_dir("XDG_CACHE_HOME", ".cache").join("runner/cache")
+}
+
+/// Return the base directory for `variable`. Return the home directory
+/// plus `fallback_suffix` when the variable has no value. Return a local
+/// `.runner` directory when the process has no home directory.
+fn xdg_dir(variable: &str, fallback_suffix: &str) -> PathBuf {
+    if let Some(value) = std::env::var_os(variable)
+        && !value.is_empty()
+    {
+        return PathBuf::from(value);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(fallback_suffix);
+    }
+    PathBuf::from(".runner")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use clap::Parser;
+
+    use super::{Cli, Command, parse_timeout, xdg_dir};
+
+    #[test]
+    fn parses_global_directories() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "runner",
+            "--store-dir",
+            "/tmp/store",
+            "--cache-dir",
+            "/tmp/cache",
+            "images",
+        ])?;
+
+        assert_eq!(
+            cli.store_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/store"))
+        );
+        assert_eq!(
+            cli.cache_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/cache"))
+        );
+        assert_eq!(cli.command, Command::Images);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_run_command_with_trailing_arguments() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["runner", "run", "alpine:3.20", "echo", "-n", "hello"])?;
+
+        let Command::Run(args) = &cli.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a run command",
+            ));
+        };
+        assert_eq!(args.image.as_deref(), Some("alpine:3.20"));
+        assert_eq!(args.command, ["echo", "-n", "hello"]);
+        assert!(args.network_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_run_shell_script() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "runner",
+            "run",
+            "--run",
+            "echo hello",
+            "--no-network",
+            "alpine:3.20",
+        ])?;
+
+        let Command::Run(args) = &cli.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a run command",
+            ));
+        };
+        assert_eq!(args.run.as_deref(), Some("echo hello"));
+        assert!(!args.network_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_volume_and_data_disk_commands() -> Result<(), clap::Error> {
+        let volume = Cli::try_parse_from([
+            "runner",
+            "volume",
+            "create",
+            "build-cache",
+            "--size",
+            "128MiB",
+        ])?;
+        assert!(matches!(volume.command, Command::Volume { .. }));
+
+        let data = Cli::try_parse_from(["runner", "data-disk", "create", "fixtures", "-"])?;
+        assert!(matches!(data.command, Command::DataDisk { .. }));
+
+        let images = Cli::try_parse_from(["runner", "image", "ls"])?;
+        assert!(matches!(images.command, Command::Image { .. }));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_and_incomplete_commands() {
+        for values in [
+            &["runner"][..],
+            &["runner", "unknown"][..],
+            &["runner", "run"][..],
+            &["runner", "pull"][..],
+            &["runner", "volume"][..],
+            &[
+                "runner", "run", "--run", "echo hi", "alpine", "echo", "hello",
+            ][..],
+            &[
+                "runner",
+                "run",
+                "--network",
+                "--no-network",
+                "alpine",
+                "true",
+            ][..],
+            &["runner", "run", "--timeout", "later", "alpine", "true"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(values).is_err(),
+                "the command line must fail: {values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xdg_dir_uses_the_variable_value() -> Result<(), Box<dyn std::error::Error>> {
+        let expected =
+            std::env::var_os("PATH").ok_or("the PATH variable must exist in the test process")?;
+        assert_eq!(
+            xdg_dir("PATH", ".local/share"),
+            std::path::PathBuf::from(expected)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_values_use_seconds_minutes_and_hours() {
+        assert_eq!(parse_timeout("45s"), Ok(Duration::from_secs(45)));
+        assert_eq!(parse_timeout("5m"), Ok(Duration::from_secs(300)));
+        assert_eq!(parse_timeout("1h"), Ok(Duration::from_secs(3600)));
+        for text in ["300", "5x", "0s", "-5s", "1.5h"] {
+            assert!(
+                parse_timeout(text).is_err(),
+                "the timeout must fail: {text}"
+            );
+        }
+    }
+}

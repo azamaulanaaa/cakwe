@@ -27,4 +27,16 @@ unreachable = "deny"
 dbg_macro = "deny"
 
 [dependencies]
+clap = { version = "4", default-features = false, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+    "env",
+] }
+runner-config = { path = "crates/runner-config" }
+runner-core = { path = "crates/runner-core" }
 runner-vm = { path = "crates/runner-vm" }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "rt-multi-thread"] }

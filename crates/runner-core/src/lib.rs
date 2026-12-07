@@ -161,3 +161,4 @@ pub use manager::{Runner, RunnerBuilder, VmSession};
 pub use resource::{
     DataDisk, DataDiskName, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume, VolumeName,
 };
+pub use runner_disk::GROUP_ALIGN;
