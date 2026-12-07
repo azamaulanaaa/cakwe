@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cakwe_core::{Cakwe as CoreCakwe, DataDiskName, ImageId, VolumeName};
+use cakwe_core::{Cakwe as CoreCakwe, DataDiskName, ImageId, Progress, VolumeName};
 use cakwe_proto::pb;
 use cakwe_proto::{Cakwe as CakweService, CakweServer};
 use tokio_stream::StreamExt;
@@ -200,7 +200,7 @@ impl CakweService for Service {
         let (job, names) = wire::job_from_proto(wire_job).map_err(fail)?;
 
         let (events, receiver) =
-            tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(16);
+            tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(64);
         let cakwe = self.cakwe.clone();
         let live = self.live.clone();
         tokio::spawn(async move {
@@ -212,9 +212,18 @@ impl CakweService for Service {
             let event_names = names;
             let step_events = events.clone();
             let sample_events = events.clone();
+            let progress_events = events.clone();
+            let progress = Progress::from_fn(move |event| {
+                let wire_event = pb::RunJobEvent {
+                    event: Some(pb::run_job_event::Event::Progress(wire::progress_to_proto(
+                        event,
+                    ))),
+                };
+                let _sent = progress_events.try_send(Ok(wire_event));
+            });
             let live_sample = live.clone();
             let result = cakwe
-                .run_with_monitor_events(
+                .run_with_progress_events(
                     &job,
                     move |step_result| {
                         index += 1;
@@ -247,6 +256,7 @@ impl CakweService for Service {
                         let sent = sample_events.blocking_send(Ok(event));
                         let _ = sent;
                     },
+                    progress,
                 )
                 .await;
             if let Ok(mut slot) = live.lock() {
@@ -308,10 +318,19 @@ impl CakweService for Service {
     ) -> std::result::Result<Response<Self::PullImageStream>, Status> {
         let reference = request.into_inner().image;
         let (events, receiver) =
-            tokio::sync::mpsc::channel::<std::result::Result<pb::PullImageEvent, Status>>(16);
+            tokio::sync::mpsc::channel::<std::result::Result<pb::PullImageEvent, Status>>(64);
         let cakwe = self.cakwe.clone();
         tokio::spawn(async move {
-            let event = match cakwe.pull(&reference).await {
+            let progress_events = events.clone();
+            let progress = Progress::from_fn(move |event| {
+                let wire_event = pb::PullImageEvent {
+                    event: Some(pb::pull_image_event::Event::Progress(
+                        wire::progress_to_proto(event),
+                    )),
+                };
+                let _sent = progress_events.try_send(Ok(wire_event));
+            });
+            let event = match cakwe.pull_with_progress(&reference, progress).await {
                 Ok(image) => pb::PullImageEvent {
                     event: Some(pb::pull_image_event::Event::Completed(pb::ImageReply {
                         image: Some(wire::image_to_proto(&image)),

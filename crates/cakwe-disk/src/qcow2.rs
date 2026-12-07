@@ -3,6 +3,7 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
+use cakwe_progress::{Progress, ProgressEvent};
 use imago::file::File as ImagoFile;
 use imago::qcow2::Qcow2;
 use imago::raw::Raw;
@@ -56,6 +57,21 @@ pub fn size(path: &Path) -> Result<u64> {
 ///
 /// Returns [`crate::Error::Io`] when a file operation fails.
 pub fn convert(source: &Path, target: &Path) -> Result<QcowImage> {
+    convert_with_progress(source, target, &Progress::noop())
+}
+
+/// Convert a raw image to a standalone qcow2 image. Report each chunk.
+///
+/// The function copies only non-zero chunks, so a sparse raw image stays
+/// sparse. The qcow2 image has no backing file.
+/// # Errors
+///
+/// Returns [`crate::Error::Io`] when a file operation fails.
+pub fn convert_with_progress(
+    source: &Path,
+    target: &Path,
+    progress: &Progress,
+) -> Result<QcowImage> {
     let size = std::fs::metadata(source)?.len();
 
     let source_file = OpenOptions::new().read(true).open(source)?;
@@ -87,6 +103,10 @@ pub fn convert(source: &Path, target: &Path) -> Result<QcowImage> {
             target_driver.write(&buffer[..length], offset)?;
         }
         offset += length as u64;
+        progress.report(&ProgressEvent::DiskConvertProgress {
+            done_bytes: offset,
+            total_bytes: size,
+        });
     }
 
     Ok(QcowImage {

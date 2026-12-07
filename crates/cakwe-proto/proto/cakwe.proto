@@ -150,7 +150,50 @@ message RunJobEvent {
     JobFinished job_finished = 2;
     ErrorInfo error = 3;
     MonitorSample monitor_sample = 4;
+    ProgressEvent progress = 5;
   }
+}
+
+// The kind of one progress step. The client ignores an unknown kind.
+enum ProgressKind {
+  PROGRESS_KIND_UNSPECIFIED = 0;
+  PROGRESS_KIND_PULL_STARTED = 1;
+  PROGRESS_KIND_MANIFEST_RESOLVED = 2;
+  PROGRESS_KIND_LAYER_DOWNLOAD_STARTED = 3;
+  PROGRESS_KIND_LAYER_DOWNLOAD_PROGRESS = 4;
+  PROGRESS_KIND_LAYER_DOWNLOADED = 5;
+  PROGRESS_KIND_LAYER_CACHED = 6;
+  PROGRESS_KIND_PULL_FINISHED = 7;
+  PROGRESS_KIND_BASE_DISK_BUILD_STARTED = 8;
+  PROGRESS_KIND_LAYER_EXTRACT_STARTED = 9;
+  PROGRESS_KIND_LAYER_EXTRACT_PROGRESS = 10;
+  PROGRESS_KIND_LAYER_EXTRACTED = 11;
+  PROGRESS_KIND_DISK_CONVERT_PROGRESS = 12;
+  PROGRESS_KIND_DISK_STORED = 13;
+  PROGRESS_KIND_BASE_DISK_READY = 14;
+  PROGRESS_KIND_BASE_DISK_CACHED = 15;
+}
+
+// One progress step for a pull or a base disk build. Fields that the
+// kind does not use stay at the zero value. Durations use milliseconds.
+message ProgressEvent {
+  ProgressKind kind = 1;
+  string reference = 2;
+  string manifest_digest = 3;
+  string platform = 4;
+  string digest = 5;
+  uint32 index = 6;
+  uint32 total = 7;
+  uint64 done_bytes = 8;
+  uint64 total_bytes = 9;
+  uint64 size = 10;
+  uint64 elapsed_millis = 11;
+  uint32 layers = 12;
+  uint32 downloaded = 13;
+  uint32 cached = 14;
+  bool image_existed = 15;
+  uint64 virtual_bytes = 16;
+  uint64 stored_bytes = 17;
 }
 
 // One finished step. The index is the 1-based step position.
@@ -271,6 +314,7 @@ message PullImageEvent {
   oneof event {
     ImageReply completed = 1;
     ErrorInfo error = 2;
+    ProgressEvent progress = 3;
   }
 }
 

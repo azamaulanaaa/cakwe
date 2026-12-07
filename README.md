@@ -121,7 +121,9 @@ The token can also come from the `CAKWE_TOKEN` environment variable. Set the tok
 
 ## Command reference
 
-Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--server URL` (`CAKWE_SERVER`), `--token TOKEN` (`CAKWE_TOKEN`).
+Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--server URL` (`CAKWE_SERVER`), `--token TOKEN` (`CAKWE_TOKEN`), `-q`/`--quiet`, `--verbose`.
+
+Pull and first-run preparation print Docker-style progress lines to standard error. Each layer shows one status line. A terminal updates the active layer line in place. A pipe or CI log shows finished lines only. Standard output keeps the result lines. Use `-q` to hide progress. Use `--verbose` to show cached layers and disk details.
 
 | Command | Purpose |
 |---|---|
@@ -154,6 +156,7 @@ Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=va
 - `crates/cakwe-vm/` — libkrun VM boot, supervised worker, and in-guest exec
 - `crates/cakwe-disk/` — builds ext4 and qcow2 disks from OCI layers in pure Rust, plus overlays, cache disks, and data disks
 - `crates/cakwe-image/` — OCI reference resolution and layer pulling
+- `crates/cakwe-progress/` — progress events for pull, rootfs build, and cache steps
 - `crates/cakwe-store/` — object store keyed by SHA-256 digest
 - `crates/cakwe-agent/` — static in-guest agent for mounting volumes and idling
 

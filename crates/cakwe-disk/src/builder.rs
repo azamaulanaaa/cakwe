@@ -3,12 +3,13 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use cakwe_progress::Progress;
 use cakwe_store::{Digest, Store};
 
 use crate::error::{Error, Result};
 use crate::ext4::Ext4Disk;
 use crate::oci::OciLayers;
-use crate::qcow2::{QcowImage, convert};
+use crate::qcow2::{QcowImage, convert_with_progress};
 use crate::store::StoredDisk;
 
 /// The mode that builds an immutable disk from layers.
@@ -19,6 +20,7 @@ pub struct FromLayers {
     layers: OciLayers,
     workdir: Option<PathBuf>,
     size: Option<u64>,
+    progress: Progress,
 }
 
 /// Builds and stores the immutable disk.
@@ -61,6 +63,7 @@ impl DiskBuilder<FromLayers> {
                 store,
                 workdir: None,
                 size: None,
+                progress: Progress::noop(),
             },
         }
     }
@@ -110,6 +113,12 @@ impl DiskBuilder<FromLayers> {
         self
     }
 
+    /// Set the progress sink. The default sink drops each event.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.mode.progress = progress;
+        self
+    }
+
     /// Build the disk and store the artifact.
     ///
     /// The function blocks the async thread while it writes files. Use a
@@ -129,6 +138,7 @@ impl DiskBuilder<FromLayers> {
             layers,
             workdir,
             size,
+            progress,
         } = self.mode;
 
         let (directory, _temporary) = match workdir {
@@ -139,8 +149,8 @@ impl DiskBuilder<FromLayers> {
             }
         };
 
-        let image = build_image(layers, &directory, size).await?;
-        StoredDisk::store(store, &image, directory.as_path()).await
+        let image = build_image(layers, &directory, size, &progress).await?;
+        StoredDisk::store_with_progress(store, &image, directory.as_path(), &progress).await
     }
 }
 
@@ -152,8 +162,13 @@ pub(crate) async fn build_image(
     layers: OciLayers,
     directory: &Path,
     size: Option<u64>,
+    progress: &Progress,
 ) -> Result<QcowImage> {
-    let prepared = layers.workdir(directory.to_owned()).prepare().await?;
+    let prepared = layers
+        .progress(progress.clone())
+        .workdir(directory.to_owned())
+        .prepare()
+        .await?;
     let planned = prepared.plan().planned_size();
     let size = match size {
         Some(size) => {
@@ -174,5 +189,5 @@ pub(crate) async fn build_image(
     let image = disk.finish()?;
 
     let qcow_path = directory.join("base.qcow2");
-    convert(image.path(), &qcow_path)
+    convert_with_progress(image.path(), &qcow_path, progress)
 }

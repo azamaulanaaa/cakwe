@@ -4,6 +4,7 @@ mod cli;
 mod convert;
 mod error;
 mod monitor;
+mod progress;
 mod remote;
 mod server;
 mod wire;
@@ -13,7 +14,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::CakweConfig;
-use cakwe_core::{Cakwe, DataDiskName, ImageId, Job, VolumeName};
+use cakwe_core::{Cakwe, DataDiskName, ImageId, VolumeName};
 use clap::Parser;
 
 use cli::{Cli, Command, DataDiskCommand, ImageCommand, RunArgs, VolumeCommand};
@@ -156,15 +157,10 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
 /// Build a manager for one command. Guest network access is enabled.
 ///
 /// The guest network setting has no effect on commands that boot no guest.
-/// The setting matters only for `run`, which uses [`job_cakwe`].
+/// The setting matters only for `run`. The `run` path builds its manager
+/// with the renderer that also prints monitor samples.
 fn cakwe(cli: &Cli) -> Result<Cakwe> {
     build_cakwe(cli, true)
-}
-
-/// Build a manager for one job. The network setting in the job applies at
-/// VM boot.
-fn job_cakwe(cli: &Cli, job: &Job) -> Result<Cakwe> {
-    build_cakwe(cli, job.network)
 }
 
 /// Build a manager with one guest network setting.
@@ -173,6 +169,7 @@ fn build_cakwe(cli: &Cli, network: bool) -> Result<Cakwe> {
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
         .network(network)
+        .progress(progress::TerminalProgress::from_env(cli.quiet, cli.verbose).sink())
         .build()?)
 }
 
@@ -214,13 +211,20 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         convert::job_from_run_args(args)?
     };
 
-    let outcome = job_cakwe(cli, &job)?
+    let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
+    let manager = Cakwe::builder()
+        .store_dir(cli.store_dir())
+        .cache_dir(cli.cache_dir())
+        .network(job.network)
+        .progress(renderer.sink())
+        .build()?;
+    let sample_renderer = renderer.clone();
+    let outcome = manager
         .run_with_monitor_events(
             &job,
             |_result| {},
-            |sample| {
-                let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(stderr, "{}", monitor::format_sample(&sample));
+            move |sample| {
+                sample_renderer.print_line(&monitor::format_sample(&sample));
             },
         )
         .await?;

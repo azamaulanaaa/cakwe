@@ -88,7 +88,13 @@ impl DiskData {
 
         let digest = Digest::from_reader(File::open(&input)?)?;
         let layers = OciLayers::new(self.disk.store().clone()).layer(File::open(&input)?, digest);
-        let image = build_image(layers, directory.path(), None).await?;
+        let image = build_image(
+            layers,
+            directory.path(),
+            None,
+            &cakwe_progress::Progress::noop(),
+        )
+        .await?;
 
         self.disk.save(image.path()).await
     }

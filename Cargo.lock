@@ -236,9 +236,11 @@ version = "0.1.0"
 dependencies = [
  "cakwe-config",
  "cakwe-core",
+ "cakwe-progress",
  "cakwe-proto",
  "cakwe-vm",
  "clap",
+ "terminal_size",
  "thiserror",
  "tokio",
  "tokio-stream",
@@ -271,6 +273,7 @@ dependencies = [
  "anyhow",
  "cakwe-disk",
  "cakwe-image",
+ "cakwe-progress",
  "cakwe-store",
  "cakwe-vm",
  "object_store",
@@ -289,6 +292,7 @@ dependencies = [
  "anyhow",
  "arcbox-ext4",
  "cakwe-image",
+ "cakwe-progress",
  "cakwe-store",
  "flate2",
  "imago",
@@ -306,6 +310,7 @@ dependencies = [
 name = "cakwe-image"
 version = "0.1.0"
 dependencies = [
+ "cakwe-progress",
  "cakwe-store",
  "object_store",
  "oci-client",
@@ -313,6 +318,10 @@ dependencies = [
  "thiserror",
  "tokio",
 ]
+
+[[package]]
+name = "cakwe-progress"
+version = "0.1.0"
 
 [[package]]
 name = "cakwe-proto"
@@ -2822,6 +2831,16 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "terminal_size"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
+dependencies = [
  "rustix",
  "windows-sys 0.61.2",
 ]

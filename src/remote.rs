@@ -22,8 +22,10 @@ use crate::wire;
 pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
     let mut client = connect(cli).await?;
     match &cli.command {
-        Command::Run(args) => run(&mut client, args).await,
+        Command::Run(args) => run(&mut client, args, cli).await,
         Command::Pull { image } => {
+            let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
+            let progress_sink = renderer.sink();
             let mut stream = client
                 .pull_image(Request::new(pb::PullImageRequest {
                     image: image.clone(),
@@ -34,6 +36,11 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
             while let Some(item) = stream.next().await {
                 let event = item.map_err(remote_error)?;
                 match event.event {
+                    Some(pb::pull_image_event::Event::Progress(wire_event)) => {
+                        if let Some(progress_event) = wire::progress_from_proto(wire_event) {
+                            progress_sink.report(&progress_event);
+                        }
+                    }
                     Some(pb::pull_image_event::Event::Completed(reply)) => {
                         let image = reply.image.ok_or_else(|| remote_missing("image"))?;
                         crate::line(format!(
@@ -197,7 +204,7 @@ fn remote_missing(what: &str) -> Error {
 }
 
 /// Run one job on the server. Print each step event as the event arrives.
-async fn run(client: &mut Client, args: &RunArgs) -> Result<i32> {
+async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
     let (job, names) = if let Some(file) = &args.file {
         if args.has_adhoc_options() {
             return Err(Error::ConflictingRunMode);
@@ -217,11 +224,17 @@ async fn run(client: &mut Client, args: &RunArgs) -> Result<i32> {
         .map_err(remote_error)?
         .into_inner();
 
+    let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
+    let progress_sink = renderer.sink();
     let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
     while let Some(item) = stream.next().await {
         let event = item.map_err(remote_error)?;
         match event.event {
+            Some(pb::run_job_event::Event::Progress(wire_event)) => {
+                if let Some(progress_event) = wire::progress_from_proto(wire_event) {
+                    progress_sink.report(&progress_event);
+                }
+            }
             Some(pb::run_job_event::Event::StepFinished(finished)) => {
                 let result = finished
                     .result
@@ -232,43 +245,37 @@ async fn run(client: &mut Client, args: &RunArgs) -> Result<i32> {
                     format!("{} ({})", finished.name, result.program)
                 };
                 if result.timed_out {
-                    writeln!(
-                        stderr,
+                    renderer.print_line(&format!(
                         "step {} ({label}): timed out (exit code {})",
                         finished.index, result.code
-                    )?;
+                    ));
                 } else {
-                    writeln!(
-                        stderr,
+                    renderer.print_line(&format!(
                         "step {} ({label}): exit code {}",
                         finished.index, result.code
-                    )?;
+                    ));
                 }
                 stdout.write_all(&result.stdout)?;
-                stderr.write_all(&result.stderr)?;
+                std::io::stderr().lock().write_all(&result.stderr)?;
                 if result.stdout_truncated || result.stderr_truncated {
-                    writeln!(
-                        stderr,
+                    renderer.print_line(&format!(
                         "step {} ({label}): output was truncated",
                         finished.index
-                    )?;
+                    ));
                 }
                 stdout.flush()?;
-                stderr.flush()?;
             }
             Some(pb::run_job_event::Event::MonitorSample(sample)) => {
                 let sample = wire::monitor_sample_from_proto(sample);
-                writeln!(stderr, "{}", crate::monitor::format_sample(&sample))?;
-                stderr.flush()?;
+                renderer.print_line(&crate::monitor::format_sample(&sample));
             }
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
                 if let Some(report) = finished.report {
                     let report = wire::job_report_from_proto(report);
                     for step in &report.steps {
-                        writeln!(stderr, "{}", crate::monitor::format_step_report(step))?;
+                        renderer.print_line(&crate::monitor::format_step_report(step));
                     }
-                    writeln!(stderr, "{}", crate::monitor::format_job_report(&report))?;
-                    stderr.flush()?;
+                    renderer.print_line(&crate::monitor::format_job_report(&report));
                 }
                 return Ok(finished.exit_code);
             }

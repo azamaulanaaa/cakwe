@@ -8,6 +8,7 @@ use oci_client::manifest::{
 };
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
+use tokio::io::AsyncWrite;
 
 use crate::Digest;
 use crate::error::{Error, Result};
@@ -125,12 +126,15 @@ impl Resolver {
     /// Copy one blob from the registry to a writer.
     ///
     /// The OCI client verifies the compressed digest.
-    pub(crate) async fn pull_blob(
+    pub(crate) async fn pull_blob<W>(
         &self,
         reference: &Reference,
         layer: &LayerMetadata,
-        out: &mut cakwe_store::Writer,
-    ) -> Result<()> {
+        out: &mut W,
+    ) -> Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
         let size = i64::try_from(layer.size).map_err(|_| Error::InvalidLayerSize {
             digest: layer.digest.to_string(),
             size: layer.size.to_string(),

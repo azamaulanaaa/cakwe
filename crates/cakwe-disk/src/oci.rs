@@ -6,7 +6,9 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 use tar::Archive;
 
@@ -43,6 +45,7 @@ pub struct OciLayers {
     store: Store,
     layers: Vec<LayerInput>,
     workdir: Option<PathBuf>,
+    progress: Progress,
 }
 
 /// One layer of the build.
@@ -80,6 +83,8 @@ impl LayerPlan {
 /// The value keeps the temporary files until it is dropped.
 pub struct PreparedLayers {
     files: Vec<PathBuf>,
+    digests: Vec<Digest>,
+    progress: Progress,
     plan: LayerPlan,
     _temporary: Option<tempfile::TempDir>,
 }
@@ -99,8 +104,32 @@ impl PreparedLayers {
     /// Returns [`crate::Error::Format`] when the formatter rejects a layer.
     /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
     pub fn inject(&self, disk: &mut Ext4Disk) -> Result<()> {
-        for path in &self.files {
-            disk.add_tar(File::open(path)?)?;
+        let total = self.files.len();
+        for (index, (path, digest)) in self.files.iter().zip(&self.digests).enumerate() {
+            let digest_text = digest.to_string();
+            self.progress.report(&ProgressEvent::LayerExtractStarted {
+                index,
+                total,
+                digest: digest_text.clone(),
+            });
+            let started = Instant::now();
+            let file = File::open(path)?;
+            let total_bytes = file.metadata()?.len();
+            let reader = CountingRead::new(
+                file,
+                self.progress.clone(),
+                index,
+                total,
+                digest_text.clone(),
+                total_bytes,
+            );
+            disk.add_tar(reader)?;
+            self.progress.report(&ProgressEvent::LayerExtracted {
+                index,
+                total,
+                digest: digest_text,
+                elapsed: started.elapsed(),
+            });
         }
         Ok(())
     }
@@ -113,6 +142,7 @@ impl OciLayers {
             store,
             layers: Vec::new(),
             workdir: None,
+            progress: Progress::noop(),
         }
     }
 
@@ -150,6 +180,12 @@ impl OciLayers {
         self
     }
 
+    /// Set the progress sink. The default sink drops each event.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = progress;
+        self
+    }
+
     /// Materialize and measure the layers.
     /// # Errors
     ///
@@ -162,6 +198,7 @@ impl OciLayers {
             store,
             layers: inputs,
             workdir,
+            progress,
         } = self;
 
         let (directory, temporary) = match workdir {
@@ -173,6 +210,7 @@ impl OciLayers {
         };
 
         let mut files = Vec::with_capacity(inputs.len());
+        let mut digests = Vec::with_capacity(inputs.len());
         let mut measured = 0_u64;
         let mut seed = Vec::new();
 
@@ -213,10 +251,13 @@ impl OciLayers {
             seed.extend_from_slice(digest.to_string().as_bytes());
             seed.push(0);
             files.push(path);
+            digests.push(digest);
         }
 
         Ok(PreparedLayers {
             files,
+            digests,
+            progress,
             plan: LayerPlan {
                 planned: plan_size(measured),
                 seed,
@@ -275,6 +316,79 @@ pub fn file_layer(path: &str, mode: u32, bytes: &[u8]) -> Result<(Digest, Vec<u8
 
     let digest = Digest::from_reader(archive.as_slice())?;
     Ok((digest, archive))
+}
+
+/// The byte count between two extract progress events.
+const REPORT_STEP_BYTES: u64 = 1024 * 1024;
+
+/// A reader that reports each accepted byte count.
+///
+/// The wrapper counts bytes only. It does not change the bytes.
+/// It reports at most one event per [`REPORT_STEP_BYTES`] chunk.
+/// It always reports the chunk that reaches the file size.
+struct CountingRead<R> {
+    inner: R,
+    progress: Progress,
+    index: usize,
+    total: usize,
+    digest: String,
+    total_bytes: u64,
+    done_bytes: u64,
+    last_reported: u64,
+}
+
+impl<R> CountingRead<R> {
+    /// Create a counting reader for one layer file.
+    fn new(
+        inner: R,
+        progress: Progress,
+        index: usize,
+        total: usize,
+        digest: String,
+        total_bytes: u64,
+    ) -> Self {
+        Self {
+            inner,
+            progress,
+            index,
+            total,
+            digest,
+            total_bytes,
+            done_bytes: 0,
+            last_reported: 0,
+        }
+    }
+
+    /// Report progress when the byte step or the end is reached.
+    fn report_if_due(&mut self) {
+        let due = self.done_bytes.saturating_sub(self.last_reported) >= REPORT_STEP_BYTES
+            || (self.total_bytes > 0 && self.done_bytes >= self.total_bytes);
+        if !due {
+            return;
+        }
+        self.last_reported = self.done_bytes;
+        self.progress.report(&ProgressEvent::LayerExtractProgress {
+            index: self.index,
+            total: self.total,
+            digest: self.digest.clone(),
+            done_bytes: self.done_bytes,
+            total_bytes: self.total_bytes,
+        });
+    }
+}
+
+impl<R> Read for CountingRead<R>
+where
+    R: Read,
+{
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.done_bytes = self.done_bytes.saturating_add(count as u64);
+        if count > 0 {
+            self.report_if_due();
+        }
+        Ok(count)
+    }
 }
 
 /// Return the bytes that one layer needs in the image.

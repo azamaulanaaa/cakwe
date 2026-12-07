@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use cakwe_config::CakweConfig;
 use cakwe_core::{
     DataDisk, DataDiskName, DataMount, HostDiskUsage, Image, Job, JobReport, MountStepReport,
-    MountUsage, Outcome, Step, StepReport, StepResult, VmMonitorSample, Volume, VolumeName,
+    MountUsage, Outcome, ProgressEvent, Step, StepReport, StepResult, VmMonitorSample, Volume,
+    VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -339,6 +340,290 @@ pub(crate) fn monitor_sample_from_proto(sample: cakwe_proto::pb::MonitorSample) 
     }
 }
 
+/// Convert one progress event to a wire progress event.
+///
+/// Fields that the event kind does not use stay at the zero value.
+pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::ProgressEvent {
+    use cakwe_proto::pb::ProgressKind;
+
+    let mut wire = cakwe_proto::pb::ProgressEvent {
+        kind: ProgressKind::Unspecified as i32,
+        ..Default::default()
+    };
+    match event {
+        ProgressEvent::PullStarted { reference } => {
+            wire.kind = ProgressKind::PullStarted as i32;
+            wire.reference = reference.clone();
+        }
+        ProgressEvent::ManifestResolved {
+            manifest_digest,
+            platform,
+            layers,
+            total_layer_bytes,
+        } => {
+            wire.kind = ProgressKind::ManifestResolved as i32;
+            wire.manifest_digest = manifest_digest.clone();
+            wire.platform = platform.clone();
+            wire.layers = count32(*layers);
+            wire.total_bytes = *total_layer_bytes;
+        }
+        ProgressEvent::LayerDownloadStarted {
+            index,
+            total,
+            digest,
+            size,
+        } => {
+            wire.kind = ProgressKind::LayerDownloadStarted as i32;
+            wire.index = count32(*index);
+            wire.total = count32(*total);
+            wire.digest = digest.clone();
+            wire.size = *size;
+        }
+        ProgressEvent::LayerDownloadProgress {
+            index,
+            total,
+            digest,
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::LayerDownloadProgress as i32;
+            wire.index = count32(*index);
+            wire.total = count32(*total);
+            wire.digest = digest.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::LayerDownloaded {
+            index,
+            total,
+            digest,
+            size,
+            elapsed,
+        } => {
+            wire.kind = ProgressKind::LayerDownloaded as i32;
+            wire.index = count32(*index);
+            wire.total = count32(*total);
+            wire.digest = digest.clone();
+            wire.size = *size;
+            wire.elapsed_millis = millis(*elapsed);
+        }
+        ProgressEvent::LayerCached {
+            index,
+            total,
+            digest,
+            size,
+        } => {
+            wire.kind = ProgressKind::LayerCached as i32;
+            wire.index = count32(*index);
+            wire.total = count32(*total);
+            wire.digest = digest.clone();
+            wire.size = *size;
+        }
+        ProgressEvent::PullFinished {
+            reference,
+            manifest_digest,
+            downloaded,
+            cached,
+            image_existed,
+        } => {
+            wire.kind = ProgressKind::PullFinished as i32;
+            wire.reference = reference.clone();
+            wire.manifest_digest = manifest_digest.clone();
+            wire.downloaded = count32(*downloaded);
+            wire.cached = count32(*cached);
+            wire.image_existed = *image_existed;
+        }
+        ProgressEvent::BaseDiskBuildStarted {
+            reference,
+            manifest_digest,
+            layers,
+        } => {
+            wire.kind = ProgressKind::BaseDiskBuildStarted as i32;
+            wire.reference = reference.clone();
+            wire.manifest_digest = manifest_digest.clone();
+            wire.layers = count32(*layers);
+        }
+        ProgressEvent::LayerExtractStarted {
+            index,
+            total,
+            digest,
+        } => {
+            wire.kind = ProgressKind::LayerExtractStarted as i32;
+            wire.index = count32(*index);
+            wire.total = count32(*total);
+            wire.digest = digest.clone();
+        }
+        ProgressEvent::LayerExtractProgress {
+            index,
+            total,
+            digest,
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::LayerExtractProgress as i32;
+            wire.index = count32(*index);
+            wire.total = count32(*total);
+            wire.digest = digest.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::LayerExtracted {
+            index,
+            total,
+            digest,
+            elapsed,
+        } => {
+            wire.kind = ProgressKind::LayerExtracted as i32;
+            wire.index = count32(*index);
+            wire.total = count32(*total);
+            wire.digest = digest.clone();
+            wire.elapsed_millis = millis(*elapsed);
+        }
+        ProgressEvent::DiskConvertProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::DiskConvertProgress as i32;
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::DiskStored {
+            virtual_bytes,
+            stored_bytes,
+        } => {
+            wire.kind = ProgressKind::DiskStored as i32;
+            wire.virtual_bytes = *virtual_bytes;
+            wire.stored_bytes = *stored_bytes;
+        }
+        ProgressEvent::BaseDiskReady {
+            manifest_digest,
+            virtual_bytes,
+            stored_bytes,
+        } => {
+            wire.kind = ProgressKind::BaseDiskReady as i32;
+            wire.manifest_digest = manifest_digest.clone();
+            wire.virtual_bytes = *virtual_bytes;
+            wire.stored_bytes = *stored_bytes;
+        }
+        ProgressEvent::BaseDiskCached { manifest_digest } => {
+            wire.kind = ProgressKind::BaseDiskCached as i32;
+            wire.manifest_digest = manifest_digest.clone();
+        }
+        _ => {}
+    }
+    wire
+}
+
+/// Convert one wire progress event to a progress event.
+///
+/// The function returns `None` for an unspecified or unknown kind.
+/// A client can ignore a future kind from a newer server.
+pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Option<ProgressEvent> {
+    use cakwe_proto::pb::ProgressKind;
+
+    let index = wire.index as usize;
+    let total = wire.total as usize;
+    let elapsed = duration_from_millis(wire.elapsed_millis);
+    let event = match wire.kind {
+        x if x == ProgressKind::PullStarted as i32 => ProgressEvent::PullStarted {
+            reference: wire.reference,
+        },
+        x if x == ProgressKind::ManifestResolved as i32 => ProgressEvent::ManifestResolved {
+            manifest_digest: wire.manifest_digest,
+            platform: wire.platform,
+            layers: wire.layers as usize,
+            total_layer_bytes: wire.total_bytes,
+        },
+        x if x == ProgressKind::LayerDownloadStarted as i32 => {
+            ProgressEvent::LayerDownloadStarted {
+                index,
+                total,
+                digest: wire.digest,
+                size: wire.size,
+            }
+        }
+        x if x == ProgressKind::LayerDownloadProgress as i32 => {
+            ProgressEvent::LayerDownloadProgress {
+                index,
+                total,
+                digest: wire.digest,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+            }
+        }
+        x if x == ProgressKind::LayerDownloaded as i32 => ProgressEvent::LayerDownloaded {
+            index,
+            total,
+            digest: wire.digest,
+            size: wire.size,
+            elapsed,
+        },
+        x if x == ProgressKind::LayerCached as i32 => ProgressEvent::LayerCached {
+            index,
+            total,
+            digest: wire.digest,
+            size: wire.size,
+        },
+        x if x == ProgressKind::PullFinished as i32 => ProgressEvent::PullFinished {
+            reference: wire.reference,
+            manifest_digest: wire.manifest_digest,
+            downloaded: wire.downloaded as usize,
+            cached: wire.cached as usize,
+            image_existed: wire.image_existed,
+        },
+        x if x == ProgressKind::BaseDiskBuildStarted as i32 => {
+            ProgressEvent::BaseDiskBuildStarted {
+                reference: wire.reference,
+                manifest_digest: wire.manifest_digest,
+                layers: wire.layers as usize,
+            }
+        }
+        x if x == ProgressKind::LayerExtractStarted as i32 => ProgressEvent::LayerExtractStarted {
+            index,
+            total,
+            digest: wire.digest,
+        },
+        x if x == ProgressKind::LayerExtractProgress as i32 => {
+            ProgressEvent::LayerExtractProgress {
+                index,
+                total,
+                digest: wire.digest,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+            }
+        }
+        x if x == ProgressKind::LayerExtracted as i32 => ProgressEvent::LayerExtracted {
+            index,
+            total,
+            digest: wire.digest,
+            elapsed,
+        },
+        x if x == ProgressKind::DiskConvertProgress as i32 => ProgressEvent::DiskConvertProgress {
+            done_bytes: wire.done_bytes,
+            total_bytes: wire.total_bytes,
+        },
+        x if x == ProgressKind::DiskStored as i32 => ProgressEvent::DiskStored {
+            virtual_bytes: wire.virtual_bytes,
+            stored_bytes: wire.stored_bytes,
+        },
+        x if x == ProgressKind::BaseDiskReady as i32 => ProgressEvent::BaseDiskReady {
+            manifest_digest: wire.manifest_digest,
+            virtual_bytes: wire.virtual_bytes,
+            stored_bytes: wire.stored_bytes,
+        },
+        x if x == ProgressKind::BaseDiskCached as i32 => ProgressEvent::BaseDiskCached {
+            manifest_digest: wire.manifest_digest,
+        },
+        _ => return None,
+    };
+    Some(event)
+}
+
+/// Convert a count to the wire count type. A huge count becomes the maximum.
+fn count32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
 /// Convert one core host disk usage to a wire host disk usage.
 fn host_disk_to_proto(disk: &HostDiskUsage) -> cakwe_proto::pb::HostDiskUsage {
     cakwe_proto::pb::HostDiskUsage {
@@ -441,11 +726,12 @@ pub(crate) fn data_disk_to_proto(disk: &DataDisk) -> cakwe_proto::pb::DataDisk {
 mod tests {
     use super::{
         config_step_names, job_from_proto, job_report_from_proto, job_report_to_proto,
-        job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto,
+        job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto, progress_from_proto,
+        progress_to_proto,
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
-    use cakwe_core::{DataMount, Job, Step, VolumeName};
+    use cakwe_core::{DataMount, Job, ProgressEvent, Step, VolumeName};
 
     #[test]
     fn job_round_trips_through_the_wire() -> Result<()> {
@@ -617,5 +903,51 @@ mod tests {
         assert_eq!(back.ram_alloc_bytes, Some(2048));
         assert_eq!(back.ram_percent, Some(50.0));
         assert_eq!(back.mounts[0].used_bytes, 2048);
+    }
+
+    #[test]
+    fn progress_events_round_trip_through_the_wire() {
+        let events = [
+            ProgressEvent::PullStarted {
+                reference: "docker.io/library/alpine:3.20".to_owned(),
+            },
+            ProgressEvent::LayerDownloadProgress {
+                index: 0,
+                total: 2,
+                digest: "sha256:abc".to_owned(),
+                done_bytes: 512,
+                total_bytes: 1024,
+            },
+            ProgressEvent::PullFinished {
+                reference: "docker.io/library/alpine:3.20".to_owned(),
+                manifest_digest: "sha256:def".to_owned(),
+                downloaded: 1,
+                cached: 1,
+                image_existed: false,
+            },
+            ProgressEvent::BaseDiskReady {
+                manifest_digest: "sha256:def".to_owned(),
+                virtual_bytes: 4096,
+                stored_bytes: 1024,
+            },
+        ];
+
+        for event in &events {
+            let back = progress_from_proto(progress_to_proto(event));
+            assert_eq!(
+                back.as_ref(),
+                Some(event),
+                "event must round-trip: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_progress_kind_is_ignored() {
+        let back = progress_from_proto(cakwe_proto::pb::ProgressEvent {
+            kind: 999,
+            ..Default::default()
+        });
+        assert_eq!(back, None, "an unknown kind must not map to an event");
     }
 }

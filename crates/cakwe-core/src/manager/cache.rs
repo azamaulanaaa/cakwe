@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use cakwe_disk::DiskBuilder;
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 
 use super::agent::Agent;
@@ -59,22 +60,33 @@ pub(crate) async fn base_disk(
     bases: &Path,
     image: &ImageRecord,
     agent: &Agent,
+    progress: &Progress,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(bases).await?;
 
     let key = base_key(&image.id(), agent.digest());
     let path = bases.join(format!("{key}{SUFFIX}"));
     if tokio::fs::try_exists(&path).await? {
+        progress.report(&ProgressEvent::BaseDiskCached {
+            manifest_digest: image.manifest.to_string(),
+        });
         return Ok(path);
     }
 
+    progress.report(&ProgressEvent::BaseDiskBuildStarted {
+        reference: image.reference.clone(),
+        manifest_digest: image.manifest.to_string(),
+        layers: image.layers.len(),
+    });
     let (bytes, digest) = agent.layer();
     let store = store.clone();
     let layers = image.layers.clone();
+    let build_progress = progress.clone();
     let disk = build_on_blocking_thread(move || async move {
         DiskBuilder::new(store)
             .stored_layers(layers)
             .layer(bytes, digest)
+            .progress(build_progress)
             .build()
             .await
     })
@@ -88,6 +100,11 @@ pub(crate) async fn base_disk(
         .tempfile_in(bases)?;
     disk.write(temporary.path()).await?;
     temporary.persist(&path).map_err(|error| error.error)?;
+    progress.report(&ProgressEvent::BaseDiskReady {
+        manifest_digest: image.manifest.to_string(),
+        virtual_bytes: disk.size(),
+        stored_bytes: disk.stored_size(),
+    });
 
     Ok(path)
 }

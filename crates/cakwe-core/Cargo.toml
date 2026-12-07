@@ -13,6 +13,7 @@ workspace = true
 object_store = "0.14"
 cakwe-disk = { path = "../cakwe-disk" }
 cakwe-image = { path = "../cakwe-image" }
+cakwe-progress = { path = "../cakwe-progress" }
 cakwe-store = { path = "../cakwe-store" }
 cakwe-vm = { path = "../cakwe-vm" }
 serde = { version = "1", features = ["derive"] }

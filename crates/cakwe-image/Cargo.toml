@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
+cakwe-progress = { path = "../cakwe-progress" }
 cakwe-store = { path = "../cakwe-store" }
 serde_json = "1"
 thiserror = "2"

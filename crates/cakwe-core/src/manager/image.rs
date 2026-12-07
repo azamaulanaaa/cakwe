@@ -1,6 +1,7 @@
 //! Image stage: resolve and pull an image, and keep the local image index.
 
 use cakwe_image::{ImageBuilder, PulledImage};
+use cakwe_progress::Progress;
 use cakwe_store::{Digest, Store};
 use serde::{Deserialize, Serialize};
 
@@ -15,16 +16,27 @@ const PREFIX: &str = "images.";
 /// The record replaces any earlier record for the same normalized reference, so
 /// a moved tag points at its new manifest. The record is written only after the
 /// layers and the manifest are in the store.
-pub(crate) async fn pull(store: &Store, reference: &str) -> Result<ImageRecord> {
-    let pulled = resolve(store, reference).await?;
+pub(crate) async fn pull(
+    store: &Store,
+    reference: &str,
+    progress: &Progress,
+) -> Result<ImageRecord> {
+    let pulled = resolve(store, reference, progress).await?;
     let record = ImageRecord::from_pulled(&pulled);
     save(store, &record).await?;
     Ok(record)
 }
 
 /// Pull `reference` into `store` and return the resolved image.
-pub(crate) async fn resolve(store: &Store, reference: &str) -> Result<PulledImage> {
-    Ok(ImageBuilder::new(reference, store.clone())?.pull().await?)
+pub(crate) async fn resolve(
+    store: &Store,
+    reference: &str,
+    progress: &Progress,
+) -> Result<PulledImage> {
+    Ok(ImageBuilder::new(reference, store.clone())?
+        .progress(progress.clone())
+        .pull()
+        .await?)
 }
 
 /// Write the index record for `record`.

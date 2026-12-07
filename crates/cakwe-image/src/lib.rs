@@ -50,6 +50,7 @@ pub mod platform;
 pub mod resolve;
 
 pub use builder::{ImageBuilder, PulledImage};
+pub use cakwe_progress::{Progress, ProgressEvent};
 pub use cakwe_store::{Digest, Store};
 pub use error::{Error, PlatformError, Result};
 pub use metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};

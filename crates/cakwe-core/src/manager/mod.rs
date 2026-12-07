@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cakwe_disk::{CACHE_PREFIX, DATA_PREFIX, DiskCache, DiskData, create_job};
+use cakwe_progress::Progress;
 use cakwe_store::Store;
 use object_store::local::LocalFileSystem;
 use tokio::io::AsyncRead;
@@ -72,6 +73,7 @@ pub struct Cakwe {
     idle: Option<Vec<String>>,
     network: bool,
     agent: Arc<Agent>,
+    progress: Progress,
 }
 
 impl std::fmt::Debug for Cakwe {
@@ -80,6 +82,7 @@ impl std::fmt::Debug for Cakwe {
             .field("cache_dir", &self.cache_dir)
             .field("idle", &self.idle)
             .field("network", &self.network)
+            .field("progress", &self.progress)
             .field("agent", &self.agent.digest())
             .finish_non_exhaustive()
     }
@@ -139,7 +142,23 @@ impl Cakwe {
     /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
     /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn pull(&self, reference: &str) -> Result<Image> {
-        Ok(image::pull(&self.store, reference).await?.image())
+        self.pull_with_progress(reference, self.progress.clone())
+            .await
+    }
+
+    /// Pull `reference` and report progress to `progress`.
+    ///
+    /// The function behaves like [`Cakwe::pull`]. The sink in `progress`
+    /// replaces the sink from [`CakweBuilder::progress`] for this pull.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Image`] when the image stage fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    pub async fn pull_with_progress(&self, reference: &str, progress: Progress) -> Result<Image> {
+        Ok(image::pull(&self.store, reference, &progress)
+            .await?
+            .image())
     }
 
     /// Return one image from the local index.
@@ -504,15 +523,15 @@ impl Cakwe {
     }
 
     /// Load `id` and materialize its base disk.
-    async fn prepare(&self, id: &ImageId) -> Result<Prepared> {
+    async fn prepare(&self, id: &ImageId, progress: &Progress) -> Result<Prepared> {
         let record = image::load(&self.store, id).await?;
-        self.prepare_record(&record).await
+        self.prepare_record(&record, progress).await
     }
 
     /// Materialize the base disk for a record that is already loaded.
-    async fn prepare_record(&self, record: &ImageRecord) -> Result<Prepared> {
+    async fn prepare_record(&self, record: &ImageRecord, progress: &Progress) -> Result<Prepared> {
         let bases = self.cache_dir.join("bases");
-        let base = cache::base_disk(&self.store, &bases, record, &self.agent).await?;
+        let base = cache::base_disk(&self.store, &bases, record, &self.agent, progress).await?;
         Ok(Prepared {
             info: record.image(),
             base,
@@ -560,7 +579,33 @@ impl Cakwe {
         volumes: &[VolumeName],
         data: &[DataMount],
     ) -> Result<VmSession> {
-        let prepared = self.prepare(id).await?;
+        self.boot_with_progress(id, volumes, data, self.progress.clone())
+            .await
+    }
+
+    /// Boot the indexed image and report progress to `progress`.
+    ///
+    /// The function behaves like [`Cakwe::boot`]. The sink in `progress`
+    /// replaces the sink from [`CakweBuilder::progress`] for this boot.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
+    /// Returns [`crate::Error::VolumeNotFound`] when a volume is not stored.
+    /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
+    /// Returns [`crate::Error::DataDiskNotFound`] when a data disk is not stored.
+    /// Returns [`crate::Error::InvalidMountPath`] when a data mount path is not valid.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    pub async fn boot_with_progress(
+        &self,
+        id: &ImageId,
+        volumes: &[VolumeName],
+        data: &[DataMount],
+        progress: Progress,
+    ) -> Result<VmSession> {
+        let prepared = self.prepare(id, &progress).await?;
         let (directory, attached) = self.prepare_volumes(volumes).await?;
         let attached_data =
             data::attach(&self.store, directory.path(), data, attached.len()).await?;
@@ -708,7 +753,8 @@ impl Cakwe {
         job: &Job,
         on_step: impl FnMut(StepResult) + Send + 'static,
     ) -> Result<Outcome> {
-        self.run_job(job, Some(Box::new(on_step)), None).await
+        self.run_job(job, Some(Box::new(on_step)), None, self.progress.clone())
+            .await
     }
 
     /// Pull `job.image`, prepare it, and run the steps in one VM. Call
@@ -739,6 +785,33 @@ impl Cakwe {
         on_step: impl FnMut(StepResult) + Send + 'static,
         on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
     ) -> Result<Outcome> {
+        self.run_with_progress_events(job, on_step, on_sample, self.progress.clone())
+            .await
+    }
+
+    /// Pull `job.image`, prepare it, and run the steps in one VM.
+    ///
+    /// The function behaves like [`Cakwe::run_with_monitor_events`]. It also
+    /// reports the pull and base disk steps to `progress`. The sink in
+    /// `progress` replaces the sink from [`CakweBuilder::progress`] here.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
+    /// or step variable name is not valid.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
+    /// or step variable value contains a NUL byte.
+    /// Returns [`crate::Error::Image`] when the image stage fails.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    pub async fn run_with_progress_events(
+        &self,
+        job: &Job,
+        on_step: impl FnMut(StepResult) + Send + 'static,
+        on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
+        progress: Progress,
+    ) -> Result<Outcome> {
         let cell = Arc::new(Mutex::new(Some(on_sample)));
         let sink: SampleSink = Arc::new(move |sample| {
             let mut callback = match cell.lock() {
@@ -755,7 +828,8 @@ impl Cakwe {
                 *slot = Some(callback_inner);
             }
         });
-        self.run_job(job, Some(Box::new(on_step)), Some(sink)).await
+        self.run_job(job, Some(Box::new(on_step)), Some(sink), progress)
+            .await
     }
 
     /// Run one job with the step sink and the sample sink.
@@ -764,13 +838,14 @@ impl Cakwe {
         job: &Job,
         on_step: Option<StepSink>,
         on_sample: Option<SampleSink>,
+        progress: Progress,
     ) -> Result<Outcome> {
         if job.image.trim().is_empty() {
             return Err(Error::MissingImage);
         }
 
-        let record = image::pull(&self.store, &job.image).await?;
-        let prepared = self.prepare_record(&record).await?;
+        let record = image::pull(&self.store, &job.image, &progress).await?;
+        let prepared = self.prepare_record(&record, &progress).await?;
         let env = SessionEnv {
             image_env: Vec::new(),
             env: job.env.clone(),
@@ -821,7 +896,7 @@ impl Cakwe {
         data: &[DataMount],
     ) -> Result<Outcome> {
         let record = image::load(&self.store, id).await?;
-        let prepared = self.prepare_record(&record).await?;
+        let prepared = self.prepare_record(&record, &self.progress).await?;
         let (results, step_reports, job_report) = self
             .execute(
                 prepared,
@@ -944,7 +1019,7 @@ type StepSink = Box<dyn FnMut(StepResult) + Send>;
 /// The sink that receives each measured sample during a run.
 type SampleSink = session::SampleSink;
 
-/// The two optional callbacks for one job run.
+/// The callbacks for one job run.
 #[derive(Default)]
 struct JobSinks {
     /// The callback for each finished step.
@@ -983,6 +1058,7 @@ pub struct CakweBuilder {
     cache_dir: Option<PathBuf>,
     idle: Option<Vec<String>>,
     network: Option<bool>,
+    progress: Option<Progress>,
 }
 
 /// Where the object store comes from.
@@ -1051,6 +1127,15 @@ impl CakweBuilder {
         self
     }
 
+    /// Set the progress sink for pull and base disk steps.
+    ///
+    /// The default sink drops each event. A per-call progress method
+    /// replaces this sink for that one call. The last call wins.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
     /// Build the manager.
     ///
     /// Fails when the store or the cache directory is missing. Creates the
@@ -1082,6 +1167,7 @@ impl CakweBuilder {
             idle,
             network,
             agent,
+            progress: self.progress.unwrap_or_default(),
         })
     }
 }

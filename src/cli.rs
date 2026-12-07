@@ -46,6 +46,14 @@ pub(crate) struct Cli {
     )]
     pub(crate) token: Option<String>,
 
+    /// Do not show pull and disk progress.
+    #[arg(short = 'q', long = "quiet", conflicts_with = "verbose")]
+    pub(crate) quiet: bool,
+
+    /// Show cached layers and disk details in the progress output.
+    #[arg(long = "verbose")]
+    pub(crate) verbose: bool,
+
     /// The command to run.
     #[command(subcommand)]
     pub(crate) command: Command,
@@ -549,6 +557,20 @@ mod tests {
         assert_eq!(args.listen.to_string(), "127.0.0.1:50051");
         assert!(!args.no_network);
         assert_eq!(args.token.as_deref(), Some("secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_quiet_and_verbose_flags() -> Result<(), clap::Error> {
+        let quiet = Cli::try_parse_from(["cakwe", "-q", "images"])?;
+        assert!(quiet.quiet);
+        assert!(!quiet.verbose);
+
+        let verbose = Cli::try_parse_from(["cakwe", "--verbose", "pull", "alpine:3.20"])?;
+        assert!(!verbose.quiet);
+        assert!(verbose.verbose);
+
+        assert!(Cli::try_parse_from(["cakwe", "-q", "--verbose", "images"]).is_err());
         Ok(())
     }
 

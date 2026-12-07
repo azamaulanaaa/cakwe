@@ -13,6 +13,7 @@ workspace = true
 arcbox-ext4 = { git = "https://github.com/arcboxlabs/ext4-rs", rev = "9e715f6911d31656e960dc1cabe543930de82724" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 imago = { version = "0.2.6", default-features = false, features = ["sync"] }
+cakwe-progress = { path = "../cakwe-progress" }
 cakwe-store = { path = "../cakwe-store" }
 ruzstd = "0.9"
 sha2 = "0.10"

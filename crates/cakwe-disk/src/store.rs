@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -34,6 +35,23 @@ impl StoredDisk {
     /// Returns [`crate::Error::Io`] when a file operation fails.
     /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn store(store: Store, image: &QcowImage, workdir: &Path) -> Result<Self> {
+        Self::store_with_progress(store, image, workdir, &Progress::noop()).await
+    }
+
+    /// Compress a qcow2 image and store it. Report the stored artifact.
+    ///
+    /// The function writes the gzip archive into `workdir`, stores it, and
+    /// returns the handle.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    pub async fn store_with_progress(
+        store: Store,
+        image: &QcowImage,
+        workdir: &Path,
+        progress: &Progress,
+    ) -> Result<Self> {
         let archive = workdir.join("base.qcow2.gz");
         let stored_size = compress(image.path(), &archive)?;
 
@@ -41,6 +59,10 @@ impl StoredDisk {
         let file = tokio::fs::File::open(&archive).await?;
         store.put(&digest, file).await?;
 
+        progress.report(&ProgressEvent::DiskStored {
+            virtual_bytes: image.size(),
+            stored_bytes: stored_size,
+        });
         Ok(Self {
             store,
             digest,

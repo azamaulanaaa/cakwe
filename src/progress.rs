@@ -1,0 +1,832 @@
+//! Docker-style progress lines for the main crate.
+//!
+//! The renderer writes to standard error only. Standard output stays
+//! free for result lines and guest output. A terminal shows one active
+//! line that updates in place. Each finished layer keeps one line.
+//! A pipe or CI log shows the same finished lines without updates.
+//! Layer lines form one table. The colon after each layer label sits
+//! in the same column on each layer line. Other lines keep the natural
+//! Docker form. The width query runs on each draw. A resize takes
+//! effect on the next draw.
+//!
+//! The lines use ASCII only. The sink must not panic.
+//! A write error drops the line and does not stop the work.
+
+use std::io::{IsTerminal, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use cakwe_progress::{Progress, ProgressEvent};
+
+/// The byte count in one GiB for display conversion.
+const GIB_BYTES: f64 = 1_073_741_824.0;
+/// The byte count in one MiB for display conversion.
+const MIB_BYTES: f64 = 1_048_576.0;
+/// The byte count in one KiB for display conversion.
+const KIB_BYTES: f64 = 1_024.0;
+/// The width of one progress bar at the default terminal width.
+const BAR_WIDTH: usize = 24;
+/// The most cells one progress bar can take on a wide terminal.
+const MAX_BAR_WIDTH: usize = 48;
+/// The layer label column width. Each layer colon sits after this
+/// many cells. The layer lines form one table. Other lines do not
+/// take part in the table and keep their natural form.
+const LAYER_LABEL_WIDTH: usize = 12;
+/// The gap between two animated line updates.
+const DRAW_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How the renderer writes progress lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Write no progress lines. Result lines and errors still show.
+    Quiet,
+    /// Write one plain line per finished stage or layer. Use for pipes and CI.
+    Plain,
+    /// Update one active line in place. Use for a terminal.
+    Animated,
+}
+
+/// The mutable state for one renderer.
+#[derive(Debug, Default)]
+struct State {
+    /// The active animated line, if one is on the terminal now.
+    active: Option<String>,
+    /// The time of the last animated update.
+    last_drawn: Option<Instant>,
+    /// The image layer count from the base disk start event.
+    base_layers: Option<usize>,
+}
+
+/// A progress renderer for standard error.
+pub(crate) struct TerminalProgress {
+    /// The output mode for this renderer.
+    mode: Mode,
+    /// Show cached layers and disk details.
+    verbose: bool,
+    /// The renderer state behind one lock.
+    state: Mutex<State>,
+}
+
+impl TerminalProgress {
+    /// Create a renderer from quiet and verbose flags and the terminal.
+    ///
+    /// A pipe, a CI run, or `TERM=dumb` selects plain lines.
+    /// A terminal selects animated lines. Quiet selects no lines.
+    pub(crate) fn from_env(quiet: bool, verbose: bool) -> Arc<Self> {
+        let is_tty = std::io::stderr().is_terminal();
+        let in_ci = env_present("CI") || env_present("GITHUB_ACTIONS");
+        let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+        Arc::new(Self::with_mode(
+            select_mode(quiet, is_tty, in_ci, dumb),
+            verbose,
+        ))
+    }
+
+    /// Create a renderer with one mode. Tests use this constructor.
+    fn with_mode(mode: Mode, verbose: bool) -> Self {
+        Self {
+            mode,
+            verbose,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Return a sink that sends each event to this renderer.
+    pub(crate) fn sink(self: &Arc<Self>) -> Progress {
+        let renderer = self.clone();
+        Progress::from_fn(move |event| renderer.report_event(event))
+    }
+
+    /// Write one finished line to standard error.
+    ///
+    /// An active animated line clears first. It draws again after.
+    /// Quiet mode still writes the line. The line is not progress.
+    pub(crate) fn print_line(&self, line: &str) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        let width = terminal_width();
+        let mut stderr = std::io::stderr().lock();
+        if self.mode == Mode::Animated
+            && let Some(active) = &state.active
+        {
+            clear_active(&mut stderr, active, width);
+        }
+        let _ = writeln!(stderr, "{line}");
+        if self.mode == Mode::Animated
+            && let Some(active) = &state.active
+        {
+            let redrawn = fit_line(active, width);
+            let _ = write!(stderr, "\r\u{1b}[K{redrawn}");
+        }
+        let _ = stderr.flush();
+    }
+
+    /// Render one progress event.
+    fn report_event(&self, event: &ProgressEvent) {
+        if self.mode == Mode::Quiet {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if self.mode == Mode::Animated {
+            let width = terminal_width();
+            if let Some(raw_line) = transient_line(event, &state, self.verbose, width) {
+                let due = state
+                    .last_drawn
+                    .is_none_or(|drawn| drawn.elapsed() >= DRAW_GAP);
+                if !due {
+                    return;
+                }
+                let line = fit_line(&raw_line, width);
+                state.last_drawn = Some(Instant::now());
+                state.active = Some(line.clone());
+                let mut stderr = std::io::stderr().lock();
+                let _ = write!(stderr, "\r\u{1b}[K{line}");
+                let _ = stderr.flush();
+                return;
+            }
+        }
+        let lines = pinned_lines(event, &mut state, self.verbose);
+        if lines.is_empty() {
+            return;
+        }
+        let mut stderr = std::io::stderr().lock();
+        if self.mode == Mode::Animated && state.active.is_some() {
+            let width = terminal_width();
+            if let Some(active) = &state.active {
+                clear_active(&mut stderr, active, width);
+            }
+            state.active = None;
+        }
+        for line in &lines {
+            let _ = writeln!(stderr, "{line}");
+        }
+        let _ = stderr.flush();
+    }
+}
+
+impl Drop for TerminalProgress {
+    /// Clear the active line when the last renderer reference drops.
+    ///
+    /// A failed pull or build can stop with an active line on screen.
+    /// The drop clears that line before the caller prints the error.
+    fn drop(&mut self) {
+        if self.mode != Mode::Animated {
+            return;
+        }
+        let Ok(state) = self.state.get_mut() else {
+            return;
+        };
+        if let Some(active) = &state.active {
+            let width = terminal_width();
+            let mut stderr = std::io::stderr().lock();
+            clear_active(&mut stderr, active, width);
+            let _ = stderr.flush();
+        }
+    }
+}
+
+/// Pick the output mode from the flag and terminal facts.
+fn select_mode(quiet: bool, is_tty: bool, in_ci: bool, dumb_term: bool) -> Mode {
+    if quiet {
+        return Mode::Quiet;
+    }
+    if in_ci || dumb_term || !is_tty {
+        return Mode::Plain;
+    }
+    Mode::Animated
+}
+
+/// Return `true` when the variable has a value. An empty value is absent.
+fn env_present(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// Return the current terminal width in columns.
+///
+/// The query runs on each draw. A resize takes effect on the
+/// next draw. The function returns `None` when no width is known.
+fn terminal_width() -> Option<usize> {
+    #[cfg(any(unix, windows))]
+    let size = terminal_size::terminal_size_of(std::io::stderr());
+    #[cfg(not(any(unix, windows)))]
+    let size = terminal_size::terminal_size();
+    let (width, _height) = size?;
+    if width.0 == 0 {
+        return None;
+    }
+    Some(usize::from(width.0))
+}
+
+/// Cut a line so the terminal does not wrap it.
+///
+/// The function keeps one column free at the right edge.
+/// Many terminals wrap at the last column and spoil the clear.
+fn fit_line(line: &str, width: Option<usize>) -> String {
+    match width {
+        Some(width) => line.chars().take(width.saturating_sub(1)).collect(),
+        None => line.to_owned(),
+    }
+}
+
+/// Count the rows that a line takes at the current width.
+fn rows_for(line: &str, width: Option<usize>) -> usize {
+    let usable = width.unwrap_or(80).saturating_sub(1).max(1);
+    line.chars().count().div_ceil(usable)
+}
+
+/// Clear each row of the active line. Leave the cursor at the top row.
+///
+/// A resize can split one drawn line across rows. The function counts
+/// the rows at the current width and clears each row.
+fn clear_active(stderr: &mut impl Write, active: &str, width: Option<usize>) {
+    let rows = rows_for(active, width);
+    if rows == 0 {
+        return;
+    }
+    if rows > 1 {
+        let _ = write!(stderr, "\u{1b}[{}A", rows - 1);
+    }
+    for row in 0..rows {
+        let _ = write!(stderr, "\r\u{1b}[K");
+        if row + 1 < rows {
+            let _ = write!(stderr, "\u{1b}[B");
+        }
+    }
+    if rows > 1 {
+        let _ = write!(stderr, "\u{1b}[{}A", rows - 1);
+    }
+}
+
+/// Format one layer line with the colon in the layer column.
+///
+/// Each layer line takes part in the layer table. The label gets
+/// padded to [`LAYER_LABEL_WIDTH`] cells. Each colon then sits in
+/// the same column on each layer line.
+fn layer_line(digest: &str, message: &str) -> String {
+    format!(
+        "{:<width$}: {message}",
+        short_digest(digest),
+        width = LAYER_LABEL_WIDTH
+    )
+}
+
+/// Return the first 12 hex characters of a digest.
+fn short_digest(digest: &str) -> String {
+    let hex = digest.rsplit(':').next().unwrap_or(digest);
+    hex.chars().take(12).collect()
+}
+
+/// Remove the `docker.io/` prefix from a normalized reference.
+///
+/// An official image also loses the `library/` prefix. Docker shows
+/// `alpine:3.20` for `docker.io/library/alpine:3.20`.
+fn display_reference(reference: &str) -> String {
+    let after_registry = reference.strip_prefix("docker.io/").unwrap_or(reference);
+    if let Some(rest) = after_registry.strip_prefix("library/")
+        && !rest.contains('/')
+    {
+        return rest.to_owned();
+    }
+    after_registry.to_owned()
+}
+
+/// Return the repository part of a normalized reference, without a tag.
+fn repository(reference: &str) -> String {
+    let display = reference.strip_prefix("docker.io/").unwrap_or(reference);
+    let without_digest = display.split('@').next().unwrap_or(display);
+    let search_from = without_digest.rfind('/').map_or(0, |slash| slash + 1);
+    match without_digest[search_from..].find(':') {
+        Some(offset) => without_digest[..search_from + offset].to_owned(),
+        None => without_digest.to_owned(),
+    }
+}
+
+/// Format a byte count with two decimal places.
+fn human(bytes: u64) -> String {
+    let value = bytes as f64;
+    if bytes >= 1_073_741_824 {
+        format!("{:.2}GiB", value / GIB_BYTES)
+    } else if bytes >= 1_048_576 {
+        format!("{:.2}MiB", value / MIB_BYTES)
+    } else if bytes >= 1_024 {
+        format!("{:.2}KiB", value / KIB_BYTES)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// Format one Docker-style progress bar with `width` inner cells.
+fn bar_with_width(done: u64, total: u64, width: usize) -> String {
+    if width == 0 {
+        return "[]".to_owned();
+    }
+    if total == 0 || done == 0 {
+        return format!("[{}]", " ".repeat(width));
+    }
+    let filled = ((u128::from(done.min(total)) * u128::try_from(width).unwrap_or(u128::MAX))
+        / u128::from(total)) as usize;
+    if filled >= width {
+        return format!("[{}]", "=".repeat(width));
+    }
+    format!(
+        "[{}>{}]",
+        "=".repeat(filled),
+        " ".repeat(width - filled - 1)
+    )
+}
+
+/// Pick the bar cell count that fits the terminal width.
+///
+/// `without_bar` counts each cell of the line except the bar cells.
+/// Brackets and spaces count. The result is zero on a narrow terminal.
+fn fit_bar_width(width: Option<usize>, without_bar: usize) -> usize {
+    let Some(width) = width else {
+        return BAR_WIDTH;
+    };
+    width
+        .saturating_sub(1)
+        .saturating_sub(without_bar)
+        .min(MAX_BAR_WIDTH)
+}
+
+/// Format the bar text for one active line. The text ends with a space.
+///
+/// The function returns an empty string when no bar fits.
+/// `without_bar` counts the line with an empty `[] ` bar in place.
+fn bar_text(done: u64, total: u64, width: Option<usize>, without_bar: usize) -> String {
+    let cells = fit_bar_width(width, without_bar);
+    if cells == 0 {
+        return String::new();
+    }
+    format!("{} ", bar_with_width(done, total, cells))
+}
+
+/// Count the cells of one line. The lines here use ASCII only.
+fn line_cells(line: &str) -> usize {
+    line.chars().count()
+}
+
+/// Return `true` when the event index is past the image layers.
+fn is_internal_layer(state: &State, index: usize) -> bool {
+    state.base_layers.is_some_and(|layers| index >= layers)
+}
+
+/// Format the active line for one progress event, if the event has one.
+///
+/// The function returns `None` for events that pin a finished line.
+fn transient_line(
+    event: &ProgressEvent,
+    state: &State,
+    verbose: bool,
+    width: Option<usize>,
+) -> Option<String> {
+    match event {
+        ProgressEvent::LayerDownloadProgress {
+            digest,
+            done_bytes,
+            total_bytes,
+            ..
+        } => Some(layer_progress_line(
+            digest,
+            "Downloading",
+            *done_bytes,
+            *total_bytes,
+            width,
+        )),
+        ProgressEvent::LayerExtractStarted { index, digest, .. } => {
+            if is_internal_layer(state, *index) && !verbose {
+                return None;
+            }
+            Some(layer_progress_line(digest, "Extracting", 0, 0, width))
+        }
+        ProgressEvent::LayerExtractProgress {
+            index,
+            digest,
+            done_bytes,
+            total_bytes,
+            ..
+        } => {
+            if is_internal_layer(state, *index) && !verbose {
+                return None;
+            }
+            Some(layer_progress_line(
+                digest,
+                "Extracting",
+                *done_bytes,
+                *total_bytes,
+                width,
+            ))
+        }
+        ProgressEvent::DiskConvertProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            let suffix = format!("{}/{}", human(*done_bytes), human(*total_bytes));
+            let placeholder = format!("[base] Converting [] {suffix}");
+            let without_bar = line_cells(&placeholder);
+            let bar_text = bar_text(*done_bytes, *total_bytes, width, without_bar);
+            Some(format!("[base] Converting {bar_text}{suffix}"))
+        }
+        _ => None,
+    }
+}
+
+/// Format one active layer line with a bar that fits the width.
+///
+/// The placeholder line holds `[] ` in place of the bar text. The
+/// bar text holds the bar and one space in that place. The final
+/// line is the placeholder length plus the bar cell count.
+fn layer_progress_line(
+    digest: &str,
+    verb: &str,
+    done_bytes: u64,
+    total_bytes: u64,
+    width: Option<usize>,
+) -> String {
+    let suffix = format!("{}/{}", human(done_bytes), human(total_bytes));
+    let placeholder = layer_line(digest, &format!("{verb} [] {suffix}"));
+    let without_bar = line_cells(&placeholder);
+    let bar_text = bar_text(done_bytes, total_bytes, width, without_bar);
+    layer_line(digest, &format!("{verb} {bar_text}{suffix}"))
+}
+
+/// Format the finished lines for one event.
+///
+/// The function updates the base layer count for agent detection.
+/// It returns no lines for byte progress events.
+fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<String> {
+    match event {
+        ProgressEvent::PullStarted { reference } => vec![format!(
+            "{}: Pulling from {}",
+            display_reference(reference),
+            repository(reference)
+        )],
+        ProgressEvent::ManifestResolved {
+            layers,
+            total_layer_bytes,
+            ..
+        } => {
+            if verbose {
+                let noun = if *layers == 1 { "layer" } else { "layers" };
+                vec![format!(
+                    "[pull] {layers} {noun} ({})",
+                    human(*total_layer_bytes)
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        ProgressEvent::LayerDownloadStarted { digest, .. } => {
+            vec![layer_line(digest, "Pulling fs layer")]
+        }
+        ProgressEvent::LayerDownloadProgress { .. } => Vec::new(),
+        ProgressEvent::LayerDownloaded { digest, .. } => {
+            vec![layer_line(digest, "Download complete")]
+        }
+        ProgressEvent::LayerCached { digest, .. } => {
+            vec![layer_line(digest, "Already exists")]
+        }
+        ProgressEvent::PullFinished {
+            reference,
+            manifest_digest,
+            image_existed,
+            ..
+        } => {
+            let status = if *image_existed {
+                format!(
+                    "Status: Image is up to date for {}",
+                    display_reference(reference)
+                )
+            } else {
+                format!(
+                    "Status: Downloaded newer image for {}",
+                    display_reference(reference)
+                )
+            };
+            vec![format!("Digest: {manifest_digest}"), status]
+        }
+        ProgressEvent::BaseDiskBuildStarted {
+            reference, layers, ..
+        } => {
+            state.base_layers = Some(*layers);
+            vec![format!(
+                "[base] Building rootfs for {}",
+                display_reference(reference)
+            )]
+        }
+        ProgressEvent::LayerExtractStarted { .. } => Vec::new(),
+        ProgressEvent::LayerExtractProgress { .. } => Vec::new(),
+        ProgressEvent::LayerExtracted { index, digest, .. } => {
+            if is_internal_layer(state, *index) {
+                if verbose {
+                    vec!["[base] Added agent layer".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                vec![layer_line(digest, "Pull complete")]
+            }
+        }
+        ProgressEvent::DiskConvertProgress { .. } => Vec::new(),
+        ProgressEvent::DiskStored {
+            virtual_bytes,
+            stored_bytes,
+        } => {
+            if verbose {
+                vec![format!(
+                    "[base] Stored {} ({} virtual)",
+                    human(*stored_bytes),
+                    human(*virtual_bytes)
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        ProgressEvent::BaseDiskReady { .. } => vec!["[base] Base disk cached".to_owned()],
+        ProgressEvent::BaseDiskCached { .. } => {
+            if verbose {
+                vec!["[base] Base disk already cached".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cakwe_progress::ProgressEvent;
+
+    use super::{
+        Mode, State, bar_with_width, display_reference, fit_bar_width, fit_line, pinned_lines,
+        repository, select_mode, short_digest, transient_line,
+    };
+
+    const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const AGENT: &str = "sha256:deadbeefcafe0000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn mode_uses_quiet_then_plain_then_animated() {
+        assert_eq!(select_mode(true, true, false, false), Mode::Quiet);
+        assert_eq!(select_mode(false, false, false, false), Mode::Plain);
+        assert_eq!(select_mode(false, true, true, false), Mode::Plain);
+        assert_eq!(select_mode(false, true, false, true), Mode::Plain);
+        assert_eq!(select_mode(false, true, false, false), Mode::Animated);
+    }
+
+    #[test]
+    fn short_digest_keeps_twelve_hex_characters() {
+        assert_eq!(short_digest(LAYER), "59e85b249bc5");
+        assert_eq!(short_digest("abc"), "abc");
+    }
+
+    #[test]
+    fn reference_helpers_strip_docker_io_and_the_tag() {
+        let reference = "docker.io/library/alpine:3.20";
+        assert_eq!(display_reference(reference), "alpine:3.20");
+        assert_eq!(repository(reference), "library/alpine");
+        assert_eq!(repository("ghcr.io/foo/bar:v1"), "ghcr.io/foo/bar");
+        assert_eq!(repository("localhost:5000/foo:1"), "localhost:5000/foo");
+        assert_eq!(repository("alpine@sha256:abc"), "alpine");
+    }
+
+    #[test]
+    fn bar_shows_empty_partial_and_full() {
+        assert_eq!(bar_with_width(0, 10, 24), format!("[{}]", " ".repeat(24)));
+        assert_eq!(
+            bar_with_width(5, 10, 24),
+            format!("[{}>{}]", "=".repeat(12), " ".repeat(11))
+        );
+        assert_eq!(bar_with_width(10, 10, 24), format!("[{}]", "=".repeat(24)));
+        assert_eq!(bar_with_width(99, 10, 24), format!("[{}]", "=".repeat(24)));
+    }
+
+    #[test]
+    fn pull_lines_use_docker_words() {
+        let mut state = State::default();
+        let started = pinned_lines(
+            &ProgressEvent::PullStarted {
+                reference: "docker.io/library/alpine:3.20".to_owned(),
+            },
+            &mut state,
+            false,
+        );
+        assert_eq!(started, ["alpine:3.20: Pulling from library/alpine"]);
+
+        let downloading = pinned_lines(
+            &ProgressEvent::LayerDownloadStarted {
+                index: 0,
+                total: 1,
+                digest: LAYER.to_owned(),
+                size: 10,
+            },
+            &mut state,
+            false,
+        );
+        assert_eq!(downloading, ["59e85b249bc5: Pulling fs layer"]);
+
+        let finished = pinned_lines(
+            &ProgressEvent::PullFinished {
+                reference: "docker.io/library/alpine:3.20".to_owned(),
+                manifest_digest: "sha256:abc".to_owned(),
+                downloaded: 1,
+                cached: 0,
+                image_existed: false,
+            },
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            finished,
+            [
+                "Digest: sha256:abc",
+                "Status: Downloaded newer image for alpine:3.20"
+            ]
+        );
+    }
+
+    #[test]
+    fn pull_finished_says_up_to_date_for_a_known_manifest() {
+        let mut state = State::default();
+        let lines = pinned_lines(
+            &ProgressEvent::PullFinished {
+                reference: "alpine:3.20".to_owned(),
+                manifest_digest: "sha256:abc".to_owned(),
+                downloaded: 0,
+                cached: 1,
+                image_existed: true,
+            },
+            &mut state,
+            false,
+        );
+        assert_eq!(lines[1], "Status: Image is up to date for alpine:3.20");
+    }
+
+    #[test]
+    fn transient_lines_name_the_active_layer() {
+        let state = State::default();
+        let line = transient_line(
+            &ProgressEvent::LayerDownloadProgress {
+                index: 0,
+                total: 1,
+                digest: LAYER.to_owned(),
+                done_bytes: 5,
+                total_bytes: 10,
+            },
+            &state,
+            false,
+            None,
+        );
+        assert_eq!(
+            line.as_deref(),
+            Some("59e85b249bc5: Downloading [============>           ] 5B/10B")
+        );
+    }
+
+    #[test]
+    fn the_agent_layer_stays_out_of_docker_lines() {
+        let mut state = State::default();
+        let _lines = pinned_lines(
+            &ProgressEvent::BaseDiskBuildStarted {
+                reference: "alpine:3.20".to_owned(),
+                manifest_digest: "sha256:abc".to_owned(),
+                layers: 1,
+            },
+            &mut state,
+            false,
+        );
+        let agent = ProgressEvent::LayerExtracted {
+            index: 1,
+            total: 2,
+            digest: AGENT.to_owned(),
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert_eq!(
+            pinned_lines(&agent, &mut state, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            pinned_lines(&agent, &mut state, true),
+            ["[base] Added agent layer"]
+        );
+        assert_eq!(
+            transient_line(
+                &ProgressEvent::LayerExtractProgress {
+                    index: 1,
+                    total: 2,
+                    digest: AGENT.to_owned(),
+                    done_bytes: 1,
+                    total_bytes: 2,
+                },
+                &state,
+                false,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn layer_colons_stay_in_one_column() -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = State::default();
+        let events = [
+            ProgressEvent::LayerDownloadStarted {
+                index: 0,
+                total: 1,
+                digest: "sha256:abc".to_owned(),
+                size: 10,
+            },
+            ProgressEvent::LayerDownloaded {
+                index: 0,
+                total: 1,
+                digest: LAYER.to_owned(),
+                size: 10,
+                elapsed: std::time::Duration::ZERO,
+            },
+            ProgressEvent::LayerCached {
+                index: 0,
+                total: 1,
+                digest: "sha256:def".to_owned(),
+                size: 10,
+            },
+            ProgressEvent::LayerExtracted {
+                index: 0,
+                total: 1,
+                digest: LAYER.to_owned(),
+                elapsed: std::time::Duration::ZERO,
+            },
+        ];
+
+        for event in &events {
+            let lines = pinned_lines(event, &mut state, false);
+            assert_eq!(lines.len(), 1, "one line must pin: {event:?}");
+            let colon = lines[0].find(": ").ok_or("layer line must have a colon")?;
+            assert_eq!(colon, 12, "colon column must not move: {}", lines[0]);
+        }
+
+        let digest_lines = pinned_lines(
+            &ProgressEvent::PullFinished {
+                reference: "alpine:3.20".to_owned(),
+                manifest_digest: "sha256:abc".to_owned(),
+                downloaded: 0,
+                cached: 1,
+                image_existed: true,
+            },
+            &mut state,
+            false,
+        );
+        let digest_colon = digest_lines[0]
+            .find(": ")
+            .ok_or("digest line must have a colon")?;
+        assert_eq!(digest_colon, 6, "summary lines keep the natural column");
+        Ok(())
+    }
+
+    #[test]
+    fn bar_width_fits_the_terminal_width() {
+        assert_eq!(fit_bar_width(None, 30), 24);
+        assert_eq!(fit_bar_width(Some(80), 30), 48);
+        assert_eq!(fit_bar_width(Some(41), 30), 10);
+        assert_eq!(fit_bar_width(Some(20), 30), 0);
+    }
+
+    #[test]
+    fn fit_line_keeps_one_column_free() {
+        assert_eq!(fit_line("abcdefgh", Some(5)), "abcd");
+        assert_eq!(fit_line("abc", Some(5)), "abc");
+        assert_eq!(fit_line("abc", None), "abc");
+        assert_eq!(fit_line("abc", Some(0)), "");
+    }
+
+    #[test]
+    fn transient_bar_shrinks_and_then_vanishes() -> Result<(), Box<dyn std::error::Error>> {
+        let state = State::default();
+        let event = ProgressEvent::LayerDownloadProgress {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            done_bytes: 5,
+            total_bytes: 10,
+        };
+
+        let wide = transient_line(&event, &state, false, Some(80)).ok_or("wide line must exist")?;
+        assert_eq!(wide.chars().count(), 79, "wide line must fit: {wide}");
+
+        let narrow =
+            transient_line(&event, &state, false, Some(30)).ok_or("narrow line must exist")?;
+        assert!(
+            !narrow.contains('['),
+            "narrow line must drop the bar: {narrow}"
+        );
+        assert_eq!(
+            fit_line(&narrow, Some(30)).chars().count(),
+            29,
+            "fitted narrow line must fit: {narrow}"
+        );
+        Ok(())
+    }
+}

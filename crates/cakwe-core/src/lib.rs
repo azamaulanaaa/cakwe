@@ -157,6 +157,7 @@ pub mod monitoring;
 pub mod resource;
 
 pub use cakwe_disk::GROUP_ALIGN;
+pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use job::{DataMount, Job, Outcome, Step, StepResult};
 pub use manager::{Cakwe, CakweBuilder, VmSession};
