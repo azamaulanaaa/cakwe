@@ -507,6 +507,7 @@ impl GuestProcess {
 
 /// The outcome of waiting for a guest process with a deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GuestExit {
     /// The process exited before the deadline.
     Exited(i32),

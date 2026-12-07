@@ -7,6 +7,7 @@ use crate::error::Result;
 /// The `version` field selects the configuration variant.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "version")]
+#[non_exhaustive]
 pub enum RunnerConfig {
     /// Configuration for version 1.
     #[serde(rename = "1")]

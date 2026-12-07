@@ -2,6 +2,7 @@
 
 /// An error from platform parsing.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PlatformError {
     /// The text does not have two or three parts.
     #[error("the platform does not have two or three parts: it has {parts}")]
@@ -38,6 +39,7 @@ impl PlatformError {
 
 /// An error from image resolution or pulling.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The image reference is not valid.
     #[error("the image reference is not valid: {0}")]

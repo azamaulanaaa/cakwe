@@ -2,6 +2,7 @@
 
 /// An error from the runner configuration.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The YAML text is not a valid runner configuration.
     #[error("the runner configuration is not valid YAML: {0}")]

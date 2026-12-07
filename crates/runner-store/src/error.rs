@@ -2,6 +2,7 @@
 
 /// An error from the object store.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The object store returned an error.
     #[error("the object store returned an error: {0}")]

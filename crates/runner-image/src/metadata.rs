@@ -105,6 +105,7 @@ impl fmt::Display for ImageSource {
 
 /// One layer from the manifest and the image config.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LayerMetadata {
     /// The digest of the compressed blob.
     ///
@@ -130,6 +131,7 @@ pub struct LayerMetadata {
 
 /// The image config fields that the runner uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ImageConfig {
     /// The operating system of the image.
     pub os: Os,
@@ -170,6 +172,7 @@ impl ImageConfig {
 ///
 /// The image is resolved but not downloaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ImageMetadata {
     /// The input reference and platform.
     pub source: ImageSource,

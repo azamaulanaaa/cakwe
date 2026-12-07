@@ -6,6 +6,7 @@ use runner_store::Digest;
 
 /// An error from the disk build.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The object store returned an error.
     #[error("the object store returned an error: {0}")]

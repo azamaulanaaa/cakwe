@@ -14,14 +14,15 @@ steps:
 
     let config = RunnerConfig::from_yaml(yaml)?;
 
-    match config {
-        RunnerConfig::V1 { image, steps } => {
-            assert_eq!(image, "alpine");
-            assert_eq!(steps.len(), 1);
-            assert_eq!(steps[0].name, "hello");
-            assert_eq!(steps[0].cmd, ["echo", "hello world"]);
-        }
+    let mut seen_version_1 = false;
+    if let RunnerConfig::V1 { image, steps } = config {
+        seen_version_1 = true;
+        assert_eq!(image, "alpine");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].name, "hello");
+        assert_eq!(steps[0].cmd, ["echo", "hello world"]);
     }
+    assert!(seen_version_1, "the test expects version 1");
 
     Ok(())
 }
