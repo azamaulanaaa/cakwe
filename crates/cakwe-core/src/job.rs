@@ -108,9 +108,9 @@ impl Job {
     /// Mount one directory snapshot for the whole job.
     ///
     /// The manager builds the snapshot disk at boot and mounts it once at
-    /// `mount.path`. The mount is read-only by default. A writable mount is a
-    /// private copy for the job. The manager discards the copy when the job
-    /// ends. Guest writes never return to the host directory.
+    /// `mount.path`. The mount is always writable in the guest. The disk
+    /// is a private copy for the job. The manager discards the copy when
+    /// the job ends. Guest writes never return to the host directory.
     pub fn snapshot(mut self, mount: SnapshotMount) -> Self {
         self.snapshots.push(mount);
         self
@@ -266,10 +266,11 @@ pub struct VolumeMount {
 /// session at `path`.
 ///
 /// The snapshot is not a live mount. Host changes after the spool step
-/// are not visible in the guest. The mount is read-only by default.
-/// Call [`SnapshotMount::writable`] to give the job a private writable
-/// copy. Guest writes are discarded at the end of the job. Guest
-/// writes never return to the host directory.
+/// are not visible in the guest. The mount is always writable in the
+/// guest. The writable disk is a private per-job copy. Guest writes
+/// are discarded at the end of the job. Guest writes never return to
+/// the host directory. Host immutability comes from the spool
+/// snapshot, not from a mount flag.
 ///
 /// # Spool ownership
 ///
@@ -287,33 +288,21 @@ pub struct SnapshotMount {
     pub spool: PathBuf,
     /// The absolute path inside the guest.
     pub path: String,
-    /// Mount the snapshot read-only. Set this to `false` for a writable
-    /// copy. The default is `true`.
-    pub read_only: bool,
 }
 
 impl SnapshotMount {
-    /// Mount the snapshot at `spool` at `path` for the whole VM, read-only.
+    /// Mount the snapshot at `spool` at `path` for the whole VM.
     ///
-    /// The `spool` file must hold one plain tar file with the snapshot
-    /// content. The caller must keep the file until the run or boot
-    /// call returns. The path must be absolute and contain only
-    /// letters, digits, `/`, `.`, `-`, `_`, and `:`.
+    /// The mount is always writable in the guest. The `spool` file
+    /// must hold one plain tar file with the snapshot content. The
+    /// caller must keep the file until the run or boot call returns.
+    /// The path must be absolute and contain only letters, digits,
+    /// `/`, `.`, `-`, `_`, and `:`.
     pub fn new(spool: impl Into<PathBuf>, path: impl Into<String>) -> Self {
         Self {
             spool: spool.into(),
             path: path.into(),
-            read_only: true,
         }
-    }
-
-    /// Give this job a writable copy of the snapshot.
-    ///
-    /// The copy exists only for the session. The manager discards the
-    /// copy when the session stops. The host directory never changes.
-    pub fn writable(mut self) -> Self {
-        self.read_only = false;
-        self
     }
 }
 
@@ -509,14 +498,12 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_mounts_are_read_only_by_default() {
+    fn snapshot_mounts_carry_the_spool_and_the_guest_path() {
         let spool = std::path::PathBuf::from("/tmp/snapshot.tar");
         let mount = SnapshotMount::new(spool.clone(), "/data");
 
-        assert!(mount.read_only);
         assert_eq!(mount.spool, spool);
         assert_eq!(mount.path, "/data");
-        assert!(!mount.writable().read_only);
     }
 
     #[test]

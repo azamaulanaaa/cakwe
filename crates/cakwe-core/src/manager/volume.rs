@@ -3,6 +3,12 @@
 //! The manager materializes a volume under a per-session directory, attaches it
 //! as a virtio block device, and lets the guest mount it. The store keeps one
 //! compressed image per volume name.
+//!
+//! This module also holds the shared attached-disk mechanics: the slot
+//! allocation, the device id rule, and the agent mount steps. Snapshot
+//! attachment in [`super::snapshot`] uses the same mechanics. A volume
+//! is named, stored, locked, and saved back on success. A snapshot is
+//! unnamed, ephemeral, built from a spool file, and discarded.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -114,23 +120,37 @@ pub(crate) const AGENT: &str = super::agent::PATH;
 /// The time limit for one agent command.
 pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Build the guest command that mounts one attached disk at `path`.
+///
+/// The agent creates the directory when it is missing. Volumes and
+/// snapshots share this mount mechanics. The command always mounts
+/// read-write.
+pub(crate) fn mount_agent_step(device: &str, path: &str) -> Step {
+    Step::new(AGENT)
+        .arg("mount")
+        .arg(device)
+        .arg(path)
+        .timeout(TOOL_TIMEOUT)
+}
+
+/// Build the guest command that unmounts `path`.
+pub(crate) fn unmount_agent_step(path: &str) -> Step {
+    Step::new(AGENT)
+        .arg("umount")
+        .arg(path)
+        .timeout(TOOL_TIMEOUT)
+}
+
 /// Build the guest command that mounts `volume` at `mount.path`.
 ///
 /// The agent creates the directory when it is missing.
 pub(crate) fn mount_step(volume: &AttachedVolume, mount: &VolumeMount) -> Step {
-    Step::new(AGENT)
-        .arg("mount")
-        .arg(volume.device())
-        .arg(&mount.path)
-        .timeout(TOOL_TIMEOUT)
+    mount_agent_step(&volume.device(), &mount.path)
 }
 
 /// Build the guest command that unmounts `mount.path`.
 pub(crate) fn unmount_step(mount: &VolumeMount) -> Step {
-    Step::new(AGENT)
-        .arg("umount")
-        .arg(&mount.path)
-        .timeout(TOOL_TIMEOUT)
+    unmount_agent_step(&mount.path)
 }
 
 /// The maximum number of volumes that the device ids allow.

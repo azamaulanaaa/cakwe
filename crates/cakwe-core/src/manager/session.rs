@@ -84,8 +84,8 @@ pub(crate) struct SessionEnv {
 /// works because every base image contains the agent.
 ///
 /// Snapshots are mounted when the session starts, and they stay mounted until
-/// `stop` or `delete`. A snapshot is read-only by default, and
-/// [`crate::SnapshotMount`] can request a writable private copy. The
+/// `stop` or `delete`. A snapshot mount is always writable in the
+/// guest. The writable disk is a private per-session copy. The
 /// manager never saves a snapshot disk, so a session cannot change the
 /// host directory.
 ///

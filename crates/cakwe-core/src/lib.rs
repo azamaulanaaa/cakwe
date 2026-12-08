@@ -62,9 +62,10 @@
 //!
 //! The snapshot is not a live mount. Host changes after the spool step
 //! are not visible in the guest. The block device and the mount are
-//! read-only by default. [`SnapshotMount::writable`] gives one job a
-//! private writable copy. The manager discards guest writes in both
-//! modes. Guest writes never return to the host directory.
+//! always writable in the guest. The writable disk is a private
+//! per-job copy. The manager discards guest writes at the end of the
+//! job. Guest writes never return to the host directory. Host
+//! immutability comes from the spool snapshot, not from a mount flag.
 //!
 //! # Environment variables
 //!

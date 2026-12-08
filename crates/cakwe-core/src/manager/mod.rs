@@ -536,9 +536,10 @@ impl Cakwe {
     /// methods are blocking, so run them on a blocking thread.
     ///
     /// A step selects a volume with [`Step::volume`]. Snapshots are mounted
-    /// once for the whole session at the path in each [`SnapshotMount`], read-only
-    /// by default. Mounting runs the injected agent in the guest. The image
-    /// needs no shell and no mount tools, so a distroless image works.
+    /// once for the whole session at the path in each [`SnapshotMount`]. The
+    /// mount is always writable in the guest. Mounting runs the injected
+    /// agent in the guest. The image needs no shell and no mount tools, so
+    /// a distroless image works.
     ///
     /// A manual session has no job environment variables. The OCI image
     /// variables apply to every step as the lowest layer. Each step carries
@@ -686,8 +687,8 @@ impl Cakwe {
     ///
     /// Every snapshot in [`Job::snapshot`] is built from its spool file at
     /// boot and mounted for the whole job. The caller must keep each spool
-    /// file until this call returns. The mount is read-only unless the job
-    /// requests a writable copy. Guest writes are discarded. The host
+    /// file until this call returns. The mount is always writable in the
+    /// guest. Guest writes are discarded at the end of the job. The host
     /// directory does not change.
     ///
     /// Every step receives the OCI image variables first. The image layer
@@ -919,9 +920,9 @@ impl Cakwe {
     /// The function never contacts a registry, so it works offline as long as
     /// the image is in the local index. It stops at the first failing step, like
     /// [`Cakwe::run`]. Every snapshot in `snapshots` is built from its
-    /// spool file and mounted for the whole session, read-only unless the
-    /// mount requests a writable copy. The caller must keep each spool
-    /// file until this call returns. The session VM gets guest network
+    /// spool file and mounted for the whole session. The mount is always
+    /// writable in the guest. The caller must keep each spool file until
+    /// this call returns. The session VM gets guest network
     /// access only if the manager enables network access.
     /// # Errors
     ///

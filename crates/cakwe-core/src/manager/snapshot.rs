@@ -3,8 +3,19 @@
 //! The manager builds each snapshot qcow2 directly into the per-session
 //! slot path from the spool tar file. The manager attaches the slot
 //! disk as a virtio block device. The guest mounts it once for the
-//! whole session. The mount is read-only by default. Guest writes are
-//! discarded. The manager never saves a snapshot disk.
+//! whole session. The mount is always writable in the guest. Guest
+//! writes are discarded. The manager never saves a snapshot disk.
+//!
+//! Internally, a snapshot is an ephemeral prefilled volume. Both
+//! volumes and snapshots share the slot allocation, the device id
+//! rule, the block attachment, and the agent mount steps in
+//! [`super::volume`]. The two kinds differ in three points only. The
+//! source differs: a volume materializes from the store, and a
+//! snapshot builds from a spool file. The persistence differs: a
+//! volume saves back on success, and a snapshot is discarded. The
+//! mount scope differs: a volume mounts for one step, and a snapshot
+//! mounts for the whole job. Snapshots never use the store, a volume
+//! lock, or the save-back path.
 //!
 //! The spool file belongs to the caller. The caller must keep the
 //! spool file until the attach step returns. Every run path attaches
@@ -16,7 +27,7 @@ use std::path::{Path, PathBuf};
 use cakwe_progress::Progress;
 use cakwe_vm::DiskAttachment;
 
-use super::volume::{self, AGENT, TOOL_TIMEOUT};
+use super::volume;
 use crate::error::{Error, Result};
 use crate::job::{SnapshotMount, Step};
 
@@ -79,40 +90,29 @@ pub(crate) async fn attach(
 }
 
 /// Build the block devices for `snapshots`.
+///
+/// Each snapshot device is read-write. The slot qcow2 is a private
+/// per-session copy. Host immutability comes from the spool snapshot.
+/// The manager never writes guest changes back to the host directory.
 pub(crate) fn disks(snapshots: &[AttachedSnapshot]) -> Vec<DiskAttachment> {
     snapshots
         .iter()
-        .map(|snapshot| {
-            let disk = DiskAttachment::new(&snapshot.id, &snapshot.path);
-            if snapshot.mount.read_only {
-                disk.read_only()
-            } else {
-                disk.read_write()
-            }
-        })
+        .map(|snapshot| DiskAttachment::new(&snapshot.id, &snapshot.path).read_write())
         .collect()
 }
 
 /// Build the guest command that mounts `snapshot`.
+///
+/// The command never passes `--read-only`. The guest can write to the
+/// private per-session copy. The manager discards the copy at the end
+/// of the session.
 pub(crate) fn mount_step(snapshot: &AttachedSnapshot) -> Step {
-    let mut step = Step::new(AGENT)
-        .arg("mount")
-        .arg(snapshot.device())
-        .arg(&snapshot.mount.path);
-
-    if snapshot.mount.read_only {
-        step = step.arg("--read-only");
-    }
-
-    step.timeout(TOOL_TIMEOUT)
+    volume::mount_agent_step(&snapshot.device(), &snapshot.mount.path)
 }
 
 /// Build the guest command that unmounts `snapshot`.
 pub(crate) fn unmount_step(snapshot: &AttachedSnapshot) -> Step {
-    Step::new(AGENT)
-        .arg("umount")
-        .arg(&snapshot.mount.path)
-        .timeout(TOOL_TIMEOUT)
+    volume::unmount_agent_step(&snapshot.mount.path)
 }
 
 #[cfg(test)]
@@ -121,7 +121,7 @@ mod tests {
 
     use cakwe_progress::Progress;
 
-    use super::attach;
+    use super::{AttachedSnapshot, attach, disks, mount_step};
     use crate::error::{Error, Result};
     use crate::job::SnapshotMount;
 
@@ -166,6 +166,30 @@ mod tests {
             Err(Error::SnapshotSpoolNotFound(path)) if path == spool
         ));
         Ok(())
+    }
+
+    #[test]
+    fn snapshot_mounts_are_always_writable() {
+        let attached = AttachedSnapshot {
+            id: "vdb".to_owned(),
+            path: PathBuf::from("/tmp/vm/snapshot-0.qcow2"),
+            mount: SnapshotMount::new("/tmp/snapshot.tar", "/data"),
+        };
+
+        let devices = disks(std::slice::from_ref(&attached));
+        assert_eq!(devices.len(), 1);
+        assert!(
+            !devices[0].is_read_only(),
+            "the snapshot device is writable"
+        );
+
+        let step = mount_step(&attached);
+        assert!(
+            !step.args.iter().any(|arg| arg == "--read-only"),
+            "the mount step passes no read-only flag: {:?}",
+            step.args
+        );
+        assert_eq!(step.args, ["mount", "/dev/vdb", "/data"]);
     }
 
     #[tokio::test]
