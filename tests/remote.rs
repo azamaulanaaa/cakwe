@@ -164,10 +164,8 @@ fn remote_images_volume_and_stats() -> TestResult {
 
     let stats = run_cakwe(&["--server", &url, "stats"], None)?;
     assert!(stats.status.success(), "stderr: {stats:?}");
-    assert!(
-        String::from_utf8_lossy(&stats.stdout).contains("volumes: 1"),
-        "stdout: {stats:?}"
-    );
+    let stdout = String::from_utf8_lossy(&stats.stdout);
+    assert!(stdout.contains("STEP"), "stdout: {stdout}");
 
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())

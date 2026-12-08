@@ -138,20 +138,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             ))?;
             Ok(0)
         }
-        Command::Stats { live } => {
-            if *live {
-                return Err(Error::LiveStatsNeedsServer);
-            }
-            let cakwe = cakwe(cli)?;
-            let stats = cakwe.stats().await?;
-            line(format!("images: {}", stats.images))?;
-            line(format!("layer_bytes: {}", stats.layer_bytes))?;
-            line(format!("base_disks: {}", stats.base_disks))?;
-            line(format!("base_bytes: {}", stats.base_bytes))?;
-            line(format!("volumes: {}", stats.volumes))?;
-            line(format!("volume_bytes: {}", stats.volume_bytes))?;
-            Ok(0)
-        }
+        Command::Stats => Err(Error::StatsNeedsServer),
         Command::Volume { command } => volume(cli, command).await,
         Command::Volumes => list_volumes(cli).await,
         Command::Validate { file } => {

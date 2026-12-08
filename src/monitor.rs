@@ -15,13 +15,30 @@ const MIB_BYTES: f64 = 1_048_576.0;
 /// The bytes in one KiB for display conversion.
 const KIB_BYTES: f64 = 1_024.0;
 
-/// Format one realtime sample as one line.
+/// The width of the step column in a sample row.
+const SAMPLE_STEP_WIDTH: usize = 12;
+/// The width of the RAM column in a sample row.
+const SAMPLE_RAM_WIDTH: usize = 17;
+/// The width of a combined read/write or receive/send column.
+const SAMPLE_PAIR_WIDTH: usize = 17;
+
+/// Return the header for the realtime sample rows.
+pub(crate) fn sample_header() -> String {
+    format!(
+        "{:<SAMPLE_STEP_WIDTH$} {:>5} {:>6} {:<SAMPLE_RAM_WIDTH$} {:<SAMPLE_PAIR_WIDTH$} {:<SAMPLE_PAIR_WIDTH$} STORAGE",
+        "STEP", "TIME", "CPU", "RAM", "NET-RX/TX", "DISK-R/W"
+    )
+}
+
+/// Format one realtime sample as one row.
 ///
 /// The elapsed time is the step elapsed time inside a step.
 /// The elapsed time is the job elapsed time outside a step.
 /// The RAM allocation falls back to the used bytes without an allocation.
-/// The storage field lists each mount used and total size.
-/// The storage field is absent without mount data.
+/// The network column shows the received and sent rates.
+/// The disk column shows the read and written rates.
+/// The storage column shows the total used and total size of every mount.
+/// The storage column is empty without mount data.
 pub(crate) fn format_sample(sample: &VmMonitorSample) -> String {
     let step = sample.step_name.as_deref().unwrap_or("-");
     let elapsed = if sample.step_name.is_some() {
@@ -30,33 +47,35 @@ pub(crate) fn format_sample(sample: &VmMonitorSample) -> String {
         sample.elapsed_in_job.as_secs()
     };
     let alloc = sample.ram_alloc_bytes.unwrap_or(sample.ram_used_bytes);
+    let ram = format!("{:.2}GiB/{:.2}GiB", gib(sample.ram_used_bytes), gib(alloc));
+    let net = format!(
+        "{}/{}",
+        human_rate(sample.net_rx_bytes_per_second),
+        human_rate(sample.net_tx_bytes_per_second)
+    );
+    let disk = format!(
+        "{}/{}",
+        human_rate(sample.disk_read_bytes_per_second),
+        human_rate(sample.disk_written_bytes_per_second)
+    );
+    let used = sample
+        .mounts
+        .iter()
+        .fold(0_u64, |total, mount| total.saturating_add(mount.used_bytes));
+    let size = sample.mounts.iter().fold(0_u64, |total, mount| {
+        total.saturating_add(mount.total_bytes)
+    });
     let storage = if sample.mounts.is_empty() {
         String::new()
     } else {
-        let parts: Vec<String> = sample
-            .mounts
-            .iter()
-            .map(|mount| {
-                format!(
-                    "{} {:.2}/{:.2}GiB",
-                    mount.path,
-                    gib(mount.used_bytes),
-                    gib(mount.total_bytes)
-                )
-            })
-            .collect();
-        format!(" storage: {}", parts.join(", "))
+        format!(" {:.2}GiB/{:.2}GiB", gib(used), gib(size))
     };
     format!(
-        "[cakwe] vm {step} {elapsed}s cpu={:.1}% ram={:.2}/{:.2}GiB net-rx={} net-tx={} disk-r={} disk-w={}{storage}",
+        "{step:<SAMPLE_STEP_WIDTH$} {elapsed:>4}s {:>5.1}% {ram:<SAMPLE_RAM_WIDTH$} {net:<SAMPLE_PAIR_WIDTH$} {disk:<SAMPLE_PAIR_WIDTH$}{storage}",
         sample.cpu_percent,
-        gib(sample.ram_used_bytes),
-        gib(alloc),
-        human_bytes(sample.net_rx_total_bytes),
-        human_bytes(sample.net_tx_total_bytes),
-        human_rate(sample.disk_read_bytes_per_second),
-        human_rate(sample.disk_written_bytes_per_second),
     )
+    .trim_end()
+    .to_owned()
 }
 
 /// Format one step report as one line.
@@ -136,37 +155,22 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB_BYTES
 }
 
-/// Format a byte count in human units.
+/// Format a byte rate in human units.
 ///
-/// Counts under one KiB stay exact. Larger counts use two decimals.
-fn human_bytes(bytes: u64) -> String {
-    let value = bytes as f64;
-    if bytes >= 1_073_741_824 {
-        format!("{:.2}GiB", value / GIB_BYTES)
-    } else if bytes >= 1_048_576 {
-        format!("{:.2}MiB", value / MIB_BYTES)
-    } else if bytes >= 1_024 {
-        format!("{:.2}KiB", value / KIB_BYTES)
-    } else {
-        format!("{bytes}B")
-    }
-}
-
-/// Format a byte rate in human units per second.
-///
-/// A negative or non-finite rate reports as zero.
+/// The value is a rate per second. The text has no unit suffix. The column
+/// header names the value. A negative or non-finite rate reports as zero.
 fn human_rate(bytes_per_second: f64) -> String {
     if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
-        return "0B/s".to_owned();
+        return "0B".to_owned();
     }
     if bytes_per_second >= GIB_BYTES {
-        format!("{:.2}GiB/s", bytes_per_second / GIB_BYTES)
+        format!("{:.2}GiB", bytes_per_second / GIB_BYTES)
     } else if bytes_per_second >= MIB_BYTES {
-        format!("{:.2}MiB/s", bytes_per_second / MIB_BYTES)
+        format!("{:.2}MiB", bytes_per_second / MIB_BYTES)
     } else if bytes_per_second >= KIB_BYTES {
-        format!("{:.2}KiB/s", bytes_per_second / KIB_BYTES)
+        format!("{:.2}KiB", bytes_per_second / KIB_BYTES)
     } else {
-        format!("{bytes_per_second:.0}B/s")
+        format!("{bytes_per_second:.0}B")
     }
 }
 
@@ -183,7 +187,7 @@ mod tests {
     use cakwe_core::{JobReport, StepReport, VmMonitorSample};
     use cakwe_proto::pb;
 
-    use super::{format_job_report, format_sample, format_step_report, human_bytes, human_rate};
+    use super::{format_job_report, format_sample, format_step_report, human_rate, sample_header};
     use crate::wire::{job_report_from_proto, monitor_sample_from_proto, step_report_from_proto};
 
     fn pb_sample() -> pb::MonitorSample {
@@ -262,21 +266,45 @@ mod tests {
     }
 
     #[test]
-    fn formats_a_realtime_sample_line() {
+    fn the_sample_header_names_every_column() {
         assert_eq!(
-            format_sample(&sample()),
-            "[cakwe] vm build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000B net-tx=1.95KiB disk-r=513B/s disk-w=1.00KiB/s"
+            sample_header().split_whitespace().collect::<Vec<_>>(),
+            [
+                "STEP",
+                "TIME",
+                "CPU",
+                "RAM",
+                "NET-RX/TX",
+                "DISK-R/W",
+                "STORAGE"
+            ]
         );
     }
 
     #[test]
-    fn formats_an_idle_sample_line() {
+    fn formats_a_realtime_sample_row() {
+        let row = format_sample(&sample());
+
+        assert!(row.starts_with("build "), "row: {row}");
+        assert!(row.contains(" 12s "), "row: {row}");
+        assert!(row.contains("42.5%"), "row: {row}");
+        assert!(row.contains("1.00GiB/2.00GiB"), "row: {row}");
+        for value in ["100B", "200B", "513B", "1.00KiB"] {
+            assert!(row.contains(value), "the row must hold {value}: {row}");
+        }
+    }
+
+    #[test]
+    fn formats_an_idle_sample_row() {
         let mut idle = sample();
         idle.step_name = None;
         idle.ram_alloc_bytes = None;
-        assert_eq!(
-            format_sample(&idle),
-            "[cakwe] vm - 30s cpu=42.5% ram=1.00/1.00GiB net-rx=1000B net-tx=1.95KiB disk-r=513B/s disk-w=1.00KiB/s"
+        let row = format_sample(&idle);
+
+        assert!(row.starts_with("- "), "row: {row}");
+        assert!(
+            row.contains("1.00GiB/1.00GiB"),
+            "the allocation falls back to the used bytes: {row}"
         );
     }
 
@@ -332,9 +360,13 @@ mod tests {
             },
         ];
         let with_storage = monitor_sample_from_proto(wire_sample);
+        let row = format_sample(&with_storage);
+        let storage = "1.50GiB/3.00GiB";
+        assert!(row.ends_with(storage), "row: {row}");
         assert_eq!(
-            format_sample(&with_storage),
-            "[cakwe] vm build 12s cpu=42.5% ram=1.00/2.00GiB net-rx=1000B net-tx=1.95KiB disk-r=513B/s disk-w=1.00KiB/s storage: / 1.00/2.00GiB, /cache 0.50/1.00GiB"
+            sample_header().find("STORAGE"),
+            row.rfind(storage),
+            "the storage column starts under its header: {row}"
         );
     }
 
@@ -369,23 +401,13 @@ mod tests {
     }
 
     #[test]
-    fn human_bytes_picks_one_unit() {
-        assert_eq!(human_bytes(0), "0B");
-        assert_eq!(human_bytes(1023), "1023B");
-        assert_eq!(human_bytes(1024), "1.00KiB");
-        assert_eq!(human_bytes(1536), "1.50KiB");
-        assert_eq!(human_bytes(1024 * 1024), "1.00MiB");
-        assert_eq!(human_bytes(1024 * 1024 * 1024), "1.00GiB");
-    }
-
-    #[test]
     fn human_rate_picks_one_unit() {
-        assert_eq!(human_rate(0.0), "0B/s");
-        assert_eq!(human_rate(-1.0), "0B/s");
-        assert_eq!(human_rate(f64::INFINITY), "0B/s");
-        assert_eq!(human_rate(512.9), "513B/s");
-        assert_eq!(human_rate(2048.0), "2.00KiB/s");
-        assert_eq!(human_rate(3.0 * 1024.0 * 1024.0), "3.00MiB/s");
-        assert_eq!(human_rate(1024.0 * 1024.0 * 1024.0), "1.00GiB/s");
+        assert_eq!(human_rate(0.0), "0B");
+        assert_eq!(human_rate(-1.0), "0B");
+        assert_eq!(human_rate(f64::INFINITY), "0B");
+        assert_eq!(human_rate(512.9), "513B");
+        assert_eq!(human_rate(2048.0), "2.00KiB");
+        assert_eq!(human_rate(3.0 * 1024.0 * 1024.0), "3.00MiB");
+        assert_eq!(human_rate(1024.0 * 1024.0 * 1024.0), "1.00GiB");
     }
 }

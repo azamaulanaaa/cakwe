@@ -88,15 +88,11 @@ pub(crate) enum Command {
     /// Remove prepared base disks that no image uses.
     Prune,
 
-    /// Print local store and cache use.
-    Stats {
-        /// Stream realtime monitor samples from a server job.
-        ///
-        /// The option needs a server address from `--server`.
-        /// The command prints one sample line per received sample.
-        #[arg(long = "live")]
-        live: bool,
-    },
+    /// Stream realtime stats from the active server job.
+    ///
+    /// The command needs a server. It prints the table header and one row
+    /// per monitor sample.
+    Stats,
 
     /// Manage durable volumes.
     Volume {
@@ -512,12 +508,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_stats_live_flag() -> Result<(), clap::Error> {
-        let plain = Cli::try_parse_from(["cakwe", "stats"])?;
-        assert_eq!(plain.command, Command::Stats { live: false });
-
-        let live = Cli::try_parse_from(["cakwe", "stats", "--live"])?;
-        assert_eq!(live.command, Command::Stats { live: true });
+    fn parses_stats() -> Result<(), clap::Error> {
+        let parsed = Cli::try_parse_from(["cakwe", "stats"])?;
+        assert_eq!(parsed.command, Command::Stats);
         Ok(())
     }
 

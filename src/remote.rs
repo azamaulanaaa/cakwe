@@ -90,19 +90,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
             ))?;
             Ok(0)
         }
-        Command::Stats { live } => {
-            if *live {
-                return live_stats(&mut client).await;
-            }
-            let reply = call(client.stats(Request::new(pb::StatsRequest {})).await)?;
-            crate::line(format!("images: {}", reply.images))?;
-            crate::line(format!("layer_bytes: {}", reply.layer_bytes))?;
-            crate::line(format!("base_disks: {}", reply.base_disks))?;
-            crate::line(format!("base_bytes: {}", reply.base_bytes))?;
-            crate::line(format!("volumes: {}", reply.volumes))?;
-            crate::line(format!("volume_bytes: {}", reply.volume_bytes))?;
-            Ok(0)
-        }
+        Command::Stats => stats(&mut client).await,
         Command::Volume { command } => volume(&mut client, command, cli).await,
         Command::Volumes => list_volumes(&mut client).await,
         Command::Serve(_) | Command::Validate { .. } | Command::Completions { .. } => {
@@ -387,22 +375,21 @@ fn job_request_stream(
     tokio_stream::wrappers::ReceiverStream::new(receiver)
 }
 
-/// Stream realtime monitor samples from the active server job.
+/// Stream realtime stats from the active server job.
 ///
-/// The function prints one sample line per received sample.
+/// The function prints the table header and one row per received sample.
 /// The stream ends when no job runs or when the active job ends.
-async fn live_stats(client: &mut Client) -> Result<i32> {
+async fn stats(client: &mut Client) -> Result<i32> {
     let mut stream = client
         .watch_monitor(Request::new(pb::WatchMonitorRequest {}))
         .await
         .map_err(remote_error)?
         .into_inner();
-    let mut stderr = std::io::stderr().lock();
+    crate::line(crate::monitor::sample_header())?;
     while let Some(item) = stream.next().await {
         let sample = item.map_err(remote_error)?;
         let sample = wire::monitor_sample_from_proto(sample);
-        writeln!(stderr, "{}", crate::monitor::format_sample(&sample))?;
-        stderr.flush()?;
+        crate::line(crate::monitor::format_sample(&sample))?;
     }
     Ok(0)
 }

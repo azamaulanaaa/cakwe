@@ -129,9 +129,9 @@ pub(crate) enum Error {
         "the server token is set two times. Use `--token` in one place. Remove the other token."
     )]
     ConflictingTokens,
-    /// The live stats command has no server.
-    #[error("live stats needs a server. Start a server and pass `--server`.")]
-    LiveStatsNeedsServer,
+    /// The stats command has no server.
+    #[error("stats needs a server. Start a server and pass `--server`, or set `CAKWE_ADDR`.")]
+    StatsNeedsServer,
     /// A remote listen address has no token.
     #[error(
         "the listen address `{0}` is not a loopback address. Set `--token` for a remote address. Or use a loopback address."
@@ -174,7 +174,7 @@ impl Error {
             Self::ConflictingServeOptions => "cli.conflicting_serve_options",
             Self::ConflictingTokens => "cli.conflicting_tokens",
             Self::InsecureServerBind(_) => "cli.insecure_server_bind",
-            Self::LiveStatsNeedsServer => "cli.live_stats_needs_server",
+            Self::StatsNeedsServer => "cli.stats_needs_server",
         }
         .to_owned()
     }
@@ -227,7 +227,7 @@ mod tests {
             Error::ConflictingServeOptions,
             Error::ConflictingTokens,
             Error::InsecureServerBind("0.0.0.0:50051".to_owned()),
-            Error::LiveStatsNeedsServer,
+            Error::StatsNeedsServer,
         ]
     }
 
