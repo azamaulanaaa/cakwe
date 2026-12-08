@@ -402,6 +402,7 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
                     Some(pb::export_volume_event::Event::Completed(done)) => {
                         temporary.flush()?;
                         temporary.persist(archive).map_err(|error| error.error)?;
+                        renderer.finish();
                         crate::line(format!(
                             "exported volume {name} to {} ({} entries, {} bytes)",
                             archive.display(),
@@ -420,6 +421,7 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
                         return Ok(0);
                     }
                     Some(pb::export_volume_event::Event::Error(info)) => {
+                        renderer.finish();
                         return Err(remote_info(info));
                     }
                     None => {}

@@ -120,6 +120,24 @@ impl TerminalProgress {
         let _ = stderr.flush();
     }
 
+    /// Clear the active line. Call this before a result line prints.
+    ///
+    /// A flow that ends on a progress event has no pinned line to
+    /// clear the active line. The caller finishes explicitly so the
+    /// result line starts on a clean line.
+    pub(crate) fn finish(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(active) = state.active.take() else {
+            return;
+        };
+        let width = terminal_width();
+        let mut stderr = std::io::stderr().lock();
+        clear_active(&mut stderr, &active, width);
+        let _ = stderr.flush();
+    }
+
     /// Render one progress event.
     fn report_event(&self, event: &ProgressEvent) {
         if self.mode == Mode::Quiet {
@@ -834,6 +852,30 @@ mod tests {
             29,
             "fitted narrow line must fit: {narrow}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn finish_clears_the_active_line() -> Result<(), Box<dyn std::error::Error>> {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_event(&ProgressEvent::ExportProgress {
+            done_bytes: 1024,
+            total_bytes: 2048,
+        });
+        let has_active = match renderer.state.lock() {
+            Ok(state) => state.active.is_some(),
+            Err(_) => return Err("the test lock must stay valid".into()),
+        };
+        assert!(has_active, "progress event must draw an active line");
+
+        renderer.finish();
+        let has_active = match renderer.state.lock() {
+            Ok(state) => state.active.is_some(),
+            Err(_) => return Err("the test lock must stay valid".into()),
+        };
+        assert!(!has_active, "finish must clear the active line");
+
+        renderer.finish();
         Ok(())
     }
 }

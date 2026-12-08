@@ -166,11 +166,24 @@ fn cakwe(cli: &Cli) -> Result<Cakwe> {
 
 /// Build a manager with one guest network setting.
 fn build_cakwe(cli: &Cli, network: bool) -> Result<Cakwe> {
+    build_cakwe_with_progress(
+        cli,
+        network,
+        progress::TerminalProgress::from_env(cli.quiet, cli.verbose).sink(),
+    )
+}
+
+/// Build a manager with one guest network setting and one progress sink.
+fn build_cakwe_with_progress(
+    cli: &Cli,
+    network: bool,
+    progress_sink: cakwe_core::Progress,
+) -> Result<Cakwe> {
     Ok(Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
         .network(network)
-        .progress(progress::TerminalProgress::from_env(cli.quiet, cli.verbose).sink())
+        .progress(progress_sink)
         .build()?)
 }
 
@@ -314,7 +327,10 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
         }
         VolumeCommand::Export { name, archive } => {
             let name: VolumeName = name.parse()?;
-            let exported = cakwe(cli)?.export_volume(&name, archive).await?;
+            let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
+            let manager = build_cakwe_with_progress(cli, true, renderer.sink())?;
+            let exported = manager.export_volume(&name, archive).await?;
+            renderer.finish();
             line(format!(
                 "exported volume {name} to {} ({} entries, {} bytes)",
                 archive.display(),
