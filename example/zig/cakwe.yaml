@@ -1,0 +1,48 @@
+# Zig example job. Setup (cache volume only) is in README.md next to
+# this file. The guest needs network on the first run to pull the image
+# and install Zig with apk (Alpine 3.22 ships Zig 0.14.1).
+#
+# data snapshots a host directory for the whole job. `dir`
+# resolves against the directory that contains this file, so `.` is
+# this example directory. Cakwe spools it to /work before the job
+# starts. The guest mount is writable, but cakwe discards guest
+# writes. The host directory never changes. `.cakweignore` in this
+# directory keeps local build output out of the snapshot.
+version: "1"
+image: alpine:3.22
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  ZIG_GLOBAL_CACHE_DIR: "/zig-cache"
+data:
+  - dir: .
+    path: /work
+steps:
+  - name: install-zig
+    cmd: ["apk", "add", "--no-cache", "zig"]
+  - name: version
+    cmd: ["zig", "version"]
+  - name: fmt
+    cmd: ["zig", "build", "fmt"]
+  # Keep this step's local cache separate. Zig 0.14.1 can leave the
+  # shared local cache in a state that the next `zig build` step fails
+  # to open.
+  - name: test
+    cmd: ["zig", "build", "--cache-dir", "/tmp/zig-test-cache", "test"]
+    timeout: "300s"
+    volumes:
+      - name: zig-cache
+        path: /zig-cache
+  - name: build
+    cmd: ["zig", "build", "-Doptimize=ReleaseSafe"]
+    volumes:
+      - name: zig-cache
+        path: /zig-cache
+  - name: docs
+    run: zig build docs && test -f zig-out/docs/index.html && ls zig-out/docs
+    volumes:
+      - name: zig-cache
+        path: /zig-cache
+  - name: run
+    cmd: ["/work/zig-out/bin/cakwe_zig_example"]
