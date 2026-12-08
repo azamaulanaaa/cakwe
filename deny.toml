@@ -1,0 +1,78 @@
+# cargo-deny configuration
+# https://embarkstudios.github.io/cargo-deny/
+#
+# Run all checks with all workspace features enabled:
+#   cargo deny check
+#
+# `all-features = true` below makes every check evaluate the graph with all
+# workspace features enabled, matching CI's `--all-features` builds.
+
+[graph]
+all-features = true
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Fail on a vulnerability, an unsound crate, or a yanked dependency.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Only accept licenses that are permissive or that this workspace already
+# depends on. Anything else requires an explicit exception or clarification.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+# Check licenses for workspace crates too. They are licensed MIT OR Apache-2.0.
+ignore = false
+
+[bans]
+# Duplicate versions are reported but do not fail the check. Upgrade when
+# possible; use `skip` only for transitive duplicates that cannot be removed.
+multiple-versions = "warn"
+# Workspace path dependencies intentionally omit a version, so wildcard
+# requirements are allowed. External crates are pinned through Cargo.lock.
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+# All dependencies must come from crates.io or the git repositories pinned
+# below. The workspace embeds libkrun, an ext4 driver, and FFI helpers from git.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/libkrun/libkrun",
+    "https://github.com/mtjhrc/ffier.git",
+    "https://github.com/arcboxlabs/ext4-rs",
+]
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

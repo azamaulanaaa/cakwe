@@ -259,6 +259,7 @@ Run `cargo doc --open` for the full API.
 cargo fmt
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --workspace   # a few registry tests are ignored without network access
+cargo deny check         # advisories, bans, licenses, and sources with all features
 ```
 
 ## License
