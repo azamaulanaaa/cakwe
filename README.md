@@ -70,27 +70,31 @@ image: alpine:3.20
 env:                    # job-level environment, applied to every step
   CI: "true"
 timeout: "600s"         # default per-step timeout
-data_disks:
+volumes:                # job-level volumes, mounted for the whole job
+  - name: cargo-cache
+    path: /root/.cargo/registry
+    size: 8GiB          # optional, used when the volume is created
+data:
   - dir: ./fixtures     # host directory, resolved against this file
     path: /data         # guest mount path, mounted for the whole job
 steps:
   - name: test
     run: cargo test --locked        # shell script via /bin/sh -c, or use cmd:
     timeout: "300s"
-    volumes:
-      - name: cargo-cache
-        path: /root/.cargo/registry
+    volumes:            # step-level volumes, mounted for this step
+      - name: target-cache
+        path: /work/target
   - name: lint
     cmd: ["cargo", "clippy", "--", "-D", "warnings"]
 ```
 
-The referenced volume must exist first. Create it with `cakwe volume create cargo-cache` (see below). Each step sets exactly one of `run` or `cmd`.
+A missing volume is created automatically before the job starts. The optional `size` sets the virtual size of a new volume. An existing volume with a different size is an error. Each step sets exactly one of `run` or `cmd`.
 
 The `run` field holds a shell script. The `cmd` field holds an argument list. The name of the program is the first element. Steps may also set `env`, `env_unset`, `cwd`, `timeout`, and `volumes`.
 
-The job level may also set `env_unset` and `data_disks`. Each entry sets `dir` and `path`. The `dir` value is a host directory. The `path` value is the absolute guest mount path. A relative `dir` resolves against the directory that contains the configuration file. For `--file -`, a relative `dir` resolves against the current directory. An absolute `dir` is valid. The snapshot mount is always writable in the guest.
+The job level may also set `env_unset`, `data`, and `volumes`. Each entry sets `dir` and `path`. The `dir` value is a host directory. The `path` value is the absolute guest mount path. A relative `dir` resolves against the directory that contains the configuration file. For `--file -`, a relative `dir` resolves against the current directory. An absolute `dir` is valid. The snapshot mount is always writable in the guest.
 
-**Breaking change:** in version `1`, `data_disks` entries now set `dir` and `path` only. The old `name` and `read_only` fields are errors. The `data-disk` command and the `--data` option no longer exist. `volume export` writes a directory. The export no longer writes a tar archive file.
+**Breaking change:** in version `1`, `data` entries set `dir` and `path` only. The old `name` and `read_only` fields are errors. The `data-disk` command and the `--data` option no longer exist. `volume export` writes a directory. The export no longer writes a tar archive file.
 
 ```sh
 cakwe validate cakwe.yaml        # check a file without running it ('-' reads stdin)
@@ -102,7 +106,7 @@ cakwe run --file cakwe.yaml      # run it
 ## Volumes and snapshots
 
 ```sh
-cakwe volume create cargo-cache --size 8GiB   # default 1GiB, in multiples of 128MiB
+cakwe volume create cargo-cache --size 8GiB   # optional: a run creates a missing volume
 cakwe volume ls
 cakwe volume rm cargo-cache
 cakwe volume export cargo-cache ./cache-out   # write the volume as a directory
