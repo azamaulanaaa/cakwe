@@ -314,6 +314,7 @@ version = "0.1.0"
 dependencies = [
  "cakwe-progress",
  "cakwe-store",
+ "futures-util",
  "object_store",
  "oci-client",
  "serde_json",

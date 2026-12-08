@@ -1,11 +1,13 @@
 //! Building an image into the object store.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::Store;
+use futures_util::StreamExt;
 use oci_client::Reference;
 use oci_client::secrets::RegistryAuth;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -14,6 +16,12 @@ use crate::error::{Error, Result};
 use crate::metadata::{ImageMetadata, ImageSource, LayerMetadata};
 use crate::platform::Platform;
 use crate::resolve::Resolver;
+
+/// The largest number of layer futures in flight at one time.
+///
+/// The pull uses one resolver and one store for all layer futures.
+/// The bound limits connections and store uploads.
+const MAX_LAYER_DOWNLOADS_IN_FLIGHT: usize = 4;
 
 /// Builds an image into the object store.
 ///
@@ -77,9 +85,10 @@ impl ImageBuilder {
     /// Pull the image into the store.
     ///
     /// The function stores the manifest, the config, and every layer. A layer
-    /// that is already in the store is not downloaded again. The returned
-    /// handle owns the store, so the metadata cannot be paired with a different
-    /// store.
+    /// that is already in the store is not downloaded again. The function
+    /// downloads layers in parallel with a bounded number in flight. The
+    /// returned handle owns the store, so the metadata cannot be paired with
+    /// a different store.
     /// # Errors
     ///
     /// Returns [`crate::Error::Registry`] when a registry request fails.
@@ -119,22 +128,20 @@ impl ImageBuilder {
             .clone_with_digest(metadata.manifest_digest.to_string());
 
         let total = metadata.layers.len();
-        let mut downloaded = 0_usize;
-        let mut cached = 0_usize;
-        for (index, layer) in metadata.layers.iter().enumerate() {
-            if self.store.has(&layer.digest).await? {
-                cached += 1;
-                self.progress.report(&ProgressEvent::LayerCached {
-                    index,
-                    total,
-                    digest: layer.digest.to_string(),
-                    size: layer.size,
-                });
-                continue;
-            }
-            downloaded += 1;
-            self.pull_layer(&pinned, layer, index, total).await?;
-        }
+        let builder = &self;
+        let pinned = &pinned;
+        // Clone the layer metadata into owned values for the futures.
+        // A layer future must not borrow a map closure argument.
+        let layers: Vec<(usize, LayerMetadata)> = metadata
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| (index, layer.clone()))
+            .collect();
+        let futures = layers.into_iter().map(move |(index, layer)| async move {
+            builder.fetch_layer(pinned, &layer, index, total).await
+        });
+        let (downloaded, cached) = run_layer_futures_bounded(futures).await?;
         self.progress.report(&ProgressEvent::PullFinished {
             reference,
             manifest_digest: metadata.manifest_digest.to_string(),
@@ -147,6 +154,30 @@ impl ImageBuilder {
             metadata,
             store: self.store,
         })
+    }
+
+    /// Fetch one layer into the store.
+    ///
+    /// The function reports a cached hit and skips the download. The function
+    /// downloads the layer on a cache miss.
+    async fn fetch_layer(
+        &self,
+        reference: &Reference,
+        layer: &LayerMetadata,
+        index: usize,
+        total: usize,
+    ) -> Result<LayerOutcome> {
+        if self.store.has(&layer.digest).await? {
+            self.progress.report(&ProgressEvent::LayerCached {
+                index,
+                total,
+                digest: layer.digest.to_string(),
+                size: layer.size,
+            });
+            return Ok(LayerOutcome::Cached);
+        }
+        self.pull_layer(reference, layer, index, total).await?;
+        Ok(LayerOutcome::Downloaded)
     }
 
     /// Download one layer into the store.
@@ -188,6 +219,44 @@ impl ImageBuilder {
         });
         Ok(())
     }
+}
+
+/// The outcome for one layer in a pull.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerOutcome {
+    /// The pull downloaded the layer in this run.
+    Downloaded,
+    /// The layer was already in the store.
+    Cached,
+}
+
+/// Run layer futures and count the outcomes.
+///
+/// The function keeps at most `MAX_LAYER_DOWNLOADS_IN_FLIGHT` futures in flight.
+/// The function returns the downloaded count and the cached count.
+/// The function returns the first error that a future reports.
+/// The function drops the remaining futures on error.
+/// A dropped future drops its layer writer without a shutdown call.
+/// The store writer publishes an object only on a shutdown call.
+/// # Errors
+///
+/// Returns the first error that a layer future reports.
+async fn run_layer_futures_bounded<I, Fut>(layer_futures: I) -> Result<(usize, usize)>
+where
+    I: IntoIterator<Item = Fut>,
+    Fut: Future<Output = Result<LayerOutcome>>,
+{
+    let mut futures =
+        futures_util::stream::iter(layer_futures).buffer_unordered(MAX_LAYER_DOWNLOADS_IN_FLIGHT);
+    let mut downloaded = 0_usize;
+    let mut cached = 0_usize;
+    while let Some(outcome) = futures.next().await {
+        match outcome? {
+            LayerOutcome::Downloaded => downloaded += 1,
+            LayerOutcome::Cached => cached += 1,
+        }
+    }
+    Ok((downloaded, cached))
 }
 
 /// The byte count between two download progress events.
@@ -308,5 +377,94 @@ impl PulledImage {
     /// Return the store that holds the image content.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{LayerOutcome, MAX_LAYER_DOWNLOADS_IN_FLIGHT, run_layer_futures_bounded};
+
+    #[tokio::test]
+    async fn the_bounded_runner_limits_flight_and_counts_outcomes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let make_in_flight = in_flight.clone();
+        let make_max_in_flight = max_in_flight.clone();
+        let make_started = started.clone();
+
+        let futures = (0..10_usize).map(move |index| {
+            let in_flight = make_in_flight.clone();
+            let max_in_flight = make_max_in_flight.clone();
+            let started = make_started.clone();
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                if index % 2 == 0 {
+                    Ok(LayerOutcome::Downloaded)
+                } else {
+                    Ok(LayerOutcome::Cached)
+                }
+            }
+        });
+        let (downloaded, cached) = run_layer_futures_bounded(futures).await?;
+
+        assert_eq!(
+            (downloaded, cached),
+            (5, 5),
+            "the runner must count each outcome once"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            10,
+            "the runner must start each future"
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            MAX_LAYER_DOWNLOADS_IN_FLIGHT,
+            "the runner must reach the bound and not pass it"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_bounded_runner_stops_at_the_first_error() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let started = Arc::new(AtomicUsize::new(0));
+        let make_started = started.clone();
+
+        let futures = (0..20_usize).map(move |index| {
+            let started = make_started.clone();
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                if index == 0 {
+                    Err(crate::Error::InvalidLayerSize {
+                        digest: "sha256:layer".to_owned(),
+                        size: "-1".to_owned(),
+                    })
+                } else {
+                    tokio::task::yield_now().await;
+                    Ok(LayerOutcome::Downloaded)
+                }
+            }
+        });
+        let result = run_layer_futures_bounded(futures).await;
+
+        assert!(
+            matches!(result, Err(crate::Error::InvalidLayerSize { .. })),
+            "the runner must return the first error"
+        );
+        assert!(
+            started.load(Ordering::SeqCst) < 20,
+            "the runner must not start each future after an error"
+        );
+        Ok(())
     }
 }

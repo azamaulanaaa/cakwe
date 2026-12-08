@@ -13,6 +13,7 @@ workspace = true
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
 cakwe-progress = { path = "../cakwe-progress" }
 cakwe-store = { path = "../cakwe-store" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util"] }
