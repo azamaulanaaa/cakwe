@@ -742,14 +742,18 @@ impl Cakwe {
             .into_iter()
             .chain(data::disks(&data))
             .collect();
-        let vm = vm::start(
+        let vm = match vm::start(
             &overlay,
             &socket,
             &console,
             self.idle.as_deref(),
             network,
             disks,
-        )?;
+        ) {
+            Ok(vm) => vm,
+            // Read the tail before the return drops the session directory.
+            Err(source) => return Err(vm::start_error(source, &console)),
+        };
 
         // The image variables form the lowest layer. The caller layer that
         // `env` carries here sits above the image layer and below the step.

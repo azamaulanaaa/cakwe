@@ -23,6 +23,15 @@ pub enum Error {
     /// The VM could not be controlled.
     #[error("the VM stage returned an error: {0}")]
     Vm(#[from] cakwe_vm::Error),
+    /// The VM did not start. The error carries the guest console tail.
+    #[error("the VM did not start: {source}. The guest console tail follows. {console_tail}")]
+    VmStart {
+        /// The underlying VM failure.
+        #[source]
+        source: cakwe_vm::Error,
+        /// The tail of the guest console log.
+        console_tail: String,
+    },
     /// The object store failed.
     #[error("the object store returned an error: {0}")]
     Store(#[from] cakwe_store::Error),
@@ -234,6 +243,7 @@ impl Error {
             Self::Image(_) => "core.image",
             Self::Disk(_) => "core.disk",
             Self::Vm(_) => "core.vm",
+            Self::VmStart { .. } => "core.vm_start",
             Self::Store(_) => "core.store",
             Self::RecordJson(_) => "core.image_record_json",
             Self::Io(_) => "core.io",
@@ -341,6 +351,10 @@ mod tests {
             Error::Image(image),
             Error::Disk(disk_error()?),
             Error::Vm(vm_error()?),
+            Error::VmStart {
+                source: vm_error()?,
+                console_tail: "guest line".to_owned(),
+            },
             Error::Store(store),
             Error::RecordJson(json_error()?),
             Error::Io(std::io::Error::other("test failure")),
@@ -473,6 +487,38 @@ mod tests {
         assert!(!message.contains(';'));
         assert!(message.contains("`/.cakwe/agent`"));
         assert_eq!(error.code(), "core.agent_not_started");
+        Ok(())
+    }
+
+    #[test]
+    fn vm_start_error_carries_the_console_tail()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let error = Error::VmStart {
+            source: vm_error()?,
+            console_tail: "guest line one\nguest line two".to_owned(),
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("the VM did not start"),
+            "the message must state the failure: {message}"
+        );
+        assert!(
+            message.contains("guest line one"),
+            "the message must carry the first tail line: {message}"
+        );
+        assert!(
+            message.contains("guest line two"),
+            "the message must carry the last tail line: {message}"
+        );
+        assert!(
+            !message.contains(';'),
+            "the message must contain no semicolon: {message}"
+        );
+        assert_eq!(error.code(), "core.vm_start");
+        assert!(
+            <Error as std::error::Error>::source(&error).is_some(),
+            "the error must keep the VM error as the source"
+        );
         Ok(())
     }
 }
