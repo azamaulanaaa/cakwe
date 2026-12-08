@@ -352,10 +352,11 @@ impl Cakwe {
         let path = directory.path().join("volume.qcow2");
         let store = self.store.clone();
         let name_text = name.as_str().to_owned();
+        let progress = self.progress.clone();
         cache::build_on_blocking_thread(move || async move {
             DiskCache::new(store, name_text)
                 .size(size)
-                .materialize(&path)
+                .materialize_with_progress(&path, &progress)
                 .await
         })
         .await?;
@@ -529,8 +530,11 @@ impl Cakwe {
 
         let store = self.store.clone();
         let name_text = name.as_str().to_owned();
+        let progress = self.progress.clone();
         let stored = cache::build_on_blocking_thread(move || async move {
-            DiskData::new(store, name_text).create(file).await
+            DiskData::new(store, name_text)
+                .create_with_progress(file, &progress)
+                .await
         })
         .await
         .map_err(|error| match error {

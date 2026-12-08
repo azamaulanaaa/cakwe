@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::path::Path;
 
+use cakwe_progress::Progress;
 use cakwe_store::{Digest, Store};
 use tokio::io::AsyncRead;
 
@@ -78,7 +79,29 @@ impl DiskData {
     /// Returns [`crate::Error::LayerDigest`] when layer bytes do not match a digest.
     /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
     /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
-    pub async fn create(&self, mut tar: impl AsyncRead + Send + Unpin) -> Result<u64> {
+    pub async fn create(&self, tar: impl AsyncRead + Send + Unpin) -> Result<u64> {
+        self.create_with_progress(tar, &Progress::noop()).await
+    }
+
+    /// Build a data disk from a tar stream and store it under the name. Report progress.
+    ///
+    /// The tar may be compressed with gzip or zstd. The function replaces the
+    /// previous image. It returns the stored, compressed size in bytes.
+    ///
+    /// The function blocks the async thread while it writes files. Use a
+    /// multi-thread runtime, or call the function from a blocking task.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::LayerDigest`] when layer bytes do not match a digest.
+    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
+    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
+    pub async fn create_with_progress(
+        &self,
+        mut tar: impl AsyncRead + Send + Unpin,
+        progress: &Progress,
+    ) -> Result<u64> {
         let directory = tempfile::tempdir()?;
         let input = directory.path().join("data.tar");
         let mut output = tokio::fs::File::create(&input).await?;
@@ -88,13 +111,7 @@ impl DiskData {
 
         let digest = Digest::from_reader(File::open(&input)?)?;
         let layers = OciLayers::new(self.disk.store().clone()).layer(File::open(&input)?, digest);
-        let image = build_image(
-            layers,
-            directory.path(),
-            None,
-            &cakwe_progress::Progress::noop(),
-        )
-        .await?;
+        let image = build_image(layers, directory.path(), None, progress).await?;
 
         self.disk.save(image.path()).await
     }

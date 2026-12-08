@@ -8,12 +8,13 @@
 
 use std::path::{Path, PathBuf};
 
+use cakwe_progress::Progress;
 use cakwe_store::Store;
 
 use crate::error::Result;
 use crate::ext4::Ext4Disk;
 use crate::named::NamedArchive;
-use crate::qcow2::convert;
+use crate::qcow2::convert_with_progress;
 use crate::size::MIN_IMAGE_SIZE;
 
 /// The named-object prefix for cache disks.
@@ -140,6 +141,26 @@ impl DiskCache {
     /// Returns [`crate::Error::Store`] when a store operation fails.
     /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
+        self.materialize_with_progress(path, &Progress::noop())
+            .await
+    }
+
+    /// Materialize the cache as a local qcow2 at `path`. Report progress.
+    ///
+    /// When the named image is present, the function restores it. When it is
+    /// absent, the function builds an empty ext4 image, makes it qcow2, and
+    /// stores it under the name.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidSize`] when the size is not a multiple of one block group.
+    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    pub async fn materialize_with_progress(
+        &self,
+        path: &Path,
+        progress: &Progress,
+    ) -> Result<CachedDisk> {
         if let Some(size) = self.disk.load(path).await? {
             return Ok(CachedDisk {
                 path: path.to_owned(),
@@ -153,7 +174,7 @@ impl DiskCache {
         let disk = Ext4Disk::create(&raw, size, self.name.as_bytes())?;
         disk.finish()?;
 
-        let image = convert(&raw, path)?;
+        let image = convert_with_progress(&raw, path, progress)?;
         let _ = std::fs::remove_file(&raw);
         self.disk.save(image.path()).await?;
 
@@ -185,5 +206,60 @@ impl DiskCache {
     /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn delete(&self) -> Result<()> {
         self.disk.delete().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use cakwe_progress::{Progress, ProgressEvent};
+    use cakwe_store::Store;
+    use object_store::memory::InMemory;
+
+    use super::DiskCache;
+    use crate::error::{Error, Result};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn materialize_with_progress_reports_convert_progress() -> Result<()> {
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_fn(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        let store = Store::new(Arc::new(InMemory::new()));
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("cache.qcow2");
+
+        let cache = DiskCache::new(store, "fixture");
+        let disk = cache.materialize_with_progress(&path, &progress).await?;
+        assert!(!disk.loaded(), "the first call must create the disk");
+
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(Error::Io(std::io::Error::other(
+                    "the test lock must stay valid",
+                )));
+            }
+        };
+        let convert_count = events
+            .iter()
+            .filter(|event| matches!(event, ProgressEvent::DiskConvertProgress { .. }))
+            .count();
+        assert!(convert_count > 0, "the build must report convert progress");
+        let reached_total = events.iter().any(|event| {
+            matches!(
+                event,
+                ProgressEvent::DiskConvertProgress {
+                    done_bytes,
+                    total_bytes,
+                } if *done_bytes == *total_bytes && *total_bytes > 0
+            )
+        });
+        assert!(reached_total, "the build must reach the total size");
+        Ok(())
     }
 }
