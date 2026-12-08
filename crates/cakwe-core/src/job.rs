@@ -328,6 +328,46 @@ impl StepResult {
     }
 }
 
+/// One guest stream that a step writes to.
+///
+/// The enum is `#[non_exhaustive]`. The crate can add a stream later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutputStream {
+    /// The guest standard output stream.
+    Stdout,
+    /// The guest standard error stream.
+    Stderr,
+}
+
+/// One chunk of guest output during a step.
+///
+/// The index gives the one-based step position in the job.
+/// Chunks from one stream arrive in the order the guest wrote the bytes.
+/// The chunks hold the captured bytes. The capture cap drops bytes past
+/// the cap from the chunks and from the [`StepResult`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StepOutputChunk {
+    /// The one-based step position.
+    pub index: u32,
+    /// The guest stream that wrote the chunk.
+    pub stream: OutputStream,
+    /// The chunk bytes.
+    pub data: Vec<u8>,
+}
+
+impl StepOutputChunk {
+    /// Create a chunk from the index, the stream, and the bytes.
+    pub fn new(index: u32, stream: OutputStream, data: Vec<u8>) -> Self {
+        Self {
+            index,
+            stream,
+            data,
+        }
+    }
+}
+
 /// The result of a job.
 ///
 /// A step failure is part of the outcome, not an error. Orchestration errors

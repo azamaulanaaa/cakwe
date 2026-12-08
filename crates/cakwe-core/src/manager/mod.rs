@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cakwe_disk::{CACHE_PREFIX, DATA_PREFIX, DiskCache, DiskData, create_job};
@@ -23,7 +24,7 @@ use object_store::local::LocalFileSystem;
 use tokio::io::AsyncRead;
 
 use crate::error::{Error, Result};
-use crate::job::{DataMount, Job, Outcome, Step, StepResult};
+use crate::job::{DataMount, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult};
 use crate::resource::{
     DataDisk, DataDiskName, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
 };
@@ -841,8 +842,14 @@ impl Cakwe {
         job: &Job,
         on_step: impl FnMut(StepResult) + Send + 'static,
     ) -> Result<Outcome> {
-        self.run_job(job, Some(Box::new(on_step)), None, self.progress.clone())
-            .await
+        self.run_job(
+            job,
+            Some(Box::new(on_step)),
+            None,
+            None,
+            self.progress.clone(),
+        )
+        .await
     }
 
     /// Pull `job.image`, prepare it, and run the steps in one VM. Call
@@ -900,32 +907,68 @@ impl Cakwe {
         on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
         progress: Progress,
     ) -> Result<Outcome> {
-        let cell = Arc::new(Mutex::new(Some(on_sample)));
-        let sink: SampleSink = Arc::new(move |sample| {
-            let mut callback = match cell.lock() {
-                Ok(mut slot) => slot.take(),
-                Err(_) => None,
-            };
-            if let Some(callback_ref) = callback.as_mut() {
-                callback_ref(sample.clone());
-            }
-            if let Some(callback_inner) = callback.take()
-                && let Ok(mut slot) = cell.lock()
-                && slot.is_none()
-            {
-                *slot = Some(callback_inner);
-            }
-        });
-        self.run_job(job, Some(Box::new(on_step)), Some(sink), progress)
-            .await
+        self.run_job(
+            job,
+            Some(Box::new(on_step)),
+            Some(monitor_sample_sink(on_sample)),
+            None,
+            progress,
+        )
+        .await
     }
 
-    /// Run one job with the step sink and the sample sink.
+    /// Pull `job.image`, prepare it, and run the steps in one VM.
+    ///
+    /// The function behaves like [`Cakwe::run_with_progress_events`]. It also
+    /// calls `on_output` for each guest output chunk during a step.
+    /// The chunk carries the one-based step index. The chunk carries the
+    /// guest stream. The chunk carries the chunk bytes.
+    /// Chunks from one stream arrive in the order the guest wrote the bytes.
+    /// The chunks hold the captured bytes. Bytes past the capture cap drop
+    /// from the chunks and from the [`StepResult`].
+    /// The `on_output` callback runs on the session execution thread during
+    /// the step. The callback runs before `on_step` for the same step.
+    /// The callback must not block for long. The callback must not panic.
+    /// A panic in the callback stops the blocking task. The call returns
+    /// [`Error::Join`].
+    /// The sink in `progress` replaces the sink from [`CakweBuilder::progress`] here.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
+    /// or step variable name is not valid.
+    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
+    /// or step variable value contains a NUL byte.
+    /// Returns [`crate::Error::Image`] when the image stage fails.
+    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    pub async fn run_with_progress_and_output_events(
+        &self,
+        job: &Job,
+        on_step: impl FnMut(StepResult) + Send + 'static,
+        on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
+        on_output: impl FnMut(StepOutputChunk) + Send + 'static,
+        progress: Progress,
+    ) -> Result<Outcome> {
+        let on_output: OutputCallback = Arc::new(Mutex::new(Some(Box::new(on_output))));
+        self.run_job(
+            job,
+            Some(Box::new(on_step)),
+            Some(monitor_sample_sink(on_sample)),
+            Some(on_output),
+            progress,
+        )
+        .await
+    }
+
+    /// Run one job with the step sink, the sample sink, and the output sink.
     async fn run_job(
         &self,
         job: &Job,
         on_step: Option<StepSink>,
         on_sample: Option<SampleSink>,
+        on_output: Option<OutputCallback>,
         progress: Progress,
     ) -> Result<Outcome> {
         if job.image.trim().is_empty() {
@@ -947,7 +990,11 @@ impl Cakwe {
                 job.data.clone(),
                 env,
                 network,
-                JobSinks { on_step, on_sample },
+                JobSinks {
+                    on_step,
+                    on_sample,
+                    on_output,
+                },
             )
             .await?;
 
@@ -1060,10 +1107,31 @@ impl Cakwe {
     )> {
         let mut session = self.start_session(start)?;
         session.set_sample_sink(sinks.on_sample);
+        let current_step = Arc::new(AtomicU32::new(0));
+        if let Some(on_output) = &sinks.on_output {
+            let on_output = on_output.clone();
+            let current_step = current_step.clone();
+            session.set_output_sink(Some(Arc::new(move |stream: OutputStream, bytes: &[u8]| {
+                let chunk = StepOutputChunk::new(
+                    current_step.load(Ordering::Relaxed),
+                    stream,
+                    bytes.to_vec(),
+                );
+                if let Ok(mut callback) = on_output.lock()
+                    && let Some(callback) = callback.as_mut()
+                {
+                    callback(chunk);
+                }
+            })));
+        }
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;
 
-        for step in steps {
+        for (position, step) in steps.iter().enumerate() {
+            current_step.store(
+                u32::try_from(position + 1).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
             let result = session.exec(step)?;
             let step_failed = !result.success();
             results.push(result.clone());
@@ -1107,6 +1175,9 @@ type StepSink = Box<dyn FnMut(StepResult) + Send>;
 /// The sink that receives each measured sample during a run.
 type SampleSink = session::SampleSink;
 
+/// The callback that receives each guest output chunk during a run.
+type OutputCallback = Arc<Mutex<Option<Box<dyn FnMut(StepOutputChunk) + Send>>>>;
+
 /// The callbacks for one job run.
 #[derive(Default)]
 struct JobSinks {
@@ -1114,6 +1185,30 @@ struct JobSinks {
     on_step: Option<StepSink>,
     /// The callback for each measured sample.
     on_sample: Option<SampleSink>,
+    /// The callback for each guest output chunk.
+    on_output: Option<OutputCallback>,
+}
+
+/// Wrap a sample callback for use on the sampler and session threads.
+fn monitor_sample_sink(
+    on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
+) -> SampleSink {
+    let cell = Arc::new(Mutex::new(Some(on_sample)));
+    Arc::new(move |sample| {
+        let mut callback = match cell.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        if let Some(callback_ref) = callback.as_mut() {
+            callback_ref(sample.clone());
+        }
+        if let Some(callback_inner) = callback.take()
+            && let Ok(mut slot) = cell.lock()
+            && slot.is_none()
+        {
+            *slot = Some(callback_inner);
+        }
+    })
 }
 
 /// An image whose base disk is ready to boot.

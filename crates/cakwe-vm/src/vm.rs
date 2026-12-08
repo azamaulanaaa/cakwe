@@ -7,6 +7,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -16,7 +17,7 @@ use crate::config::{VmBuilder, VmConfig};
 use crate::console::ConsoleOutput;
 use crate::control::Control;
 use crate::error::{Error, Result};
-use crate::exec::ExecRequest;
+use crate::exec::{ExecRequest, OutputSink, OutputStream};
 use crate::state::VmState;
 use crate::worker::{CONFIG_ENV, STATUS_ENV, WORKER_ENV};
 
@@ -268,6 +269,27 @@ impl Vm {
             signal_rx: Some(signal_rx),
             waited: false,
         })
+    }
+
+    /// Run `request` and capture the exit code and the stdio.
+    ///
+    /// The sink in `sink` receives each kept chunk during the run.
+    /// A value of `None` disables the sink. The timeout in `timeout`
+    /// bounds the wait. A value of `None` waits without a deadline.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// Returns [`crate::Error::Io`] when a stream operation fails.
+    pub fn exec_capture_with_output(
+        &self,
+        request: &ExecRequest,
+        timeout: Option<Duration>,
+        sink: Option<OutputSink>,
+    ) -> Result<ExecCapture> {
+        self.ensure(VmState::Running, "running")?;
+        exec_capture_with_output(&self.controller, request, timeout, sink)
     }
 
     /// Deliver `signal` to the guest's idle workload.
@@ -758,6 +780,10 @@ pub struct ExecCapture {
     pub stdout: Vec<u8>,
     /// The captured standard error.
     pub stderr: Vec<u8>,
+    /// The run dropped standard output past the capture cap.
+    pub stdout_truncated: bool,
+    /// The run dropped standard error past the capture cap.
+    pub stderr_truncated: bool,
 }
 
 /// The maximum captured bytes for one stream in one capture run.
@@ -778,18 +804,40 @@ pub fn exec_capture_with(
     request: &ExecRequest,
     timeout: Duration,
 ) -> Result<ExecCapture> {
+    exec_capture_with_output(controller, request, Some(timeout), None)
+}
+
+/// Run `request` on `controller` and capture the exit code and the stdio.
+///
+/// The sink in `sink` receives each kept chunk during the run.
+/// A value of `None` disables the sink. The timeout in `timeout`
+/// bounds the wait. A value of `None` waits without a deadline.
+/// The function uses the given controller handle only.
+/// The caller can run the function on a thread that owns a second handle.
+/// Each exec operation opens a new guest connection.
+/// # Errors
+///
+/// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+/// Returns [`crate::Error::Control`] when the guest control channel fails.
+/// Returns [`crate::Error::Io`] when a stream operation fails.
+pub fn exec_capture_with_output(
+    controller: &crate::Controller,
+    request: &ExecRequest,
+    timeout: Option<Duration>,
+    sink: Option<OutputSink>,
+) -> Result<ExecCapture> {
     let (stdout_reader, stdout_writer) = std::io::pipe()?;
     let (stderr_reader, stderr_writer) = std::io::pipe()?;
 
     #[cfg(unix)]
-    let process = start_with_controller(
+    let mut process = start_with_controller(
         controller,
         request,
         stdout_writer.as_fd(),
         stderr_writer.as_fd(),
     )?;
     #[cfg(windows)]
-    let process = start_with_controller(
+    let mut process = start_with_controller(
         controller,
         request,
         Box::new(stdout_writer),
@@ -804,17 +852,26 @@ pub fn exec_capture_with(
 
     let stdout = Capture::new();
     let stderr = Capture::new();
+    let stdout_sink = sink.clone();
     let stdout_thread = std::thread::spawn({
         let capture = stdout.clone();
-        move || read_capture(stdout_reader, capture)
+        move || read_capture(stdout_reader, capture, OutputStream::Stdout, stdout_sink)
     });
     let stderr_thread = std::thread::spawn({
         let capture = stderr.clone();
-        move || read_capture(stderr_reader, capture)
+        move || read_capture(stderr_reader, capture, OutputStream::Stderr, sink)
     });
 
-    let exit = process.wait_timeout(timeout)?;
-    if !exit.timed_out() {
+    let exit = match timeout {
+        Some(timeout) => process.wait_timeout(timeout)?,
+        None => GuestExit::Exited(process.wait()?),
+    };
+    if exit.timed_out() {
+        // A killed process can leave descendants that hold the pipes open.
+        // The readers stop at the next chunk. The call returns the prefix.
+        stdout.stop();
+        stderr.stop();
+    } else {
         join_capture(stdout_thread)?;
         join_capture(stderr_thread)?;
     }
@@ -824,6 +881,8 @@ pub fn exec_capture_with(
         timed_out: exit.timed_out(),
         stdout: stdout.snapshot()?,
         stderr: stderr.snapshot()?,
+        stdout_truncated: stdout.truncated(),
+        stderr_truncated: stderr.truncated(),
     })
 }
 
@@ -864,8 +923,13 @@ fn start_with_controller(
 }
 
 /// Output captured from one guest stream during one capture run.
+///
+/// The buffer is shared so a timed-out run can return its captured prefix
+/// without waiting for the reader thread to observe the end of the stream.
 struct Capture {
     bytes: std::sync::Mutex<Vec<u8>>,
+    stopped: AtomicBool,
+    truncated: AtomicBool,
 }
 
 impl Capture {
@@ -873,11 +937,14 @@ impl Capture {
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             bytes: std::sync::Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+            truncated: AtomicBool::new(false),
         })
     }
 
-    /// Append one chunk up to the capture cap. Extra bytes are dropped.
-    fn push(&self, chunk: &[u8]) -> std::io::Result<()> {
+    /// Append one chunk up to the capture cap. Return the kept count.
+    /// The cap drops extra bytes.
+    fn push(&self, chunk: &[u8]) -> std::io::Result<usize> {
         let mut bytes = self
             .bytes
             .lock()
@@ -885,7 +952,15 @@ impl Capture {
         let room = MAX_CAPTURE_BYTES.saturating_sub(bytes.len());
         let kept = room.min(chunk.len());
         bytes.extend_from_slice(&chunk[..kept]);
-        Ok(())
+        if kept < chunk.len() {
+            self.truncated.store(true, Ordering::Relaxed);
+        }
+        Ok(kept)
+    }
+
+    /// Return `true` when the cap dropped bytes.
+    fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
     }
 
     /// Return a copy of the captured bytes.
@@ -895,17 +970,33 @@ impl Capture {
             .map(|bytes| bytes.clone())
             .map_err(|_| Error::Io(std::io::Error::other("the capture lock is poisoned")))
     }
+
+    /// Stop the reader at the next chunk.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
 }
 
-/// Read one guest stream into `capture` until the stream ends.
-fn read_capture(mut reader: impl Read, capture: std::sync::Arc<Capture>) -> std::io::Result<()> {
+/// Read one guest stream into `capture` until the stream ends or a stop
+/// request arrives. The sink in `sink` receives each kept chunk.
+fn read_capture(
+    mut reader: impl Read,
+    capture: std::sync::Arc<Capture>,
+    stream: OutputStream,
+    sink: Option<OutputSink>,
+) -> std::io::Result<()> {
     let mut buffer = [0_u8; 8192];
     loop {
         let read = reader.read(&mut buffer)?;
-        if read == 0 {
+        if read == 0 || capture.stopped.load(Ordering::Relaxed) {
             return Ok(());
         }
-        capture.push(&buffer[..read])?;
+        let kept = capture.push(&buffer[..read])?;
+        if kept > 0
+            && let Some(sink) = &sink
+        {
+            sink(stream, &buffer[..kept]);
+        }
     }
 }
 
@@ -1195,6 +1286,103 @@ mod tests {
             write_signal(&writer, 300),
             Err(Error::InvalidSignal(300))
         ));
+        Ok(())
+    }
+
+    /// A reader that returns few bytes on each read call.
+    struct SmallReader {
+        /// The bytes to return.
+        data: &'static [u8],
+        /// The next byte position.
+        position: usize,
+    }
+
+    impl Read for SmallReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let room = buffer.len().min(2);
+            let end = (self.position + room).min(self.data.len());
+            let count = end - self.position;
+            buffer[..count].copy_from_slice(&self.data[self.position..end]);
+            self.position = end;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn capture_reader_sends_chunks_to_the_sink()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+
+        let chunks = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = chunks.clone();
+        let sink: OutputSink = std::sync::Arc::new(move |stream, bytes| {
+            if let Ok(mut chunks) = recorded.lock() {
+                chunks.push((stream, bytes.to_vec()));
+            }
+        });
+        let capture = Capture::new();
+        let reader = SmallReader {
+            data: b"hello",
+            position: 0,
+        };
+
+        read_capture(reader, capture.clone(), OutputStream::Stderr, Some(sink))?;
+
+        assert_eq!(capture.snapshot()?, b"hello");
+        let chunks = chunks
+            .lock()
+            .map_err(|_| "the chunk lock must stay valid")?;
+        assert_eq!(
+            *chunks,
+            [
+                (OutputStream::Stderr, b"he".to_vec()),
+                (OutputStream::Stderr, b"ll".to_vec()),
+                (OutputStream::Stderr, b"o".to_vec()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_reader_caps_bytes_and_marks_truncation()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sent = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = sent.clone();
+        let sink: OutputSink = std::sync::Arc::new(move |_stream, bytes| {
+            counted.fetch_add(bytes.len(), Ordering::Relaxed);
+        });
+        let capture = Capture::new();
+        let input = vec![b'x'; MAX_CAPTURE_BYTES + 10];
+
+        read_capture(
+            input.as_slice(),
+            capture.clone(),
+            OutputStream::Stdout,
+            Some(sink),
+        )?;
+
+        assert_eq!(capture.snapshot()?.len(), MAX_CAPTURE_BYTES);
+        assert!(capture.truncated(), "the reader must mark truncation");
+        assert_eq!(sent.load(Ordering::Relaxed), MAX_CAPTURE_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_capture_discards_new_chunks() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let capture = Capture::new();
+        capture.stop();
+
+        read_capture(
+            b"hello".as_slice(),
+            capture.clone(),
+            OutputStream::Stdout,
+            None,
+        )?;
+
+        assert!(capture.snapshot()?.is_empty());
         Ok(())
     }
 }

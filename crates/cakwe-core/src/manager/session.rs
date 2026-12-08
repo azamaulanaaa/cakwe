@@ -5,19 +5,17 @@
 //! blocking thread, or give one session to one worker thread and send it
 //! commands over a channel.
 
-use std::io::Read;
-#[cfg(unix)]
-use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use cakwe_vm::{ExecRequest, GuestExit, Vm, VmState, exec_capture_with};
+use cakwe_vm::{
+    ExecCapture, ExecRequest, OutputStream as VmOutputStream, Vm, VmState, exec_capture_with,
+};
 
 use super::data::{self, AttachedData};
 use super::volume::{self, AttachedVolume};
 use crate::error::{Error, Result};
-use crate::job::{Step, StepResult, VolumeMount};
+use crate::job::{OutputStream, Step, StepResult, VolumeMount};
 use crate::monitoring::{
     GuestSnapshot, HostDiskStart, JobReport, MonitorAccumulator, SampleLineKey, StepReport,
     TakenSnapshot, VmAllocation, VmMonitorSample, sample_line_key,
@@ -27,11 +25,16 @@ use crate::resource::{ImageId, VmId, VmStatus};
 /// The `PATH` given to a step that does not set one.
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// The maximum captured bytes for one stream.
+/// The chunk count in the output forward channel.
 ///
-/// The reader keeps draining the stream past the cap. It drops the extra
-/// bytes. The step result marks the stream as truncated.
-pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+/// The bound keeps a fast guest from growing memory without limit.
+/// A full channel blocks a reader thread until the session thread
+/// receives the next chunk. The session thread receives chunks
+/// while the step runs.
+const FORWARD_CHANNEL_CHUNKS: usize = 64;
+
+/// The poll gap in the output forward loop.
+const FORWARD_POLL: Duration = Duration::from_millis(10);
 
 /// The interval between two intra-step sampler polls.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -41,6 +44,12 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The sink that receives measured samples for display by the caller.
 pub(crate) type SampleSink = Arc<dyn Fn(&VmMonitorSample) + Send + Sync>;
+
+/// The sink that receives guest output chunks for display by the caller.
+///
+/// The sink runs on the session execution thread.
+/// The sink must not block for long. The sink must not panic.
+pub(crate) type OutputSink = Arc<dyn Fn(OutputStream, &[u8]) + Send + Sync>;
 
 /// The environment variables below one step, in layer order.
 ///
@@ -92,6 +101,7 @@ pub struct VmSession {
     env: SessionEnv,
     monitor: MonitorAccumulator,
     sample_sink: Option<SampleSink>,
+    output_sink: Option<OutputSink>,
     last_emitted_key: Option<SampleLineKey>,
     _directory: tempfile::TempDir,
 }
@@ -152,6 +162,7 @@ impl VmSession {
             env,
             monitor: MonitorAccumulator::new(Instant::now(), allocation),
             sample_sink: None,
+            output_sink: None,
             last_emitted_key: None,
             _directory: directory,
         };
@@ -281,6 +292,14 @@ impl VmSession {
     /// Set the sink that receives each measured sample.
     pub(crate) fn set_sample_sink(&mut self, sink: Option<SampleSink>) {
         self.sample_sink = sink;
+    }
+
+    /// Set the sink that receives each guest output chunk.
+    ///
+    /// Only a step that the caller runs streams chunks through the sink.
+    /// Internal agent steps never reach the sink.
+    pub(crate) fn set_output_sink(&mut self, sink: Option<OutputSink>) {
+        self.output_sink = sink;
     }
 
     /// Return the completed step reports, in order.
@@ -423,7 +442,7 @@ impl VmSession {
             step.program.clone(),
             step_started_at,
         );
-        let result = run_step(vm, step, &command);
+        let result = run_step(vm, step, &command, self.output_sink.as_ref());
         stop_sampler(sampler, &mut self.monitor);
         self.last_emitted_key = self.monitor.samples().last().map(sample_line_key);
 
@@ -742,7 +761,7 @@ fn agent_step(vm: &Vm, step: &Step, disk: &str) -> Result<StepResult> {
     // keeps this path identical to a step with no job variables: the agent
     // receives only the default `PATH`.
     let command = command(&SessionEnv::default(), step)?;
-    run_step(vm, step, &command).map_err(|error| Error::AgentNotStarted {
+    run_step(vm, step, &command, None).map_err(|error| Error::AgentNotStarted {
         disk: disk.to_owned(),
         program: step.program.clone(),
         source: vm_error_source(error),
@@ -865,69 +884,102 @@ impl From<VmState> for VmStatus {
 }
 
 /// Run one step and capture its output.
-fn run_step(vm: &Vm, step: &Step, command: &Command) -> Result<StepResult> {
-    let (stdout_reader, stdout_writer) = std::io::pipe()?;
-    let (stderr_reader, stderr_writer) = std::io::pipe()?;
-
-    #[cfg(unix)]
-    let mut process = vm.exec(
-        &request(command),
-        None,
-        stdout_writer.as_fd(),
-        stderr_writer.as_fd(),
-    )?;
-    #[cfg(windows)]
-    let mut process = vm.exec(
-        &request(command),
-        None,
-        Box::new(stdout_writer),
-        Box::new(stderr_writer),
-    )?;
-
-    // The controller duplicates the descriptors, so the parent must drop its
-    // copies to let the reader threads see EOF.
-    #[cfg(unix)]
-    {
-        drop(stdout_writer);
-        drop(stderr_writer);
-    }
-
-    let stdout = Capture::new();
-    let stderr = Capture::new();
-    let stdout_thread = std::thread::spawn({
-        let capture = stdout.clone();
-        move || read_into(stdout_reader, capture)
-    });
-    let stderr_thread = std::thread::spawn({
-        let capture = stderr.clone();
-        move || read_into(stderr_reader, capture)
-    });
-
-    let exit = match step.timeout {
-        Some(timeout) => process.wait_timeout(timeout)?,
-        None => GuestExit::Exited(process.wait()?),
+///
+/// The sink in `sink` receives each kept chunk during the run.
+/// A value of `None` disables streaming for the step.
+fn run_step(
+    vm: &Vm,
+    step: &Step,
+    command: &Command,
+    sink: Option<&OutputSink>,
+) -> Result<StepResult> {
+    let request = request(command);
+    let capture = match sink {
+        Some(sink) => run_step_streaming(vm, &request, step.timeout, sink)?,
+        None => vm.exec_capture_with_output(&request, step.timeout, None)?,
     };
-
-    if exit.timed_out() {
-        // A killed step can leave descendants holding the pipes open. Stop the
-        // readers and return the captured prefix instead of joining a thread
-        // that may never see EOF.
-        stdout.stop();
-        stderr.stop();
-    } else {
-        join_reader(stdout_thread)?;
-        join_reader(stderr_thread)?;
-    }
 
     Ok(StepResult {
         program: step.program.clone(),
-        code: exit.code(),
-        timed_out: exit.timed_out(),
-        stdout: stdout.snapshot()?,
-        stderr: stderr.snapshot()?,
-        stdout_truncated: stdout.truncated(),
-        stderr_truncated: stderr.truncated(),
+        code: capture.code,
+        timed_out: capture.timed_out,
+        stdout: capture.stdout,
+        stderr: capture.stderr,
+        stdout_truncated: capture.stdout_truncated,
+        stderr_truncated: capture.stderr_truncated,
     })
+}
+
+/// Run one step and forward each kept chunk to `sink` on this thread.
+///
+/// A scoped thread runs the capture. This thread receives the chunks
+/// from the bounded channel and calls `sink` for each chunk.
+/// The loop ends when the channel disconnects or the capture thread
+/// finishes. The capture thread finishes after a timeout kill.
+/// Detached readers can hold pipes after a timeout. The loop must
+/// not wait for the channel disconnect in that case.
+fn run_step_streaming(
+    vm: &Vm,
+    request: &ExecRequest,
+    timeout: Option<Duration>,
+    sink: &OutputSink,
+) -> Result<ExecCapture> {
+    let (sender, receiver) =
+        std::sync::mpsc::sync_channel::<(OutputStream, Vec<u8>)>(FORWARD_CHANNEL_CHUNKS);
+    let vm_sink: cakwe_vm::OutputSink = {
+        let sender = sender.clone();
+        Arc::new(move |stream, bytes| {
+            let sent = sender.send((core_output_stream(stream), bytes.to_vec()));
+            let _sent = sent;
+        })
+    };
+    drop(sender);
+
+    std::thread::scope(|scope| -> Result<ExecCapture> {
+        let handle = scope.spawn(|| vm.exec_capture_with_output(request, timeout, Some(vm_sink)));
+        forward_output_chunks(receiver, || handle.is_finished(), sink);
+        match handle.join() {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(Error::ReaderPanicked),
+        }
+    })
+}
+
+/// Send each received chunk to `sink` on the current thread.
+///
+/// The loop polls the channel. The loop returns when the channel
+/// disconnects or when `finished` returns `true`. Queued chunks
+/// drain before the loop returns for a finished run.
+fn forward_output_chunks(
+    receiver: std::sync::mpsc::Receiver<(OutputStream, Vec<u8>)>,
+    finished: impl Fn() -> bool,
+    sink: &OutputSink,
+) {
+    loop {
+        match receiver.recv_timeout(FORWARD_POLL) {
+            Ok((stream, bytes)) => sink(stream, &bytes),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if finished() {
+                    while let Ok((stream, bytes)) = receiver.try_recv() {
+                        sink(stream, &bytes);
+                    }
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Convert a VM stream to the core stream type.
+///
+/// An unknown stream converts to standard output.
+fn core_output_stream(stream: VmOutputStream) -> OutputStream {
+    match stream {
+        VmOutputStream::Stdout => OutputStream::Stdout,
+        VmOutputStream::Stderr => OutputStream::Stderr,
+        _ => OutputStream::Stdout,
+    }
 }
 
 /// The parts of one guest command.
@@ -1115,81 +1167,6 @@ fn request(command: &Command) -> ExecRequest {
     }
 
     request
-}
-
-/// Output captured from one guest stream.
-///
-/// The buffer is shared so a timed-out step can return its captured prefix
-/// without waiting for the reader thread to observe EOF.
-struct Capture {
-    bytes: Mutex<Vec<u8>>,
-    stopped: AtomicBool,
-    truncated: AtomicBool,
-}
-
-impl Capture {
-    /// Create an empty capture.
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(Vec::new()),
-            stopped: AtomicBool::new(false),
-            truncated: AtomicBool::new(false),
-        })
-    }
-
-    /// Append one chunk up to the capture cap.
-    fn push(&self, chunk: &[u8]) -> std::io::Result<()> {
-        let mut bytes = self
-            .bytes
-            .lock()
-            .map_err(|_| std::io::Error::other("the capture lock is poisoned"))?;
-        let room = MAX_CAPTURE_BYTES.saturating_sub(bytes.len());
-        let kept = room.min(chunk.len());
-        bytes.extend_from_slice(&chunk[..kept]);
-        if kept < chunk.len() {
-            self.truncated.store(true, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    /// Return `true` when the cap dropped bytes.
-    fn truncated(&self) -> bool {
-        self.truncated.load(Ordering::Relaxed)
-    }
-
-    /// Return a copy of the captured bytes.
-    fn snapshot(&self) -> Result<Vec<u8>> {
-        self.bytes
-            .lock()
-            .map(|bytes| bytes.clone())
-            .map_err(|_| Error::Io(std::io::Error::other("the capture lock is poisoned")))
-    }
-
-    /// Stop appending new chunks.
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Read a guest stream into `capture` until EOF or a stop request.
-fn read_into(mut reader: impl Read, capture: Arc<Capture>) -> std::io::Result<()> {
-    let mut buffer = [0_u8; 8192];
-
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 || capture.stopped.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        capture.push(&buffer[..read])?;
-    }
-}
-
-/// Join a reader thread.
-fn join_reader(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<()> {
-    match handle.join() {
-        Ok(result) => Ok(result?),
-        Err(_) => Err(Error::ReaderPanicked),
-    }
 }
 
 #[cfg(test)]
@@ -1511,47 +1488,62 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_stream() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let capture = Capture::new();
-        read_into(b"hello".as_slice(), capture.clone())?;
-        assert_eq!(capture.snapshot()?, b"hello");
-        Ok(())
-    }
-
-    #[test]
-    fn the_capture_caps_bytes_and_marks_truncation()
+    fn forward_output_chunks_delivers_chunks_in_order()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let capture = Capture::new();
-        let input = vec![b'x'; MAX_CAPTURE_BYTES + 10];
-        read_into(input.as_slice(), capture.clone())?;
-        assert_eq!(capture.snapshot()?.len(), MAX_CAPTURE_BYTES);
-        assert!(capture.truncated());
-        Ok(())
-    }
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[test]
-    fn a_poisoned_capture_reports_an_error() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
-        let capture = Capture::new();
-        let holder = capture.clone();
-        let handle = std::thread::spawn(move || {
-            let _guard = holder.bytes.lock();
-            let values: Vec<u8> = Vec::new();
-            let _value = values[0];
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let finished = Arc::new(AtomicBool::new(false));
+        let sent_finished = finished.clone();
+        let thread = std::thread::spawn(move || {
+            let sent = sender.send((OutputStream::Stdout, b"a".to_vec()));
+            let _sent = sent;
+            let sent = sender.send((OutputStream::Stderr, b"b".to_vec()));
+            let _sent = sent;
+            sent_finished.store(true, Ordering::Relaxed);
         });
-        assert!(handle.join().is_err());
-        assert!(matches!(capture.snapshot(), Err(Error::Io(_))));
-        assert!(capture.push(b"x").is_err());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = received.clone();
+        let sink: OutputSink = Arc::new(move |stream, bytes| {
+            if let Ok(mut chunks) = recorded.lock() {
+                chunks.push((stream, bytes.to_vec()));
+            }
+        });
+
+        forward_output_chunks(receiver, || finished.load(Ordering::Relaxed), &sink);
+        let _joined = thread.join();
+
+        let received = received
+            .lock()
+            .map_err(|_| "the chunk lock must stay valid")?;
+        assert_eq!(
+            *received,
+            [
+                (OutputStream::Stdout, b"a".to_vec()),
+                (OutputStream::Stderr, b"b".to_vec()),
+            ]
+        );
         Ok(())
     }
 
     #[test]
-    fn a_stopped_capture_discards_new_chunks() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
-        let capture = Capture::new();
-        capture.stop();
-        read_into(b"hello".as_slice(), capture.clone())?;
-        assert!(capture.snapshot()?.is_empty());
+    fn forward_output_chunks_returns_when_the_run_finished()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = received.clone();
+        let sink: OutputSink = Arc::new(move |stream, bytes| {
+            if let Ok(mut chunks) = recorded.lock() {
+                chunks.push((stream, bytes.to_vec()));
+            }
+        });
+
+        forward_output_chunks(receiver, || true, &sink);
+
+        let received = received
+            .lock()
+            .map_err(|_| "the chunk lock must stay valid")?;
+        assert!(received.is_empty(), "a finished run must send no chunk");
         Ok(())
     }
 }

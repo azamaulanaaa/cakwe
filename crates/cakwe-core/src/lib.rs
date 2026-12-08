@@ -122,9 +122,9 @@
 //! * [`Error`] is local to the orchestrator and is not a wire type. A remote
 //!   client maps the server's failure to its own error.
 //!
-//! Streaming step output and cancellation are additive: they arrive as new
-//! methods and new `#[non_exhaustive]` fields, not as changes to the types
-//! above.
+//! [`Cakwe::run_with_progress_and_output_events`] receives guest output
+//! chunks during a step. The captured [`StepResult`] stays unchanged.
+//! Cancellation can still arrive as a new method later.
 //!
 //! # Example
 //!
@@ -159,7 +159,7 @@ pub mod resource;
 pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
-pub use job::{DataMount, Job, Outcome, Step, StepResult};
+pub use job::{DataMount, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult};
 pub use manager::{Cakwe, CakweBuilder, VmSession};
 pub use monitoring::{
     CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,

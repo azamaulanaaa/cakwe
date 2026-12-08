@@ -1,9 +1,10 @@
 //! The `cakwe serve` server.
 //!
 //! The server owns one [`cakwe_core::Cakwe`]. The server runs jobs and resource
-//! commands for remote clients. The server sends one event per finished
-//! step. The server sends a structured error event for a setup failure
-//! after a stream starts.
+//! commands for remote clients. The server sends guest output chunks
+//! during a step. The server sends one event per finished step. The
+//! server sends a structured error event for a setup failure after a
+//! stream starts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -243,9 +244,11 @@ impl CakweService for Service {
                 *slot = Some(live_tx);
             }
             let mut index = 0_u32;
-            let event_names = names;
+            let event_names = Arc::new(names);
+            let chunk_names = event_names.clone();
             let step_events = events.clone();
             let sample_events = events.clone();
+            let chunk_events = events.clone();
             let progress_events = events.clone();
             let progress = Progress::from_fn(move |event| {
                 let wire_event = pb::RunJobEvent {
@@ -257,7 +260,7 @@ impl CakweService for Service {
             });
             let live_sample = live.clone();
             let result = cakwe
-                .run_with_progress_events(
+                .run_with_progress_and_output_events(
                     &job,
                     move |step_result| {
                         index += 1;
@@ -288,6 +291,23 @@ impl CakweService for Service {
                             event: Some(pb::run_job_event::Event::MonitorSample(proto_sample)),
                         };
                         let sent = sample_events.blocking_send(Ok(event));
+                        let _ = sent;
+                    },
+                    move |chunk| {
+                        let name = chunk
+                            .index
+                            .checked_sub(1)
+                            .and_then(|index| {
+                                chunk_names.get(usize::try_from(index).unwrap_or(usize::MAX))
+                            })
+                            .cloned()
+                            .unwrap_or_default();
+                        let event = pb::RunJobEvent {
+                            event: Some(pb::run_job_event::Event::StepOutputChunk(
+                                wire::step_output_chunk_to_proto(&chunk, &name),
+                            )),
+                        };
+                        let sent = chunk_events.blocking_send(Ok(event));
                         let _ = sent;
                     },
                     progress,

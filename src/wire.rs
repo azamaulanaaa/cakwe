@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use cakwe_config::CakweConfig;
 use cakwe_core::{
     DataDisk, DataDiskName, DataMount, HostDiskUsage, Image, Job, JobReport, MountStepReport,
-    MountUsage, Outcome, ProgressEvent, Step, StepReport, StepResult, VmMonitorSample, Volume,
-    VolumeName,
+    MountUsage, Outcome, OutputStream, ProgressEvent, Step, StepOutputChunk, StepReport,
+    StepResult, VmMonitorSample, Volume, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -177,6 +177,58 @@ pub(crate) fn step_result_to_proto(result: &StepResult) -> cakwe_proto::pb::Step
         stderr: result.stderr.clone(),
         stdout_truncated: result.stdout_truncated,
         stderr_truncated: result.stderr_truncated,
+    }
+}
+
+/// Convert one core output chunk to a wire output chunk.
+///
+/// The `name` value carries the step name from the client configuration.
+/// The name can be empty.
+pub(crate) fn step_output_chunk_to_proto(
+    chunk: &StepOutputChunk,
+    name: &str,
+) -> cakwe_proto::pb::StepOutputChunk {
+    cakwe_proto::pb::StepOutputChunk {
+        index: chunk.index,
+        name: name.to_owned(),
+        stream: output_stream_to_proto(chunk.stream) as i32,
+        data: chunk.data.clone(),
+    }
+}
+
+/// Convert one wire output chunk to a core output chunk and the step name.
+///
+/// An unknown stream converts to standard output.
+pub(crate) fn step_output_chunk_from_proto(
+    chunk: cakwe_proto::pb::StepOutputChunk,
+) -> (StepOutputChunk, String) {
+    (
+        StepOutputChunk::new(
+            chunk.index,
+            output_stream_from_proto(chunk.stream),
+            chunk.data,
+        ),
+        chunk.name,
+    )
+}
+
+/// Convert a core output stream to a wire output stream.
+fn output_stream_to_proto(stream: OutputStream) -> cakwe_proto::pb::StepOutputStream {
+    match stream {
+        OutputStream::Stdout => cakwe_proto::pb::StepOutputStream::Stdout,
+        OutputStream::Stderr => cakwe_proto::pb::StepOutputStream::Stderr,
+        _ => cakwe_proto::pb::StepOutputStream::Unspecified,
+    }
+}
+
+/// Convert a wire output stream to a core output stream.
+///
+/// An unknown stream converts to standard output.
+fn output_stream_from_proto(stream: i32) -> OutputStream {
+    if stream == cakwe_proto::pb::StepOutputStream::Stderr as i32 {
+        OutputStream::Stderr
+    } else {
+        OutputStream::Stdout
     }
 }
 
@@ -746,11 +798,11 @@ mod tests {
     use super::{
         config_step_names, job_from_proto, job_report_from_proto, job_report_to_proto,
         job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto, progress_from_proto,
-        progress_to_proto,
+        progress_to_proto, step_output_chunk_from_proto, step_output_chunk_to_proto,
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
-    use cakwe_core::{DataMount, Job, ProgressEvent, Step, VolumeName};
+    use cakwe_core::{DataMount, Job, OutputStream, ProgressEvent, Step, VolumeName};
 
     #[test]
     fn job_round_trips_through_the_wire() -> Result<()> {
@@ -960,6 +1012,42 @@ mod tests {
                 Some(event),
                 "event must round-trip: {event:?}"
             );
+        }
+    }
+
+    #[test]
+    fn step_output_chunk_round_trips_through_the_wire() {
+        use cakwe_proto::pb;
+
+        let wires = [
+            pb::StepOutputChunk {
+                index: 2,
+                name: "build".to_owned(),
+                stream: pb::StepOutputStream::Stdout as i32,
+                data: b"hello\n".to_vec(),
+            },
+            pb::StepOutputChunk {
+                index: 1,
+                name: String::new(),
+                stream: pb::StepOutputStream::Stderr as i32,
+                data: vec![0xff, 0x00, b'a'],
+            },
+        ];
+
+        for wire in &wires {
+            let (chunk, name) = step_output_chunk_from_proto(wire.clone());
+
+            assert_eq!(chunk.index, wire.index, "index must round-trip: {wire:?}");
+            assert_eq!(name, wire.name, "name must round-trip: {wire:?}");
+            assert_eq!(chunk.data, wire.data, "data must round-trip: {wire:?}");
+            if wire.stream == pb::StepOutputStream::Stderr as i32 {
+                assert_eq!(chunk.stream, OutputStream::Stderr);
+            } else {
+                assert_eq!(chunk.stream, OutputStream::Stdout);
+            }
+
+            let back = step_output_chunk_to_proto(&chunk, &name);
+            assert_eq!(back, *wire, "chunk must round-trip: {wire:?}");
         }
     }
 

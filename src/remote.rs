@@ -228,6 +228,8 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
 
     let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
     let progress_sink = renderer.sink();
+    let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
+    let mut printer = crate::output::StepPrinter::new(renderer.clone());
     while let Some(item) = stream.next().await {
         let event = item.map_err(remote_error)?;
         match event.event {
@@ -240,23 +242,27 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 let result = finished
                     .result
                     .ok_or_else(|| remote_missing("step result"))?;
-                let label = if finished.name.is_empty() {
-                    result.program.clone()
-                } else {
-                    format!("{} ({})", finished.name, result.program)
-                };
-                crate::output::print_step_output(
-                    &renderer,
-                    crate::output::StepOutput {
-                        index: finished.index,
-                        label: &label,
-                        timed_out: result.timed_out,
-                        code: result.code,
-                        stdout: &result.stdout,
-                        stderr: &result.stderr,
-                        truncated: result.stdout_truncated || result.stderr_truncated,
-                    },
-                )?;
+                let label = step_label(&finished.name, &result.program);
+                printer.finish(crate::output::StepOutput {
+                    index: finished.index,
+                    label: &label,
+                    timed_out: result.timed_out,
+                    code: result.code,
+                    stdout: &result.stdout,
+                    stderr: &result.stderr,
+                    truncated: result.stdout_truncated || result.stderr_truncated,
+                })?;
+            }
+            Some(pb::run_job_event::Event::StepOutputChunk(wire_chunk)) => {
+                let (chunk, name) = wire::step_output_chunk_from_proto(wire_chunk);
+                let program = chunk
+                    .index
+                    .checked_sub(1)
+                    .and_then(|index| programs.get(usize::try_from(index).unwrap_or(usize::MAX)))
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                let label = step_label(&name, program);
+                printer.chunk(chunk.index, &label, chunk.stream, &chunk.data)?;
             }
             Some(pb::run_job_event::Event::MonitorSample(sample)) => {
                 let sample = wire::monitor_sample_from_proto(sample);
@@ -279,6 +285,17 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         }
     }
     Err(remote_missing("job completion"))
+}
+
+/// Format the step label from the config name and the program.
+fn step_label(name: &str, program: &str) -> String {
+    if name.is_empty() {
+        program.to_owned()
+    } else if program.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} ({program})")
+    }
 }
 
 /// Stream realtime monitor samples from the active server job.

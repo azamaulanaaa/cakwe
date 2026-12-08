@@ -67,6 +67,15 @@ fn line(text: impl std::fmt::Display) -> Result<()> {
     Ok(())
 }
 
+/// Keep the first step print error in `slot`.
+fn record_print_error(slot: &std::sync::Arc<std::sync::Mutex<Option<Error>>>, error: Error) {
+    if let Ok(mut slot) = slot.lock()
+        && slot.is_none()
+    {
+        *slot = Some(error);
+    }
+}
+
 /// Run one CLI command. Return the process exit code for a run command.
 ///
 /// The `serve` command starts a server. The `validate` command always
@@ -218,7 +227,7 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
     Ok(text.parse()?)
 }
 
-/// Run one job and print the step results as each step finishes.
+/// Run one job. Print guest output chunks during each step.
 ///
 /// Guest standard output and guest standard error go to standard
 /// output. They are program output, not app errors. App lines go to
@@ -244,19 +253,23 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .progress(renderer.sink())
         .build()?;
     let sample_renderer = renderer.clone();
-    let step_renderer = renderer.clone();
+    let printer = std::sync::Arc::new(std::sync::Mutex::new(output::StepPrinter::new(
+        renderer.clone(),
+    )));
+    let chunk_printer = printer.clone();
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let callback_error = print_error.clone();
+    let chunk_error = print_error.clone();
+    let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
     let mut live_index = 0_u32;
     let outcome = manager
-        .run_with_monitor_events(
+        .run_with_progress_and_output_events(
             &job,
             move |result| {
                 live_index += 1;
-                let printed = output::print_step_output(
-                    &step_renderer,
-                    output::StepOutput {
+                let printed = match printer.lock() {
+                    Ok(mut printer) => printer.finish(output::StepOutput {
                         index: live_index,
                         label: &result.program,
                         timed_out: result.timed_out,
@@ -264,18 +277,37 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                         stdout: &result.stdout,
                         stderr: &result.stderr,
                         truncated: result.stdout_truncated || result.stderr_truncated,
-                    },
-                );
-                if let Err(error) = printed
-                    && let Ok(mut slot) = callback_error.lock()
-                    && slot.is_none()
-                {
-                    *slot = Some(error);
+                    }),
+                    Err(_) => Err(Error::Io(std::io::Error::other(
+                        "the step printer lock is poisoned",
+                    ))),
+                };
+                if let Err(error) = printed {
+                    record_print_error(&callback_error, error);
                 }
             },
             move |sample| {
                 sample_renderer.print_line(&monitor::format_sample(&sample));
             },
+            move |chunk| {
+                let label =
+                    match chunk.index.checked_sub(1).and_then(|index| {
+                        programs.get(usize::try_from(index).unwrap_or(usize::MAX))
+                    }) {
+                        Some(program) => program.as_str(),
+                        None => "",
+                    };
+                let printed = match chunk_printer.lock() {
+                    Ok(mut printer) => printer.chunk(chunk.index, label, chunk.stream, &chunk.data),
+                    Err(_) => Err(Error::Io(std::io::Error::other(
+                        "the step printer lock is poisoned",
+                    ))),
+                };
+                if let Err(error) = printed {
+                    record_print_error(&chunk_error, error);
+                }
+            },
+            renderer.sink(),
         )
         .await?;
     if let Some(error) = print_error.lock().ok().and_then(|mut slot| slot.take()) {

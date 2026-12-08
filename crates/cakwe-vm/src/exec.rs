@@ -7,6 +7,29 @@
 //! the upstream type for `Controller::exec_pipes`; on Windows it converts
 //! to the `krun-init-common` wire type directly.
 
+use std::sync::Arc;
+
+/// One guest stream that a process writes to.
+///
+/// The enum is `#[non_exhaustive]`. The crate can add a stream later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutputStream {
+    /// The guest standard output stream.
+    Stdout,
+    /// The guest standard error stream.
+    Stderr,
+}
+
+/// The sink that receives guest output chunks during a run.
+///
+/// A reader thread calls the sink for each chunk. Each stream has one
+/// reader thread. Chunks from one stream arrive in the order the guest
+/// wrote the bytes. The byte slice is valid only during the call.
+///
+/// The sink must not block for long. The sink must not panic.
+pub type OutputSink = Arc<dyn Fn(OutputStream, &[u8]) + Send + Sync>;
+
 /// The size of a guest pseudo-terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowSize {
