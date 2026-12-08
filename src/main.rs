@@ -370,7 +370,7 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             let name: VolumeName = name.parse()?;
             let size = match size {
                 Some(spec) => convert::parse_volume_size(spec)?,
-                None => convert::DEFAULT_VOLUME_SIZE,
+                None => cakwe_core::DEFAULT_VOLUME_SIZE,
             };
             let volume = cakwe(cli)?.create_volume(&name, size).await?;
             line(format!(

@@ -21,7 +21,7 @@ use cakwe_vm::DiskAttachment;
 
 use crate::error::{Error, Result};
 use crate::job::{Step, VolumeMount};
-use crate::resource::VolumeName;
+use crate::resource::{DEFAULT_VOLUME_SIZE, VolumeName};
 
 /// The first device id for a volume. `vda` is the root disk.
 const FIRST_DEVICE: u8 = b'b';
@@ -97,7 +97,8 @@ pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Ve
 
 /// Attach `requests` under `directory`, locked for one writer.
 ///
-/// A volume that is not in the store is created there. A request with a size
+/// A volume that is not in the store is created there. A request with no size
+/// creates a new volume with [`DEFAULT_VOLUME_SIZE`]. A request with a size
 /// creates a new volume with that size. A request with a size that differs
 /// from the stored volume is an error.
 pub(crate) async fn attach(
@@ -116,10 +117,8 @@ pub(crate) async fn attach(
     for (index, request) in requests.iter().enumerate() {
         let name = &request.name;
         let lock = VolumeLock::acquire(&locks, name)?;
-        let mut cache = DiskCache::new(store.clone(), name.as_str());
-        if let Some(size) = request.size {
-            cache = cache.size(size);
-        }
+        let cache = DiskCache::new(store.clone(), name.as_str())
+            .size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
         let (id, path) = slot(directory, "volume", index)?;
         let disk = cache.materialize(&path).await?;

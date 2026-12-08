@@ -15,12 +15,6 @@ use cakwe_core::{Job, SnapshotMount, Step, VolumeMount, VolumeName};
 use crate::cli::RunArgs;
 use crate::error::{Error, Result};
 
-/// The default volume size, in bytes.
-///
-/// The value is 1 GiB. The value is a multiple of
-/// [`cakwe_core::GROUP_ALIGN`], so the disk builder accepts the size.
-pub(crate) const DEFAULT_VOLUME_SIZE: u64 = 8 * cakwe_core::GROUP_ALIGN;
-
 /// Convert a parsed configuration to a job and spool each snapshot.
 ///
 /// The network setting applies to the manager and to the job. A config

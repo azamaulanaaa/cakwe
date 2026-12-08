@@ -434,7 +434,7 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
         VolumeCommand::Create { name, size } => {
             let size = match size {
                 Some(spec) => convert::parse_volume_size(spec)?,
-                None => convert::DEFAULT_VOLUME_SIZE,
+                None => cakwe_core::DEFAULT_VOLUME_SIZE,
             };
             let reply = call(
                 client

@@ -1580,6 +1580,37 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn attach_uses_the_default_size_for_a_new_volume() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+        let name: VolumeName = "default-cache".parse()?;
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            &[request],
+        )
+        .await?;
+        drop(attached);
+
+        let path = directory.path().join("probe.qcow2");
+        let disk = cakwe_disk::DiskCache::new(manager.store.clone(), name.as_str())
+            .materialize(&path)
+            .await?;
+        assert_eq!(disk.size(), crate::DEFAULT_VOLUME_SIZE);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn exports_a_volume_to_a_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = Cakwe::builder()
