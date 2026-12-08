@@ -81,7 +81,7 @@ pub(crate) enum Command {
         command: ImageCommand,
     },
 
-    /// Remove prepared base disks that no image uses.
+    /// Remove base disks and store objects that no image needs.
     Prune,
 
     /// Stream realtime stats from the active server job.

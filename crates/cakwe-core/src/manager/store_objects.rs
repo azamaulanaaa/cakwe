@@ -30,7 +30,10 @@ use crate::error::{Error, Result};
 /// Returns [`crate::Error::Store`] when a store operation fails.
 /// Returns [`crate::Error::ManifestJson`] when a stored manifest is not
 /// valid JSON.
-pub(crate) async fn collect(store: &Store, records: &[ImageRecord]) -> Result<(usize, u64)> {
+pub(crate) async fn remove_unreachable(
+    store: &Store,
+    records: &[ImageRecord],
+) -> Result<(usize, u64)> {
     let keep = reachable(store, records).await?;
     let mut objects = 0_usize;
     let mut bytes = 0_u64;
@@ -115,7 +118,7 @@ mod tests {
     use cakwe_store::{Digest, Store};
     use object_store::memory::InMemory;
 
-    use super::collect;
+    use super::remove_unreachable;
     use crate::error::{Error, Result};
     use crate::manager::image::ImageRecord;
 
@@ -148,7 +151,7 @@ mod tests {
         store.put_bytes(&orphan, b"orphan").await?;
 
         let (objects, bytes) =
-            collect(&store, &[record(manifest.clone(), vec![layer.clone()])]).await?;
+            remove_unreachable(&store, &[record(manifest.clone(), vec![layer.clone()])]).await?;
 
         assert_eq!(objects, 1, "only the orphan is removed");
         assert_eq!(bytes, 6);
@@ -170,7 +173,7 @@ mod tests {
         store.put_bytes(&index, &index_bytes).await?;
         store.put_bytes(&child, &child_bytes).await?;
 
-        let (objects, _) = collect(&store, &[record(index.clone(), Vec::new())]).await?;
+        let (objects, _) = remove_unreachable(&store, &[record(index.clone(), Vec::new())]).await?;
 
         assert_eq!(objects, 0);
         assert!(store.has(&index).await?);
@@ -185,7 +188,7 @@ mod tests {
         let bad = Digest::from_bytes(bad_bytes);
         store.put_bytes(&bad, bad_bytes).await?;
 
-        let result = collect(&store, &[record(bad.clone(), Vec::new())]).await;
+        let result = remove_unreachable(&store, &[record(bad.clone(), Vec::new())]).await;
 
         assert!(matches!(result, Err(Error::ManifestJson(_))));
         assert!(store.has(&bad).await?, "a failed walk must delete nothing");

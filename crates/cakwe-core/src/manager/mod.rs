@@ -33,10 +33,11 @@ use crate::resource::{
 
 mod agent;
 mod cache;
-mod gc;
 mod image;
 mod session;
 mod snapshot;
+mod store_lock;
+mod store_objects;
 mod vm;
 mod volume;
 
@@ -139,6 +140,7 @@ impl Cakwe {
     /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
     /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn pull(&self, reference: &str) -> Result<Image> {
+        let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
         Ok(image::pull(&self.store, reference, &self.progress)
             .await?
             .image())
@@ -238,11 +240,9 @@ impl Cakwe {
     /// object that no indexed image reaches. It keeps the named objects: the
     /// image records and the volumes.
     ///
-    /// Do not run the function while another process pulls or runs an image.
-    /// A pull writes the content objects before it writes the index record,
-    /// so a concurrent collection can remove them. Do not remove an image and
-    /// then prune while a session from that image is running: a running overlay
-    /// may still read its backing file.
+    /// Do not remove an image and then prune while a session from that image is
+    /// running: a running overlay may still read its backing file. The function
+    /// skips the store sweep when a pull holds the store lock.
     /// # Errors
     ///
     /// Returns [`crate::Error::Store`] when a store operation fails.
@@ -252,7 +252,10 @@ impl Cakwe {
     pub async fn prune(&self) -> Result<Pruned> {
         let records = image::list(&self.store).await?;
         let mut pruned = self.prune_bases(&records).await?;
-        let (objects, object_bytes) = gc::collect(&self.store, &records).await?;
+        let (objects, object_bytes) = match store_lock::StoreLock::try_exclusive(&self.cache_dir)? {
+            Some(_lock) => store_objects::remove_unreachable(&self.store, &records).await?,
+            None => (0, 0),
+        };
         pruned.objects = objects;
         pruned.object_bytes = object_bytes;
         Ok(pruned)
@@ -809,6 +812,7 @@ impl Cakwe {
                 if job.image.trim().is_empty() {
                     return Err(Error::MissingImage);
                 }
+                let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
                 image::pull(&self.store, &job.image, &progress).await?
             }
         };
@@ -1721,6 +1725,33 @@ mod tests {
         assert!(!manager.store().has(&orphan).await?);
         assert_eq!(manager.stats().await?.base_disks, 0);
         assert!(manager.base_disks().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_skips_the_store_sweep_while_a_pull_runs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+        let orphan = cakwe_store::Digest::from_bytes(b"orphan");
+        manager
+            .store()
+            .put_bytes(&orphan, b"orphan")
+            .await
+            .map_err(Error::Store)?;
+
+        let pull = store_lock::StoreLock::shared(manager.cache_dir()).await?;
+        let held = manager.prune().await?;
+        assert_eq!(held.objects, 0, "the sweep must wait for the pull");
+        assert!(manager.store().has(&orphan).await?);
+
+        drop(pull);
+        let pruned = manager.prune().await?;
+        assert_eq!(pruned.objects, 1);
+        assert_eq!(pruned.object_bytes, 6);
+        assert!(!manager.store().has(&orphan).await?);
         Ok(())
     }
 

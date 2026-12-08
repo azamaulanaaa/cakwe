@@ -154,7 +154,7 @@ cakwe cache rm KEY    # remove one disk
 cakwe cache prune     # remove disks that no indexed image needs
 ```
 
-`cache rm` refuses a disk that an indexed image uses. Remove the image first. `cakwe prune` is the full sweep. It removes orphaned base disks and store objects.
+`cache rm` refuses a disk that an indexed image uses. Remove the image first. `cakwe prune` is the full sweep. It removes orphaned base disks and store objects. The store sweep is skipped while a pull runs.
 
 Do not remove a base disk while a job from that image runs. The running overlay reads the base disk.
 
