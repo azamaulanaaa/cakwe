@@ -176,8 +176,8 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
 /// Build a manager for one command. Guest network access is enabled.
 ///
 /// The guest network setting has no effect on commands that boot no guest.
-/// The setting matters only for `run`. The `run` path builds its manager
-/// with the renderer that also prints monitor samples.
+/// The setting matters only for `run`. The `run` path builds its
+/// manager with a renderer for progress and step output.
 fn cakwe(cli: &Cli) -> Result<Cakwe> {
     build_cakwe(cli, true)
 }
@@ -231,9 +231,9 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
 ///
 /// Guest standard output and guest standard error go to standard
 /// output. They are program output, not app errors. App lines go to
-/// standard error with the `[cakwe]` prefix. Realtime sample lines go
-/// to standard error during the run. Step reports print at the finish
-/// of each step. The job report prints last.
+/// standard error with the `[cakwe]` prefix. Realtime samples stay
+/// internal. They feed the step and job reports. Step reports print
+/// at the finish of each step. The job report prints last.
 /// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let job = if let Some(file) = &args.file {
@@ -252,7 +252,6 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .network(job.network)
         .progress(renderer.sink())
         .build()?;
-    let sample_renderer = renderer.clone();
     let printer = std::sync::Arc::new(std::sync::Mutex::new(output::StepPrinter::new(
         renderer.clone(),
     )));
@@ -288,9 +287,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                     record_print_error(&callback_error, error);
                 }
             },
-            move |sample| {
-                sample_renderer.print_line(&monitor::format_sample(&sample));
-            },
+            |_sample| {},
             move |chunk| {
                 let label =
                     match chunk.index.checked_sub(1).and_then(|index| {

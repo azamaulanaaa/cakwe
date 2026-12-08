@@ -270,10 +270,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 let label = step_label(&name, program);
                 printer.chunk(chunk.index, &label, chunk.stream, &chunk.data)?;
             }
-            Some(pb::run_job_event::Event::MonitorSample(sample)) => {
-                let sample = wire::monitor_sample_from_proto(sample);
-                renderer.print_line(&crate::monitor::format_sample(&sample));
-            }
+            Some(pb::run_job_event::Event::MonitorSample(_)) => {}
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
                 if let Some(report) = finished.report {
                     let report = wire::job_report_from_proto(report);
