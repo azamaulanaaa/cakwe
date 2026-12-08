@@ -50,32 +50,88 @@ impl AttachedVolume {
     }
 }
 
-/// Attach `names` under `directory`, locked for one writer.
+/// One volume to attach, with the optional virtual size that the job requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VolumeRequest {
+    /// The volume name.
+    pub(crate) name: VolumeName,
+    /// The requested virtual size in bytes, or `None` to keep the stored size.
+    pub(crate) size: Option<u64>,
+}
+
+/// Collect one request per volume from the job mounts and the step mounts.
 ///
-/// Every name must already exist in the store. A missing volume is an error
-/// rather than a silent empty cache.
+/// The function keeps the first-use order. Two mounts that request different
+/// sizes for one volume are an error.
+pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Vec<VolumeRequest>> {
+    let mut requests: Vec<VolumeRequest> = Vec::new();
+    let mounts = job_volumes
+        .iter()
+        .chain(steps.iter().flat_map(|step| step.volumes.iter()));
+
+    for mount in mounts {
+        match requests
+            .iter_mut()
+            .find(|request| request.name == mount.volume)
+        {
+            Some(request) => match (request.size, mount.size) {
+                (Some(first), Some(second)) if first != second => {
+                    return Err(Error::VolumeSizeConflict {
+                        volume: mount.volume.clone(),
+                        first,
+                        second,
+                    });
+                }
+                (None, Some(size)) => request.size = Some(size),
+                _ => {}
+            },
+            None => requests.push(VolumeRequest {
+                name: mount.volume.clone(),
+                size: mount.size,
+            }),
+        }
+    }
+
+    Ok(requests)
+}
+
+/// Attach `requests` under `directory`, locked for one writer.
+///
+/// A volume that is not in the store is created there. A request with a size
+/// creates a new volume with that size. A request with a size that differs
+/// from the stored volume is an error.
 pub(crate) async fn attach(
     store: &Store,
     cache_dir: &Path,
     directory: &Path,
-    names: &[VolumeName],
+    requests: &[VolumeRequest],
 ) -> Result<Vec<AttachedVolume>> {
-    if names.len() > MAX_VOLUMES {
-        return Err(Error::TooManyVolumes(names.len()));
+    if requests.len() > MAX_VOLUMES {
+        return Err(Error::TooManyVolumes(requests.len()));
     }
 
     let locks = cache_dir.join("locks");
-    let mut attached = Vec::with_capacity(names.len());
+    let mut attached = Vec::with_capacity(requests.len());
 
-    for (index, name) in names.iter().enumerate() {
+    for (index, request) in requests.iter().enumerate() {
+        let name = &request.name;
         let lock = VolumeLock::acquire(&locks, name)?;
-        let cache = DiskCache::new(store.clone(), name.as_str());
-        if !cache.exists().await? {
-            return Err(Error::VolumeNotFound(name.clone()));
+        let mut cache = DiskCache::new(store.clone(), name.as_str());
+        if let Some(size) = request.size {
+            cache = cache.size(size);
         }
 
         let (id, path) = slot(directory, "volume", index)?;
-        cache.materialize(&path).await?;
+        let disk = cache.materialize(&path).await?;
+        if let Some(wanted) = request.size
+            && disk.size() != wanted
+        {
+            return Err(Error::VolumeSizeMismatch {
+                volume: name.clone(),
+                wanted,
+                actual: disk.size(),
+            });
+        }
 
         attached.push(AttachedVolume {
             name: name.clone(),

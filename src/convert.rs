@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cakwe_config::{CakweConfig, CakweConfigStep, Resources};
-use cakwe_core::{Job, SnapshotMount, Step, VolumeName};
+use cakwe_core::{Job, SnapshotMount, Step, VolumeMount, VolumeName};
 
 use crate::cli::RunArgs;
 use crate::error::{Error, Result};
@@ -49,7 +49,8 @@ pub(crate) fn job_from_config(
         cwd,
         timeout,
         resources,
-        data_disks,
+        data,
+        volumes,
         steps,
     } = config
     else {
@@ -65,8 +66,11 @@ pub(crate) fn job_from_config(
     for name in env_unset {
         job = job.env_unset(name);
     }
-    let mut spool_requests = Vec::with_capacity(data_disks.len());
-    for disk in data_disks {
+    for volume in volumes {
+        job = job.volume(volume_from_config(volume)?);
+    }
+    let mut spool_requests = Vec::with_capacity(data.len());
+    for disk in data {
         let resolved = resolve_snapshot_dir(&disk.dir, config_dir)?;
         spool_requests.push((resolved, disk.path));
     }
@@ -120,11 +124,23 @@ fn step_from_config(
         core_step = core_step.timeout(timeout);
     }
     for volume in step.volumes {
-        let name: VolumeName = volume.name.parse()?;
-        core_step = core_step.volume(name, volume.path);
+        core_step = core_step.volume(volume_from_config(volume)?);
     }
 
     Ok(core_step)
+}
+
+/// Convert one configuration volume mount to a core volume mount.
+///
+/// The configuration parse already checked the name, the path, and the size.
+/// A size sets the virtual size of a new volume.
+fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> {
+    let name: VolumeName = volume.name.parse()?;
+    let mount = VolumeMount::new(name, volume.path);
+    Ok(match volume.size {
+        Some(size) => mount.size(size),
+        None => mount,
+    })
 }
 
 /// Convert the ad-hoc run arguments to a job and spool each snapshot.
@@ -176,7 +192,7 @@ pub(crate) fn job_from_run_args(
     }
     for spec in &args.volumes {
         let (name, path) = parse_volume_spec(spec)?;
-        step = step.volume(name, path);
+        step = step.volume(VolumeMount::new(name, path));
     }
 
     let network = args.network_enabled();
@@ -362,27 +378,7 @@ fn validate_mount_path(path: &str) -> Result<()> {
 /// The text is a plain number for bytes, or a number with a `KiB`, `MiB`,
 /// or `GiB` suffix. The suffix match ignores case.
 pub(crate) fn parse_size(spec: &str) -> Result<u64> {
-    let trimmed = spec.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let (digits, multiplier) = if let Some(digits) = lower.strip_suffix("kib") {
-        (digits, 1024)
-    } else if let Some(digits) = lower.strip_suffix("mib") {
-        (digits, 1024 * 1024)
-    } else if let Some(digits) = lower.strip_suffix("gib") {
-        (digits, 1024 * 1024 * 1024)
-    } else {
-        (lower.as_str(), 1)
-    };
-
-    let amount: u64 = digits
-        .parse()
-        .map_err(|_| Error::InvalidSize(spec.to_owned()))?;
-    if amount == 0 {
-        return Err(Error::InvalidSize(spec.to_owned()));
-    }
-    amount
-        .checked_mul(multiplier)
-        .ok_or_else(|| Error::InvalidSize(spec.to_owned()))
+    cakwe_config::parse_size(spec).map_err(|_| Error::InvalidSize(spec.to_owned()))
 }
 
 /// Read a volume size text as a number of bytes. Reject a size that is
@@ -469,7 +465,11 @@ version: "1"
 image: alpine
 cwd: /work
 timeout: "600s"
-data_disks:
+volumes:
+  - name: job-cache
+    path: /job-cache
+    size: "2GiB"
+data:
   - dir: fixtures
     path: /data
 steps:
@@ -482,6 +482,7 @@ steps:
     volumes:
       - name: cargo-cache
         path: /cache
+        size: "1GiB"
 "#;
         let base = tempfile::tempdir()?;
         std::fs::create_dir(base.path().join("fixtures"))?;
@@ -495,8 +496,16 @@ steps:
         assert_eq!(job.snapshots.len(), 1);
         assert_eq!(job.snapshots[0].path, "/data");
         assert!(job.snapshots[0].spool.is_file(), "the spool file exists");
+        assert_eq!(job.volumes.len(), 1);
+        assert_eq!(job.volumes[0].path, "/job-cache");
+        assert_eq!(job.volumes[0].size, Some(2 * 1024 * 1024 * 1024));
         assert_eq!(job.steps[1].volumes.len(), 1);
         assert_eq!(job.steps[1].volumes[0].path, "/cache");
+        assert_eq!(
+            job.steps[1].volumes[0].size,
+            Some(1024 * 1024 * 1024),
+            "the step volume keeps its size"
+        );
         Ok(())
     }
 
@@ -608,7 +617,7 @@ steps:
         let yaml = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - dir: missing-dir
     path: /data
 steps:
@@ -632,7 +641,7 @@ steps:
         let yaml = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - dir: not-a-dir
     path: /data
 steps:
@@ -657,7 +666,7 @@ steps:
         let yaml = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - dir: fixtures
     path: /data
   - dir: fixtures

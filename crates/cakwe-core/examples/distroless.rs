@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use cakwe_core::{Cakwe, Job, Step, VolumeName};
+use cakwe_core::{Cakwe, Job, Step, VolumeMount, VolumeName};
 use cakwe_disk::MIN_IMAGE_SIZE;
 
 fn main() -> anyhow::Result<()> {
@@ -83,7 +83,7 @@ async fn run() -> anyhow::Result<()> {
         let step = Step::new("/.cakwe/agent")
             .arg("idle")
             .timeout(Duration::from_secs(2))
-            .volume(volume, "/cache");
+            .volume(VolumeMount::new(volume, "/cache"));
         let result = session.exec(&step)?;
         println!(
             "mount probe: code={} timed_out={}",

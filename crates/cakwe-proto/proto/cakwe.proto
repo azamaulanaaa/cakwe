@@ -66,10 +66,14 @@ message EnvEntry {
   string value = 2;
 }
 
-// One volume mounted into one step.
+// One volume mounted into one step or into the whole job.
 message VolumeMount {
   string name = 1;
   string path = 2;
+  // The virtual disk size in bytes. A missing volume is created with this
+  // size. An existing volume with a different size is an error. The field
+  // is absent when the mount requests no size.
+  optional uint64 size = 3;
 }
 
 // One directory snapshot mounted into the whole job. The snapshot id
@@ -107,6 +111,7 @@ message Job {
   repeated string env_unset = 4;
   repeated SnapshotMount snapshots = 5;
   bool network = 6;
+  repeated VolumeMount volumes = 7;
 }
 
 // The result of one step.

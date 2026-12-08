@@ -24,7 +24,8 @@ steps:
         cwd,
         timeout,
         resources,
-        data_disks,
+        volumes,
+        data,
         steps,
     } = config
     {
@@ -35,7 +36,8 @@ steps:
         assert_eq!(cwd, None);
         assert_eq!(timeout, None);
         assert_eq!(resources, Resources::default());
-        assert!(data_disks.is_empty());
+        assert!(data.is_empty());
+        assert!(volumes.is_empty());
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].name, "hello");
         assert_eq!(
@@ -63,9 +65,13 @@ cwd: /work
 timeout: "600s"
 resources:
   vcpus: 4
-data_disks:
+data:
   - dir: fixtures
     path: /data
+volumes:
+  - name: job-cache
+    path: /job-cache
+    size: "2GiB"
 steps:
   - name: test
     run: cargo test --locked
@@ -78,6 +84,7 @@ steps:
     volumes:
       - name: cargo-cache
         path: /root/.cargo/registry
+        size: "512MiB"
   - name: lint
     cmd: ["cargo", "clippy", "--", "-D", "warnings"]
 "#;
@@ -92,7 +99,8 @@ steps:
         cwd,
         timeout,
         resources,
-        data_disks,
+        volumes,
+        data,
         steps,
     } = config
     {
@@ -111,9 +119,13 @@ steps:
         assert_eq!(resources.vcpus, 4);
         assert_eq!(resources.memory_mib, 2048);
         assert!(resources.network);
-        assert_eq!(data_disks.len(), 1);
-        assert_eq!(data_disks[0].dir, "fixtures");
-        assert_eq!(data_disks[0].path, "/data");
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].dir, "fixtures");
+        assert_eq!(data[0].path, "/data");
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].name, "job-cache");
+        assert_eq!(volumes[0].path, "/job-cache");
+        assert_eq!(volumes[0].size, Some(2 * 1024 * 1024 * 1024));
 
         assert_eq!(steps.len(), 2);
         let test = &steps[0];
@@ -130,6 +142,7 @@ steps:
         assert_eq!(test.volumes.len(), 1);
         assert_eq!(test.volumes[0].name, "cargo-cache");
         assert_eq!(test.volumes[0].path, "/root/.cargo/registry");
+        assert_eq!(test.volumes[0].size, Some(512 * 1024 * 1024));
 
         // The job layer stays on the job. The lint step gets no copied
         // variables from the test step.
@@ -159,7 +172,7 @@ fn reject_a_snapshot_mount_with_a_read_only_field() {
     let yaml = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - dir: fixtures
     path: /data
     read_only: true
@@ -456,11 +469,45 @@ steps:
 }
 
 #[test]
+fn reject_a_volume_size_that_is_not_a_multiple() {
+    let step = r#"
+version: "1"
+image: alpine
+steps:
+  - name: test
+    cmd: ["true"]
+    volumes:
+      - name: cache
+        path: /cache
+        size: "3MiB"
+"#;
+    let job = r#"
+version: "1"
+image: alpine
+volumes:
+  - name: cache
+    path: /cache
+    size: "3MiB"
+steps: []
+"#;
+
+    for yaml in [step, job] {
+        assert!(
+            matches!(
+                CakweConfig::from_yaml(yaml),
+                Err(Error::InvalidVolumeSize(_))
+            ),
+            "the volume size must be a multiple of 128 MiB: {yaml}"
+        );
+    }
+}
+
+#[test]
 fn reject_a_snapshot_mount_without_a_dir() {
     let yaml = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - path: /data
 steps: []
 "#;
@@ -476,7 +523,7 @@ fn reject_an_empty_snapshot_dir() {
     let yaml = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - dir: ""
     path: /data
 steps: []
@@ -493,7 +540,7 @@ fn reject_a_snapshot_mount_with_a_name_field() {
     let yaml = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - name: fixtures
     dir: fixtures
     path: /data
@@ -540,7 +587,7 @@ steps:
     let data = r#"
 version: "1"
 image: alpine
-data_disks:
+data:
   - dir: one
     path: /data
   - dir: two

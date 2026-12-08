@@ -39,6 +39,12 @@ pub struct Job {
     pub env_unset: Vec<String>,
     /// The directory snapshots to mount for the whole job.
     pub snapshots: Vec<SnapshotMount>,
+    /// The volumes to mount for the whole job.
+    ///
+    /// The manager mounts each volume once before the first step and
+    /// unmounts it after the last step. A step can also mount a volume
+    /// for its own duration.
+    pub volumes: Vec<VolumeMount>,
     /// Enable guest network access in the job VM.
     ///
     /// The VM reads this value at boot. The value applies to every step.
@@ -57,6 +63,7 @@ impl Default for Job {
             env: Vec::new(),
             env_unset: Vec::new(),
             snapshots: Vec::new(),
+            volumes: Vec::new(),
             network: true,
         }
     }
@@ -71,6 +78,7 @@ impl Job {
             env: Vec::new(),
             env_unset: Vec::new(),
             snapshots: Vec::new(),
+            volumes: Vec::new(),
             network: true,
         }
     }
@@ -113,6 +121,18 @@ impl Job {
     /// the job ends. Guest writes never return to the host directory.
     pub fn snapshot(mut self, mount: SnapshotMount) -> Self {
         self.snapshots.push(mount);
+        self
+    }
+
+    /// Mount `mount` for the whole job.
+    ///
+    /// The manager mounts the volume once before the first step and
+    /// unmounts it after the last step. The path rules match
+    /// [`Step::volume`]. A missing volume is created in the store before
+    /// the VM boots. Build the mount with [`VolumeMount::new`] and the
+    /// optional [`VolumeMount::size`] call.
+    pub fn volume(mut self, mount: VolumeMount) -> Self {
+        self.volumes.push(mount);
         self
     }
 
@@ -234,21 +254,21 @@ impl Step {
         Self::new("/bin/sh").arg("-c").arg(script)
     }
 
-    /// Mount `volume` at `path` for this step.
+    /// Mount `mount` for this step.
     ///
     /// The path must be absolute and contain only letters, digits, `/`, `.`,
     /// `-`, `_`, and `:`. The manager mounts the volume before the step and
     /// unmounts it afterwards, including when the step fails or times out.
-    pub fn volume(mut self, volume: VolumeName, path: impl Into<String>) -> Self {
-        self.volumes.push(VolumeMount {
-            volume,
-            path: path.into(),
-        });
+    /// A missing volume is created in the store before the VM boots. Build
+    /// the mount with [`VolumeMount::new`] and the optional
+    /// [`VolumeMount::size`] call.
+    pub fn volume(mut self, mount: VolumeMount) -> Self {
+        self.volumes.push(mount);
         self
     }
 }
 
-/// One volume mounted into a step.
+/// One volume mounted into a job or a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VolumeMount {
@@ -256,6 +276,33 @@ pub struct VolumeMount {
     pub volume: VolumeName,
     /// The absolute path inside the guest.
     pub path: String,
+    /// The virtual disk size in bytes, or `None` to keep the stored size.
+    ///
+    /// A missing volume is created with this size. The default size
+    /// applies when no layer sets a size. An existing volume with a
+    /// different size is an error.
+    pub size: Option<u64>,
+}
+
+impl VolumeMount {
+    /// Mount `volume` at `path` with no size request.
+    pub fn new(volume: VolumeName, path: impl Into<String>) -> Self {
+        Self {
+            volume,
+            path: path.into(),
+            size: None,
+        }
+    }
+
+    /// Request a virtual disk size in bytes.
+    ///
+    /// The size must be a multiple of 128 MiB. A new volume is created with
+    /// this size. An existing volume with a different size is an error. The
+    /// last call wins.
+    pub fn size(mut self, size: u64) -> Self {
+        self.size = Some(size);
+        self
+    }
 }
 
 /// One directory snapshot mounted into the VM.
@@ -437,7 +484,7 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageId, Job, Outcome, SnapshotMount, Step, StepResult, VolumeName};
+    use super::{ImageId, Job, Outcome, SnapshotMount, Step, StepResult, VolumeMount, VolumeName};
 
     fn id() -> ImageId {
         ImageId::new("0".repeat(64))
@@ -489,11 +536,26 @@ mod tests {
     #[test]
     fn step_mounts_a_volume() -> crate::error::Result<()> {
         let name: VolumeName = "build-cache".parse()?;
-        let step = Step::sh("echo").volume(name.clone(), "/cache");
+        let step = Step::sh("echo").volume(VolumeMount::new(name.clone(), "/cache"));
 
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume, name);
         assert_eq!(step.volumes[0].path, "/cache");
+        Ok(())
+    }
+
+    #[test]
+    fn job_mounts_a_volume_for_every_step() -> crate::error::Result<()> {
+        let name: VolumeName = "job-cache".parse()?;
+        let job = Job::new("alpine:3.20")
+            .volume(VolumeMount::new(name.clone(), "/cache"))
+            .volume(VolumeMount::new(name.clone(), "/sized").size(2 * cakwe_disk::MIN_IMAGE_SIZE));
+
+        assert_eq!(job.volumes.len(), 2);
+        assert_eq!(job.volumes[0].volume, name);
+        assert_eq!(job.volumes[0].path, "/cache");
+        assert_eq!(job.volumes[0].size, None);
+        assert_eq!(job.volumes[1].size, Some(2 * cakwe_disk::MIN_IMAGE_SIZE));
         Ok(())
     }
 

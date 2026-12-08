@@ -35,6 +35,14 @@
 //! to the next step. This crate keeps each layer separate. `cakwe-core`
 //! combines the layers when a step runs.
 //!
+//! # Volumes
+//!
+//! The job-level `volumes` list mounts volumes for the whole job. A step
+//! `volumes` list mounts volumes for that step only. Each entry sets `name`
+//! and `path`. The optional `size` sets the virtual disk size in bytes. The
+//! size must be a multiple of 128 MiB. `cakwe` creates a missing volume and
+//! rejects a stored volume with a different size.
+//!
 //! # Resources
 //!
 //! The `resources` field records the VM limits in the configuration.
@@ -48,7 +56,7 @@ pub mod error;
 /// The cakwe configuration model.
 pub mod cakwe;
 pub use cakwe::{
-    CakweConfig, CakweConfigStep, Resources, SnapshotMount, VolumeMount, parse_timeout,
+    CakweConfig, CakweConfigStep, Resources, SnapshotMount, VolumeMount, parse_size, parse_timeout,
     validate_cwd, validate_env_name,
 };
 pub use error::{Error, Result};

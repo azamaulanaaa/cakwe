@@ -64,6 +64,30 @@ pub enum Error {
     /// The volume is locked.
     #[error("a session holds a lock on the volume `{0}`, or a previous session left a lock file")]
     VolumeBusy(VolumeName),
+    /// Two mounts request different sizes for one volume.
+    #[error(
+        "the volume `{volume}` is requested with size {first} bytes and size {second} bytes. Use one size for each volume."
+    )]
+    VolumeSizeConflict {
+        /// The volume name.
+        volume: VolumeName,
+        /// The first requested size.
+        first: u64,
+        /// The other requested size.
+        second: u64,
+    },
+    /// The stored volume has a different size than the job requests.
+    #[error(
+        "the volume `{volume}` has size {actual} bytes, but the job requests {wanted} bytes. Remove the volume, or set the job size to {actual} bytes."
+    )]
+    VolumeSizeMismatch {
+        /// The volume name.
+        volume: VolumeName,
+        /// The size that the job requests.
+        wanted: u64,
+        /// The size of the stored volume.
+        actual: u64,
+    },
     /// A step mounts a volume that the VM did not attach.
     #[error("the volume `{volume}` is not attached to VM `{vm}`")]
     VolumeNotAttached {
@@ -232,6 +256,8 @@ impl Error {
             Self::VolumeExists(_) => "core.volume_exists",
             Self::InvalidVolumeName(_) => "core.invalid_volume_name",
             Self::VolumeBusy(_) => "core.volume_busy",
+            Self::VolumeSizeConflict { .. } => "core.volume_size_conflict",
+            Self::VolumeSizeMismatch { .. } => "core.volume_size_mismatch",
             Self::VolumeNotAttached { .. } => "core.volume_not_attached",
             Self::AgentNotStarted { .. } => "core.agent_not_started",
             Self::VolumeMount { .. } => "core.volume_mount",
@@ -339,6 +365,16 @@ mod tests {
             Error::VolumeExists(volume.clone()),
             Error::InvalidVolumeName("bad name".to_owned()),
             Error::VolumeBusy(volume.clone()),
+            Error::VolumeSizeConflict {
+                volume: volume.clone(),
+                first: cakwe_disk::MIN_IMAGE_SIZE,
+                second: 2 * cakwe_disk::MIN_IMAGE_SIZE,
+            },
+            Error::VolumeSizeMismatch {
+                volume: volume.clone(),
+                wanted: cakwe_disk::MIN_IMAGE_SIZE,
+                actual: 2 * cakwe_disk::MIN_IMAGE_SIZE,
+            },
             Error::VolumeNotAttached {
                 volume: volume.clone(),
                 vm: VmId::next(),

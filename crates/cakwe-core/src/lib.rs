@@ -38,10 +38,13 @@
 //!
 //! # Volumes
 //!
-//! A step opts into a volume with [`Step::volume`]. The manager attaches every
-//! volume that any step names before it boots the VM, and the guest mounts it
-//! only for that step. Create the volume first with
-//! [`Cakwe::create_volume`].
+//! A step opts into a volume with [`Step::volume`]. A job can mount a
+//! volume for every step with [`Job::volume`]. The manager attaches every
+//! volume that the job or any step names before it boots the VM. A step
+//! volume mounts only for that step. A job volume stays mounted for the
+//! whole job. A missing volume is created in the store with the default
+//! size, or with the size that the mount requests. An existing volume with
+//! a different size is an error.
 //!
 //! Mounting runs the injected agent at `/.cakwe/agent` in the guest. The
 //! agent creates the mount point and calls `mount(2)` and `umount2(2)`
@@ -164,6 +167,7 @@ pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use job::{
     FinishedStep, Job, Outcome, OutputStream, SnapshotMount, Step, StepOutputChunk, StepResult,
+    VolumeMount,
 };
 pub use manager::{Cakwe, CakweBuilder, VmSession};
 pub use monitoring::{

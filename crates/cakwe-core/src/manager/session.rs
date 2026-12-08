@@ -79,12 +79,14 @@ pub(crate) struct SessionEnv {
 /// Drop ignores errors from the unmount and stop steps.
 ///
 /// A step that declares volumes mounts them for its duration, including when it
-/// fails or times out. Mounting runs the injected agent at `/.cakwe/agent` in
+/// fails or times out. A job-level volume stays mounted for the whole job.
+/// Mounting runs the injected agent at `/.cakwe/agent` in
 /// the guest, so an image needs no shell and no mount tools. A distroless image
 /// works because every base image contains the agent.
 ///
 /// Snapshots are mounted when the session starts, and they stay mounted until
-/// `stop` or `delete`. A snapshot mount is always writable in the
+/// `stop` or `delete`. Job-level volumes mount with the snapshots and stay
+/// mounted until `stop` or `delete`. A snapshot mount is always writable in the
 /// guest. The writable disk is a private per-session copy. The
 /// manager never saves a snapshot disk, so a session cannot change the
 /// host directory.
@@ -97,6 +99,9 @@ pub struct VmSession {
     image: ImageId,
     vm: Option<Vm>,
     volumes: Vec<AttachedVolume>,
+    /// The volumes that stay mounted for the whole session.
+    job_volumes: Vec<VolumeMount>,
+    job_volumes_mounted: bool,
     snapshots: Vec<AttachedSnapshot>,
     snapshots_mounted: bool,
     env: SessionEnv,
@@ -105,6 +110,16 @@ pub struct VmSession {
     output_sink: Option<OutputSink>,
     last_emitted_key: Option<SampleLineKey>,
     _directory: tempfile::TempDir,
+}
+
+/// The disks attached to one session.
+pub(crate) struct SessionDisks {
+    /// Every attached volume, for the job and for the steps.
+    pub(crate) volumes: Vec<AttachedVolume>,
+    /// The volumes to mount for the whole session.
+    pub(crate) job_volumes: Vec<VolumeMount>,
+    /// The attached snapshots.
+    pub(crate) snapshots: Vec<AttachedSnapshot>,
 }
 
 impl VmSession {
@@ -119,10 +134,14 @@ impl VmSession {
         image: ImageId,
         vm: Vm,
         directory: tempfile::TempDir,
-        volumes: Vec<AttachedVolume>,
-        snapshots: Vec<AttachedSnapshot>,
+        disks: SessionDisks,
         env: SessionEnv,
     ) -> Result<Self> {
+        let SessionDisks {
+            volumes,
+            job_volumes,
+            snapshots,
+        } = disks;
         // Check the image and session layers here. A job with no steps
         // then still reports an invalid name or value instead of a silent
         // success.
@@ -158,6 +177,8 @@ impl VmSession {
             image,
             vm: Some(vm),
             volumes,
+            job_volumes,
+            job_volumes_mounted: false,
             snapshots,
             snapshots_mounted: false,
             env,
@@ -172,7 +193,63 @@ impl VmSession {
             let _ = agent_step(vm, &reset_peaks_step(), "monitor");
         }
         session.mount_snapshots()?;
+        session.mount_job_volumes()?;
         Ok(session)
+    }
+
+    /// Mount every job-level volume for the session.
+    fn mount_job_volumes(&mut self) -> Result<()> {
+        self.job_volumes_mounted = false;
+
+        let Some(vm) = self.vm.as_ref() else {
+            return Err(Error::SessionStopped);
+        };
+
+        let mut mounted: Vec<&VolumeMount> = Vec::with_capacity(self.job_volumes.len());
+        for mount in &self.job_volumes {
+            let attached = self
+                .volumes
+                .iter()
+                .find(|attached| attached.name == mount.volume)
+                .ok_or_else(|| Error::VolumeNotAttached {
+                    volume: mount.volume.clone(),
+                    vm: self.id,
+                })?;
+            let result = match agent_step(
+                vm,
+                &volume::mount_step(attached, mount),
+                mount.volume.as_str(),
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = unmount_all(vm, &mounted);
+                    return Err(error);
+                }
+            };
+            if result.code != 0 {
+                let _ = unmount_all(vm, &mounted);
+                return Err(mount_error(mount, &result));
+            }
+            mounted.push(mount);
+        }
+
+        self.job_volumes_mounted = true;
+        Ok(())
+    }
+
+    /// Unmount every job-level volume in reverse order.
+    fn unmount_job_volumes(&mut self) -> Result<()> {
+        if !self.job_volumes_mounted {
+            return Ok(());
+        }
+        self.job_volumes_mounted = false;
+
+        let Some(vm) = self.vm.as_ref() else {
+            return Ok(());
+        };
+
+        let mounted: Vec<&VolumeMount> = self.job_volumes.iter().collect();
+        unmount_all(vm, &mounted)
     }
 
     /// Mount every attached snapshot for the session.
@@ -282,6 +359,11 @@ impl VmSession {
         for entry in &self.snapshots {
             if !paths.contains(&entry.mount.path) {
                 paths.push(entry.mount.path.clone());
+            }
+        }
+        for mount in &self.job_volumes {
+            if !paths.contains(&mount.path) {
+                paths.push(mount.path.clone());
             }
         }
         for path in self.monitor.current_step_paths() {
@@ -394,6 +476,11 @@ impl VmSession {
         for entry in &self.snapshots {
             if !paths.contains(&entry.mount.path) {
                 paths.push(entry.mount.path.clone());
+            }
+        }
+        for mount in &self.job_volumes {
+            if !paths.contains(&mount.path) {
+                paths.push(mount.path.clone());
             }
         }
         for mount in &step.volumes {
@@ -520,12 +607,13 @@ impl VmSession {
     /// Returns [`crate::Error::SnapshotUnmount`] when the guest cannot unmount a snapshot.
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     pub fn stop(&mut self) -> Result<()> {
+        let volumes = self.unmount_job_volumes();
         let unmount = self.unmount_snapshots();
         let stopped = match self.vm.take() {
             Some(vm) => Ok(vm.stop()?),
             None => Ok(()),
         };
-        unmount.and(stopped)
+        volumes.and(unmount).and(stopped)
     }
 
     /// Stop the VM and remove its directory.
@@ -868,9 +956,11 @@ fn detail(bytes: &[u8]) -> String {
 
 impl Drop for VmSession {
     fn drop(&mut self) {
-        // Drop unmounts each snapshot and then stops the VM. One unmount
-        // can wait up to the 30 second agent timeout. The stop can wait up
-        // to the VM shutdown timeout. Call `stop` first to observe errors.
+        // Drop unmounts each job volume and snapshot and then stops the VM.
+        // One unmount can wait up to the 30 second agent timeout. The stop
+        // can wait up to the VM shutdown timeout. Call `stop` first to
+        // observe errors.
+        let _ = self.unmount_job_volumes();
         let _ = self.unmount_snapshots();
         if let Some(vm) = self.vm.take() {
             let _ = vm.stop();

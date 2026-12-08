@@ -24,6 +24,7 @@ use object_store::local::LocalFileSystem;
 use crate::error::{Error, Result};
 use crate::job::{
     FinishedStep, Job, Outcome, OutputStream, SnapshotMount, Step, StepOutputChunk, StepResult,
+    VolumeMount,
 };
 use crate::monitoring::StepReport;
 use crate::resource::{ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName};
@@ -38,8 +39,8 @@ mod volume;
 
 use agent::Agent;
 use image::ImageRecord;
-use session::SessionEnv;
 pub use session::VmSession;
+use session::{SessionDisks, SessionEnv};
 
 /// Runs jobs against one store and one cache directory.
 ///
@@ -526,9 +527,9 @@ impl Cakwe {
 
     /// Boot the indexed image with `volumes` and `snapshots` attached.
     ///
-    /// Every volume must already exist. A missing volume is
-    /// [`Error::VolumeNotFound`]. The call materializes the base disk and
-    /// the volume images on the async side. The call builds each snapshot
+    /// A missing volume is created in the store with the default size. The
+    /// call materializes the base disk and the volume images on the async
+    /// side. The call builds each snapshot
     /// disk from its spool file during this call. The caller must keep
     /// each spool file until this call returns. The call then starts the
     /// VM on a blocking thread, so it is safe to call from a Tokio
@@ -552,7 +553,6 @@ impl Cakwe {
     /// # Errors
     ///
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
-    /// Returns [`crate::Error::VolumeNotFound`] when a volume is not stored.
     /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
     /// Returns [`crate::Error::SnapshotSpoolNotFound`] when a spool file is missing.
     /// Returns [`crate::Error::InvalidMountPath`] when a snapshot mount path is not valid.
@@ -577,7 +577,6 @@ impl Cakwe {
     /// # Errors
     ///
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
-    /// Returns [`crate::Error::VolumeNotFound`] when a volume is not stored.
     /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
     /// Returns [`crate::Error::SnapshotSpoolNotFound`] when a spool file is missing.
     /// Returns [`crate::Error::InvalidMountPath`] when a snapshot mount path is not valid.
@@ -593,7 +592,14 @@ impl Cakwe {
         progress: Progress,
     ) -> Result<VmSession> {
         let prepared = self.prepare(id, &progress).await?;
-        let (directory, attached) = self.prepare_volumes(volumes).await?;
+        let requests = volumes
+            .iter()
+            .map(|name| volume::VolumeRequest {
+                name: name.clone(),
+                size: None,
+            })
+            .collect::<Vec<_>>();
+        let (directory, attached) = self.prepare_volumes(&requests).await?;
         let attached_snapshots =
             snapshot::attach(directory.path(), snapshots, attached.len(), &progress).await?;
         let network = self.network;
@@ -604,6 +610,7 @@ impl Cakwe {
                 prepared: &prepared,
                 directory,
                 volumes: attached,
+                job_volumes: Vec::new(),
                 snapshots: attached_snapshots,
                 network,
                 env: SessionEnv::default(),
@@ -613,16 +620,16 @@ impl Cakwe {
         .map_err(Error::Join)?
     }
 
-    /// Create the session directory and attach `volumes` into it.
+    /// Create the session directory and attach `requests` into it.
     async fn prepare_volumes(
         &self,
-        names: &[VolumeName],
+        requests: &[volume::VolumeRequest],
     ) -> Result<(tempfile::TempDir, Vec<volume::AttachedVolume>)> {
         let directory = tempfile::Builder::new()
             .prefix("vm-")
             .tempdir_in(&self.cache_dir)?;
         let attached =
-            volume::attach(&self.store, &self.cache_dir, directory.path(), names).await?;
+            volume::attach(&self.store, &self.cache_dir, directory.path(), requests).await?;
         Ok((directory, attached))
     }
 
@@ -632,6 +639,7 @@ impl Cakwe {
             prepared,
             directory,
             volumes,
+            job_volumes,
             snapshots,
             network,
             env,
@@ -671,8 +679,11 @@ impl Cakwe {
             prepared.info.id.clone(),
             vm,
             directory,
-            volumes,
-            snapshots,
+            SessionDisks {
+                volumes,
+                job_volumes,
+                snapshots,
+            },
             env,
         )
     }
@@ -892,19 +903,20 @@ impl Cakwe {
         };
         let network = self.network && job.network;
         let (steps, step_reports, job_report) = self
-            .execute(
+            .execute(ExecuteRequest {
                 prepared,
-                job.steps.clone(),
-                job.snapshots.clone(),
+                steps: job.steps.clone(),
+                snapshots: job.snapshots.clone(),
+                job_volumes: job.volumes.clone(),
                 env,
                 network,
-                JobSinks {
+                sinks: JobSinks {
                     on_step,
                     on_sample,
                     on_output,
                     progress: progress.clone(),
                 },
-            )
+            })
             .await?;
 
         Ok(Outcome {
@@ -920,7 +932,8 @@ impl Cakwe {
     /// The function never contacts a registry, so it works offline as long as
     /// the image is in the local index. It stops at the first failing step, like
     /// [`Cakwe::run`]. Every snapshot in `snapshots` is built from its
-    /// spool file and mounted for the whole session. The mount is always
+    /// spool file and mounted for the whole session. Every volume in
+    /// `job_volumes` is mounted for the whole session. The mount is always
     /// writable in the guest. The caller must keep each spool file until
     /// this call returns. The session VM gets guest network
     /// access only if the manager enables network access.
@@ -939,21 +952,23 @@ impl Cakwe {
         id: &ImageId,
         steps: &[Step],
         snapshots: &[SnapshotMount],
+        job_volumes: &[VolumeMount],
     ) -> Result<Outcome> {
         let record = image::load(&self.store, id).await?;
         let prepared = self.prepare_record(&record, &self.progress).await?;
         let (results, step_reports, job_report) = self
-            .execute(
+            .execute(ExecuteRequest {
                 prepared,
-                steps.to_vec(),
-                snapshots.to_vec(),
-                SessionEnv::default(),
-                self.network,
-                JobSinks {
+                steps: steps.to_vec(),
+                snapshots: snapshots.to_vec(),
+                job_volumes: job_volumes.to_vec(),
+                env: SessionEnv::default(),
+                network: self.network,
+                sinks: JobSinks {
                     progress: self.progress.clone(),
                     ..JobSinks::default()
                 },
-            )
+            })
             .await?;
 
         Ok(Outcome {
@@ -964,23 +979,27 @@ impl Cakwe {
         })
     }
 
-    /// Attach the step volumes and snapshots, run the steps on a blocking
+    /// Attach the volumes and snapshots, run the steps on a blocking
     /// thread, and save.
     async fn execute(
         &self,
-        prepared: Prepared,
-        steps: Vec<Step>,
-        snapshots: Vec<SnapshotMount>,
-        env: SessionEnv,
-        network: bool,
-        sinks: JobSinks,
+        request: ExecuteRequest,
     ) -> Result<(
         Vec<StepResult>,
         Vec<crate::monitoring::StepReport>,
         crate::monitoring::JobReport,
     )> {
-        let names = required_volumes(&steps);
-        let (directory, attached) = self.prepare_volumes(&names).await?;
+        let ExecuteRequest {
+            prepared,
+            steps,
+            snapshots,
+            job_volumes,
+            env,
+            network,
+            sinks,
+        } = request;
+        let requests = volume::requests(&job_volumes, &steps)?;
+        let (directory, attached) = self.prepare_volumes(&requests).await?;
         let attached_snapshots = snapshot::attach(
             directory.path(),
             &snapshots,
@@ -996,6 +1015,7 @@ impl Cakwe {
                     prepared: &prepared,
                     directory,
                     volumes: attached,
+                    job_volumes,
                     snapshots: attached_snapshots,
                     network,
                     env,
@@ -1076,19 +1096,6 @@ impl Cakwe {
     }
 }
 
-/// Return the distinct volume names that any step mounts, in first-use order.
-fn required_volumes(steps: &[Step]) -> Vec<VolumeName> {
-    let mut names: Vec<VolumeName> = Vec::new();
-    for step in steps {
-        for mount in &step.volumes {
-            if !names.contains(&mount.volume) {
-                names.push(mount.volume.clone());
-            }
-        }
-    }
-    names
-}
-
 /// The callback that receives each finished step as the step finishes.
 type StepSink = Box<dyn FnMut(FinishedStep) + Send>;
 
@@ -1163,11 +1170,24 @@ struct Prepared {
     env: Vec<(String, String)>,
 }
 
+/// The inputs for one job execution.
+struct ExecuteRequest {
+    prepared: Prepared,
+    steps: Vec<Step>,
+    snapshots: Vec<SnapshotMount>,
+    job_volumes: Vec<VolumeMount>,
+    env: SessionEnv,
+    network: bool,
+    sinks: JobSinks,
+}
+
 /// The inputs for a VM session start.
 struct SessionStart<'a> {
     prepared: &'a Prepared,
     directory: tempfile::TempDir,
     volumes: Vec<volume::AttachedVolume>,
+    /// The volumes to mount for the whole session.
+    job_volumes: Vec<VolumeMount>,
     snapshots: Vec<snapshot::AttachedSnapshot>,
     /// Enable guest network access in the VM at boot.
     network: bool,
@@ -1580,6 +1600,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn attach_creates_a_missing_volume_and_checks_the_size() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let name: VolumeName = "auto-cache".parse()?;
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: Some(cakwe_disk::MIN_IMAGE_SIZE),
+        };
+
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+        )
+        .await?;
+        assert_eq!(attached.len(), 1);
+        assert!(
+            manager.volume(&name).await.is_ok(),
+            "a missing volume is created in the store"
+        );
+        drop(attached);
+
+        let larger = volume::VolumeRequest {
+            name: name.clone(),
+            size: Some(2 * cakwe_disk::MIN_IMAGE_SIZE),
+        };
+        assert!(matches!(
+            volume::attach(
+                &manager.store,
+                manager.cache_dir(),
+                directory.path(),
+                &[larger]
+            )
+            .await,
+            Err(Error::VolumeSizeMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn exports_a_volume_to_a_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
@@ -1608,17 +1670,48 @@ mod tests {
     }
 
     #[test]
-    fn volume_names_are_distinct_and_ordered() -> crate::error::Result<()> {
+    fn volume_requests_are_distinct_and_ordered() -> crate::error::Result<()> {
         let cache: VolumeName = "cache".parse()?;
         let target: VolumeName = "target".parse()?;
         let steps = vec![
-            Step::sh("one").volume(cache.clone(), "/cache"),
+            Step::sh("one").volume(VolumeMount::new(cache.clone(), "/cache")),
             Step::sh("two")
-                .volume(target.clone(), "/target")
-                .volume(cache.clone(), "/cache"),
+                .volume(VolumeMount::new(target.clone(), "/target"))
+                .volume(VolumeMount::new(cache.clone(), "/cache")),
         ];
 
-        assert_eq!(required_volumes(&steps), vec![cache, target]);
+        let requests = volume::requests(&[], &steps)?;
+        let names: Vec<_> = requests
+            .iter()
+            .map(|request| request.name.clone())
+            .collect();
+        assert_eq!(names, vec![cache, target]);
+        Ok(())
+    }
+
+    #[test]
+    fn volume_requests_take_one_size_and_reject_a_conflict() -> crate::error::Result<()> {
+        let cache: VolumeName = "cache".parse()?;
+        let steps = vec![
+            Step::sh("one").volume(VolumeMount::new(cache.clone(), "/cache")),
+            Step::sh("two")
+                .volume(VolumeMount::new(cache.clone(), "/other").size(cakwe_disk::MIN_IMAGE_SIZE)),
+        ];
+
+        let requests = volume::requests(&[], &steps)?;
+        assert_eq!(requests[0].size, Some(cakwe_disk::MIN_IMAGE_SIZE));
+
+        let steps = vec![
+            Step::sh("one")
+                .volume(VolumeMount::new(cache.clone(), "/cache").size(cakwe_disk::MIN_IMAGE_SIZE)),
+            Step::sh("two").volume(
+                VolumeMount::new(cache.clone(), "/other").size(2 * cakwe_disk::MIN_IMAGE_SIZE),
+            ),
+        ];
+        assert!(matches!(
+            volume::requests(&[], &steps),
+            Err(Error::VolumeSizeConflict { .. })
+        ));
         Ok(())
     }
 

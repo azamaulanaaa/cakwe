@@ -101,6 +101,9 @@ pub enum Error {
          The path must contain no NUL byte."
     )]
     InvalidSnapshotDir(String),
+    /// The volume size is not valid.
+    #[error("`{0}` is not a valid volume size. Use a multiple of 128 MiB, such as `1GiB`.")]
+    InvalidVolumeSize(String),
     /// The mount path is not valid.
     #[error(
         "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
@@ -138,6 +141,7 @@ impl Error {
             Self::ConflictingEnvironmentVariable(_) => "config.conflicting_environment_variable",
             Self::InvalidWorkingDirectory(_) => "config.invalid_working_directory",
             Self::InvalidVolumeName(_) => "config.invalid_volume_name",
+            Self::InvalidVolumeSize(_) => "config.invalid_volume_size",
             Self::InvalidSnapshotDir(_) => "config.invalid_snapshot_dir",
             Self::InvalidMountPath(_) => "config.invalid_mount_path",
             Self::DuplicateMountPath(_) => "config.duplicate_mount_path",
@@ -189,6 +193,7 @@ mod tests {
             Error::ConflictingEnvironmentVariable("FOO".to_owned()),
             Error::InvalidWorkingDirectory("relative".to_owned()),
             Error::InvalidVolumeName("bad/name".to_owned()),
+            Error::InvalidVolumeSize("3MiB".to_owned()),
             Error::InvalidSnapshotDir(String::new()),
             Error::InvalidMountPath("relative".to_owned()),
             Error::DuplicateMountPath("/data".to_owned()),

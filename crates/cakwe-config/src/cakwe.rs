@@ -31,6 +31,12 @@ const MAX_NAME_LEN: usize = 180;
 /// in both crates at the same time, or core rejects a path that config accepts.
 const MAX_MOUNT_PATH_LEN: usize = 512;
 
+/// The alignment of a volume size, in bytes.
+///
+/// The value matches the `GROUP_ALIGN` value in `cakwe-core`. Change the
+/// value in both crates at the same time.
+const VOLUME_ALIGN: u64 = 128 * 1024 * 1024;
+
 /// The cakwe configuration.
 ///
 /// The `version` field selects the configuration variant.
@@ -70,7 +76,13 @@ pub enum CakweConfig {
         /// setting in `cakwe-core`.
         resources: Resources,
         /// The directory snapshots to mount for the whole job.
-        data_disks: Vec<SnapshotMount>,
+        data: Vec<SnapshotMount>,
+        /// The volumes to mount for the whole job.
+        ///
+        /// The manager mounts each volume once before the first step and
+        /// unmounts it after the last step. A step can also mount a volume
+        /// for its own duration.
+        volumes: Vec<VolumeMount>,
         /// The steps to run, in order.
         steps: Vec<CakweConfigStep>,
     },
@@ -84,7 +96,8 @@ const V1_FIELD_NAMES: &[&str] = &[
     "cwd",
     "timeout",
     "resources",
-    "data_disks",
+    "data",
+    "volumes",
     "steps",
 ];
 
@@ -116,7 +129,10 @@ struct V1Fields {
     resources: Resources,
     /// The directory snapshots to mount for the whole job.
     #[serde(default)]
-    data_disks: Vec<SnapshotMount>,
+    data: Vec<SnapshotMount>,
+    /// The volumes to mount for the whole job.
+    #[serde(default)]
+    volumes: Vec<VolumeMount>,
     /// The steps to run, in order.
     #[serde(default)]
     steps: Vec<CakweConfigStep>,
@@ -188,7 +204,8 @@ impl<'de> Deserialize<'de> for CakweConfig {
                     cwd,
                     timeout,
                     resources,
-                    data_disks,
+                    data,
+                    volumes,
                     steps,
                 } = fields;
 
@@ -199,7 +216,8 @@ impl<'de> Deserialize<'de> for CakweConfig {
                     cwd,
                     timeout,
                     resources,
-                    data_disks,
+                    data,
+                    volumes,
                     steps,
                 })
             }
@@ -234,7 +252,8 @@ impl CakweConfig {
             cwd,
             timeout,
             resources,
-            data_disks,
+            data,
+            volumes,
             steps,
         } = self;
 
@@ -258,7 +277,8 @@ impl CakweConfig {
         if resources.memory_mib == 0 {
             return Err(Error::ZeroMemoryMib);
         }
-        validate_data_disks(data_disks)?;
+        validate_data(data)?;
+        validate_volumes(volumes)?;
         validate_steps(steps)
     }
 }
@@ -316,7 +336,7 @@ pub struct SnapshotMount {
     pub path: String,
 }
 
-/// One volume that a step mounts.
+/// One volume that a job or a step mounts.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -325,6 +345,13 @@ pub struct VolumeMount {
     pub name: String,
     /// The absolute path inside the guest.
     pub path: String,
+    /// The virtual disk size in bytes.
+    ///
+    /// The value must be a multiple of 128 MiB. A missing value keeps the
+    /// size of an existing volume. A missing value uses the default size
+    /// for a new volume.
+    #[serde(default, deserialize_with = "deserialize_size")]
+    pub size: Option<u64>,
 }
 
 /// One step in the cakwe configuration.
@@ -423,6 +450,61 @@ where
         .transpose()
 }
 
+/// Read an optional size value as a number of bytes.
+///
+/// A string uses the [`parse_size`] syntax. A YAML integer is a byte count.
+fn deserialize_size<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_norway::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(serde_norway::Value::String(text)) => parse_size(&text)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        Some(serde_norway::Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "`{number}` is not a valid volume size. Use a whole number of bytes."
+            ))
+        }),
+        Some(_) => Err(serde::de::Error::custom(
+            "the volume size is not valid. Use a size such as `1GiB`.",
+        )),
+    }
+}
+
+/// Read a size text as a number of bytes.
+///
+/// The text is a plain number for bytes, or a number with a `KiB`, `MiB`,
+/// or `GiB` suffix. The suffix match ignores case.
+///
+/// # Errors
+///
+/// Returns a message when the text is not a size, or when the size is zero.
+pub fn parse_size(text: &str) -> std::result::Result<u64, String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, multiplier) = if let Some(digits) = lower.strip_suffix("kib") {
+        (digits, 1024)
+    } else if let Some(digits) = lower.strip_suffix("mib") {
+        (digits, 1024 * 1024)
+    } else if let Some(digits) = lower.strip_suffix("gib") {
+        (digits, 1024 * 1024 * 1024)
+    } else {
+        (lower.as_str(), 1)
+    };
+
+    let message = format!(
+        "`{text}` is not a valid size. Use a number with `KiB`, `MiB`, or `GiB`, or a plain byte count."
+    );
+    let amount: u64 = digits.parse().map_err(|_| message.clone())?;
+    if amount == 0 {
+        return Err(message);
+    }
+    amount.checked_mul(multiplier).ok_or(message)
+}
+
 /// Read a timeout text such as `300s`, `5m`, or `1h` as a duration.
 ///
 /// The text must contain one number and one suffix. The suffix `s` means
@@ -515,9 +597,9 @@ pub fn validate_cwd(cwd: &str) -> Result<()> {
 /// snapshot path for that step. The check validates the `dir` text only.
 /// The check does not access the filesystem. The caller resolves the
 /// directory and checks that the directory exists.
-fn validate_data_disks(data_disks: &[SnapshotMount]) -> Result<()> {
+fn validate_data(data: &[SnapshotMount]) -> Result<()> {
     let mut paths = BTreeSet::new();
-    for disk in data_disks {
+    for disk in data {
         if disk.dir.trim().is_empty() || disk.dir.contains('\0') {
             return Err(Error::InvalidSnapshotDir(disk.dir.clone()));
         }
@@ -560,7 +642,39 @@ fn validate_step(position: usize, step: &CakweConfigStep) -> Result<()> {
             context: format!("step `{}`", step.name),
         });
     }
-    validate_volumes(step)
+    validate_volumes(&step.volumes)
+}
+
+/// Check each volume mount in one list.
+///
+/// A path must not repeat in the list. The check does not compare a
+/// volume path with a path from a different layer. The size, when set,
+/// must be a multiple of 128 MiB.
+fn validate_volumes(volumes: &[VolumeMount]) -> Result<()> {
+    let mut paths = BTreeSet::new();
+    for volume in volumes {
+        if !valid_name(&volume.name) {
+            return Err(Error::InvalidVolumeName(volume.name.clone()));
+        }
+        validate_mount_path(&volume.path)?;
+        if !paths.insert(volume.path.clone()) {
+            return Err(Error::DuplicateMountPath(volume.path.clone()));
+        }
+        if let Some(size) = volume.size {
+            validate_volume_size(size)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check one volume size.
+///
+/// The size must be greater than zero and a multiple of 128 MiB.
+fn validate_volume_size(size: u64) -> Result<()> {
+    if size == 0 || !size.is_multiple_of(VOLUME_ALIGN) {
+        return Err(Error::InvalidVolumeSize(size.to_string()));
+    }
+    Ok(())
 }
 
 /// Check the command fields of one step.
@@ -594,24 +708,6 @@ fn validate_step_command(step: &CakweConfigStep) -> Result<()> {
             }
         }
     }
-}
-
-/// Check each volume that one step mounts.
-///
-/// A path must not repeat for the step. The check does not compare a
-/// volume path with a path from a different step.
-fn validate_volumes(step: &CakweConfigStep) -> Result<()> {
-    let mut paths = BTreeSet::new();
-    for volume in &step.volumes {
-        if !valid_name(&volume.name) {
-            return Err(Error::InvalidVolumeName(volume.name.clone()));
-        }
-        validate_mount_path(&volume.path)?;
-        if !paths.insert(volume.path.clone()) {
-            return Err(Error::DuplicateMountPath(volume.path.clone()));
-        }
-    }
-    Ok(())
 }
 
 /// Check a mount path.

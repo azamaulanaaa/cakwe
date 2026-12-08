@@ -82,7 +82,7 @@ async fn run() -> anyhow::Result<()> {
     // gone.
     let mount = SnapshotMount::new(spool.clone(), "/data");
     let listed = manager
-        .run_image(&image.id, &[Step::sh("ls /data")], &[mount])
+        .run_image(&image.id, &[Step::sh("ls /data")], &[mount], &[])
         .await?;
     for step in &listed.steps {
         print_result("reset", step);

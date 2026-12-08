@@ -13,7 +13,7 @@ use cakwe_config::CakweConfig;
 use cakwe_core::{
     HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome, OutputStream,
     ProgressEvent, SnapshotMount, Step, StepOutputChunk, StepReport, StepResult, VmMonitorSample,
-    Volume, VolumeName,
+    Volume, VolumeMount, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -99,6 +99,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
             })
             .collect(),
         network: job.network,
+        volumes: job.volumes.iter().map(volume_mount_to_proto).collect(),
     }
 }
 
@@ -124,6 +125,9 @@ pub(crate) fn job_from_proto(
             .ok_or_else(|| Error::UnknownSnapshotId(mount.snapshot_id.clone()))?;
         core = core.snapshot(SnapshotMount::new(spool, mount.path));
     }
+    for mount in job.volumes {
+        core = core.volume(volume_mount_from_proto(mount)?);
+    }
 
     let mut names = Vec::with_capacity(job.steps.len());
     for named in job.steps {
@@ -144,14 +148,7 @@ fn step_to_proto(step: &Step) -> cakwe_proto::pb::Step {
         env_unset: step.env_unset.clone(),
         cwd: step.cwd.clone(),
         timeout_millis: step.timeout.map(millis),
-        volumes: step
-            .volumes
-            .iter()
-            .map(|mount| cakwe_proto::pb::VolumeMount {
-                name: mount.volume.as_str().to_owned(),
-                path: mount.path.clone(),
-            })
-            .collect(),
+        volumes: step.volumes.iter().map(volume_mount_to_proto).collect(),
     }
 }
 
@@ -177,10 +174,29 @@ fn step_from_proto(step: cakwe_proto::pb::Step) -> Result<Step> {
         core = core.timeout(Duration::from_millis(millis));
     }
     for mount in step.volumes {
-        let name: VolumeName = mount.name.parse()?;
-        core = core.volume(name, mount.path);
+        core = core.volume(volume_mount_from_proto(mount)?);
     }
     Ok(core)
+}
+
+/// Convert one core volume mount to a wire volume mount.
+fn volume_mount_to_proto(mount: &VolumeMount) -> cakwe_proto::pb::VolumeMount {
+    cakwe_proto::pb::VolumeMount {
+        name: mount.volume.as_str().to_owned(),
+        path: mount.path.clone(),
+        size: mount.size,
+    }
+}
+
+/// Convert one wire volume mount to a core volume mount.
+fn volume_mount_from_proto(mount: cakwe_proto::pb::VolumeMount) -> Result<VolumeMount> {
+    let name: VolumeName = mount.name.parse()?;
+    let size = mount.size;
+    let mount = VolumeMount::new(name, mount.path);
+    Ok(match size {
+        Some(size) => mount.size(size),
+        None => mount,
+    })
 }
 
 /// Convert env pairs to wire entries. The order stays as in the list.
@@ -827,7 +843,9 @@ mod tests {
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
-    use cakwe_core::{Job, OutputStream, ProgressEvent, SnapshotMount, Step, VolumeName};
+    use cakwe_core::{
+        Job, OutputStream, ProgressEvent, SnapshotMount, Step, VolumeMount, VolumeName,
+    };
 
     #[test]
     fn job_round_trips_through_the_wire() -> Result<()> {
@@ -838,13 +856,16 @@ mod tests {
             .env_unset("IMAGE_ONLY")
             .snapshot(SnapshotMount::new(spool.clone(), "/data"))
             .snapshot(SnapshotMount::new(spool.clone(), "/input"))
+            .volume(VolumeMount::new(volume.clone(), "/job-cache").size(cakwe_disk::MIN_IMAGE_SIZE))
             .step(
                 Step::sh("cargo test")
                     .env("RUSTFLAGS", "-D warnings")
                     .env_unset("CI")
                     .cwd("/work")
                     .timeout(std::time::Duration::from_secs(300))
-                    .volume(volume, "/cache"),
+                    .volume(
+                        VolumeMount::new(volume, "/cache").size(2 * cakwe_disk::MIN_IMAGE_SIZE),
+                    ),
             )
             .network(false);
         let names = ["test".to_owned()];
@@ -869,6 +890,9 @@ mod tests {
         assert_eq!(back.snapshots[0].spool, spool);
         assert_eq!(back.snapshots[0].path, "/data");
         assert_eq!(back.snapshots[1].path, "/input");
+        assert_eq!(back.volumes.len(), 1);
+        assert_eq!(back.volumes[0].path, "/job-cache");
+        assert_eq!(back.volumes[0].size, Some(cakwe_disk::MIN_IMAGE_SIZE));
         assert_eq!(back.steps.len(), 1);
         let step = &back.steps[0];
         assert_eq!(step.program, "/bin/sh");
@@ -882,6 +906,7 @@ mod tests {
         assert_eq!(step.timeout, Some(std::time::Duration::from_secs(300)));
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume.as_str(), "cargo:test");
+        assert_eq!(step.volumes[0].size, Some(2 * cakwe_disk::MIN_IMAGE_SIZE));
         Ok(())
     }
 
@@ -897,6 +922,7 @@ mod tests {
                 path: "/data".to_owned(),
             }],
             network: true,
+            volumes: Vec::new(),
         };
         let spools = std::collections::BTreeMap::new();
 

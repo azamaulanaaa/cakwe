@@ -6,7 +6,7 @@
 //! cargo run -p cakwe-core --example resource_flow -- ./store ./cache
 //! ```
 
-use cakwe_core::{Cakwe, Job, Step, VolumeName};
+use cakwe_core::{Cakwe, Job, Step, VolumeMount, VolumeName};
 use cakwe_disk::MIN_IMAGE_SIZE;
 
 fn main() -> anyhow::Result<()> {
@@ -88,8 +88,10 @@ async fn run() -> anyhow::Result<()> {
 
     // A recipe that writes to the volume. run() saves the volume after a
     // successful job.
-    let writer = Job::new("alpine:3.20")
-        .step(Step::sh("echo PERSISTED > /cache/file").volume(volume_name.clone(), "/cache"));
+    let writer = Job::new("alpine:3.20").step(
+        Step::sh("echo PERSISTED > /cache/file")
+            .volume(VolumeMount::new(volume_name.clone(), "/cache")),
+    );
     let written = manager.run(&writer).await?;
     println!(
         "run write: image={} success={}",
@@ -121,7 +123,8 @@ async fn run() -> anyhow::Result<()> {
 
     let session_volume = volume_name.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let step = Step::sh("echo SESSION-OK; cat /cache/file").volume(session_volume, "/cache");
+        let step = Step::sh("echo SESSION-OK; cat /cache/file")
+            .volume(VolumeMount::new(session_volume, "/cache"));
         let result = session.exec(&step)?;
         print_result("session exec", &result);
 
@@ -145,8 +148,9 @@ async fn run() -> anyhow::Result<()> {
 
     // Offline path: the image is already indexed, so no registry request. The
     // reader proves that the writer's volume was saved.
-    let reader = Step::sh("cat /cache/file").volume(volume_name.clone(), "/cache");
-    let read = manager.run_image(&info.id, &[reader], &[]).await?;
+    let reader =
+        Step::sh("cat /cache/file").volume(VolumeMount::new(volume_name.clone(), "/cache"));
+    let read = manager.run_image(&info.id, &[reader], &[], &[]).await?;
     println!(
         "run_image read: image={} success={}",
         read.image_id,
