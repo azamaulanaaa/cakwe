@@ -65,7 +65,7 @@ pub enum Error {
     )]
     InvalidVolumeName(String),
     /// The volume is locked.
-    #[error("a session holds a lock on the volume `{0}`, or a previous session left a lock file")]
+    #[error("a session holds a lock on the volume `{0}`")]
     VolumeBusy(VolumeName),
     /// Two mounts request different sizes for one volume.
     #[error(

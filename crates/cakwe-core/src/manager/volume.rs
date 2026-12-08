@@ -10,10 +10,8 @@
 //! is named, stored, locked, and saved back on success. A snapshot is
 //! unnamed, ephemeral, built from a spool file, and discarded.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cakwe_disk::DiskCache;
 use cakwe_store::Store;
@@ -232,60 +230,32 @@ pub(crate) fn device_id(index: usize) -> Result<String> {
 
 /// A per-volume lock that keeps one writer.
 ///
-/// The lock is a file that the process creates and removes. It is a best-effort
-/// lock: a crash leaves the file behind, and the operator removes it after
-/// checking that no job uses the volume.
+/// The lock is an OS advisory lock on one file. The kernel releases the
+/// lock when the process exits, so a crash does not leave the volume
+/// locked. The file stays on disk and is reused.
 pub(crate) struct VolumeLock {
-    path: PathBuf,
-    token: String,
+    /// The open file that holds the lock.
+    _file: std::fs::File,
 }
 
 impl VolumeLock {
-    /// Create the lock file, or fail when another writer holds it.
+    /// Lock the volume, or fail when another writer holds it.
+    ///
+    /// The lock file is created when it is missing.
     pub(crate) fn acquire(directory: &Path, name: &VolumeName) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
         let path = directory.join(format!("{}.lock", name.as_str()));
-        let token = new_token();
-
-        match std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(token.as_bytes()) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(error.into());
-                }
-                Ok(Self { path, token })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(Error::VolumeBusy(name.clone()))
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-}
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
 
-/// Return a token that is unique for one acquisition.
-fn new_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{}-{count}-{nanos}", std::process::id())
-}
-
-impl Drop for VolumeLock {
-    fn drop(&mut self) {
-        // Remove the file only when it still holds our token. A later
-        // holder may have taken the same path after a crash.
-        if let Ok(content) = std::fs::read_to_string(&self.path)
-            && content.trim() == self.token
-        {
-            let _ = std::fs::remove_file(&self.path);
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::VolumeBusy(name.clone())),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
         }
     }
 }
@@ -331,21 +301,16 @@ mod tests {
     }
 
     #[test]
-    fn drop_keeps_a_lock_file_with_another_token() -> Result<()> {
+    fn a_lock_file_without_a_holder_is_reusable() -> Result<()> {
         let root = tempfile::tempdir()?;
         let name: VolumeName = "cache".parse()?;
-
-        let first = VolumeLock::acquire(root.path(), &name)?;
         let path = root.path().join("cache.lock");
-        std::fs::write(&path, "another-holder")?;
+        std::fs::write(&path, "stale token from an old process")?;
 
-        drop(first);
+        let lock = VolumeLock::acquire(root.path(), &name)?;
+        drop(lock);
 
-        assert!(path.exists());
-        assert!(matches!(
-            VolumeLock::acquire(root.path(), &name),
-            Err(Error::VolumeBusy(_))
-        ));
+        assert!(VolumeLock::acquire(root.path(), &name).is_ok());
         Ok(())
     }
 }
