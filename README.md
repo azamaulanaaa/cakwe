@@ -199,6 +199,44 @@ Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=va
 4. Run the steps in order over the guest control channel. Capture stdout, stderr, and each exit code. The injected agent mounts the disks. The agent also acts as the idle entrypoint when the job needs one.
 5. Stop the VM. Keep volume changes only after a successful job. Discard the per-job overlay.
 
+## Rust SDK
+
+The workspace crates are libraries too. `cakwe-core` runs a job against one store and one cache:
+
+```rust
+use cakwe_core::{Cakwe, Job, RunOptions, Step};
+
+async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    let manager = Cakwe::local("./store", "./cache")?;
+    let job = Job::new("alpine:3.22").step(Step::sh("echo hello"));
+
+    // Run with the defaults.
+    let _ = manager.run(&job).await?;
+
+    // Or select callbacks and a progress sink with one options value.
+    let outcome = manager
+        .run_with(
+            &job,
+            RunOptions::new().on_step(|finished| {
+                println!("{} -> {}", finished.result.program, finished.result.code);
+            }),
+        )
+        .await?;
+
+    for step in &outcome.steps {
+        println!("{}: {}", step.result.program, step.result.code);
+    }
+    Ok(())
+}
+```
+
+- `RunOptions` has `image_id` to run an indexed image, plus `on_step`, `on_sample`, `on_output`, and `progress`. A new option is one method.
+- `Cakwe::with_progress` returns a manager with another progress sink.
+- `Outcome.steps` holds one `FinishedStep` per step, with the result and the measured report.
+- `Cakwe::boot` returns a blocking `VmSession` for manual control. Run its methods on a blocking thread.
+
+Run `cargo doc --open` for the full API.
+
 ## Workspace layout
 
 - `src/` — the `cakwe` binary: CLI, config conversion, and the local/remote gRPC modes
