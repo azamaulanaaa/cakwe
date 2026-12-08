@@ -8,6 +8,7 @@ mod output;
 mod progress;
 mod remote;
 mod server;
+mod table;
 mod wire;
 
 use std::io::Write;
@@ -344,12 +345,19 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
 /// List images in the local store.
 async fn list_images(cli: &Cli) -> Result<i32> {
     let images = cakwe(cli)?.images().await?;
-    line("ID REFERENCE PLATFORM LAYER_BYTES")?;
-    for image in images {
-        line(format!(
-            "{} {} {} {}",
-            image.id, image.reference, image.platform, image.layer_bytes
-        ))?;
+    let rows = images
+        .iter()
+        .map(|image| {
+            vec![
+                image.id.to_string(),
+                image.reference.clone(),
+                image.platform.clone(),
+                table::human_bytes(image.layer_bytes),
+            ]
+        })
+        .collect::<Vec<_>>();
+    for text in table::format(&["ID", "REFERENCE", "PLATFORM", "LAYER_SIZE"], &rows) {
+        line(text)?;
     }
     Ok(0)
 }
@@ -413,9 +421,17 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
 /// List volumes.
 async fn list_volumes(cli: &Cli) -> Result<i32> {
     let volumes = cakwe(cli)?.volumes().await?;
-    line("NAME STORED_BYTES")?;
-    for volume in volumes {
-        line(format!("{} {}", volume.name, volume.stored_bytes))?;
+    let rows = volumes
+        .iter()
+        .map(|volume| {
+            vec![
+                volume.name.to_string(),
+                table::human_bytes(volume.stored_bytes),
+            ]
+        })
+        .collect::<Vec<_>>();
+    for text in table::format(&["NAME", "STORED_SIZE"], &rows) {
+        line(text)?;
     }
     Ok(0)
 }

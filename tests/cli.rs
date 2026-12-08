@@ -56,7 +56,7 @@ fn images_lists_an_empty_store() -> TestResult {
 
     assert!(output.status.success(), "stderr: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), "ID REFERENCE PLATFORM LAYER_BYTES");
+    assert_eq!(stdout.trim(), "ID  REFERENCE  PLATFORM  LAYER_SIZE");
     Ok(())
 }
 

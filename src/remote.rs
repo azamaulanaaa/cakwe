@@ -401,12 +401,20 @@ async fn list_images(client: &mut Client) -> Result<i32> {
             .list_images(Request::new(pb::ListImagesRequest {}))
             .await,
     )?;
-    crate::line("ID REFERENCE PLATFORM LAYER_BYTES")?;
-    for image in reply.images {
-        crate::line(format!(
-            "{} {} {} {}",
-            image.id, image.reference, image.platform, image.layer_bytes
-        ))?;
+    let rows = reply
+        .images
+        .iter()
+        .map(|image| {
+            vec![
+                image.id.clone(),
+                image.reference.clone(),
+                image.platform.clone(),
+                crate::table::human_bytes(image.layer_bytes),
+            ]
+        })
+        .collect::<Vec<_>>();
+    for text in crate::table::format(&["ID", "REFERENCE", "PLATFORM", "LAYER_SIZE"], &rows) {
+        crate::line(text)?;
     }
     Ok(0)
 }
@@ -540,9 +548,18 @@ async fn list_volumes(client: &mut Client) -> Result<i32> {
             .list_volumes(Request::new(pb::ListVolumesRequest {}))
             .await,
     )?;
-    crate::line("NAME STORED_BYTES")?;
-    for volume in reply.volumes {
-        crate::line(format!("{} {}", volume.name, volume.stored_bytes))?;
+    let rows = reply
+        .volumes
+        .iter()
+        .map(|volume| {
+            vec![
+                volume.name.clone(),
+                crate::table::human_bytes(volume.stored_bytes),
+            ]
+        })
+        .collect::<Vec<_>>();
+    for text in crate::table::format(&["NAME", "STORED_SIZE"], &rows) {
+        crate::line(text)?;
     }
     Ok(0)
 }

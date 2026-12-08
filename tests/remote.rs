@@ -134,7 +134,7 @@ fn remote_images_volume_and_stats() -> TestResult {
     assert!(images.status.success(), "stderr: {images:?}");
     assert_eq!(
         String::from_utf8_lossy(&images.stdout).trim(),
-        "ID REFERENCE PLATFORM LAYER_BYTES"
+        "ID  REFERENCE  PLATFORM  LAYER_SIZE"
     );
 
     let created = run_cakwe(
@@ -249,7 +249,7 @@ fn addr_and_token_env_select_the_server() -> TestResult {
     assert!(output.status.success(), "stderr: {output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        "ID REFERENCE PLATFORM LAYER_BYTES"
+        "ID  REFERENCE  PLATFORM  LAYER_SIZE"
     );
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())
