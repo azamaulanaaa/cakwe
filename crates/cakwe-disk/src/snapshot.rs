@@ -50,7 +50,15 @@ use tar::{Builder, EntryType, Header};
 use crate::error::{Error, Result};
 use crate::ext4::Ext4Disk;
 use crate::oci::measure_file;
-use crate::size::plan_size;
+use crate::size::{GROUP_ALIGN, plan_size};
+
+/// The minimum free space beyond the measured snapshot content.
+///
+/// A snapshot disk is always writable in the guest. Guest tools write
+/// caches, temp files, and generated files in the working copy. The
+/// disk builder adds at least this much room beyond the measured
+/// footprint of the source content. The value is 1 GiB.
+const SNAPSHOT_MIN_FREE: u64 = 1024 * 1024 * 1024;
 
 /// Spool the directory at `source` to one plain tar file at `tar_path`.
 ///
@@ -104,6 +112,11 @@ pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
 /// caller deletes the tar file after this function returns when the
 /// caller no longer needs the tar content.
 ///
+/// The snapshot disk is always writable in the guest. The function
+/// sizes the disk with deliberate headroom for in-job writes. The size
+/// is the larger of [`plan_size`] for the measured content and the
+/// measured content plus at least 1 GiB of free space.
+///
 /// Return the virtual size of the qcow2 file in bytes.
 ///
 /// # Errors
@@ -114,7 +127,7 @@ pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
 /// file from [`spool_dir`] does not produce this error.
 pub fn build_snapshot_qcow2(tar_path: &Path, qcow_path: &Path, progress: &Progress) -> Result<u64> {
     let measured = measure_file(tar_path)?;
-    let size = plan_size(measured);
+    let size = plan_snapshot_size(measured);
 
     let mut seed = Digest::from_reader(File::open(tar_path)?)?
         .hex()
@@ -131,6 +144,19 @@ pub fn build_snapshot_qcow2(tar_path: &Path, qcow_path: &Path, progress: &Progre
 
     let converted = crate::qcow2::convert_with_progress(image.path(), qcow_path, progress)?;
     Ok(converted.size())
+}
+
+/// Return the snapshot disk size for one measured footprint.
+///
+/// The return value is a multiple of one block group. The return value
+/// is at least the measured footprint plus [`SNAPSHOT_MIN_FREE`].
+fn plan_snapshot_size(measured: u64) -> u64 {
+    let planned = plan_size(measured);
+    let minimum = measured
+        .saturating_add(SNAPSHOT_MIN_FREE)
+        .div_ceil(GROUP_ALIGN)
+        .saturating_mul(GROUP_ALIGN);
+    planned.max(minimum)
 }
 
 /// One `.cakweignore` pattern.
@@ -485,7 +511,10 @@ mod tests {
 
     use tar::{Archive, EntryType};
 
-    use super::{IgnoreRule, build_snapshot_qcow2, is_ignored, parse_ignore_rules, spool_dir};
+    use super::{
+        IgnoreRule, build_snapshot_qcow2, is_ignored, parse_ignore_rules, plan_snapshot_size,
+        spool_dir,
+    };
     use crate::error::{Error, Result};
     use crate::export::export_to_dir;
     use cakwe_progress::Progress;
@@ -861,6 +890,23 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_size_includes_write_headroom() {
+        for measured in [0_u64, 4096, 10 * 1024 * 1024, 10 * 1024 * 1024 * 1024] {
+            let size = plan_snapshot_size(measured);
+
+            assert!(
+                size >= measured + 1024 * 1024 * 1024,
+                "the size has 1 GiB beyond the measured {measured}: {size}"
+            );
+            assert_eq!(
+                size % crate::size::GROUP_ALIGN,
+                0,
+                "the size is a multiple of one block group: {size}"
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_build_produces_a_qcow2_with_the_expected_files() -> Result<()> {
         let (source_dir, source) =
             source_with(&[("hello.txt", "hello\n"), ("sub/run.sh", "#!/bin/sh\n")])?;
@@ -872,6 +918,10 @@ mod tests {
         let size = build_snapshot_qcow2(&tar_path, &qcow2, &Progress::noop())?;
 
         assert!(size > 0, "the virtual size must be positive");
+        assert!(
+            size >= 1024 * 1024 * 1024,
+            "the snapshot disk has at least 1 GiB of write headroom: {size}"
+        );
         assert_eq!(crate::qcow2::size(&qcow2)?, size);
 
         let extracted = out.path().join("extracted");
