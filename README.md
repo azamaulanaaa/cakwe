@@ -92,7 +92,7 @@ A missing volume is created automatically before the job starts. The optional `s
 
 The `run` field holds a shell script. The `cmd` field holds an argument list. The name of the program is the first element. Steps may also set `env`, `env_unset`, `cwd`, `timeout`, and `volumes`.
 
-The job level may also set `env_unset`, `data`, and `volumes`. Each entry sets `dir` and `path`. The `dir` value is a host directory. The `path` value is the absolute guest mount path. A relative `dir` resolves against the directory that contains the configuration file. For `--file -`, a relative `dir` resolves against the current directory. An absolute `dir` is valid. The snapshot mount is always writable in the guest.
+The job level may also set `cwd`, `env_unset`, `data`, and `volumes`. A job-level `cwd` is the default working directory for every step that sets no `cwd`. Each `data` entry sets `dir` and `path`. The `dir` value is a host directory. The `path` value is the absolute guest mount path. A relative `dir` resolves against the directory that contains the configuration file. For `--file -`, a relative `dir` resolves against the current directory. An absolute `dir` is valid. The snapshot mount is always writable in the guest.
 
 **Breaking change:** in version `1`, `data` entries set `dir` and `path` only. The old `name` and `read_only` fields are errors. The `data-disk` command and the `--data` option no longer exist. `volume export` writes a directory. The export no longer writes a tar archive file.
 
@@ -236,7 +236,7 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 - `RunOptions` has `image_id` to run an indexed image, plus `on_step`, `on_sample`, `on_output`, and `progress`. A new option is one method.
 - `Cakwe::with_progress` returns a manager with another progress sink.
 - `Outcome.steps` holds one `FinishedStep` per step, with the result and the measured report.
-- `Cakwe::boot` returns a blocking `VmSession` for manual control. Run its methods on a blocking thread.
+- `Cakwe::boot` returns a blocking `VmSession` for manual control. Run its methods on a blocking thread. `VmSession::into_async` wraps it in an `AsyncVmSession`, whose `exec`, `stop`, and `delete` methods run each call on a blocking thread. `AsyncVmSession::call` runs any other session method.
 
 Run `cargo doc --open` for the full API.
 
