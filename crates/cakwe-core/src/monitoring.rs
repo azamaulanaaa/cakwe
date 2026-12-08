@@ -238,6 +238,7 @@ pub struct VmAllocation {
 /// The values compare against the previous sample.
 /// The rate values use the time between the two receipt times.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct VmMonitorSample {
     /// The host receipt time of the guest snapshot.
     pub received_at: Instant,
@@ -282,8 +283,36 @@ pub struct VmMonitorSample {
     pub mounts: Vec<MountUsage>,
 }
 
+impl Default for VmMonitorSample {
+    /// Return a zero sample with the current receipt time.
+    fn default() -> Self {
+        Self {
+            received_at: Instant::now(),
+            step_name: None,
+            elapsed_in_step: Duration::ZERO,
+            elapsed_in_job: Duration::ZERO,
+            cpu_percent: 0.0,
+            cpu_seconds_since_previous: Duration::ZERO,
+            ram_used_bytes: 0,
+            ram_alloc_bytes: None,
+            ram_percent: None,
+            ram_peak_bytes: 0,
+            net_rx_total_bytes: 0,
+            net_tx_total_bytes: 0,
+            net_rx_bytes_per_second: 0.0,
+            net_tx_bytes_per_second: 0.0,
+            disk_read_total_bytes: 0,
+            disk_written_total_bytes: 0,
+            disk_read_bytes_per_second: 0.0,
+            disk_written_bytes_per_second: 0.0,
+            mounts: Vec::new(),
+        }
+    }
+}
+
 /// The usage of one mount at one point in time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MountUsage {
     /// The mount path inside the guest.
     pub path: String,
@@ -305,9 +334,10 @@ pub struct MountUsage {
 ///
 /// The time taken covers the whole step call in the session.
 /// The call includes the mounts and the unmounts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StepReport {
-    /// The step name. The session uses the step program as the name.
+    /// The step name. The session uses the step name, or the program when the name is empty.
     pub step_name: String,
     /// The whole step time, mounts included.
     pub time_taken: Duration,
@@ -338,6 +368,7 @@ pub struct StepReport {
 
 /// The per-mount report for one step.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MountStepReport {
     /// The mount path inside the guest.
     pub path: String,
@@ -356,7 +387,8 @@ pub struct MountStepReport {
 /// The measured report for the whole job.
 ///
 /// The time taken runs from VM session creation to the job_report call.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct JobReport {
     /// The time from session creation to the job_report call.
     pub time_taken: Duration,
@@ -403,6 +435,7 @@ pub struct JobReport {
 /// The delta is the end size minus the start size.
 /// The delta is `None` when the start size or the end size is missing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HostDiskUsage {
     /// The disk role. The value is `root`, `volume`, or `data`.
     pub role: String,

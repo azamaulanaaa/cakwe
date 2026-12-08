@@ -289,19 +289,18 @@ mod tests {
 
     /// Build one step report for the printer tests.
     fn report() -> cakwe_core::StepReport {
-        cakwe_core::StepReport {
-            step_name: "build".to_owned(),
-            time_taken: std::time::Duration::from_millis(12500),
-            cpu_seconds: std::time::Duration::from_millis(3000),
-            cpu_percent_avg: 24.0,
-            cpu_peak_percent: 75.0,
-            ram_peak_bytes: 1024 * 1024 * 1024,
-            net_rx_bytes: 1000,
-            net_tx_bytes: 2000,
-            disk_read_bytes: 512,
-            disk_written_bytes: 1024,
-            mounts: Vec::new(),
-        }
+        let mut report = cakwe_core::StepReport::default();
+        report.step_name = "build".to_owned();
+        report.time_taken = std::time::Duration::from_millis(12500);
+        report.cpu_seconds = std::time::Duration::from_millis(3000);
+        report.cpu_percent_avg = 24.0;
+        report.cpu_peak_percent = 75.0;
+        report.ram_peak_bytes = 1024 * 1024 * 1024;
+        report.net_rx_bytes = 1000;
+        report.net_tx_bytes = 2000;
+        report.disk_read_bytes = 512;
+        report.disk_written_bytes = 1024;
+        report
     }
 
     #[test]

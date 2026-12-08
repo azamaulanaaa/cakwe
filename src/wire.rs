@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cakwe_config::CakweConfig;
 use cakwe_core::{
@@ -339,23 +339,23 @@ pub(crate) fn step_report_to_proto(report: &StepReport) -> cakwe_proto::pb::Step
 
 /// Convert one wire step report to a core step report.
 pub(crate) fn step_report_from_proto(report: cakwe_proto::pb::StepReport) -> StepReport {
-    StepReport {
-        step_name: report.step_name,
-        time_taken: duration_from_millis(report.time_taken_millis),
-        cpu_seconds: duration_from_millis(report.cpu_seconds_millis),
-        cpu_percent_avg: report.cpu_percent_avg,
-        ram_peak_bytes: report.ram_peak_bytes,
-        net_rx_bytes: report.net_rx_bytes,
-        net_tx_bytes: report.net_tx_bytes,
-        disk_read_bytes: report.disk_read_bytes,
-        disk_written_bytes: report.disk_written_bytes,
-        cpu_peak_percent: report.cpu_peak_percent,
-        mounts: report
-            .mounts
-            .into_iter()
-            .map(mount_step_from_proto)
-            .collect(),
-    }
+    let mut core = StepReport::default();
+    core.step_name = report.step_name;
+    core.time_taken = duration_from_millis(report.time_taken_millis);
+    core.cpu_seconds = duration_from_millis(report.cpu_seconds_millis);
+    core.cpu_percent_avg = report.cpu_percent_avg;
+    core.ram_peak_bytes = report.ram_peak_bytes;
+    core.net_rx_bytes = report.net_rx_bytes;
+    core.net_tx_bytes = report.net_tx_bytes;
+    core.disk_read_bytes = report.disk_read_bytes;
+    core.disk_written_bytes = report.disk_written_bytes;
+    core.cpu_peak_percent = report.cpu_peak_percent;
+    core.mounts = report
+        .mounts
+        .into_iter()
+        .map(mount_step_from_proto)
+        .collect();
+    core
 }
 
 /// Convert one core job report to a wire job report.
@@ -383,37 +383,37 @@ pub(crate) fn job_report_to_proto(report: &JobReport) -> cakwe_proto::pb::JobRep
 
 /// Convert one wire job report to a core job report.
 pub(crate) fn job_report_from_proto(report: cakwe_proto::pb::JobReport) -> JobReport {
-    JobReport {
-        time_taken: duration_from_millis(report.time_taken_millis),
-        steps: report
-            .steps
-            .into_iter()
-            .map(step_report_from_proto)
-            .collect(),
-        cpu_seconds_total: duration_from_millis(report.cpu_seconds_millis),
-        cpu_percent_avg: report.cpu_percent_avg,
-        ram_peak_bytes: report.ram_peak_bytes,
-        ram_peak_step: report.ram_peak_step,
-        net_rx_bytes: report.net_rx_bytes,
-        net_tx_bytes: report.net_tx_bytes,
-        net_total_bytes: report.net_total_bytes,
-        disk_read_bytes: report.disk_read_bytes,
-        disk_written_bytes: report.disk_written_bytes,
-        disk_total_bytes: report.disk_total_bytes,
-        mounts: report
-            .mounts
-            .into_iter()
-            .map(mount_usage_from_proto)
-            .collect(),
-        host_disks: report
-            .host_disks
-            .into_iter()
-            .map(host_disk_from_proto)
-            .collect(),
-        host_total_bytes: report.host_total_bytes,
-        host_delta_bytes: report.host_delta_bytes,
-        cpu_peak_percent: report.cpu_peak_percent,
-    }
+    let mut core = JobReport::default();
+    core.time_taken = duration_from_millis(report.time_taken_millis);
+    core.steps = report
+        .steps
+        .into_iter()
+        .map(step_report_from_proto)
+        .collect();
+    core.cpu_seconds_total = duration_from_millis(report.cpu_seconds_millis);
+    core.cpu_percent_avg = report.cpu_percent_avg;
+    core.ram_peak_bytes = report.ram_peak_bytes;
+    core.ram_peak_step = report.ram_peak_step;
+    core.net_rx_bytes = report.net_rx_bytes;
+    core.net_tx_bytes = report.net_tx_bytes;
+    core.net_total_bytes = report.net_total_bytes;
+    core.disk_read_bytes = report.disk_read_bytes;
+    core.disk_written_bytes = report.disk_written_bytes;
+    core.disk_total_bytes = report.disk_total_bytes;
+    core.mounts = report
+        .mounts
+        .into_iter()
+        .map(mount_usage_from_proto)
+        .collect();
+    core.host_disks = report
+        .host_disks
+        .into_iter()
+        .map(host_disk_from_proto)
+        .collect();
+    core.host_total_bytes = report.host_total_bytes;
+    core.host_delta_bytes = report.host_delta_bytes;
+    core.cpu_peak_percent = report.cpu_peak_percent;
+    core
 }
 
 /// Convert one core monitor sample to a wire monitor sample.
@@ -444,31 +444,31 @@ pub(crate) fn monitor_sample_to_proto(sample: &VmMonitorSample) -> cakwe_proto::
 ///
 /// The receipt time is the client receipt time.
 pub(crate) fn monitor_sample_from_proto(sample: cakwe_proto::pb::MonitorSample) -> VmMonitorSample {
-    VmMonitorSample {
-        received_at: Instant::now(),
-        step_name: sample.step_name,
-        elapsed_in_step: duration_from_millis(sample.elapsed_in_step_millis),
-        elapsed_in_job: duration_from_millis(sample.elapsed_in_job_millis),
-        cpu_percent: sample.cpu_percent,
-        cpu_seconds_since_previous: duration_from_millis(sample.cpu_seconds_since_previous_millis),
-        ram_used_bytes: sample.ram_used_bytes,
-        ram_alloc_bytes: sample.ram_alloc_bytes,
-        ram_percent: sample.ram_percent,
-        ram_peak_bytes: sample.ram_peak_bytes,
-        net_rx_total_bytes: sample.net_rx_total_bytes,
-        net_tx_total_bytes: sample.net_tx_total_bytes,
-        net_rx_bytes_per_second: sample.net_rx_bytes_per_second,
-        net_tx_bytes_per_second: sample.net_tx_bytes_per_second,
-        disk_read_total_bytes: sample.disk_read_total_bytes,
-        disk_written_total_bytes: sample.disk_written_total_bytes,
-        disk_read_bytes_per_second: sample.disk_read_bytes_per_second,
-        disk_written_bytes_per_second: sample.disk_written_bytes_per_second,
-        mounts: sample
-            .mounts
-            .into_iter()
-            .map(mount_usage_from_proto)
-            .collect(),
-    }
+    let mut core = VmMonitorSample::default();
+    core.step_name = sample.step_name;
+    core.elapsed_in_step = duration_from_millis(sample.elapsed_in_step_millis);
+    core.elapsed_in_job = duration_from_millis(sample.elapsed_in_job_millis);
+    core.cpu_percent = sample.cpu_percent;
+    core.cpu_seconds_since_previous =
+        duration_from_millis(sample.cpu_seconds_since_previous_millis);
+    core.ram_used_bytes = sample.ram_used_bytes;
+    core.ram_alloc_bytes = sample.ram_alloc_bytes;
+    core.ram_percent = sample.ram_percent;
+    core.ram_peak_bytes = sample.ram_peak_bytes;
+    core.net_rx_total_bytes = sample.net_rx_total_bytes;
+    core.net_tx_total_bytes = sample.net_tx_total_bytes;
+    core.net_rx_bytes_per_second = sample.net_rx_bytes_per_second;
+    core.net_tx_bytes_per_second = sample.net_tx_bytes_per_second;
+    core.disk_read_total_bytes = sample.disk_read_total_bytes;
+    core.disk_written_total_bytes = sample.disk_written_total_bytes;
+    core.disk_read_bytes_per_second = sample.disk_read_bytes_per_second;
+    core.disk_written_bytes_per_second = sample.disk_written_bytes_per_second;
+    core.mounts = sample
+        .mounts
+        .into_iter()
+        .map(mount_usage_from_proto)
+        .collect();
+    core
 }
 
 /// Convert one progress event to a wire progress event.
@@ -780,13 +780,13 @@ fn host_disk_to_proto(disk: &HostDiskUsage) -> cakwe_proto::pb::HostDiskUsage {
 
 /// Convert one wire host disk usage to a core host disk usage.
 fn host_disk_from_proto(disk: cakwe_proto::pb::HostDiskUsage) -> HostDiskUsage {
-    HostDiskUsage {
-        role: disk.role,
-        name: disk.name,
-        file_name: disk.file_name,
-        size_bytes: disk.size_bytes,
-        delta_bytes: disk.delta_bytes,
-    }
+    let mut core = HostDiskUsage::default();
+    core.role = disk.role;
+    core.name = disk.name;
+    core.file_name = disk.file_name;
+    core.size_bytes = disk.size_bytes;
+    core.delta_bytes = disk.delta_bytes;
+    core
 }
 
 /// Convert one core mount usage to a wire mount usage.
@@ -804,15 +804,15 @@ fn mount_usage_to_proto(mount: &MountUsage) -> cakwe_proto::pb::MountUsage {
 
 /// Convert one wire mount usage to a core mount usage.
 fn mount_usage_from_proto(mount: cakwe_proto::pb::MountUsage) -> MountUsage {
-    MountUsage {
-        path: mount.path,
-        total_bytes: mount.total_bytes,
-        free_bytes: mount.free_bytes,
-        available_bytes: mount.available_bytes,
-        used_bytes: mount.used_bytes,
-        total_files: mount.total_files,
-        free_files: mount.free_files,
-    }
+    let mut core = MountUsage::default();
+    core.path = mount.path;
+    core.total_bytes = mount.total_bytes;
+    core.free_bytes = mount.free_bytes;
+    core.available_bytes = mount.available_bytes;
+    core.used_bytes = mount.used_bytes;
+    core.total_files = mount.total_files;
+    core.free_files = mount.free_files;
+    core
 }
 
 /// Convert one core mount step report to a wire mount step report.
@@ -829,14 +829,14 @@ fn mount_step_to_proto(mount: &MountStepReport) -> cakwe_proto::pb::MountStepRep
 
 /// Convert one wire mount step report to a core mount step report.
 fn mount_step_from_proto(mount: cakwe_proto::pb::MountStepReport) -> MountStepReport {
-    MountStepReport {
-        path: mount.path,
-        used_bytes: mount.used_bytes,
-        peak_used_bytes: mount.peak_used_bytes,
-        delta_used_bytes: mount.delta_used_bytes,
-        total_bytes: mount.total_bytes,
-        available_bytes: mount.available_bytes,
-    }
+    let mut core = MountStepReport::default();
+    core.path = mount.path;
+    core.used_bytes = mount.used_bytes;
+    core.peak_used_bytes = mount.peak_used_bytes;
+    core.delta_used_bytes = mount.delta_used_bytes;
+    core.total_bytes = mount.total_bytes;
+    core.available_bytes = mount.available_bytes;
+    core
 }
 
 /// Convert one image record to a wire image.
@@ -1218,19 +1218,17 @@ mod tests {
         use cakwe_core::StepReport;
         use cakwe_proto::pb;
 
-        let report = StepReport {
-            step_name: "build".to_owned(),
-            time_taken: std::time::Duration::from_millis(12500),
-            cpu_seconds: std::time::Duration::from_millis(3000),
-            cpu_percent_avg: 24.0,
-            cpu_peak_percent: 75.0,
-            ram_peak_bytes: 1024,
-            net_rx_bytes: 1000,
-            net_tx_bytes: 2000,
-            disk_read_bytes: 512,
-            disk_written_bytes: 1024,
-            mounts: Vec::new(),
-        };
+        let mut report = StepReport::default();
+        report.step_name = "build".to_owned();
+        report.time_taken = std::time::Duration::from_millis(12500);
+        report.cpu_seconds = std::time::Duration::from_millis(3000);
+        report.cpu_percent_avg = 24.0;
+        report.cpu_peak_percent = 75.0;
+        report.ram_peak_bytes = 1024;
+        report.net_rx_bytes = 1000;
+        report.net_tx_bytes = 2000;
+        report.disk_read_bytes = 512;
+        report.disk_written_bytes = 1024;
         let finished = pb::StepFinished {
             index: 1,
             name: "build".to_owned(),

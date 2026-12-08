@@ -117,7 +117,7 @@
 //!
 //! * [`Job`], [`Step`], [`StepResult`], and [`Outcome`] are plain owned data:
 //!   no borrows, callbacks, or handles. They are the types a protocol would
-//!   carry. The [`job`] module has no dependency on the image, disk, or VM
+//!   carry. The job module has no dependency on the image, disk, or VM
 //!   crates, so it can move to a shared protocol crate and be re-exported from
 //!   here without changing a caller's path.
 //! * [`Cakwe`] is the server side. It owns the store, the cache, and the VM.
@@ -160,11 +160,11 @@
 //! Step failures are part of the [`Outcome`]. Only setup failures (image,
 //! disk, VM) are returned as [`Error`].
 
-pub mod error;
-pub mod job;
-pub mod manager;
-pub mod monitoring;
-pub mod resource;
+mod error;
+mod job;
+mod manager;
+mod monitoring;
+mod resource;
 
 pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_progress::{Progress, ProgressEvent};
