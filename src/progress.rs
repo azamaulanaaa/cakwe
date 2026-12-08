@@ -1,13 +1,15 @@
-//! Docker-style progress lines for the main crate.
+//! Progress lines for the main crate.
 //!
 //! The renderer writes to standard error only. Standard output stays
 //! free for result lines and guest output. A terminal shows one active
 //! line that updates in place. Each finished layer keeps one line.
 //! A pipe or CI log shows the same finished lines without updates.
-//! Layer lines form one table. The colon after each layer label sits
-//! in the same column on each layer line. Other lines keep the natural
-//! Docker form. The width query runs on each draw. A resize takes
-//! effect on the next draw.
+//! Pull lines keep the Docker pull facts. Layer states, sizes, digest,
+//! and status all stay. The form is the cakwe form. Each app line
+//! starts with `[cakwe]`. Active lines show a bar with percent and
+//! sizes. Layer lines form one table. The colon after each layer
+//! label sits in the same column on each layer line. The width
+//! query runs on each draw. A resize takes effect on the next draw.
 //!
 //! The lines use ASCII only. The sink must not panic.
 //! A write error drops the line and does not stop the work.
@@ -283,7 +285,7 @@ fn clear_active(stderr: &mut impl Write, active: &str, width: Option<usize>) {
 /// the same column on each layer line.
 fn layer_line(digest: &str, message: &str) -> String {
     format!(
-        "{:<width$}: {message}",
+        "[cakwe] pull {:<width$}: {message}",
         short_digest(digest),
         width = LAYER_LABEL_WIDTH
     )
@@ -334,7 +336,7 @@ fn human(bytes: u64) -> String {
     }
 }
 
-/// Format one Docker-style progress bar with `width` inner cells.
+/// Format one progress bar with `width` inner cells.
 fn bar_with_width(done: u64, total: u64, width: usize) -> String {
     if width == 0 {
         return "[]".to_owned();
@@ -383,6 +385,20 @@ fn line_cells(line: &str) -> usize {
     line.chars().count()
 }
 
+/// Return the percent done. The result caps at 100.
+fn percent(done: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    let value = (u128::from(done) * 100) / u128::from(total);
+    u64::try_from(value.min(100)).unwrap_or(100)
+}
+
+/// Format one active progress value as percent and done over total.
+fn progress_value(done: u64, total: u64) -> String {
+    format!("{}% {}/{}", percent(done, total), human(done), human(total))
+}
+
 /// Return `true` when the event index is past the image layers.
 fn is_internal_layer(state: &State, index: usize) -> bool {
     state.base_layers.is_some_and(|layers| index >= layers)
@@ -405,7 +421,7 @@ fn transient_line(
             ..
         } => Some(layer_progress_line(
             digest,
-            "Downloading",
+            "downloading",
             *done_bytes,
             *total_bytes,
             width,
@@ -414,7 +430,7 @@ fn transient_line(
             if is_internal_layer(state, *index) && !verbose {
                 return None;
             }
-            Some(layer_progress_line(digest, "Extracting", 0, 0, width))
+            Some(layer_progress_line(digest, "extracting", 0, 0, width))
         }
         ProgressEvent::LayerExtractProgress {
             index,
@@ -428,7 +444,7 @@ fn transient_line(
             }
             Some(layer_progress_line(
                 digest,
-                "Extracting",
+                "extracting",
                 *done_bytes,
                 *total_bytes,
                 width,
@@ -438,21 +454,21 @@ fn transient_line(
             done_bytes,
             total_bytes,
         } => {
-            let suffix = format!("{}/{}", human(*done_bytes), human(*total_bytes));
-            let placeholder = format!("[cakwe] Exporting [] {suffix}");
+            let suffix = progress_value(*done_bytes, *total_bytes);
+            let placeholder = format!("[cakwe] exporting [] {suffix}");
             let without_bar = line_cells(&placeholder);
             let bar_text = bar_text(*done_bytes, *total_bytes, width, without_bar);
-            Some(format!("[cakwe] Exporting {bar_text}{suffix}"))
+            Some(format!("[cakwe] exporting {bar_text}{suffix}"))
         }
         ProgressEvent::DiskConvertProgress {
             done_bytes,
             total_bytes,
         } => {
-            let suffix = format!("{}/{}", human(*done_bytes), human(*total_bytes));
-            let placeholder = format!("[cakwe] Converting [] {suffix}");
+            let suffix = progress_value(*done_bytes, *total_bytes);
+            let placeholder = format!("[cakwe] converting [] {suffix}");
             let without_bar = line_cells(&placeholder);
             let bar_text = bar_text(*done_bytes, *total_bytes, width, without_bar);
-            Some(format!("[cakwe] Converting {bar_text}{suffix}"))
+            Some(format!("[cakwe] converting {bar_text}{suffix}"))
         }
         _ => None,
     }
@@ -470,7 +486,7 @@ fn layer_progress_line(
     total_bytes: u64,
     width: Option<usize>,
 ) -> String {
-    let suffix = format!("{}/{}", human(done_bytes), human(total_bytes));
+    let suffix = progress_value(done_bytes, total_bytes);
     let placeholder = layer_line(digest, &format!("{verb} [] {suffix}"));
     let without_bar = line_cells(&placeholder);
     let bar_text = bar_text(done_bytes, total_bytes, width, without_bar);
@@ -484,7 +500,7 @@ fn layer_progress_line(
 fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<String> {
     match event {
         ProgressEvent::PullStarted { reference } => vec![format!(
-            "{}: Pulling from {}",
+            "[cakwe] pull {}: pulling from {}",
             display_reference(reference),
             repository(reference)
         )],
@@ -496,7 +512,7 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
             if verbose {
                 let noun = if *layers == 1 { "layer" } else { "layers" };
                 vec![format!(
-                    "[cakwe] Resolved {layers} {noun} ({})",
+                    "[cakwe] pull resolved {layers} {noun} ({})",
                     human(*total_layer_bytes)
                 )]
             } else {
@@ -504,14 +520,14 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
             }
         }
         ProgressEvent::LayerDownloadStarted { digest, .. } => {
-            vec![layer_line(digest, "Pulling fs layer")]
+            vec![layer_line(digest, "pulling fs layer")]
         }
         ProgressEvent::LayerDownloadProgress { .. } => Vec::new(),
         ProgressEvent::LayerDownloaded { digest, .. } => {
-            vec![layer_line(digest, "Download complete")]
+            vec![layer_line(digest, "download complete")]
         }
         ProgressEvent::LayerCached { digest, .. } => {
-            vec![layer_line(digest, "Already exists")]
+            vec![layer_line(digest, "already exists")]
         }
         ProgressEvent::PullFinished {
             reference,
@@ -521,23 +537,23 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
         } => {
             let status = if *image_existed {
                 format!(
-                    "Status: Image is up to date for {}",
+                    "[cakwe] pull status: image is up to date for {}",
                     display_reference(reference)
                 )
             } else {
                 format!(
-                    "Status: Downloaded newer image for {}",
+                    "[cakwe] pull status: downloaded newer image for {}",
                     display_reference(reference)
                 )
             };
-            vec![format!("Digest: {manifest_digest}"), status]
+            vec![format!("[cakwe] pull digest: {manifest_digest}"), status]
         }
         ProgressEvent::BaseDiskBuildStarted {
             reference, layers, ..
         } => {
             state.base_layers = Some(*layers);
             vec![format!(
-                "[cakwe] Building rootfs for {}",
+                "[cakwe] building rootfs for {}",
                 display_reference(reference)
             )]
         }
@@ -546,12 +562,12 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
         ProgressEvent::LayerExtracted { index, digest, .. } => {
             if is_internal_layer(state, *index) {
                 if verbose {
-                    vec!["[cakwe] Added agent layer".to_owned()]
+                    vec!["[cakwe] added agent layer".to_owned()]
                 } else {
                     Vec::new()
                 }
             } else {
-                vec![layer_line(digest, "Pull complete")]
+                vec![layer_line(digest, "pull complete")]
             }
         }
         ProgressEvent::DiskConvertProgress { .. } => Vec::new(),
@@ -561,7 +577,7 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
         } => {
             if verbose {
                 vec![format!(
-                    "[cakwe] Stored {} ({} virtual)",
+                    "[cakwe] stored {} ({} virtual)",
                     human(*stored_bytes),
                     human(*virtual_bytes)
                 )]
@@ -569,10 +585,10 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
                 Vec::new()
             }
         }
-        ProgressEvent::BaseDiskReady { .. } => vec!["[cakwe] Base disk cached".to_owned()],
+        ProgressEvent::BaseDiskReady { .. } => vec!["[cakwe] base disk cached".to_owned()],
         ProgressEvent::BaseDiskCached { .. } => {
             if verbose {
-                vec!["[cakwe] Base disk already cached".to_owned()]
+                vec!["[cakwe] base disk already cached".to_owned()]
             } else {
                 Vec::new()
             }
@@ -586,8 +602,8 @@ mod tests {
     use cakwe_progress::ProgressEvent;
 
     use super::{
-        Mode, State, bar_with_width, display_reference, fit_bar_width, fit_line, pinned_lines,
-        repository, select_mode, short_digest, transient_line,
+        Mode, State, bar_with_width, display_reference, fit_bar_width, fit_line, percent,
+        pinned_lines, progress_value, repository, select_mode, short_digest, transient_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -630,6 +646,16 @@ mod tests {
     }
 
     #[test]
+    fn percent_caps_at_100() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(5, 10), 50);
+        assert_eq!(percent(10, 10), 100);
+        assert_eq!(percent(99, 10), 100);
+        assert_eq!(progress_value(5, 10), "50% 5B/10B");
+        assert_eq!(progress_value(1024, 2048), "50% 1.00KiB/2.00KiB");
+    }
+
+    #[test]
     fn pull_lines_use_docker_words() {
         let mut state = State::default();
         let started = pinned_lines(
@@ -639,7 +665,10 @@ mod tests {
             &mut state,
             false,
         );
-        assert_eq!(started, ["alpine:3.20: Pulling from library/alpine"]);
+        assert_eq!(
+            started,
+            ["[cakwe] pull alpine:3.20: pulling from library/alpine"]
+        );
 
         let downloading = pinned_lines(
             &ProgressEvent::LayerDownloadStarted {
@@ -651,7 +680,7 @@ mod tests {
             &mut state,
             false,
         );
-        assert_eq!(downloading, ["59e85b249bc5: Pulling fs layer"]);
+        assert_eq!(downloading, ["[cakwe] pull 59e85b249bc5: pulling fs layer"]);
 
         let finished = pinned_lines(
             &ProgressEvent::PullFinished {
@@ -667,8 +696,8 @@ mod tests {
         assert_eq!(
             finished,
             [
-                "Digest: sha256:abc",
-                "Status: Downloaded newer image for alpine:3.20"
+                "[cakwe] pull digest: sha256:abc",
+                "[cakwe] pull status: downloaded newer image for alpine:3.20"
             ]
         );
     }
@@ -687,7 +716,10 @@ mod tests {
             &mut state,
             false,
         );
-        assert_eq!(lines[1], "Status: Image is up to date for alpine:3.20");
+        assert_eq!(
+            lines[1],
+            "[cakwe] pull status: image is up to date for alpine:3.20"
+        );
     }
 
     #[test]
@@ -707,7 +739,7 @@ mod tests {
         );
         assert_eq!(
             line.as_deref(),
-            Some("59e85b249bc5: Downloading [============>           ] 5B/10B")
+            Some("[cakwe] pull 59e85b249bc5: downloading [============>           ] 50% 5B/10B")
         );
     }
 
@@ -735,7 +767,7 @@ mod tests {
         );
         assert_eq!(
             pinned_lines(&agent, &mut state, true),
-            ["[cakwe] Added agent layer"]
+            ["[cakwe] added agent layer"]
         );
         assert_eq!(
             transient_line(
@@ -789,7 +821,7 @@ mod tests {
             let lines = pinned_lines(event, &mut state, false);
             assert_eq!(lines.len(), 1, "one line must pin: {event:?}");
             let colon = lines[0].find(": ").ok_or("layer line must have a colon")?;
-            assert_eq!(colon, 12, "colon column must not move: {}", lines[0]);
+            assert_eq!(colon, 25, "colon column must not move: {}", lines[0]);
         }
 
         let digest_lines = pinned_lines(
@@ -806,7 +838,7 @@ mod tests {
         let digest_colon = digest_lines[0]
             .find(": ")
             .ok_or("digest line must have a colon")?;
-        assert_eq!(digest_colon, 6, "summary lines keep the natural column");
+        assert_eq!(digest_colon, 19, "summary lines keep the natural column");
         Ok(())
     }
 
@@ -844,7 +876,7 @@ mod tests {
         let narrow =
             transient_line(&event, &state, false, Some(30)).ok_or("narrow line must exist")?;
         assert!(
-            !narrow.contains('['),
+            !narrow.contains('='),
             "narrow line must drop the bar: {narrow}"
         );
         assert_eq!(
