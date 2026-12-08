@@ -11,11 +11,13 @@
 //! A first stderr chunk triggers the header line once.
 //! The finish call prints no guest bytes again for a streamed step.
 //! The finish call prints the full blocks for a step with no chunks.
+//! The finish call prints the step report line last.
+//! The finish call prints no report line without a report.
 
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
-use cakwe_core::OutputStream;
+use cakwe_core::{OutputStream, StepReport};
 
 use crate::error::Result;
 use crate::progress::TerminalProgress;
@@ -38,6 +40,8 @@ pub(crate) struct StepOutput<'a> {
     pub stderr: &'a [u8],
     /// One guest stream lost bytes to the output cap.
     pub truncated: bool,
+    /// The measured report for the step. The value is `None` without a report.
+    pub report: Option<&'a StepReport>,
 }
 
 /// A stateful printer for guest step output.
@@ -118,7 +122,9 @@ impl<W: Write> StepPrinter<W> {
     ///
     /// The call writes no guest bytes for a stream with streamed chunks.
     /// The call writes the full block for a stream with no chunks.
-    /// The call prints the truncation line last.
+    /// The call prints the truncation line after the guest blocks.
+    /// The call prints the step report line last.
+    /// The call prints no report line without a report.
     pub(crate) fn finish(&mut self, output: StepOutput<'_>) -> Result<()> {
         let streamed = self.current_index == Some(output.index);
         let streamed_stdout = streamed && self.streamed_stdout;
@@ -160,6 +166,10 @@ impl<W: Write> StepPrinter<W> {
                 "[cakwe] step {} ({}): output was truncated",
                 output.index, output.label
             ));
+        }
+        if let Some(report) = output.report {
+            self.renderer
+                .print_line(&crate::monitor::format_step_report(report));
         }
         self.clear_step();
         Ok(())
@@ -250,6 +260,24 @@ mod tests {
             stdout,
             stderr,
             truncated: false,
+            report: None,
+        }
+    }
+
+    /// Build one step report for the printer tests.
+    fn report() -> cakwe_core::StepReport {
+        cakwe_core::StepReport {
+            step_name: "build".to_owned(),
+            time_taken: std::time::Duration::from_millis(12500),
+            cpu_seconds: std::time::Duration::from_millis(3000),
+            cpu_percent_avg: 24.0,
+            cpu_peak_percent: 75.0,
+            ram_peak_bytes: 1024 * 1024 * 1024,
+            net_rx_bytes: 1000,
+            net_tx_bytes: 2000,
+            disk_read_bytes: 512,
+            disk_written_bytes: 1024,
+            mounts: Vec::new(),
         }
     }
 
@@ -284,6 +312,20 @@ mod tests {
         printer.finish(finished(1, "build", b"fallback\n", b""))?;
 
         assert_eq!(printer.writer, b"fallback\n");
+        Ok(())
+    }
+
+    #[test]
+    fn finish_with_a_report_keeps_the_guest_bytes_once() -> Result<()> {
+        let mut printer = printer();
+        let report = report();
+        let mut output = finished(1, "build", b"hello\n", b"");
+        output.report = Some(&report);
+
+        printer.chunk(1, "build", OutputStream::Stdout, b"hello\n")?;
+        printer.finish(output)?;
+
+        assert_eq!(printer.writer, b"hello\n");
         Ok(())
     }
 

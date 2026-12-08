@@ -328,6 +328,29 @@ impl StepResult {
     }
 }
 
+/// One finished step with its measured report.
+///
+/// The result carries the exit code and the captured output.
+/// The report carries the measured values for the step.
+/// The report is `None` when the session stores no report for the step.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct FinishedStep {
+    /// The result of the step.
+    pub result: StepResult,
+    /// The measured report for the step.
+    ///
+    /// The value is `None` when no report exists for the step.
+    pub report: Option<StepReport>,
+}
+
+impl FinishedStep {
+    /// Create a finished step from the result and the report.
+    pub fn new(result: StepResult, report: Option<StepReport>) -> Self {
+        Self { result, report }
+    }
+}
+
 /// One guest stream that a step writes to.
 ///
 /// The enum is `#[non_exhaustive]`. The crate can add a stream later.

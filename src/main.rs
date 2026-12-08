@@ -232,8 +232,8 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
 /// Guest standard output and guest standard error go to standard
 /// output. They are program output, not app errors. App lines go to
 /// standard error with the `[cakwe]` prefix. Realtime sample lines go
-/// to standard error during the run. Step reports and the job report
-/// print at the end.
+/// to standard error during the run. Step reports print at the finish
+/// of each step. The job report prints last.
 /// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let job = if let Some(file) = &args.file {
@@ -266,17 +266,19 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let outcome = manager
         .run_with_progress_and_output_events(
             &job,
-            move |result| {
+            move |finished| {
                 live_index += 1;
                 let printed = match printer.lock() {
                     Ok(mut printer) => printer.finish(output::StepOutput {
                         index: live_index,
-                        label: &result.program,
-                        timed_out: result.timed_out,
-                        code: result.code,
-                        stdout: &result.stdout,
-                        stderr: &result.stderr,
-                        truncated: result.stdout_truncated || result.stderr_truncated,
+                        label: &finished.result.program,
+                        timed_out: finished.result.timed_out,
+                        code: finished.result.code,
+                        stdout: &finished.result.stdout,
+                        stderr: &finished.result.stderr,
+                        truncated: finished.result.stdout_truncated
+                            || finished.result.stderr_truncated,
+                        report: finished.report.as_ref(),
                     }),
                     Err(_) => Err(Error::Io(std::io::Error::other(
                         "the step printer lock is poisoned",
@@ -312,9 +314,6 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .await?;
     if let Some(error) = print_error.lock().ok().and_then(|mut slot| slot.take()) {
         return Err(error);
-    }
-    for report in &outcome.step_reports {
-        renderer.print_line(&monitor::format_step_report(report));
     }
     if let Some(report) = &outcome.job_report {
         renderer.print_line(&monitor::format_job_report(report));

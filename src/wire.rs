@@ -799,6 +799,7 @@ mod tests {
         config_step_names, job_from_proto, job_report_from_proto, job_report_to_proto,
         job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto, progress_from_proto,
         progress_to_proto, step_output_chunk_from_proto, step_output_chunk_to_proto,
+        step_report_from_proto, step_report_to_proto,
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
@@ -1049,6 +1050,49 @@ mod tests {
             let back = step_output_chunk_to_proto(&chunk, &name);
             assert_eq!(back, *wire, "chunk must round-trip: {wire:?}");
         }
+    }
+
+    #[test]
+    fn step_finished_report_round_trips_through_the_wire() {
+        use cakwe_core::StepReport;
+        use cakwe_proto::pb;
+
+        let report = StepReport {
+            step_name: "build".to_owned(),
+            time_taken: std::time::Duration::from_millis(12500),
+            cpu_seconds: std::time::Duration::from_millis(3000),
+            cpu_percent_avg: 24.0,
+            cpu_peak_percent: 75.0,
+            ram_peak_bytes: 1024,
+            net_rx_bytes: 1000,
+            net_tx_bytes: 2000,
+            disk_read_bytes: 512,
+            disk_written_bytes: 1024,
+            mounts: Vec::new(),
+        };
+        let finished = pb::StepFinished {
+            index: 1,
+            name: "build".to_owned(),
+            result: Some(pb::StepResult {
+                program: "/bin/sh".to_owned(),
+                code: 0,
+                timed_out: false,
+                stdout: b"out\n".to_vec(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            }),
+            report: Some(step_report_to_proto(&report)),
+        };
+
+        let back = finished.report.clone().map(step_report_from_proto);
+
+        assert_eq!(back.as_ref(), Some(&report));
+        assert_eq!(
+            back.map(|value| step_report_to_proto(&value)),
+            finished.report
+        );
+        assert_eq!(finished.index, 1);
     }
 
     #[test]

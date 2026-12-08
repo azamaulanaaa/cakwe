@@ -124,6 +124,8 @@
 //!
 //! [`Cakwe::run_with_progress_and_output_events`] receives guest output
 //! chunks during a step. The captured [`StepResult`] stays unchanged.
+//! The step callback receives one [`FinishedStep`] value per step.
+//! The value carries the measured [`StepReport`] for that step.
 //! Cancellation can still arrive as a new method later.
 //!
 //! # Example
@@ -159,7 +161,9 @@ pub mod resource;
 pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
-pub use job::{DataMount, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult};
+pub use job::{
+    DataMount, FinishedStep, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult,
+};
 pub use manager::{Cakwe, CakweBuilder, VmSession};
 pub use monitoring::{
     CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,

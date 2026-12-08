@@ -222,10 +222,14 @@ message ProgressEvent {
 }
 
 // One finished step. The index is the 1-based step position.
+// The report carries the measured values for the step.
+// The report is absent when the server has no report for the step.
+// An old server sends no report.
 message StepFinished {
   uint32 index = 1;
   string name = 2;
   StepResult result = 3;
+  optional StepReport report = 4;
 }
 
 // The end of a job. The exit code is the first failing step code, 124

@@ -230,6 +230,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
     let progress_sink = renderer.sink();
     let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
     let mut printer = crate::output::StepPrinter::new(renderer.clone());
+    let mut seen_step_report = false;
     while let Some(item) = stream.next().await {
         let event = item.map_err(remote_error)?;
         match event.event {
@@ -239,6 +240,10 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 }
             }
             Some(pb::run_job_event::Event::StepFinished(finished)) => {
+                let report = finished.report.map(wire::step_report_from_proto);
+                if report.is_some() {
+                    seen_step_report = true;
+                }
                 let result = finished
                     .result
                     .ok_or_else(|| remote_missing("step result"))?;
@@ -251,6 +256,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                     stdout: &result.stdout,
                     stderr: &result.stderr,
                     truncated: result.stdout_truncated || result.stderr_truncated,
+                    report: report.as_ref(),
                 })?;
             }
             Some(pb::run_job_event::Event::StepOutputChunk(wire_chunk)) => {
@@ -271,10 +277,9 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
                 if let Some(report) = finished.report {
                     let report = wire::job_report_from_proto(report);
-                    for step in &report.steps {
-                        renderer.print_line(&crate::monitor::format_step_report(step));
+                    for line in job_finished_lines(&report, seen_step_report) {
+                        renderer.print_line(&line);
                     }
-                    renderer.print_line(&crate::monitor::format_job_report(&report));
                 }
                 return Ok(finished.exit_code);
             }
@@ -285,6 +290,21 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         }
     }
     Err(remote_missing("job completion"))
+}
+
+/// Return the lines for one finished job.
+///
+/// The function prints the stored step reports only when no step event
+/// carried a report. The function prints the job report line last.
+fn job_finished_lines(report: &cakwe_core::JobReport, seen_step_report: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !seen_step_report {
+        for step in &report.steps {
+            lines.push(crate::monitor::format_step_report(step));
+        }
+    }
+    lines.push(crate::monitor::format_job_report(report));
+    lines
 }
 
 /// Format the step label from the config name and the program.
@@ -563,4 +583,77 @@ async fn upload_stream(
         }
     });
     Ok(tokio_stream::wrappers::ReceiverStream::new(receiver))
+}
+
+#[cfg(test)]
+mod tests {
+    use cakwe_core::JobReport;
+    use cakwe_proto::pb;
+
+    use super::job_finished_lines;
+    use crate::wire::job_report_from_proto;
+
+    /// Build one job report with one step report.
+    fn job_report() -> JobReport {
+        job_report_from_proto(pb::JobReport {
+            time_taken_millis: 30000,
+            steps: vec![pb::StepReport {
+                step_name: "build".to_owned(),
+                time_taken_millis: 12500,
+                cpu_seconds_millis: 3000,
+                cpu_percent_avg: 24.0,
+                ram_peak_bytes: 1024,
+                net_rx_bytes: 0,
+                net_tx_bytes: 0,
+                disk_read_bytes: 0,
+                disk_written_bytes: 0,
+                mounts: Vec::new(),
+                cpu_peak_percent: 75.0,
+            }],
+            cpu_seconds_millis: 6000,
+            cpu_percent_avg: 20.0,
+            ram_peak_bytes: 2048,
+            ram_peak_step: Some("build".to_owned()),
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            net_total_bytes: 0,
+            disk_read_bytes: 0,
+            disk_written_bytes: 0,
+            disk_total_bytes: 0,
+            mounts: Vec::new(),
+            host_disks: Vec::new(),
+            host_total_bytes: 0,
+            host_delta_bytes: None,
+            cpu_peak_percent: 90.0,
+        })
+    }
+
+    #[test]
+    fn job_finished_lines_print_steps_without_a_live_report() {
+        let lines = job_finished_lines(&job_report(), false);
+
+        assert_eq!(lines.len(), 2, "lines: {lines:?}");
+        assert!(
+            lines[0].starts_with("[cakwe] step build "),
+            "first line: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("[cakwe] vm job "),
+            "second line: {}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn job_finished_lines_skip_steps_after_a_live_report() {
+        let lines = job_finished_lines(&job_report(), true);
+
+        assert_eq!(lines.len(), 1, "lines: {lines:?}");
+        assert!(
+            lines[0].starts_with("[cakwe] vm job "),
+            "only line: {}",
+            lines[0]
+        );
+    }
 }

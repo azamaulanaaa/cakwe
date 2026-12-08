@@ -262,7 +262,7 @@ impl CakweService for Service {
             let result = cakwe
                 .run_with_progress_and_output_events(
                     &job,
-                    move |step_result| {
+                    move |finished_step| {
                         index += 1;
                         let name = event_names
                             .get(usize::try_from(index - 1).unwrap_or(usize::MAX))
@@ -272,7 +272,11 @@ impl CakweService for Service {
                             event: Some(pb::run_job_event::Event::StepFinished(pb::StepFinished {
                                 index,
                                 name,
-                                result: Some(wire::step_result_to_proto(&step_result)),
+                                result: Some(wire::step_result_to_proto(&finished_step.result)),
+                                report: finished_step
+                                    .report
+                                    .as_ref()
+                                    .map(wire::step_report_to_proto),
                             })),
                         };
                         let sent = step_events.blocking_send(Ok(event));

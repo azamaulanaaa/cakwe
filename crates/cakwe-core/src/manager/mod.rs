@@ -24,7 +24,10 @@ use object_store::local::LocalFileSystem;
 use tokio::io::AsyncRead;
 
 use crate::error::{Error, Result};
-use crate::job::{DataMount, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult};
+use crate::job::{
+    DataMount, FinishedStep, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult,
+};
+use crate::monitoring::StepReport;
 use crate::resource::{
     DataDisk, DataDiskName, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
 };
@@ -844,7 +847,7 @@ impl Cakwe {
     ) -> Result<Outcome> {
         self.run_job(
             job,
-            Some(Box::new(on_step)),
+            Some(step_sink(on_step)),
             None,
             None,
             self.progress.clone(),
@@ -909,7 +912,7 @@ impl Cakwe {
     ) -> Result<Outcome> {
         self.run_job(
             job,
-            Some(Box::new(on_step)),
+            Some(step_sink(on_step)),
             Some(monitor_sample_sink(on_sample)),
             None,
             progress,
@@ -928,6 +931,10 @@ impl Cakwe {
     /// from the chunks and from the [`StepResult`].
     /// The `on_output` callback runs on the session execution thread during
     /// the step. The callback runs before `on_step` for the same step.
+    /// The `on_step` callback receives one [`FinishedStep`] value per step.
+    /// The value carries the [`StepResult`] for the step.
+    /// The value carries the [`StepReport`] for the step.
+    /// The report is `None` when the session stores no report for the step.
     /// The callback must not block for long. The callback must not panic.
     /// A panic in the callback stops the blocking task. The call returns
     /// [`Error::Join`].
@@ -946,7 +953,7 @@ impl Cakwe {
     pub async fn run_with_progress_and_output_events(
         &self,
         job: &Job,
-        on_step: impl FnMut(StepResult) + Send + 'static,
+        on_step: impl FnMut(FinishedStep) + Send + 'static,
         on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
         on_output: impl FnMut(StepOutputChunk) + Send + 'static,
         progress: Progress,
@@ -1132,11 +1139,13 @@ impl Cakwe {
                 u32::try_from(position + 1).unwrap_or(u32::MAX),
                 Ordering::Relaxed,
             );
+            let reports_before = session.step_reports().len();
             let result = session.exec(step)?;
             let step_failed = !result.success();
             results.push(result.clone());
             if let Some(on_step) = sinks.on_step.as_mut() {
-                on_step(result);
+                let report = step_report_for(reports_before, session.step_reports());
+                on_step(FinishedStep::new(result, report));
             }
             if step_failed {
                 failed = true;
@@ -1169,8 +1178,29 @@ fn required_volumes(steps: &[Step]) -> Vec<VolumeName> {
     names
 }
 
-/// The callback that receives each step result as the step finishes.
-type StepSink = Box<dyn FnMut(StepResult) + Send>;
+/// The callback that receives each finished step as the step finishes.
+type StepSink = Box<dyn FnMut(FinishedStep) + Send>;
+
+/// Wrap a step result callback for use as a step sink.
+///
+/// The wrapper drops the step report.
+/// The wrapper keeps the older run signatures unchanged.
+fn step_sink(on_step: impl FnMut(StepResult) + Send + 'static) -> StepSink {
+    let mut on_step = on_step;
+    Box::new(move |finished: FinishedStep| on_step(finished.result))
+}
+
+/// Return the report that the step at `reports_before` added.
+///
+/// The session stores one report per finished step.
+/// The helper returns `None` when the count does not grow by one.
+fn step_report_for(reports_before: usize, reports: &[StepReport]) -> Option<StepReport> {
+    if reports.len() == reports_before + 1 {
+        reports.last().cloned()
+    } else {
+        None
+    }
+}
 
 /// The sink that receives each measured sample during a run.
 type SampleSink = session::SampleSink;
@@ -1379,6 +1409,67 @@ mod tests {
         assert_bounds::<crate::monitoring::StepReport>();
         assert_bounds::<crate::monitoring::VmMonitorSample>();
         assert_send::<VmSession>();
+    }
+
+    /// Build one step report with the given step name.
+    fn report(name: &str) -> StepReport {
+        StepReport {
+            step_name: name.to_owned(),
+            time_taken: std::time::Duration::ZERO,
+            cpu_seconds: std::time::Duration::ZERO,
+            cpu_percent_avg: 0.0,
+            cpu_peak_percent: 0.0,
+            ram_peak_bytes: 0,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            disk_read_bytes: 0,
+            disk_written_bytes: 0,
+            mounts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn step_report_for_returns_the_new_report() {
+        let reports = [report("one"), report("two")];
+
+        assert_eq!(
+            step_report_for(0, &reports[..1]).map(|value| value.step_name),
+            Some("one".to_owned())
+        );
+        assert_eq!(
+            step_report_for(1, &reports).map(|value| value.step_name),
+            Some("two".to_owned())
+        );
+    }
+
+    #[test]
+    fn step_report_for_returns_none_without_one_new_report() {
+        let reports = [report("one"), report("two")];
+
+        assert_eq!(step_report_for(2, &reports), None);
+        assert_eq!(step_report_for(0, &reports), None);
+        assert_eq!(step_report_for(0, &[]), None);
+    }
+
+    #[test]
+    fn step_sink_forwards_only_the_result() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut sink = step_sink(move |result| {
+            let _sent = sender.send(result.program.clone());
+        });
+        let result = StepResult {
+            program: "build".to_owned(),
+            code: 0,
+            timed_out: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+
+        sink(FinishedStep::new(result, Some(report("build"))));
+
+        assert_eq!(receiver.recv().ok(), Some("build".to_owned()));
     }
 
     #[test]
