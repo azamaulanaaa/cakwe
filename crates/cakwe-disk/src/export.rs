@@ -603,10 +603,10 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
 
         match entry_type {
             EntryType::Directory => {
-                ensure_parent_dirs(root, dest.parent(), &relative_text)?;
+                ensure_parent_dirs(root, dest.parent(), relative_text)?;
                 match std::fs::symlink_metadata(&dest) {
                     Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                    Ok(_) => return Err(invalid_entry(&relative_text)),
+                    Ok(_) => return Err(invalid_entry(relative_text)),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         std::fs::create_dir(&dest)?;
                     }
@@ -617,8 +617,8 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
                 exported.entries += 1;
             }
             EntryType::Regular => {
-                ensure_parent_dirs(root, dest.parent(), &relative_text)?;
-                reject_existing(&dest, &relative_text)?;
+                ensure_parent_dirs(root, dest.parent(), relative_text)?;
+                reject_existing(&dest, relative_text)?;
                 let mode = entry.header().mode().unwrap_or(0o644);
                 let mtime = entry.header().mtime().unwrap_or(0);
                 let mut file = std::fs::OpenOptions::new()
@@ -632,22 +632,22 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
                 exported.bytes = exported.bytes.saturating_add(copied);
             }
             EntryType::Symlink => {
-                ensure_parent_dirs(root, dest.parent(), &relative_text)?;
-                reject_existing(&dest, &relative_text)?;
+                ensure_parent_dirs(root, dest.parent(), relative_text)?;
+                reject_existing(&dest, relative_text)?;
                 let link_name = entry.link_name()?;
                 let target = link_name
-                    .ok_or_else(|| invalid_entry(&relative_text))?
+                    .ok_or_else(|| invalid_entry(relative_text))?
                     .to_string_lossy()
                     .into_owned();
                 create_symlink(&target, &dest)?;
                 exported.entries += 1;
             }
             EntryType::Link => {
-                ensure_parent_dirs(root, dest.parent(), &relative_text)?;
-                reject_existing(&dest, &relative_text)?;
+                ensure_parent_dirs(root, dest.parent(), relative_text)?;
+                reject_existing(&dest, relative_text)?;
                 let link_name = entry.link_name()?;
                 let link_text = link_name
-                    .ok_or_else(|| invalid_entry(&relative_text))?
+                    .ok_or_else(|| invalid_entry(relative_text))?
                     .to_string_lossy()
                     .into_owned();
                 let mut link_relative_text = link_text.as_str();
@@ -656,11 +656,11 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
                 }
                 let link_relative = safe_relative_path(link_relative_text)?;
                 let source = root.join(&link_relative);
-                ensure_parent_dirs(root, source.parent(), &relative_text)?;
-                let source_metadata = std::fs::symlink_metadata(&source)
-                    .map_err(|_| invalid_entry(&relative_text))?;
+                ensure_parent_dirs(root, source.parent(), relative_text)?;
+                let source_metadata =
+                    std::fs::symlink_metadata(&source).map_err(|_| invalid_entry(relative_text))?;
                 if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
-                    return Err(invalid_entry(&relative_text));
+                    return Err(invalid_entry(relative_text));
                 }
                 std::fs::hard_link(&source, &dest)?;
                 exported.entries += 1;
