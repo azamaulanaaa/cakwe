@@ -177,6 +177,11 @@ pub(crate) fn job_from_run_args(
         step
     };
 
+    for path in &args.env_file {
+        for (name, value) in read_env_file(path)? {
+            step = step.env(name, value);
+        }
+    }
     for spec in &args.env {
         let (name, value) = parse_env_spec(spec)?;
         step = step.env(name, value);
@@ -220,6 +225,37 @@ fn parse_env_spec(spec: &str) -> Result<(String, String)> {
         .ok_or_else(|| Error::InvalidEnvironmentAssignment(spec.to_owned()))?;
     validate_env_name(name)?;
     Ok((name.to_owned(), value.to_owned()))
+}
+
+/// Read one environment file.
+///
+/// The file holds one `NAME=value` line per variable. Blank lines and
+/// lines that start with `#` are ignored. The function keeps the order.
+fn read_env_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(path)?;
+    parse_env_file(&text, path)
+}
+
+/// Parse one environment file text.
+///
+/// A line without `=` or with an invalid name is an error. The error
+/// names the file and the 1-based line number.
+fn parse_env_file(text: &str, path: &Path) -> Result<Vec<(String, String)>> {
+    let mut variables = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once('=').ok_or_else(|| Error::InvalidEnvLine {
+            file: path.display().to_string(),
+            line: index + 1,
+            text: line.to_owned(),
+        })?;
+        validate_env_name(name)?;
+        variables.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(variables)
 }
 
 /// Check one environment variable name.
@@ -557,6 +593,50 @@ steps:
         assert_eq!(job.snapshots[0].path, "/data");
         assert!(job.snapshots[0].spool.is_file(), "the spool file exists");
         Ok(())
+    }
+
+    #[test]
+    fn env_files_layer_below_e_and_skip_comments() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.env");
+        std::fs::write(&first, "# comment\n\nA=one\nB=two\n")?;
+        let second = directory.path().join("second.env");
+        std::fs::write(&second, "B=three\nC=four\n")?;
+        let first = first.to_str().ok_or("the first path must be UTF-8")?;
+        let second = second.to_str().ok_or("the second path must be UTF-8")?;
+
+        let args = run_args(&[
+            "--env-file",
+            first,
+            "--env-file",
+            second,
+            "-e",
+            "C=five",
+            "alpine:3.20",
+            "true",
+        ])?;
+        let (job, _spools) = super::job_from_run_args(&args, std::path::Path::new("."))?;
+        let env: std::collections::BTreeMap<_, _> = job.steps[0].env.iter().cloned().collect();
+
+        assert_eq!(env.get("A").map(String::as_str), Some("one"));
+        assert_eq!(
+            env.get("B").map(String::as_str),
+            Some("three"),
+            "the later file wins"
+        );
+        assert_eq!(
+            env.get("C").map(String::as_str),
+            Some("five"),
+            "the flag wins"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_env_file_line_without_equals_fails() {
+        let error = super::parse_env_file("FOO\n", std::path::Path::new("test.env"));
+
+        assert!(matches!(error, Err(Error::InvalidEnvLine { line: 1, .. })));
     }
 
     #[test]

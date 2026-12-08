@@ -47,6 +47,18 @@ pub(crate) enum Error {
     /// The environment assignment has no `=` separator.
     #[error("`{0}` is not a valid environment assignment. Set the value as `NAME=value`.")]
     InvalidEnvironmentAssignment(String),
+    /// One environment file line is not valid.
+    #[error(
+        "`{text}` is not a valid environment line at {file}:{line}. Set the line as `NAME=value`."
+    )]
+    InvalidEnvLine {
+        /// The file path.
+        file: String,
+        /// The 1-based line number.
+        line: usize,
+        /// The line text.
+        text: String,
+    },
     /// The environment variable name is not valid.
     #[error(
         "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`. Start the name with a letter or `_`."
@@ -155,6 +167,7 @@ impl Error {
             Self::UnsupportedConfigVersion => "cli.unsupported_config_version",
             Self::InvalidResource { .. } => "cli.invalid_resource",
             Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
+            Self::InvalidEnvLine { .. } => "cli.invalid_env_line",
             Self::InvalidEnvironmentVariableName(_) => "cli.invalid_environment_variable_name",
             Self::InvalidVolumeSpec(_) => "cli.invalid_volume_spec",
             Self::InvalidDataDirSpec(_) => "cli.invalid_data_dir_spec",
@@ -205,6 +218,11 @@ mod tests {
                 max: 255,
             },
             Error::InvalidEnvironmentAssignment("FOO".to_owned()),
+            Error::InvalidEnvLine {
+                file: "test.env".to_owned(),
+                line: 1,
+                text: "FOO".to_owned(),
+            },
             Error::InvalidEnvironmentVariableName("1FOO".to_owned()),
             Error::InvalidVolumeSpec("cache".to_owned()),
             Error::InvalidDataDirSpec("data".to_owned()),

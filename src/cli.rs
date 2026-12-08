@@ -193,6 +193,14 @@ pub(crate) struct RunArgs {
     #[arg(short = 'e', long = "env", value_name = "NAME=value")]
     pub(crate) env: Vec<String>,
 
+    /// Read environment variables from a file. Repeat for more files.
+    ///
+    /// Each line has the form `NAME=value`. Blank lines and lines that
+    /// start with `#` are ignored. A later file replaces an earlier name.
+    /// The `-e` option replaces a file value.
+    #[arg(long = "env-file", value_name = "FILE")]
+    pub(crate) env_file: Vec<PathBuf>,
+
     /// Remove an environment variable for the step. Repeat the option
     /// for more names.
     #[arg(long = "env-unset", value_name = "NAME")]
@@ -236,6 +244,7 @@ impl RunArgs {
             || !self.command.is_empty()
             || self.run.is_some()
             || !self.env.is_empty()
+            || !self.env_file.is_empty()
             || !self.env_unset.is_empty()
             || self.workdir.is_some()
             || self.timeout.is_some()
