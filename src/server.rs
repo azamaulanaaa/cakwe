@@ -6,10 +6,10 @@
 //! server sends a structured error event for a setup failure after a
 //! stream starts.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use cakwe_core::{Cakwe as CoreCakwe, DataDiskName, ImageId, Progress, VolumeName};
+use cakwe_core::{Cakwe as CoreCakwe, ImageId, Progress, VolumeName};
 use cakwe_proto::pb;
 use cakwe_proto::{Cakwe as CakweService, CakweServer};
 use tokio_stream::StreamExt;
@@ -20,9 +20,6 @@ use tonic::{Code, Request, Response, Status};
 use crate::cli::{Cli, ServeArgs};
 use crate::error::{Error, Result};
 use crate::wire;
-
-/// The counter for temporary upload files.
-static UPLOAD_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Return the server token from the global and serve-local options.
 ///
@@ -176,22 +173,26 @@ fn rpc_log_line(method: &str, target: Option<&str>) -> String {
     }
 }
 
-/// Return the temporary archive suffix for one client archive name.
+/// Check that a received snapshot id set matches the job exactly.
 ///
-/// A name without a known suffix keeps its last suffix. The disk
-/// export then reports the bad suffix as an export error.
-fn archive_suffix(archive: &str) -> String {
-    let name = archive.rsplit('/').next().unwrap_or(archive).to_lowercase();
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        return ".tar.gz".to_owned();
+/// An id in `received` without a mount in `expected` is an unknown id
+/// error. An id in `expected` without received data is a missing id
+/// error. Both errors name the offending id.
+pub(crate) fn check_snapshot_set(
+    expected: &BTreeSet<String>,
+    received: &BTreeSet<String>,
+) -> Result<()> {
+    for id in received {
+        if !expected.contains(id) {
+            return Err(Error::UnknownSnapshotId(id.clone()));
+        }
     }
-    if name.ends_with(".tar") {
-        return ".tar".to_owned();
+    for id in expected {
+        if !received.contains(id) {
+            return Err(Error::MissingSnapshotId(id.clone()));
+        }
     }
-    match name.rfind('.') {
-        Some(dot) => name[dot..].to_owned(),
-        None => ".archive".to_owned(),
-    }
+    Ok(())
 }
 
 /// The broadcast sender for realtime monitor samples.
@@ -225,20 +226,102 @@ impl CakweService for Service {
 
     async fn run_job(
         &self,
-        request: Request<pb::RunJobRequest>,
+        request: Request<tonic::Streaming<pb::RunJobMessage>>,
     ) -> std::result::Result<Response<Self::RunJobStream>, Status> {
-        let wire_job = request
-            .into_inner()
-            .job
-            .ok_or_else(|| fail(Error::MissingRunCommand))?;
+        let mut stream = request.into_inner();
+        let first = match stream.next().await {
+            Some(Ok(message)) => message,
+            Some(Err(status)) => return Err(status),
+            None => {
+                return Err(fail(Error::Transport(
+                    "the job stream is empty. Send the job first.".to_owned(),
+                )));
+            }
+        };
+        let wire_job = match first.message {
+            Some(pb::run_job_message::Message::Job(job)) => job,
+            Some(pb::run_job_message::Message::Snapshot(_)) => {
+                return Err(Status::invalid_argument(
+                    "the first job message carries snapshot data instead of the job. \
+                     Send the job first.",
+                ));
+            }
+            None => {
+                return Err(fail(Error::Transport(
+                    "the first job message is empty. Send the job first.".to_owned(),
+                )));
+            }
+        };
         eprintln!("{}", rpc_log_line("run_job", Some(wire_job.image.as_str())));
-        let (job, names) = wire::job_from_proto(wire_job).map_err(fail)?;
+
+        let expected: BTreeSet<String> = wire_job
+            .snapshots
+            .iter()
+            .map(|mount| mount.snapshot_id.clone())
+            .collect();
+        if expected.contains("") {
+            return Err(fail(Error::UnknownSnapshotId(String::new())));
+        }
+
+        // Spool each snapshot tar stream to one temp file. The tempdir
+        // lives in the spawned job task. Cleanup runs on completion,
+        // on error, and on drop. No snapshot bytes enter the store.
+        // The server never reads a host path from the wire.
+        let spool_dir = match tempfile::Builder::new()
+            .prefix("snapshot-")
+            .tempdir_in(self.cakwe.cache_dir())
+        {
+            Ok(directory) => directory,
+            Err(error) => return Err(fail(Error::Io(error))),
+        };
+        let mut files: HashMap<String, tokio::fs::File> = HashMap::new();
+        let mut spools: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+        while let Some(item) = stream.next().await {
+            let message = item?;
+            match message.message {
+                Some(pb::run_job_message::Message::Job(_)) => {
+                    return Err(fail(Error::Transport(
+                        "the job stream has a second job message. \
+                         Send one job message first."
+                            .to_owned(),
+                    )));
+                }
+                Some(pb::run_job_message::Message::Snapshot(chunk)) => {
+                    if !expected.contains(&chunk.snapshot_id) {
+                        return Err(fail(Error::UnknownSnapshotId(chunk.snapshot_id)));
+                    }
+                    use tokio::io::AsyncWriteExt as _;
+                    if !files.contains_key(&chunk.snapshot_id) {
+                        let path = spool_dir
+                            .path()
+                            .join(format!("snapshot-{}.tar", spools.len()));
+                        let file = tokio::fs::File::create(&path)
+                            .await
+                            .map_err(|error| fail(Error::Io(error)))?;
+                        spools.insert(chunk.snapshot_id.clone(), path);
+                        files.insert(chunk.snapshot_id.clone(), file);
+                    }
+                    let file = files
+                        .get_mut(&chunk.snapshot_id)
+                        .ok_or_else(|| fail(Error::MissingSnapshotId(chunk.snapshot_id.clone())))?;
+                    file.write_all(&chunk.data)
+                        .await
+                        .map_err(|error| fail(Error::Io(error)))?;
+                }
+                None => {}
+            }
+        }
+        drop(files);
+        let received: BTreeSet<String> = spools.keys().cloned().collect();
+        check_snapshot_set(&expected, &received).map_err(fail)?;
+        let (job, names) = wire::job_from_proto(wire_job, &spools).map_err(fail)?;
 
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(64);
         let cakwe = self.cakwe.clone();
         let live = self.live.clone();
         tokio::spawn(async move {
+            let _spool_dir = spool_dir;
             let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<pb::MonitorSample>(256);
             if let Ok(mut slot) = live.lock() {
                 *slot = Some(live_tx);
@@ -419,7 +502,6 @@ impl CakweService for Service {
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
         eprintln!("{}", rpc_log_line("export_volume", Some(name.as_str())));
-        let suffix = archive_suffix(&request.archive);
 
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::ExportVolumeEvent, Status>>(64);
@@ -442,7 +524,7 @@ impl CakweService for Service {
                     return;
                 }
             };
-            let archive = directory.path().join(format!("volume{suffix}"));
+            let archive = directory.path().join("volume.tar");
             let progress_events = events.clone();
             let progress = Progress::from_fn(move |event| {
                 let wire_event = pb::ExportVolumeEvent {
@@ -453,7 +535,7 @@ impl CakweService for Service {
                 let _sent = progress_events.try_send(Ok(wire_event));
             });
             let exported = match cakwe
-                .export_volume_with_progress(&name, &archive, progress)
+                .export_volume_tar_with_progress(&name, &archive, progress)
                 .await
             {
                 Ok(exported) => exported,
@@ -613,8 +695,6 @@ impl CakweService for Service {
             base_bytes: stats.base_bytes,
             volumes: stats.volumes as u64,
             volume_bytes: stats.volume_bytes,
-            data_disks: stats.data_disks as u64,
-            data_bytes: stats.data_bytes,
         }))
     }
 
@@ -691,152 +771,11 @@ impl CakweService for Service {
             name: name.to_string(),
         }))
     }
-
-    async fn create_data_disk(
-        &self,
-        request: Request<tonic::Streaming<pb::CreateDataDiskMessage>>,
-    ) -> std::result::Result<Response<pb::DataDiskReply>, Status> {
-        let mut stream = request.into_inner();
-        let first = match stream.next().await {
-            Some(Ok(message)) => message,
-            Some(Err(status)) => return Err(status),
-            None => {
-                return Err(fail(Error::InvalidDataSpec(
-                    "an empty data disk stream".to_owned(),
-                )));
-            }
-        };
-        let name_text = match first.chunk {
-            Some(pb::create_data_disk_message::Chunk::Metadata(metadata)) => metadata.name,
-            Some(pb::create_data_disk_message::Chunk::Data(_)) => {
-                return Err(Status::invalid_argument(
-                    "the first data disk message has data instead of metadata. Send the disk name first.",
-                ));
-            }
-            None => {
-                return Err(fail(Error::InvalidDataSpec(
-                    "an empty first data disk message".to_owned(),
-                )));
-            }
-        };
-        let name: DataDiskName = name_text
-            .parse()
-            .map_err(|error| fail(Error::Core(error)))?;
-        eprintln!("{}", rpc_log_line("create_data_disk", Some(name.as_str())));
-
-        let count = UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let spool = std::env::temp_dir().join(format!(
-            "cakwe-data-disk-upload-{}-{count}.tar",
-            std::process::id()
-        ));
-        let write_result = spool_stream(&spool, &mut stream).await;
-        if let Err(error) = write_result {
-            let removed = tokio::fs::remove_file(&spool).await;
-            let _ = removed;
-            return Err(fail(error));
-        }
-
-        let file = tokio::fs::File::open(&spool)
-            .await
-            .map_err(|error| fail(Error::Io(error)))?;
-        let result = self.cakwe.create_data_disk(&name, file).await;
-        let removed = tokio::fs::remove_file(&spool).await;
-        let _ = removed;
-        let disk = result.map_err(|error| fail(Error::Core(error)))?;
-        Ok(Response::new(pb::DataDiskReply {
-            data_disk: Some(wire::data_disk_to_proto(&disk)),
-        }))
-    }
-
-    async fn list_data_disks(
-        &self,
-        _request: Request<pb::ListDataDisksRequest>,
-    ) -> std::result::Result<Response<pb::ListDataDisksReply>, Status> {
-        eprintln!("{}", rpc_log_line("list_data_disks", None));
-        let disks = self
-            .cakwe
-            .data_disks()
-            .await
-            .map_err(|error| fail(Error::Core(error)))?;
-        Ok(Response::new(pb::ListDataDisksReply {
-            data_disks: disks.iter().map(wire::data_disk_to_proto).collect(),
-        }))
-    }
-
-    async fn get_data_disk(
-        &self,
-        request: Request<pb::GetDataDiskRequest>,
-    ) -> std::result::Result<Response<pb::DataDiskReply>, Status> {
-        let name: DataDiskName = request
-            .into_inner()
-            .name
-            .parse()
-            .map_err(|error| fail(Error::Core(error)))?;
-        eprintln!("{}", rpc_log_line("get_data_disk", Some(name.as_str())));
-        let disk = self
-            .cakwe
-            .data_disk(&name)
-            .await
-            .map_err(|error| fail(Error::Core(error)))?;
-        Ok(Response::new(pb::DataDiskReply {
-            data_disk: Some(wire::data_disk_to_proto(&disk)),
-        }))
-    }
-
-    async fn remove_data_disk(
-        &self,
-        request: Request<pb::RemoveDataDiskRequest>,
-    ) -> std::result::Result<Response<pb::RemoveDataDiskReply>, Status> {
-        let name: DataDiskName = request
-            .into_inner()
-            .name
-            .parse()
-            .map_err(|error| fail(Error::Core(error)))?;
-        eprintln!("{}", rpc_log_line("remove_data_disk", Some(name.as_str())));
-        self.cakwe
-            .remove_data_disk(&name)
-            .await
-            .map_err(|error| fail(Error::Core(error)))?;
-        Ok(Response::new(pb::RemoveDataDiskReply {
-            name: name.to_string(),
-        }))
-    }
-}
-
-/// Write the data chunks of one upload stream to one spool file.
-async fn spool_stream(
-    path: &std::path::Path,
-    stream: &mut tonic::Streaming<pb::CreateDataDiskMessage>,
-) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut file = tokio::fs::File::create(path).await?;
-    while let Some(item) = stream.next().await {
-        let message = item.map_err(|status| {
-            Error::Transport(format!(
-                "the data disk upload stopped ({status}). Start the upload again."
-            ))
-        })?;
-        match message.chunk {
-            Some(pb::create_data_disk_message::Chunk::Data(bytes)) => {
-                file.write_all(&bytes).await?;
-            }
-            Some(pb::create_data_disk_message::Chunk::Metadata(_)) => {
-                return Err(Error::Transport(
-                    "the data disk stream has a second metadata message. Send one metadata message first."
-                        .to_owned(),
-                ));
-            }
-            None => {}
-        }
-    }
-    file.flush().await?;
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{rpc_log_line, server_token, token_matches};
+    use super::{check_snapshot_set, rpc_log_line, server_token, token_matches};
     use crate::error::Error;
 
     #[test]
@@ -870,6 +809,51 @@ mod tests {
         assert_eq!(
             rpc_log_line("get_volume", Some("build-cache")),
             "[cakwe] rpc get_volume target=build-cache"
+        );
+    }
+
+    #[test]
+    fn snapshot_set_matching_ids_pass() {
+        let expected: std::collections::BTreeSet<String> =
+            ["snapshot-0".to_owned(), "snapshot-1".to_owned()]
+                .into_iter()
+                .collect();
+        let received = expected.clone();
+
+        assert!(check_snapshot_set(&expected, &received).is_ok());
+    }
+
+    #[test]
+    fn snapshot_set_rejects_an_unknown_id() {
+        let expected: std::collections::BTreeSet<String> =
+            ["snapshot-0".to_owned()].into_iter().collect();
+        let received: std::collections::BTreeSet<String> =
+            ["snapshot-0".to_owned(), "snapshot-9".to_owned()]
+                .into_iter()
+                .collect();
+
+        let result = check_snapshot_set(&expected, &received);
+
+        assert!(
+            matches!(result, Err(Error::UnknownSnapshotId(ref id)) if id.as_str() == "snapshot-9"),
+            "the unknown id must fail: {result:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_set_rejects_a_missing_id() {
+        let expected: std::collections::BTreeSet<String> =
+            ["snapshot-0".to_owned(), "snapshot-1".to_owned()]
+                .into_iter()
+                .collect();
+        let received: std::collections::BTreeSet<String> =
+            ["snapshot-0".to_owned()].into_iter().collect();
+
+        let result = check_snapshot_set(&expected, &received);
+
+        assert!(
+            matches!(result, Err(Error::MissingSnapshotId(ref id)) if id.as_str() == "snapshot-1"),
+            "the missing id must fail: {result:?}"
         );
     }
 

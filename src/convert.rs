@@ -5,10 +5,12 @@
 //! the config job layer stays on the job, and a step layer stays on the
 //! step. `cakwe-core` combines the layers when a step runs.
 
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cakwe_config::{CakweConfig, CakweConfigStep, Resources};
-use cakwe_core::{DataDiskName, DataMount, Job, Step, VolumeName};
+use cakwe_core::{Job, SnapshotMount, Step, VolumeName};
 
 use crate::cli::RunArgs;
 use crate::error::{Error, Result};
@@ -19,13 +21,27 @@ use crate::error::{Error, Result};
 /// [`cakwe_core::GROUP_ALIGN`], so the disk builder accepts the size.
 pub(crate) const DEFAULT_VOLUME_SIZE: u64 = 8 * cakwe_core::GROUP_ALIGN;
 
-/// Convert a parsed configuration to a job.
+/// Convert a parsed configuration to a job and spool each snapshot.
 ///
 /// The network setting applies to the manager and to the job. A config
 /// that sets a `vcpus` or `memory_mib` value other than the default
 /// returns an error. `cakwe-core` has no per-job setting for those
 /// fields yet.
-pub(crate) fn job_from_config(config: CakweConfig) -> Result<Job> {
+///
+/// A relative snapshot `dir` resolves against `config_dir`. For a
+/// configuration from standard input, the caller passes the current
+/// directory as `config_dir`. The function checks each resolved
+/// directory before the job starts. A missing directory, a file, and
+/// an unreadable directory are errors.
+///
+/// The function spools each snapshot directory to one tar file in the
+/// returned tempdir. The same resolved directory at two guest paths
+/// shares one spool file. The caller must keep the tempdir until the
+/// job run returns.
+pub(crate) fn job_from_config(
+    config: CakweConfig,
+    config_dir: &Path,
+) -> Result<(Job, tempfile::TempDir)> {
     let CakweConfig::V1 {
         image,
         env,
@@ -49,21 +65,20 @@ pub(crate) fn job_from_config(config: CakweConfig) -> Result<Job> {
     for name in env_unset {
         job = job.env_unset(name);
     }
+    let mut spool_requests = Vec::with_capacity(data_disks.len());
     for disk in data_disks {
-        let name: DataDiskName = disk.name.parse()?;
-        let mount = DataMount::new(name, disk.path);
-        let mount = if disk.read_only {
-            mount
-        } else {
-            mount.writable()
-        };
-        job = job.data_disk(mount);
+        let resolved = resolve_snapshot_dir(&disk.dir, config_dir)?;
+        spool_requests.push((resolved, disk.path));
+    }
+    let (snapshots, spools) = spool_snapshots(spool_requests)?;
+    for mount in snapshots {
+        job = job.snapshot(mount);
     }
     for step in steps {
         job = job.step(step_from_config(step, cwd.as_deref(), timeout)?);
     }
 
-    Ok(job.network(network))
+    Ok((job.network(network), spools))
 }
 
 /// Convert one config step to a core step.
@@ -112,11 +127,22 @@ fn step_from_config(
     Ok(core_step)
 }
 
-/// Convert the ad-hoc run arguments to a job.
+/// Convert the ad-hoc run arguments to a job and spool each snapshot.
 ///
-/// The ad-hoc options apply to the one step. The exception is `--data`
-/// and `--no-network`. Those options apply to the whole job.
-pub(crate) fn job_from_run_args(args: &RunArgs) -> Result<Job> {
+/// The ad-hoc options apply to the one step. The exception is
+/// `--data-dir` and `--no-network`. Those options apply to the whole
+/// job.
+///
+/// A snapshot host directory resolves against `current_dir`. The
+/// function checks each resolved directory before the job starts. The
+/// function spools each directory to one tar file in the returned
+/// tempdir. The same resolved directory at two guest paths shares one
+/// spool file. The caller must keep the tempdir until the job run
+/// returns.
+pub(crate) fn job_from_run_args(
+    args: &RunArgs,
+    current_dir: &Path,
+) -> Result<(Job, tempfile::TempDir)> {
     if args.file.is_some() && args.has_adhoc_options() {
         return Err(Error::ConflictingRunMode);
     }
@@ -155,14 +181,18 @@ pub(crate) fn job_from_run_args(args: &RunArgs) -> Result<Job> {
 
     let network = args.network_enabled();
     let mut job = Job::new(image.clone()).step(step);
-    for spec in &args.data {
-        let (name, path, read_only) = parse_data_spec(spec)?;
-        let mount = DataMount::new(name, path);
-        let mount = if read_only { mount } else { mount.writable() };
-        job = job.data_disk(mount);
+    let mut spool_requests = Vec::with_capacity(args.data_dir.len());
+    for spec in &args.data_dir {
+        let (host_dir, path) = parse_data_dir_spec(spec)?;
+        let resolved = resolve_snapshot_path(&host_dir, current_dir)?;
+        spool_requests.push((resolved, path));
+    }
+    let (snapshots, spools) = spool_snapshots(spool_requests)?;
+    for mount in snapshots {
+        job = job.snapshot(mount);
     }
 
-    Ok(job.network(network))
+    Ok((job.network(network), spools))
 }
 
 /// Read the network setting from config resources.
@@ -225,27 +255,106 @@ fn parse_volume_spec(spec: &str) -> Result<(VolumeName, String)> {
     Ok((name, format!("/{rest}")))
 }
 
-/// Split a data disk value into a name, a guest path, and a read-only flag.
+/// Split a data directory value into a host directory and a guest path.
 ///
-/// The value has one of these forms: `NAME:/path`, `NAME:/path:ro`, or
-/// `NAME:/path:rw`. The default mode is read-only. A path with a `:` in
-/// the last segment is not valid in this form. The `:` starts the mode.
-fn parse_data_spec(spec: &str) -> Result<(DataDiskName, String, bool)> {
-    let (body, read_only) = if let Some(body) = spec.strip_suffix(":ro") {
-        (body, true)
-    } else if let Some(body) = spec.strip_suffix(":rw") {
-        (body, false)
-    } else {
-        (spec, true)
-    };
-    let (name, rest) = body
+/// The value has the form `HOSTDIR:/path`. The snapshot mount is
+/// always writable in the guest. The value takes no mode suffix. A
+/// guest path with a `:` is not valid in this form. The colon in a
+/// `:ro` or `:rw` suffix therefore fails the parse.
+fn parse_data_dir_spec(spec: &str) -> Result<(PathBuf, String)> {
+    let (host, rest) = spec
         .split_once(":/")
-        .ok_or_else(|| Error::InvalidDataSpec(spec.to_owned()))?;
-    if rest.is_empty() || rest.contains(':') {
-        return Err(Error::InvalidDataSpec(spec.to_owned()));
+        .ok_or_else(|| Error::InvalidDataDirSpec(spec.to_owned()))?;
+    if host.is_empty() || rest.is_empty() || rest.contains(':') {
+        return Err(Error::InvalidDataDirSpec(spec.to_owned()));
     }
-    let name: DataDiskName = name.parse()?;
-    Ok((name, format!("/{rest}"), read_only))
+    let guest = format!("/{rest}");
+    validate_mount_path(&guest)?;
+    Ok((PathBuf::from(host), guest))
+}
+
+/// Resolve one snapshot directory text against `base` and check the
+/// directory. Return the canonical directory path.
+///
+/// A missing directory, a file, and an unreadable directory are errors
+/// with the resolved path in the message.
+fn resolve_snapshot_dir(dir: &str, base: &Path) -> Result<PathBuf> {
+    resolve_snapshot_path(Path::new(dir), base)
+}
+
+/// Resolve one snapshot host path against `base` and check the
+/// directory. Return the canonical directory path.
+fn resolve_snapshot_path(dir: &Path, base: &Path) -> Result<PathBuf> {
+    let resolved = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        base.join(dir)
+    };
+    let metadata = match std::fs::metadata(&resolved) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::SnapshotDirNotFound(resolved));
+        }
+        Err(_) => return Err(Error::SnapshotDirUnreadable(resolved)),
+    };
+    if !metadata.is_dir() {
+        return Err(Error::SnapshotDirNotDirectory(resolved));
+    }
+    if std::fs::read_dir(&resolved).is_err() {
+        return Err(Error::SnapshotDirUnreadable(resolved));
+    }
+    std::fs::canonicalize(&resolved).map_err(|_| Error::SnapshotDirUnreadable(resolved.clone()))
+}
+
+/// Spool each snapshot request to one tar file in one new tempdir.
+///
+/// The same canonical directory at two guest paths shares one spool
+/// file. A guest path must not repeat in the list. Return the mounts
+/// and the tempdir that owns the spool files. The caller must keep the
+/// tempdir until the job run returns.
+fn spool_snapshots(
+    requests: Vec<(PathBuf, String)>,
+) -> Result<(Vec<SnapshotMount>, tempfile::TempDir)> {
+    let spools = tempfile::tempdir()?;
+    let mut by_dir: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut guest_paths = BTreeSet::new();
+    let mut mounts = Vec::with_capacity(requests.len());
+
+    for (dir, path) in requests {
+        if !guest_paths.insert(path.clone()) {
+            return Err(Error::DuplicateMountPath(path));
+        }
+        let spool = match by_dir.get(&dir) {
+            Some(spool) => spool.clone(),
+            None => {
+                let spool = spools.path().join(format!("snapshot-{}.tar", by_dir.len()));
+                cakwe_disk::spool_dir(&dir, &spool)?;
+                by_dir.insert(dir, spool.clone());
+                spool
+            }
+        };
+        mounts.push(SnapshotMount::new(spool, path));
+    }
+
+    Ok((mounts, spools))
+}
+
+/// Check a guest mount path from the command line.
+///
+/// The path must start with `/`. The path must contain no more than 512
+/// bytes. Each byte must be an ASCII letter, an ASCII digit, `/`, `.`,
+/// `-`, `_`, or `:`.
+fn validate_mount_path(path: &str) -> Result<()> {
+    let valid = path.starts_with('/')
+        && path.len() <= 512
+        && path.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidMountPath(path.to_owned()))
+    }
 }
 
 /// Read a size text as a number of bytes.
@@ -294,7 +403,7 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        parse_data_spec, parse_env_spec, parse_size, parse_volume_size, parse_volume_spec,
+        parse_data_dir_spec, parse_env_spec, parse_size, parse_volume_size, parse_volume_spec,
     };
     use crate::cli::{Cli, Command, RunArgs};
     use crate::error::Error;
@@ -335,7 +444,8 @@ steps:
   - name: lint
     cmd: ["cargo", "clippy"]
 "#;
-        let job = super::job_from_config(CakweConfig::from_yaml(yaml)?)?;
+        let (job, _spools) =
+            super::job_from_config(CakweConfig::from_yaml(yaml)?, std::path::Path::new("."))?;
 
         assert!(!job.network);
         assert_eq!(job.env, [("CI".to_owned(), "true".to_owned())]);
@@ -360,9 +470,8 @@ image: alpine
 cwd: /work
 timeout: "600s"
 data_disks:
-  - name: fixtures
+  - dir: fixtures
     path: /data
-    read_only: false
 steps:
   - name: one
     cmd: ["true"]
@@ -374,14 +483,18 @@ steps:
       - name: cargo-cache
         path: /cache
 "#;
-        let job = super::job_from_config(CakweConfig::from_yaml(yaml)?)?;
+        let base = tempfile::tempdir()?;
+        std::fs::create_dir(base.path().join("fixtures"))?;
+        std::fs::write(base.path().join("fixtures/hello.txt"), "hello")?;
+        let (job, _spools) = super::job_from_config(CakweConfig::from_yaml(yaml)?, base.path())?;
 
         assert_eq!(job.steps[0].cwd.as_deref(), Some("/work"));
         assert_eq!(job.steps[0].timeout, Some(Duration::from_secs(600)));
         assert_eq!(job.steps[1].cwd.as_deref(), Some("/other"));
         assert_eq!(job.steps[1].timeout, Some(Duration::from_secs(5)));
-        assert_eq!(job.data.len(), 1);
-        assert!(!job.data[0].read_only);
+        assert_eq!(job.snapshots.len(), 1);
+        assert_eq!(job.snapshots[0].path, "/data");
+        assert!(job.snapshots[0].spool.is_file(), "the spool file exists");
         assert_eq!(job.steps[1].volumes.len(), 1);
         assert_eq!(job.steps[1].volumes[0].path, "/cache");
         Ok(())
@@ -400,7 +513,7 @@ steps:
 "#;
         let config = CakweConfig::from_yaml(yaml)?;
         assert!(matches!(
-            super::job_from_config(config),
+            super::job_from_config(config, std::path::Path::new(".")),
             Err(Error::UnsupportedResource { .. })
         ));
         Ok(())
@@ -408,6 +521,9 @@ steps:
 
     #[test]
     fn adhoc_run_builds_one_step_job() -> TestResult {
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("hello.txt"), "hello")?;
+        let spec = format!("{}:/data", source.path().display());
         let args = run_args(&[
             "--env",
             "GREETING=hi=there",
@@ -419,15 +535,15 @@ steps:
             "5m",
             "--volume",
             "cargo:test:/cache",
-            "--data",
-            "fixtures:/data:rw",
+            "--data-dir",
+            &spec,
             "--no-network",
             "alpine:3.20",
             "echo",
             "-n",
             "hello",
         ])?;
-        let job = super::job_from_run_args(&args)?;
+        let (job, _spools) = super::job_from_run_args(&args, std::path::Path::new("."))?;
 
         assert!(!job.network);
         assert_eq!(job.image, "alpine:3.20");
@@ -443,8 +559,9 @@ steps:
         assert_eq!(job.steps[0].timeout, Some(Duration::from_secs(300)));
         assert_eq!(job.steps[0].volumes.len(), 1);
         assert_eq!(job.steps[0].volumes[0].volume.as_str(), "cargo:test");
-        assert_eq!(job.data.len(), 1);
-        assert!(!job.data[0].read_only);
+        assert_eq!(job.snapshots.len(), 1);
+        assert_eq!(job.snapshots[0].path, "/data");
+        assert!(job.snapshots[0].spool.is_file(), "the spool file exists");
         Ok(())
     }
 
@@ -465,20 +582,132 @@ steps:
             Err(Error::InvalidVolumeSpec(_))
         ));
         assert!(matches!(
-            parse_data_spec("data:relative"),
-            Err(Error::InvalidDataSpec(_))
+            parse_data_dir_spec("data:relative"),
+            Err(Error::InvalidDataDirSpec(_))
         ));
         assert!(matches!(
-            parse_data_spec("data:/data:xx"),
-            Err(Error::InvalidDataSpec(_))
+            parse_data_dir_spec("data:/data:ro"),
+            Err(Error::InvalidDataDirSpec(_))
         ));
+        assert!(matches!(
+            parse_data_dir_spec("data:/data:rw"),
+            Err(Error::InvalidDataDirSpec(_))
+        ));
+        assert!(matches!(
+            parse_data_dir_spec("data:/has space"),
+            Err(Error::InvalidMountPath(_))
+        ));
+        let parsed = parse_data_dir_spec("fixtures:/data");
+        assert!(
+            matches!(parsed, Ok((ref host, ref guest)) if host == std::path::Path::new("fixtures") && guest == "/data")
+        );
+    }
+
+    #[test]
+    fn config_missing_snapshot_dir_fails_before_the_job_starts() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+data_disks:
+  - dir: missing-dir
+    path: /data
+steps:
+  - name: one
+    cmd: ["true"]
+"#;
+        let base = tempfile::tempdir()?;
+        let config = CakweConfig::from_yaml(yaml)?;
+
+        let result = super::job_from_config(config, base.path());
+
+        assert!(
+            matches!(&result, Err(Error::SnapshotDirNotFound(path)) if path.ends_with("missing-dir")),
+            "the result must name the missing directory: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_dir_that_is_a_file_fails() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+data_disks:
+  - dir: not-a-dir
+    path: /data
+steps:
+  - name: one
+    cmd: ["true"]
+"#;
+        let base = tempfile::tempdir()?;
+        std::fs::write(base.path().join("not-a-dir"), "a file")?;
+        let config = CakweConfig::from_yaml(yaml)?;
+
+        let result = super::job_from_config(config, base.path());
+
+        assert!(
+            matches!(result, Err(Error::SnapshotDirNotDirectory(_))),
+            "a file must fail as a snapshot directory: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_snapshot_dir_at_two_guest_paths_shares_one_spool() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+data_disks:
+  - dir: fixtures
+    path: /data
+  - dir: fixtures
+    path: /input
+steps:
+  - name: one
+    cmd: ["true"]
+"#;
+        let base = tempfile::tempdir()?;
+        std::fs::create_dir(base.path().join("fixtures"))?;
+        std::fs::write(base.path().join("fixtures/hello.txt"), "hello")?;
+        let config = CakweConfig::from_yaml(yaml)?;
+
+        let (job, spools) = super::job_from_config(config, base.path())?;
+
+        assert_eq!(job.snapshots.len(), 2);
+        assert_eq!(job.snapshots[0].spool, job.snapshots[1].spool);
+        let spool_count = std::fs::read_dir(spools.path())?.count();
+        assert_eq!(spool_count, 1, "one spool file serves both mounts");
+        Ok(())
+    }
+
+    #[test]
+    fn adhoc_duplicate_guest_paths_fail() -> TestResult {
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("hello.txt"), "hello")?;
+        let spec = format!("{}:/data", source.path().display());
+        let args = run_args(&[
+            "--data-dir",
+            &spec,
+            "--data-dir",
+            &spec,
+            "alpine:3.20",
+            "true",
+        ])?;
+
+        let result = super::job_from_run_args(&args, std::path::Path::new("."));
+
+        assert!(
+            matches!(result, Err(Error::DuplicateMountPath(_))),
+            "a repeated guest path must fail: {result:?}"
+        );
+        Ok(())
     }
 
     #[test]
     fn adhoc_run_rejects_conflicting_modes() -> TestResult {
         let args = run_args(&["--file", "cakwe.yaml", "alpine", "true"])?;
         assert!(matches!(
-            super::job_from_run_args(&args),
+            super::job_from_run_args(&args, std::path::Path::new(".")),
             Err(Error::ConflictingRunMode)
         ));
         Ok(())

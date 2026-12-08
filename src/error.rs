@@ -12,6 +12,9 @@ pub(crate) enum Error {
     /// The cakwe configuration returned an error.
     #[error(transparent)]
     Config(#[from] cakwe_config::Error),
+    /// The disk stage returned an error.
+    #[error(transparent)]
+    Disk(#[from] cakwe_disk::Error),
     /// The job orchestration returned an error.
     #[error(transparent)]
     Core(#[from] cakwe_core::Error),
@@ -54,11 +57,38 @@ pub(crate) enum Error {
         "`{0}` is not a valid volume value. Use `NAME:/path` as the value. Start the path with `/`."
     )]
     InvalidVolumeSpec(String),
-    /// The data disk value is not valid.
+    /// The data directory value is not valid.
+    #[error("`{0}` is not a valid data directory value. Use `HOSTDIR:/path` as the value.")]
+    InvalidDataDirSpec(String),
+    /// The snapshot directory does not exist.
     #[error(
-        "`{0}` is not a valid data value. Use `NAME:/path`, `NAME:/path:ro`, or `NAME:/path:rw` as the value."
+        "the snapshot directory `{0}` does not exist. Create the directory or correct the `dir` value."
     )]
-    InvalidDataSpec(String),
+    SnapshotDirNotFound(std::path::PathBuf),
+    /// The snapshot path is not a directory.
+    #[error("the snapshot path `{0}` is not a directory. Set `dir` to a directory.")]
+    SnapshotDirNotDirectory(std::path::PathBuf),
+    /// The snapshot directory is not readable.
+    #[error("the snapshot directory `{0}` is not readable. Check the directory permissions.")]
+    SnapshotDirUnreadable(std::path::PathBuf),
+    /// The mount path is not valid.
+    #[error(
+        "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
+    )]
+    InvalidMountPath(String),
+    /// One job uses a mount path more than one time.
+    #[error("mount path `{0}` is used more than one time. Give each mount a different path.")]
+    DuplicateMountPath(String),
+    /// The job stream holds data for an unknown snapshot id.
+    #[error(
+        "the job stream holds data for the unknown snapshot id `{0}`. The job must reference each snapshot id one time."
+    )]
+    UnknownSnapshotId(String),
+    /// The job stream has no data for one snapshot id.
+    #[error(
+        "the job stream has no data for the snapshot id `{0}`. Send the snapshot data for each snapshot in the job."
+    )]
+    MissingSnapshotId(String),
     /// The working directory path is not valid.
     #[error(
         "`{0}` is not a valid working directory. Use an absolute path. Start the path with `/`."
@@ -117,6 +147,7 @@ impl Error {
         match self {
             Self::Io(_) => "cli.io",
             Self::Config(error) => error.code(),
+            Self::Disk(error) => error.code(),
             Self::Core(error) => error.code(),
             Self::MissingImage => "cli.missing_image",
             Self::MissingRunCommand => "cli.missing_run_command",
@@ -126,7 +157,14 @@ impl Error {
             Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
             Self::InvalidEnvironmentVariableName(_) => "cli.invalid_environment_variable_name",
             Self::InvalidVolumeSpec(_) => "cli.invalid_volume_spec",
-            Self::InvalidDataSpec(_) => "cli.invalid_data_spec",
+            Self::InvalidDataDirSpec(_) => "cli.invalid_data_dir_spec",
+            Self::SnapshotDirNotFound(_) => "cli.snapshot_dir_not_found",
+            Self::SnapshotDirNotDirectory(_) => "cli.snapshot_dir_not_directory",
+            Self::SnapshotDirUnreadable(_) => "cli.snapshot_dir_unreadable",
+            Self::InvalidMountPath(_) => "cli.invalid_mount_path",
+            Self::DuplicateMountPath(_) => "cli.duplicate_mount_path",
+            Self::UnknownSnapshotId(_) => "cli.unknown_snapshot_id",
+            Self::MissingSnapshotId(_) => "cli.missing_snapshot_id",
             Self::InvalidWorkingDirectory(_) => "cli.invalid_working_directory",
             Self::InvalidSize(_) => "cli.invalid_size",
             Self::SizeNotMultiple(_) => "cli.size_not_multiple",
@@ -154,6 +192,9 @@ mod tests {
     fn all_errors() -> Vec<Error> {
         vec![
             Error::Io(std::io::Error::other("test failure")),
+            Error::Disk(cakwe_disk::Error::InvalidSnapshotDir(
+                std::path::PathBuf::from("missing"),
+            )),
             Error::MissingImage,
             Error::MissingRunCommand,
             Error::ConflictingRunMode,
@@ -165,7 +206,14 @@ mod tests {
             Error::InvalidEnvironmentAssignment("FOO".to_owned()),
             Error::InvalidEnvironmentVariableName("1FOO".to_owned()),
             Error::InvalidVolumeSpec("cache".to_owned()),
-            Error::InvalidDataSpec("data".to_owned()),
+            Error::InvalidDataDirSpec("data".to_owned()),
+            Error::SnapshotDirNotFound(std::path::PathBuf::from("missing")),
+            Error::SnapshotDirNotDirectory(std::path::PathBuf::from("file")),
+            Error::SnapshotDirUnreadable(std::path::PathBuf::from("locked")),
+            Error::InvalidMountPath("relative".to_owned()),
+            Error::DuplicateMountPath("/data".to_owned()),
+            Error::UnknownSnapshotId("snapshot-9".to_owned()),
+            Error::MissingSnapshotId("snapshot-0".to_owned()),
             Error::InvalidWorkingDirectory("relative".to_owned()),
             Error::InvalidSize("large".to_owned()),
             Error::SizeNotMultiple("1KiB".to_owned()),

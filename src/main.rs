@@ -15,10 +15,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::CakweConfig;
-use cakwe_core::{Cakwe, DataDiskName, ImageId, VolumeName};
+use cakwe_core::{Cakwe, ImageId, VolumeName};
 use clap::Parser;
 
-use cli::{Cli, Command, DataDiskCommand, ImageCommand, RunArgs, VolumeCommand};
+use cli::{Cli, Command, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
 
 fn main() -> ExitCode {
@@ -146,13 +146,10 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             line(format!("base_bytes: {}", stats.base_bytes))?;
             line(format!("volumes: {}", stats.volumes))?;
             line(format!("volume_bytes: {}", stats.volume_bytes))?;
-            line(format!("data_disks: {}", stats.data_disks))?;
-            line(format!("data_bytes: {}", stats.data_bytes))?;
             Ok(0)
         }
         Command::Volume { command } => volume(cli, command).await,
         Command::Volumes => list_volumes(cli).await,
-        Command::DataDisk { command } => data_disk(cli, command).await,
         Command::Validate { file } => {
             let _config = read_config(file).await?;
             line(format!(
@@ -222,6 +219,27 @@ async fn read_config(path: &Path) -> Result<CakweConfig> {
     Ok(CakweConfig::from_yaml(&text_from_file(path).await?)?)
 }
 
+/// Return the base directory for relative snapshot `dir` values.
+///
+/// A relative `dir` resolves against the directory that contains the
+/// configuration file. For standard input (`-`), a relative `dir`
+/// resolves against the current directory.
+pub(crate) fn config_base_dir(file: &Path) -> std::path::PathBuf {
+    let current = || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    if file == Path::new("-") {
+        return current();
+    }
+    match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => current(),
+    }
+}
+
+/// Return the current directory for relative ad-hoc snapshot dirs.
+pub(crate) fn current_dir() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
 /// Parse an image id.
 fn parse_image_id(text: &str) -> Result<ImageId> {
     Ok(text.parse()?)
@@ -236,13 +254,17 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
 /// at the finish of each step. The job report prints last.
 /// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
-    let job = if let Some(file) = &args.file {
+    // The spool tempdir owns the snapshot tar files. Keep the guard
+    // until the run call returns. The manager builds each snapshot
+    // disk from its spool file during the run call.
+    let (job, _spools) = if let Some(file) = &args.file {
         if args.has_adhoc_options() {
             return Err(Error::ConflictingRunMode);
         }
-        convert::job_from_config(read_config(file).await?)?
+        let base = config_base_dir(file);
+        convert::job_from_config(read_config(file).await?, &base)?
     } else {
-        convert::job_from_run_args(args)?
+        convert::job_from_run_args(args, &current_dir())?
     };
 
     let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
@@ -362,15 +384,15 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             line(format!("removed volume {name}"))?;
             Ok(0)
         }
-        VolumeCommand::Export { name, archive } => {
+        VolumeCommand::Export { name, dir } => {
             let name: VolumeName = name.parse()?;
             let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
             let manager = build_cakwe_with_progress(cli, true, renderer.sink())?;
-            let exported = manager.export_volume(&name, archive).await?;
+            let exported = manager.export_volume(&name, dir).await?;
             renderer.finish();
             line(format!(
                 "exported volume {name} to {} ({} entries, {} bytes)",
-                archive.display(),
+                dir.display(),
                 exported.entries,
                 exported.bytes
             ))?;
@@ -379,7 +401,7 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
                 writeln!(
                     stderr,
                     "warning: skipped {} special files in the volume. \
-                     Tar cannot store special files.",
+                     The directory export does not recreate special files.",
                     exported.skipped
                 )?;
             }
@@ -396,48 +418,6 @@ async fn list_volumes(cli: &Cli) -> Result<i32> {
         line(format!("{} {}", volume.name, volume.stored_bytes))?;
     }
     Ok(0)
-}
-
-/// Run one data disk command.
-async fn data_disk(cli: &Cli, command: &DataDiskCommand) -> Result<i32> {
-    match command {
-        DataDiskCommand::Create { name, tar } => {
-            let name: DataDiskName = name.parse()?;
-            let cakwe = cakwe(cli)?;
-            let disk = if tar == Path::new("-") {
-                cakwe.create_data_disk(&name, tokio::io::stdin()).await?
-            } else {
-                let file = tokio::fs::File::open(tar).await?;
-                cakwe.create_data_disk(&name, file).await?
-            };
-            line(format!(
-                "created data disk {name} ({} bytes stored)",
-                disk.stored_bytes
-            ))?;
-            Ok(0)
-        }
-        DataDiskCommand::Ls => {
-            let disks = cakwe(cli)?.data_disks().await?;
-            line("NAME STORED_BYTES")?;
-            for disk in disks {
-                line(format!("{} {}", disk.name, disk.stored_bytes))?;
-            }
-            Ok(0)
-        }
-        DataDiskCommand::Inspect { name } => {
-            let name: DataDiskName = name.parse()?;
-            let disk = cakwe(cli)?.data_disk(&name).await?;
-            line(format!("name: {}", disk.name))?;
-            line(format!("stored_bytes: {}", disk.stored_bytes))?;
-            Ok(0)
-        }
-        DataDiskCommand::Rm { name } => {
-            let name: DataDiskName = name.parse()?;
-            cakwe(cli)?.remove_data_disk(&name).await?;
-            line(format!("removed data disk {name}"))?;
-            Ok(0)
-        }
-    }
 }
 
 #[cfg(test)]

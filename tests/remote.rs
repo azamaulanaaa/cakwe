@@ -162,10 +162,10 @@ fn remote_images_volume_and_stats() -> TestResult {
 }
 
 #[test]
-fn remote_volume_export_writes_the_archive() -> TestResult {
+fn remote_volume_export_writes_a_directory() -> TestResult {
     let (_server, dir, url) = start_server("export", None)?;
-    let archive = dir.join("cache.tar.gz");
-    let archive_text = archive.to_string_lossy().into_owned();
+    let target = dir.join("cache-out");
+    let target_text = target.to_string_lossy().into_owned();
 
     let missing = run_cakwe(
         &[
@@ -174,14 +174,14 @@ fn remote_volume_export_writes_the_archive() -> TestResult {
             "volume",
             "export",
             "build-cache",
-            &archive_text,
+            &target_text,
         ],
         None,
     )?;
     assert!(!missing.status.success(), "missing export must fail");
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("core.volume_not_found"), "stderr: {stderr}");
-    assert!(!archive.exists(), "no archive stays after a failure");
+    assert!(!target.exists(), "no target stays after a failure");
 
     let created = run_cakwe(
         &[
@@ -204,7 +204,7 @@ fn remote_volume_export_writes_the_archive() -> TestResult {
             "volume",
             "export",
             "build-cache",
-            &archive_text,
+            &target_text,
         ],
         None,
     )?;
@@ -215,9 +215,11 @@ fn remote_volume_export_writes_the_archive() -> TestResult {
         "stdout: {stdout}"
     );
 
-    let bytes = std::fs::read(&archive)?;
-    assert!(bytes.len() > 2, "archive bytes: {}", bytes.len());
-    assert_eq!(&bytes[..2], &[0x1f, 0x8b], "archive is gzip data");
+    assert!(target.is_dir(), "the export target is a directory");
+    assert!(
+        std::fs::read_dir(&target)?.next().is_none(),
+        "an empty volume exports an empty directory"
+    );
 
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())

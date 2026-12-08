@@ -6,14 +6,13 @@
 //! server runs the job and streams step events back.
 
 use std::io::Write;
-use std::path::PathBuf;
 
 use cakwe_proto::CakweClient;
 use cakwe_proto::pb;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
-use crate::cli::{Cli, Command, DataDiskCommand, ImageCommand, RunArgs, VolumeCommand};
+use crate::cli::{Cli, Command, ImageCommand, RunArgs, VolumeCommand};
 use crate::convert;
 use crate::error::{Error, Result};
 use crate::wire;
@@ -98,13 +97,10 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
             crate::line(format!("base_bytes: {}", reply.base_bytes))?;
             crate::line(format!("volumes: {}", reply.volumes))?;
             crate::line(format!("volume_bytes: {}", reply.volume_bytes))?;
-            crate::line(format!("data_disks: {}", reply.data_disks))?;
-            crate::line(format!("data_bytes: {}", reply.data_bytes))?;
             Ok(0)
         }
         Command::Volume { command } => volume(&mut client, command, cli).await,
         Command::Volumes => list_volumes(&mut client).await,
-        Command::DataDisk { command } => data_disk(&mut client, command).await,
         Command::Serve(_) | Command::Validate { .. } | Command::Completions { .. } => {
             Err(Error::ConflictingServeOptions)
         }
@@ -206,22 +202,30 @@ fn remote_missing(what: &str) -> Error {
 }
 
 /// Run one job on the server. Print each step event as the event arrives.
+///
+/// The client spools each snapshot directory to a local tar file. The
+/// client sends the job first. The client then sends each unique spool
+/// in 64 KiB chunks keyed by snapshot id. The spool tempdir stays alive
+/// until the run call returns.
 async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
-    let (job, names) = if let Some(file) = &args.file {
+    let (job, names, spools) = if let Some(file) = &args.file {
         if args.has_adhoc_options() {
             return Err(Error::ConflictingRunMode);
         }
         let config = crate::read_config(file).await?;
         let names = wire::config_step_names(&config);
-        (convert::job_from_config(config)?, names)
+        let base = crate::config_base_dir(file);
+        let (job, spools) = convert::job_from_config(config, &base)?;
+        (job, names, spools)
     } else {
-        (convert::job_from_run_args(args)?, Vec::new())
+        let (job, spools) = convert::job_from_run_args(args, &crate::current_dir())?;
+        (job, Vec::new(), spools)
     };
+    let _spools = &spools;
 
+    let request_stream = job_request_stream(&job, &names);
     let mut stream = client
-        .run_job(Request::new(pb::RunJobRequest {
-            job: Some(wire::job_to_proto(&job, &names)),
-        }))
+        .run_job(Request::new(request_stream))
         .await
         .map_err(remote_error)?
         .into_inner();
@@ -315,6 +319,57 @@ fn step_label(name: &str, program: &str) -> String {
     }
 }
 
+/// Build the client stream for one remote job.
+///
+/// The first message carries the job. Each next message carries one
+/// chunk of at most 64 KiB from one unique snapshot spool. A spawned
+/// task feeds the stream. The task reads each spool file once.
+fn job_request_stream(
+    job: &cakwe_core::Job,
+    names: &[String],
+) -> tokio_stream::wrappers::ReceiverStream<pb::RunJobMessage> {
+    use tokio::io::AsyncReadExt as _;
+
+    let wire_job = wire::job_to_proto(job, names);
+    let spools = wire::unique_spools(job);
+    let (sender, receiver) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let first = pb::RunJobMessage {
+            message: Some(pb::run_job_message::Message::Job(wire_job)),
+        };
+        if sender.send(first).await.is_err() {
+            return;
+        }
+        for (snapshot_id, spool_path) in spools {
+            let mut file = match tokio::fs::File::open(&spool_path).await {
+                Ok(file) => file,
+                Err(_) => return,
+            };
+            let mut buffer = vec![0_u8; 64 * 1024];
+            loop {
+                match file.read(&mut buffer).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let message = pb::RunJobMessage {
+                            message: Some(pb::run_job_message::Message::Snapshot(
+                                pb::SnapshotChunk {
+                                    snapshot_id: snapshot_id.clone(),
+                                    data: buffer[..read].to_vec(),
+                                },
+                            )),
+                        };
+                        if sender.send(message).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(receiver)
+}
+
 /// Stream realtime monitor samples from the active server job.
 ///
 /// The function prints one sample line per received sample.
@@ -406,21 +461,25 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
             crate::line(format!("removed volume {}", reply.name))?;
             Ok(0)
         }
-        VolumeCommand::Export { name, archive } => {
-            let parent = archive
+        VolumeCommand::Export { name, dir } => {
+            // The server sends internal tar transport chunks. The
+            // client spools the chunks to one temp file next to the
+            // target. The client then extracts the tar file to a
+            // sibling temp directory and renames it to the target.
+            // The extraction uses the same safety rules as a local
+            // export.
+            let parent = dir
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
             let mut temporary = tempfile::Builder::new()
                 .prefix(".cakwe-export-")
+                .suffix(".tar")
                 .tempfile_in(parent)?;
             let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
             let progress_sink = renderer.sink();
             let mut stream = client
-                .export_volume(Request::new(pb::ExportVolumeRequest {
-                    name: name.clone(),
-                    archive: archive.to_string_lossy().into_owned(),
-                }))
+                .export_volume(Request::new(pb::ExportVolumeRequest { name: name.clone() }))
                 .await
                 .map_err(remote_error)?
                 .into_inner();
@@ -437,20 +496,22 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
                     }
                     Some(pb::export_volume_event::Event::Completed(done)) => {
                         temporary.flush()?;
-                        temporary.persist(archive).map_err(|error| error.error)?;
+                        let tar_path = temporary.path().to_path_buf();
+                        let extracted =
+                            cakwe_disk::extract_tar_to_dir(std::fs::File::open(&tar_path)?, dir)?;
                         renderer.finish();
                         crate::line(format!(
                             "exported volume {name} to {} ({} entries, {} bytes)",
-                            archive.display(),
-                            done.entries,
-                            done.bytes
+                            dir.display(),
+                            extracted.entries(),
+                            extracted.bytes()
                         ))?;
                         if done.skipped > 0 {
                             let mut stderr = std::io::stderr().lock();
                             writeln!(
                                 stderr,
                                 "warning: skipped {} special files in the volume. \
-                                 Tar cannot store special files.",
+                                 The directory export does not recreate special files.",
                                 done.skipped
                             )?;
                         }
@@ -480,106 +541,6 @@ async fn list_volumes(client: &mut Client) -> Result<i32> {
         crate::line(format!("{} {}", volume.name, volume.stored_bytes))?;
     }
     Ok(0)
-}
-
-/// Run one data disk command on the server.
-async fn data_disk(client: &mut Client, command: &DataDiskCommand) -> Result<i32> {
-    match command {
-        DataDiskCommand::Create { name, tar } => {
-            let stream = upload_stream(name.clone(), tar.clone()).await?;
-            let reply = call(client.create_data_disk(Request::new(stream)).await)?;
-            let disk = reply.data_disk.ok_or_else(|| remote_missing("data disk"))?;
-            crate::line(format!(
-                "created data disk {name} ({} bytes stored)",
-                disk.stored_bytes
-            ))?;
-            Ok(0)
-        }
-        DataDiskCommand::Ls => {
-            let reply = call(
-                client
-                    .list_data_disks(Request::new(pb::ListDataDisksRequest {}))
-                    .await,
-            )?;
-            crate::line("NAME STORED_BYTES")?;
-            for disk in reply.data_disks {
-                crate::line(format!("{} {}", disk.name, disk.stored_bytes))?;
-            }
-            Ok(0)
-        }
-        DataDiskCommand::Inspect { name } => {
-            let reply = call(
-                client
-                    .get_data_disk(Request::new(pb::GetDataDiskRequest { name: name.clone() }))
-                    .await,
-            )?;
-            let disk = reply.data_disk.ok_or_else(|| remote_missing("data disk"))?;
-            crate::line(format!("name: {}", disk.name))?;
-            crate::line(format!("stored_bytes: {}", disk.stored_bytes))?;
-            Ok(0)
-        }
-        DataDiskCommand::Rm { name } => {
-            let reply = call(
-                client
-                    .remove_data_disk(Request::new(pb::RemoveDataDiskRequest {
-                        name: name.clone(),
-                    }))
-                    .await,
-            )?;
-            crate::line(format!("removed data disk {}", reply.name))?;
-            Ok(0)
-        }
-    }
-}
-
-/// Build the upload stream for one data disk create command.
-///
-/// The first message carries the disk name. Each next message carries
-/// one data chunk of at most 64 KiB.
-async fn upload_stream(
-    name: String,
-    tar: PathBuf,
-) -> Result<tokio_stream::wrappers::ReceiverStream<pb::CreateDataDiskMessage>> {
-    use tokio::io::AsyncReadExt;
-
-    let mut reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
-        if tar.as_path() == std::path::Path::new("-") {
-            Box::new(tokio::io::stdin())
-        } else {
-            Box::new(tokio::fs::File::open(&tar).await?)
-        };
-
-    let (sender, receiver) = tokio::sync::mpsc::channel(16);
-    let first = pb::CreateDataDiskMessage {
-        chunk: Some(pb::create_data_disk_message::Chunk::Metadata(
-            pb::CreateDataDiskMetadata { name },
-        )),
-    };
-    let sent = sender.send(first).await;
-    let _ = sent;
-    tokio::spawn(async move {
-        let mut buffer = vec![0_u8; 64 * 1024];
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => {
-                    let message = pb::CreateDataDiskMessage {
-                        chunk: Some(pb::create_data_disk_message::Chunk::Data(
-                            buffer[..read].to_vec(),
-                        )),
-                    };
-                    let sent = sender.send(message).await;
-                    if sent.is_err() {
-                        break;
-                    }
-                }
-                // Stop the stream. The server reports the truncated tar
-                // as a data disk creation error.
-                Err(_) => break,
-            }
-        }
-    });
-    Ok(tokio_stream::wrappers::ReceiverStream::new(receiver))
 }
 
 #[cfg(test)]

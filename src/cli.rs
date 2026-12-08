@@ -2,7 +2,7 @@
 //!
 //! The commands follow the Docker command line style. The interface adds
 //! cakwe features that Docker does not have: a configuration file mode, a
-//! job environment layer, step timeouts, and named data disks.
+//! job environment layer, step timeouts, and directory snapshots.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -104,14 +104,6 @@ pub(crate) enum Command {
 
     /// List volumes.
     Volumes,
-
-    /// Manage data disks.
-    #[command(alias = "data-disks")]
-    DataDisk {
-        /// The data disk command to run.
-        #[command(subcommand)]
-        command: DataDiskCommand,
-    },
 
     /// Read and check a configuration file. The command runs no job.
     Validate {
@@ -220,11 +212,13 @@ pub(crate) struct RunArgs {
     #[arg(short = 'v', long = "volume", value_name = "NAME:/path")]
     pub(crate) volumes: Vec<String>,
 
-    /// Mount a data disk for the whole job. Repeat the option for more
-    /// disks. Use `NAME:/path`, `NAME:/path:ro`, or `NAME:/path:rw`.
-    /// The default mode is `ro`.
-    #[arg(long = "data", value_name = "NAME:/path[:ro|:rw]")]
-    pub(crate) data: Vec<String>,
+    /// Mount a snapshot of a host directory for the whole job. Repeat the
+    /// option for more directories. Use `HOSTDIR:/path`. The host
+    /// directory resolves against the current directory. The cakwe
+    /// spools the directory before the job starts. The snapshot is not
+    /// a live mount. The mount is always writable in the guest.
+    #[arg(long = "data-dir", value_name = "HOSTDIR:/path")]
+    pub(crate) data_dir: Vec<String>,
 
     /// Enable guest network access. Network access is enabled by default.
     #[arg(long = "network", conflicts_with = "no_network")]
@@ -247,7 +241,7 @@ impl RunArgs {
             || self.workdir.is_some()
             || self.timeout.is_some()
             || !self.volumes.is_empty()
-            || !self.data.is_empty()
+            || !self.data_dir.is_empty()
             || self.network
             || self.no_network
     }
@@ -311,47 +305,15 @@ pub(crate) enum VolumeCommand {
         name: String,
     },
 
-    /// Write a volume to a tar archive on this host.
+    /// Write a volume to a directory on this host.
     Export {
         /// The volume name.
         name: String,
 
-        /// The archive file to write. Use a `.tar` name for a plain tar
-        /// archive. Use a `.tar.gz` name for a gzip archive.
-        #[arg(value_name = "ARCHIVE")]
-        archive: PathBuf,
-    },
-}
-
-/// One data disk command.
-#[derive(Debug, PartialEq, Eq, Subcommand)]
-pub(crate) enum DataDiskCommand {
-    /// Create a data disk from a tar file.
-    Create {
-        /// The data disk name.
-        name: String,
-
-        /// The tar file path. Use `-` to read the standard input. The tar
-        /// file can use gzip or zstd compression.
-        #[arg(value_name = "TAR")]
-        tar: PathBuf,
-    },
-
-    /// List data disks.
-    #[command(alias = "list")]
-    Ls,
-
-    /// Print the record for one data disk.
-    Inspect {
-        /// The data disk name.
-        name: String,
-    },
-
-    /// Remove a data disk.
-    #[command(alias = "remove")]
-    Rm {
-        /// The data disk name.
-        name: String,
+        /// The target directory to write. The target must not exist, or
+        /// must be an existing empty directory.
+        #[arg(value_name = "DIR")]
+        dir: PathBuf,
     },
 }
 
@@ -483,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_volume_and_data_disk_commands() -> Result<(), clap::Error> {
+    fn parses_volume_commands() -> Result<(), clap::Error> {
         let volume = Cli::try_parse_from([
             "cakwe",
             "volume",
@@ -494,12 +456,55 @@ mod tests {
         ])?;
         assert!(matches!(volume.command, Command::Volume { .. }));
 
-        let data = Cli::try_parse_from(["cakwe", "data-disk", "create", "fixtures", "-"])?;
-        assert!(matches!(data.command, Command::DataDisk { .. }));
+        let export =
+            Cli::try_parse_from(["cakwe", "volume", "export", "build-cache", "cache-out"])?;
+        let Command::Volume {
+            command: super::VolumeCommand::Export { name, dir },
+        } = &export.command
+        else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a volume export command",
+            ));
+        };
+        assert_eq!(name, "build-cache");
+        assert_eq!(dir, std::path::Path::new("cache-out"));
 
         let images = Cli::try_parse_from(["cakwe", "image", "ls"])?;
         assert!(matches!(images.command, Command::Image { .. }));
 
+        Ok(())
+    }
+
+    #[test]
+    fn parses_data_dir_forms_and_rejects_the_old_data_flag() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "cakwe",
+            "run",
+            "--data-dir",
+            "fixtures:/data",
+            "--data-dir",
+            "./local:/input",
+            "alpine:3.20",
+            "true",
+        ])?;
+        let Command::Run(args) = &cli.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a run command",
+            ));
+        };
+        assert_eq!(args.data_dir, ["fixtures:/data", "./local:/input"]);
+
+        assert!(
+            Cli::try_parse_from(["cakwe", "run", "--data", "fixtures:/data", "alpine", "true"])
+                .is_err(),
+            "the old data flag must fail as an unknown argument"
+        );
+        assert!(
+            Cli::try_parse_from(["cakwe", "data-disk", "ls"]).is_err(),
+            "the old data disk command must fail as an unknown command"
+        );
         Ok(())
     }
 

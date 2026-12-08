@@ -38,6 +38,7 @@ clap = { version = "4", default-features = false, features = [
 clap_complete = "4"
 cakwe-config = { path = "crates/cakwe-config" }
 cakwe-core = { path = "crates/cakwe-core" }
+cakwe-disk = { path = "crates/cakwe-disk" }
 cakwe-progress = { path = "crates/cakwe-progress" }
 cakwe-proto = { path = "crates/cakwe-proto" }
 cakwe-vm = { path = "crates/cakwe-vm" }

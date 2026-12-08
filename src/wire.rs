@@ -5,13 +5,15 @@
 //! Core steps have no name. The wire step carries the name next to the
 //! core step.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cakwe_config::CakweConfig;
 use cakwe_core::{
-    DataDisk, DataDiskName, DataMount, HostDiskUsage, Image, Job, JobReport, MountStepReport,
-    MountUsage, Outcome, OutputStream, ProgressEvent, Step, StepOutputChunk, StepReport,
-    StepResult, VmMonitorSample, Volume, VolumeName,
+    HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome, OutputStream,
+    ProgressEvent, SnapshotMount, Step, StepOutputChunk, StepReport, StepResult, VmMonitorSample,
+    Volume, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -42,11 +44,39 @@ pub(crate) fn config_step_names(config: &CakweConfig) -> Vec<String> {
     }
 }
 
+/// Return the unique snapshot spools of a job with the wire id of each.
+///
+/// The list holds each distinct spool path one time, in first use
+/// order. The id has the form `snapshot-N`. Two mounts with the same
+/// spool path share one id and one spool stream.
+pub(crate) fn unique_spools(job: &Job) -> Vec<(String, PathBuf)> {
+    let mut spools: Vec<(String, PathBuf)> = Vec::new();
+    for mount in &job.snapshots {
+        if !spools.iter().any(|(_, spool)| spool == &mount.spool) {
+            let id = format!("snapshot-{}", spools.len());
+            spools.push((id, mount.spool.clone()));
+        }
+    }
+    spools
+}
+
+/// Return the wire id for one snapshot spool path in `spools`.
+fn snapshot_id_for(spools: &[(String, PathBuf)], spool: &PathBuf) -> String {
+    spools
+        .iter()
+        .find(|(_, candidate)| candidate == spool)
+        .map(|(id, _)| id.clone())
+        .unwrap_or_default()
+}
+
 /// Convert a core job to a wire job.
 ///
 /// The `step_names` list carries the name for each step, in step order.
 /// The list can be short. A missing name converts to an empty string.
+/// Each snapshot mount carries the wire id of its spool file. Two
+/// mounts with one spool file carry the same id.
 pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb::Job {
+    let spools = unique_spools(job);
     cakwe_proto::pb::Job {
         image: job.image.clone(),
         steps: job
@@ -60,13 +90,12 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
             .collect(),
         env: env_to_proto(&job.env),
         env_unset: job.env_unset.clone(),
-        data: job
-            .data
+        snapshots: job
+            .snapshots
             .iter()
-            .map(|mount| cakwe_proto::pb::DataMount {
-                name: mount.disk.as_str().to_owned(),
+            .map(|mount| cakwe_proto::pb::SnapshotMount {
+                snapshot_id: snapshot_id_for(&spools, &mount.spool),
                 path: mount.path.clone(),
-                read_only: mount.read_only,
             })
             .collect(),
         network: job.network,
@@ -74,7 +103,13 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
 }
 
 /// Convert a wire job to a core job and the step names, in step order.
-pub(crate) fn job_from_proto(job: cakwe_proto::pb::Job) -> Result<(Job, Vec<String>)> {
+///
+/// The `spools` map carries the local spool file path for each
+/// snapshot id. An id in the job without a spool path is an error.
+pub(crate) fn job_from_proto(
+    job: cakwe_proto::pb::Job,
+    spools: &BTreeMap<String, PathBuf>,
+) -> Result<(Job, Vec<String>)> {
     let mut core = Job::new(job.image);
     for entry in job.env {
         core = core.env(entry.name, entry.value);
@@ -82,15 +117,12 @@ pub(crate) fn job_from_proto(job: cakwe_proto::pb::Job) -> Result<(Job, Vec<Stri
     for name in job.env_unset {
         core = core.env_unset(name);
     }
-    for mount in job.data {
-        let name: DataDiskName = mount.name.parse()?;
-        let core_mount = DataMount::new(name, mount.path);
-        let core_mount = if mount.read_only {
-            core_mount
-        } else {
-            core_mount.writable()
-        };
-        core = core.data_disk(core_mount);
+    for mount in job.snapshots {
+        let spool = spools
+            .get(&mount.snapshot_id)
+            .cloned()
+            .ok_or_else(|| Error::UnknownSnapshotId(mount.snapshot_id.clone()))?;
+        core = core.snapshot(SnapshotMount::new(spool, mount.path));
     }
 
     let mut names = Vec::with_capacity(job.steps.len());
@@ -785,14 +817,6 @@ pub(crate) fn exported_volume_to_proto(
     }
 }
 
-/// Convert one data disk record to a wire data disk.
-pub(crate) fn data_disk_to_proto(disk: &DataDisk) -> cakwe_proto::pb::DataDisk {
-    cakwe_proto::pb::DataDisk {
-        name: disk.name.as_str().to_owned(),
-        stored_bytes: disk.stored_bytes,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -803,15 +827,17 @@ mod tests {
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
-    use cakwe_core::{DataMount, Job, OutputStream, ProgressEvent, Step, VolumeName};
+    use cakwe_core::{Job, OutputStream, ProgressEvent, SnapshotMount, Step, VolumeName};
 
     #[test]
     fn job_round_trips_through_the_wire() -> Result<()> {
         let volume: VolumeName = "cargo:test".parse()?;
+        let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
         let job = Job::new("alpine:3.20")
             .env("CI", "true")
             .env_unset("IMAGE_ONLY")
-            .data_disk(DataMount::new("fixtures".parse()?, "/data").writable())
+            .snapshot(SnapshotMount::new(spool.clone(), "/data"))
+            .snapshot(SnapshotMount::new(spool.clone(), "/input"))
             .step(
                 Step::sh("cargo test")
                     .env("RUSTFLAGS", "-D warnings")
@@ -824,15 +850,25 @@ mod tests {
         let names = ["test".to_owned()];
 
         let wire = job_to_proto(&job, &names);
-        let (back, back_names) = job_from_proto(wire)?;
+        assert_eq!(wire.snapshots.len(), 2);
+        assert_eq!(wire.snapshots[0].snapshot_id, "snapshot-0");
+        assert_eq!(
+            wire.snapshots[1].snapshot_id, "snapshot-0",
+            "one spool file shares one snapshot id"
+        );
+        let mut spools = std::collections::BTreeMap::new();
+        spools.insert("snapshot-0".to_owned(), spool.clone());
+        let (back, back_names) = job_from_proto(wire, &spools)?;
 
         assert_eq!(back_names, ["test"]);
         assert_eq!(back.image, "alpine:3.20");
         assert!(!back.network);
         assert_eq!(back.env, [("CI".to_owned(), "true".to_owned())]);
         assert_eq!(back.env_unset, ["IMAGE_ONLY"]);
-        assert_eq!(back.data.len(), 1);
-        assert!(!back.data[0].read_only);
+        assert_eq!(back.snapshots.len(), 2);
+        assert_eq!(back.snapshots[0].spool, spool);
+        assert_eq!(back.snapshots[0].path, "/data");
+        assert_eq!(back.snapshots[1].path, "/input");
         assert_eq!(back.steps.len(), 1);
         let step = &back.steps[0];
         assert_eq!(step.program, "/bin/sh");
@@ -847,6 +883,29 @@ mod tests {
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume.as_str(), "cargo:test");
         Ok(())
+    }
+
+    #[test]
+    fn job_from_proto_rejects_an_unknown_snapshot_id() {
+        let wire = cakwe_proto::pb::Job {
+            image: "alpine:3.20".to_owned(),
+            steps: Vec::new(),
+            env: Vec::new(),
+            env_unset: Vec::new(),
+            snapshots: vec![cakwe_proto::pb::SnapshotMount {
+                snapshot_id: "snapshot-9".to_owned(),
+                path: "/data".to_owned(),
+            }],
+            network: true,
+        };
+        let spools = std::collections::BTreeMap::new();
+
+        let result = job_from_proto(wire, &spools);
+
+        assert!(
+            matches!(result, Err(crate::error::Error::UnknownSnapshotId(_))),
+            "an unknown snapshot id must fail: {result:?}"
+        );
     }
 
     #[test]
