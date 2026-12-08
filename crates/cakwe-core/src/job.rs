@@ -14,6 +14,34 @@ use std::path::PathBuf;
 use crate::monitoring::{JobReport, StepReport};
 use crate::resource::{ImageId, VolumeName};
 
+/// The VM resource limits for one job.
+///
+/// The values match the `cakwe-vm` defaults when the job sets nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Resources {
+    /// The number of virtual CPUs.
+    pub vcpus: u8,
+    /// The guest memory in MiB.
+    pub memory_mib: u32,
+}
+
+impl Resources {
+    /// Create limits with `vcpus` virtual CPUs and `memory_mib` MiB of memory.
+    pub const fn new(vcpus: u8, memory_mib: u32) -> Self {
+        Self { vcpus, memory_mib }
+    }
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            vcpus: 2,
+            memory_mib: 2048,
+        }
+    }
+}
+
 /// One job: an image and the steps to run inside it.
 ///
 /// A job runs in one VM. The image becomes the base disk, the VM writes to a
@@ -45,6 +73,8 @@ pub struct Job {
     /// unmounts it after the last step. A step can also mount a volume
     /// for its own duration.
     pub volumes: Vec<VolumeMount>,
+    /// The VM resource limits.
+    pub resources: Resources,
     /// Enable guest network access in the job VM.
     ///
     /// The VM reads this value at boot. The value applies to every step.
@@ -64,6 +94,7 @@ impl Default for Job {
             env_unset: Vec::new(),
             snapshots: Vec::new(),
             volumes: Vec::new(),
+            resources: Resources::default(),
             network: true,
         }
     }
@@ -79,6 +110,7 @@ impl Job {
             env_unset: Vec::new(),
             snapshots: Vec::new(),
             volumes: Vec::new(),
+            resources: Resources::default(),
             network: true,
         }
     }
@@ -133,6 +165,14 @@ impl Job {
     /// optional [`VolumeMount::size`] call.
     pub fn volume(mut self, mount: VolumeMount) -> Self {
         self.volumes.push(mount);
+        self
+    }
+
+    /// Set the VM resource limits.
+    ///
+    /// The VM reads these values at boot. The last call wins.
+    pub fn resources(mut self, resources: Resources) -> Self {
+        self.resources = resources;
         self
     }
 
@@ -484,7 +524,9 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageId, Job, Outcome, SnapshotMount, Step, StepResult, VolumeMount, VolumeName};
+    use super::{
+        ImageId, Job, Outcome, Resources, SnapshotMount, Step, StepResult, VolumeMount, VolumeName,
+    };
 
     fn id() -> ImageId {
         ImageId::new("0".repeat(64))
@@ -566,6 +608,15 @@ mod tests {
 
         assert_eq!(mount.spool, spool);
         assert_eq!(mount.path, "/data");
+    }
+
+    #[test]
+    fn job_resources_default_and_set() {
+        let job = Job::new("alpine:3.20");
+        assert_eq!(job.resources, Resources::default());
+
+        let job = job.resources(Resources::new(4, 4096));
+        assert_eq!(job.resources, Resources::new(4, 4096));
     }
 
     #[test]

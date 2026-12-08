@@ -166,8 +166,8 @@ pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use job::{
-    FinishedStep, Job, Outcome, OutputStream, SnapshotMount, Step, StepOutputChunk, StepResult,
-    VolumeMount,
+    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
+    StepResult, VolumeMount,
 };
 pub use manager::{Cakwe, CakweBuilder, VmSession};
 pub use monitoring::{

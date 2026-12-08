@@ -34,15 +34,15 @@ pub(crate) enum Error {
     /// The configuration version is not supported.
     #[error("the configuration version is not supported. Use version `1` in the configuration.")]
     UnsupportedConfigVersion,
-    /// The configuration sets a resource limit that cakwe cannot apply yet.
-    #[error(
-        "the resource `{field}` has the value {value}. Cakwe cannot apply this value yet. Remove the field from `resources`."
-    )]
-    UnsupportedResource {
+    /// A resource value is outside the range of its field.
+    #[error("the resource `{field}` has the value {value}. Use a value from 1 to {max}.")]
+    InvalidResource {
         /// The resource field name.
-        field: String,
-        /// The value from the configuration.
-        value: String,
+        field: &'static str,
+        /// The value from the wire.
+        value: u64,
+        /// The largest accepted value.
+        max: u64,
     },
     /// The environment assignment has no `=` separator.
     #[error("`{0}` is not a valid environment assignment. Set the value as `NAME=value`.")]
@@ -153,7 +153,7 @@ impl Error {
             Self::MissingRunCommand => "cli.missing_run_command",
             Self::ConflictingRunMode => "cli.conflicting_run_mode",
             Self::UnsupportedConfigVersion => "cli.unsupported_config_version",
-            Self::UnsupportedResource { .. } => "cli.unsupported_resource",
+            Self::InvalidResource { .. } => "cli.invalid_resource",
             Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
             Self::InvalidEnvironmentVariableName(_) => "cli.invalid_environment_variable_name",
             Self::InvalidVolumeSpec(_) => "cli.invalid_volume_spec",
@@ -199,9 +199,10 @@ mod tests {
             Error::MissingRunCommand,
             Error::ConflictingRunMode,
             Error::UnsupportedConfigVersion,
-            Error::UnsupportedResource {
-                field: "vcpus".to_owned(),
-                value: "4".to_owned(),
+            Error::InvalidResource {
+                field: "vcpus",
+                value: 256,
+                max: 255,
             },
             Error::InvalidEnvironmentAssignment("FOO".to_owned()),
             Error::InvalidEnvironmentVariableName("1FOO".to_owned()),
@@ -268,13 +269,13 @@ mod tests {
              Start the name with a letter or `_`."
         );
         assert_eq!(
-            Error::UnsupportedResource {
-                field: "vcpus".to_owned(),
-                value: "4".to_owned(),
+            Error::InvalidResource {
+                field: "vcpus",
+                value: 256,
+                max: 255,
             }
             .to_string(),
-            "the resource `vcpus` has the value 4. Cakwe cannot apply this value yet. \
-             Remove the field from `resources`."
+            "the resource `vcpus` has the value 256. Use a value from 1 to 255."
         );
         assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");
         let remote = Error::Remote {

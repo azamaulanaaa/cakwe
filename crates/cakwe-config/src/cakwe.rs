@@ -70,10 +70,8 @@ pub enum CakweConfig {
         timeout: Option<Duration>,
         /// The VM resource limits.
         ///
-        /// No code transfers this field to `cakwe-core` yet. The field
-        /// records the limits in the configuration until a caller reads
-        /// the field. See the crate documentation for the network
-        /// setting in `cakwe-core`.
+        /// The vCPU count and the memory apply to the job VM. The network
+        /// setting combines with the manager setting.
         resources: Resources,
         /// The directory snapshots to mount for the whole job.
         data: Vec<SnapshotMount>,
@@ -295,9 +293,8 @@ pub struct Resources {
     /// Set to `true` to enable guest network access.
     ///
     /// The default is `true`. A caller transfers this value to the job
-    /// network setting in `cakwe-core`. No code transfers this value
-    /// yet. A VM gets network access only if the job setting and the
-    /// manager setting are both `true`.
+    /// network setting in `cakwe-core`. A VM gets network access only if
+    /// the job setting and the manager setting are both `true`.
     pub network: bool,
 }
 

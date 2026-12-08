@@ -103,6 +103,12 @@ message NamedStep {
   Step step = 2;
 }
 
+// One VM resource limit set for a job.
+message Resources {
+  uint32 vcpus = 1;
+  uint32 memory_mib = 2;
+}
+
 // One job: an image and the steps to run inside it.
 message Job {
   string image = 1;
@@ -112,6 +118,7 @@ message Job {
   repeated SnapshotMount snapshots = 5;
   bool network = 6;
   repeated VolumeMount volumes = 7;
+  Resources resources = 8;
 }
 
 // The result of one step.

@@ -23,8 +23,8 @@ use object_store::local::LocalFileSystem;
 
 use crate::error::{Error, Result};
 use crate::job::{
-    FinishedStep, Job, Outcome, OutputStream, SnapshotMount, Step, StepOutputChunk, StepResult,
-    VolumeMount,
+    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
+    StepResult, VolumeMount,
 };
 use crate::monitoring::StepReport;
 use crate::resource::{ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName};
@@ -613,6 +613,7 @@ impl Cakwe {
                 job_volumes: Vec::new(),
                 snapshots: attached_snapshots,
                 network,
+                resources: Resources::default(),
                 env: SessionEnv::default(),
             })
         })
@@ -642,6 +643,7 @@ impl Cakwe {
             job_volumes,
             snapshots,
             network,
+            resources,
             env,
         } = start;
         let overlay = directory.path().join("job.qcow2");
@@ -659,6 +661,7 @@ impl Cakwe {
             &console,
             self.idle.as_deref(),
             network,
+            resources,
             disks,
         ) {
             Ok(vm) => vm,
@@ -910,6 +913,7 @@ impl Cakwe {
                 job_volumes: job.volumes.clone(),
                 env,
                 network,
+                resources: job.resources,
                 sinks: JobSinks {
                     on_step,
                     on_sample,
@@ -964,6 +968,7 @@ impl Cakwe {
                 job_volumes: job_volumes.to_vec(),
                 env: SessionEnv::default(),
                 network: self.network,
+                resources: Resources::default(),
                 sinks: JobSinks {
                     progress: self.progress.clone(),
                     ..JobSinks::default()
@@ -996,6 +1001,7 @@ impl Cakwe {
             job_volumes,
             env,
             network,
+            resources,
             sinks,
         } = request;
         let requests = volume::requests(&job_volumes, &steps)?;
@@ -1018,6 +1024,7 @@ impl Cakwe {
                     job_volumes,
                     snapshots: attached_snapshots,
                     network,
+                    resources,
                     env,
                 },
                 &steps,
@@ -1178,6 +1185,7 @@ struct ExecuteRequest {
     job_volumes: Vec<VolumeMount>,
     env: SessionEnv,
     network: bool,
+    resources: Resources,
     sinks: JobSinks,
 }
 
@@ -1191,6 +1199,8 @@ struct SessionStart<'a> {
     snapshots: Vec<snapshot::AttachedSnapshot>,
     /// Enable guest network access in the VM at boot.
     network: bool,
+    /// The VM resource limits.
+    resources: Resources,
     env: SessionEnv,
 }
 

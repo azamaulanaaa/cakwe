@@ -7,6 +7,7 @@ use std::path::Path;
 use cakwe_vm::{Console, ConsoleOutput, Control, DiskAttachment, Vm, VmBuilder};
 
 use crate::error::Error;
+use crate::job::Resources;
 
 /// The maximum number of lines in a console tail.
 const CONSOLE_TAIL_MAX_LINES: usize = 20;
@@ -24,7 +25,7 @@ const CONSOLE_TAIL_READ_BYTES: u64 = 64 * 1024;
 /// `disks` are attached after the root disk, as `vdb`, `vdc`, and so on. The
 /// caller owns the per-job directory that holds the overlay, the volume images,
 /// the control socket, and the console log. `network` sets guest network
-/// access at VM boot.
+/// access at VM boot. `resources` sets the vCPU count and the guest memory.
 ///
 /// The caller maps a failure with [`start_error`] before the directory drops.
 pub(crate) fn start(
@@ -33,11 +34,14 @@ pub(crate) fn start(
     console: &Path,
     idle: Option<&[String]>,
     network: bool,
+    resources: Resources,
     disks: Vec<DiskAttachment>,
 ) -> std::result::Result<Vm, cakwe_vm::Error> {
     let mut builder = VmBuilder::new(overlay.to_path_buf())
         .control(Control::unix_socket(socket.to_path_buf()))
         .network(network)
+        .vcpus(resources.vcpus)
+        .memory_mib(resources.memory_mib)
         .dns_servers(host_dns_servers())
         .console(
             Console::new()

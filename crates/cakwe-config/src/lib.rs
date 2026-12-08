@@ -45,11 +45,10 @@
 //!
 //! # Resources
 //!
-//! The `resources` field records the VM limits in the configuration.
-//! No code transfers this field to `cakwe-core` yet. `cakwe-core` has a
-//! network setting in the job and in the manager. A VM gets network
-//! access only if both settings are `true`. `cakwe-core` has no per-job
-//! setting for `vcpus` or `memory_mib` yet.
+//! The `resources` field sets the VM limits. `vcpus` sets the number of
+//! virtual CPUs. `memory_mib` sets the guest memory in MiB. `network`
+//! sets guest network access. A VM gets network access only if the job
+//! and the manager both enable it.
 
 pub mod error;
 

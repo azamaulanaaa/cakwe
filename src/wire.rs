@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use cakwe_config::CakweConfig;
 use cakwe_core::{
     HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome, OutputStream,
-    ProgressEvent, SnapshotMount, Step, StepOutputChunk, StepReport, StepResult, VmMonitorSample,
-    Volume, VolumeMount, VolumeName,
+    ProgressEvent, Resources, SnapshotMount, Step, StepOutputChunk, StepReport, StepResult,
+    VmMonitorSample, Volume, VolumeMount, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -100,6 +100,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
             .collect(),
         network: job.network,
         volumes: job.volumes.iter().map(volume_mount_to_proto).collect(),
+        resources: Some(resources_to_proto(&job.resources)),
     }
 }
 
@@ -127,6 +128,9 @@ pub(crate) fn job_from_proto(
     }
     for mount in job.volumes {
         core = core.volume(volume_mount_from_proto(mount)?);
+    }
+    if let Some(resources) = job.resources {
+        core = core.resources(resources_from_proto(resources)?);
     }
 
     let mut names = Vec::with_capacity(job.steps.len());
@@ -197,6 +201,36 @@ fn volume_mount_from_proto(mount: cakwe_proto::pb::VolumeMount) -> Result<Volume
         Some(size) => mount.size(size),
         None => mount,
     })
+}
+
+/// Convert core resources to the wire form.
+fn resources_to_proto(resources: &Resources) -> cakwe_proto::pb::Resources {
+    cakwe_proto::pb::Resources {
+        vcpus: u32::from(resources.vcpus),
+        memory_mib: resources.memory_mib,
+    }
+}
+
+/// Convert wire resources to the core form.
+///
+/// A zero value or a vCPU count above 255 is an error.
+fn resources_from_proto(resources: cakwe_proto::pb::Resources) -> Result<Resources> {
+    let vcpus = u8::try_from(resources.vcpus)
+        .ok()
+        .filter(|vcpus| *vcpus > 0)
+        .ok_or_else(|| Error::InvalidResource {
+            field: "vcpus",
+            value: u64::from(resources.vcpus),
+            max: u64::from(u8::MAX),
+        })?;
+    if resources.memory_mib == 0 {
+        return Err(Error::InvalidResource {
+            field: "memory_mib",
+            value: 0,
+            max: u64::from(u32::MAX),
+        });
+    }
+    Ok(Resources::new(vcpus, resources.memory_mib))
 }
 
 /// Convert env pairs to wire entries. The order stays as in the list.
@@ -838,13 +872,13 @@ mod tests {
     use super::{
         config_step_names, job_from_proto, job_report_from_proto, job_report_to_proto,
         job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto, progress_from_proto,
-        progress_to_proto, step_output_chunk_from_proto, step_output_chunk_to_proto,
-        step_report_from_proto, step_report_to_proto,
+        progress_to_proto, resources_from_proto, step_output_chunk_from_proto,
+        step_output_chunk_to_proto, step_report_from_proto, step_report_to_proto,
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
     use cakwe_core::{
-        Job, OutputStream, ProgressEvent, SnapshotMount, Step, VolumeMount, VolumeName,
+        Job, OutputStream, ProgressEvent, Resources, SnapshotMount, Step, VolumeMount, VolumeName,
     };
 
     #[test]
@@ -857,6 +891,7 @@ mod tests {
             .snapshot(SnapshotMount::new(spool.clone(), "/data"))
             .snapshot(SnapshotMount::new(spool.clone(), "/input"))
             .volume(VolumeMount::new(volume.clone(), "/job-cache").size(cakwe_disk::MIN_IMAGE_SIZE))
+            .resources(Resources::new(4, 4096))
             .step(
                 Step::sh("cargo test")
                     .env("RUSTFLAGS", "-D warnings")
@@ -893,6 +928,7 @@ mod tests {
         assert_eq!(back.volumes.len(), 1);
         assert_eq!(back.volumes[0].path, "/job-cache");
         assert_eq!(back.volumes[0].size, Some(cakwe_disk::MIN_IMAGE_SIZE));
+        assert_eq!(back.resources, Resources::new(4, 4096));
         assert_eq!(back.steps.len(), 1);
         let step = &back.steps[0];
         assert_eq!(step.program, "/bin/sh");
@@ -911,6 +947,34 @@ mod tests {
     }
 
     #[test]
+    fn resources_from_proto_rejects_out_of_range_values() {
+        assert!(matches!(
+            resources_from_proto(cakwe_proto::pb::Resources {
+                vcpus: 0,
+                memory_mib: 2048,
+            }),
+            Err(crate::error::Error::InvalidResource { field: "vcpus", .. })
+        ));
+        assert!(matches!(
+            resources_from_proto(cakwe_proto::pb::Resources {
+                vcpus: 256,
+                memory_mib: 2048,
+            }),
+            Err(crate::error::Error::InvalidResource { field: "vcpus", .. })
+        ));
+        assert!(matches!(
+            resources_from_proto(cakwe_proto::pb::Resources {
+                vcpus: 2,
+                memory_mib: 0,
+            }),
+            Err(crate::error::Error::InvalidResource {
+                field: "memory_mib",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn job_from_proto_rejects_an_unknown_snapshot_id() {
         let wire = cakwe_proto::pb::Job {
             image: "alpine:3.20".to_owned(),
@@ -923,6 +987,7 @@ mod tests {
             }],
             network: true,
             volumes: Vec::new(),
+            resources: None,
         };
         let spools = std::collections::BTreeMap::new();
 

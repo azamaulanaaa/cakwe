@@ -101,7 +101,7 @@ cakwe validate cakwe.yaml        # check a file without running it ('-' reads st
 cakwe run --file cakwe.yaml      # run it
 ```
 
-**Note:** Do not combine `--file` mode with ad-hoc run options. The `resources.network: false` setting works in file mode. Cakwe currently rejects non-default `resources.vcpus` (default 2) and `resources.memory_mib` (default 2048) values instead of applying them.
+**Note:** Do not combine `--file` mode with ad-hoc run options. The `resources.network` setting works in file mode. `resources.vcpus` and `resources.memory_mib` set the VM limits.
 
 ## Volumes and snapshots
 

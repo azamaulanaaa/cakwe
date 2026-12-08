@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cakwe_config::{CakweConfig, CakweConfigStep, Resources};
+use cakwe_config::{CakweConfig, CakweConfigStep};
 use cakwe_core::{Job, SnapshotMount, Step, VolumeMount, VolumeName};
 
 use crate::cli::RunArgs;
@@ -57,7 +57,7 @@ pub(crate) fn job_from_config(
         return Err(Error::UnsupportedConfigVersion);
     };
 
-    let network = network_from_resources(&resources)?;
+    let network = resources.network;
 
     let mut job = Job::new(image);
     for (name, value) in env {
@@ -82,7 +82,14 @@ pub(crate) fn job_from_config(
         job = job.step(step_from_config(step, cwd.as_deref(), timeout)?);
     }
 
-    Ok((job.network(network), spools))
+    Ok((
+        job.resources(cakwe_core::Resources::new(
+            resources.vcpus,
+            resources.memory_mib,
+        ))
+        .network(network),
+        spools,
+    ))
 }
 
 /// Convert one config step to a core step.
@@ -209,27 +216,6 @@ pub(crate) fn job_from_run_args(
     }
 
     Ok((job.network(network), spools))
-}
-
-/// Read the network setting from config resources.
-///
-/// Return an error for a `vcpus` or `memory_mib` value that differs from
-/// the default. `cakwe-core` cannot apply those values yet.
-fn network_from_resources(resources: &Resources) -> Result<bool> {
-    let defaults = Resources::default();
-    if resources.vcpus != defaults.vcpus {
-        return Err(Error::UnsupportedResource {
-            field: "vcpus".to_owned(),
-            value: resources.vcpus.to_string(),
-        });
-    }
-    if resources.memory_mib != defaults.memory_mib {
-        return Err(Error::UnsupportedResource {
-            field: "memory_mib".to_owned(),
-            value: resources.memory_mib.to_string(),
-        });
-    }
-    Ok(resources.network)
 }
 
 /// Split an environment assignment at the first `=`.
@@ -510,21 +496,23 @@ steps:
     }
 
     #[test]
-    fn config_non_default_resources_fail() -> TestResult {
+    fn config_resources_reach_the_job() -> TestResult {
         let yaml = r#"
 version: "1"
 image: alpine
 resources:
   vcpus: 4
+  memory_mib: 4096
+  network: false
 steps:
   - name: test
     cmd: ["true"]
 "#;
-        let config = CakweConfig::from_yaml(yaml)?;
-        assert!(matches!(
-            super::job_from_config(config, std::path::Path::new(".")),
-            Err(Error::UnsupportedResource { .. })
-        ));
+        let (job, _spools) =
+            super::job_from_config(CakweConfig::from_yaml(yaml)?, std::path::Path::new("."))?;
+
+        assert_eq!(job.resources, cakwe_core::Resources::new(4, 4096));
+        assert!(!job.network);
         Ok(())
     }
 
