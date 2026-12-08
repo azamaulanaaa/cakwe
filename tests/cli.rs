@@ -38,8 +38,8 @@ fn test_dir(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn images_lists_an_empty_store() -> TestResult {
-    let dir = test_dir("images")?;
+fn image_ls_lists_an_empty_store() -> TestResult {
+    let dir = test_dir("image-ls")?;
     let store = dir.join("store");
     let cache = dir.join("cache");
     let output = run_cakwe(
@@ -48,7 +48,8 @@ fn images_lists_an_empty_store() -> TestResult {
             store.to_str().ok_or("the store path must be valid UTF-8")?,
             "--cache-dir",
             cache.to_str().ok_or("the cache path must be valid UTF-8")?,
-            "images",
+            "image",
+            "ls",
         ],
         None,
     )?;

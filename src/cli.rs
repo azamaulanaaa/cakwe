@@ -74,10 +74,6 @@ pub(crate) enum Command {
         image: String,
     },
 
-    /// List images in the local store.
-    #[command(alias = "image-ls")]
-    Images,
-
     /// Manage images in the local store.
     Image {
         /// The image command to run.
@@ -100,9 +96,6 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: VolumeCommand,
     },
-
-    /// List volumes.
-    Volumes,
 
     /// Read and check a configuration file. The command runs no job.
     Validate {
@@ -380,7 +373,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{Cli, Command, parse_timeout, xdg_dir};
+    use super::{Cli, Command, ImageCommand, parse_timeout, xdg_dir};
 
     #[test]
     fn parses_global_directories() -> Result<(), clap::Error> {
@@ -390,7 +383,8 @@ mod tests {
             "/tmp/store",
             "--cache-dir",
             "/tmp/cache",
-            "images",
+            "image",
+            "ls",
         ])?;
 
         assert_eq!(
@@ -401,7 +395,12 @@ mod tests {
             cli.cache_dir.as_deref(),
             Some(std::path::Path::new("/tmp/cache"))
         );
-        assert_eq!(cli.command, Command::Images);
+        assert_eq!(
+            cli.command,
+            Command::Image {
+                command: ImageCommand::Ls
+            }
+        );
         Ok(())
     }
 
@@ -561,7 +560,8 @@ mod tests {
             "http://127.0.0.1:50051",
             "--token",
             "secret",
-            "images",
+            "image",
+            "ls",
         ])?;
         assert_eq!(client.server.as_deref(), Some("http://127.0.0.1:50051"));
         assert_eq!(client.token.as_deref(), Some("secret"));
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn parses_quiet_and_verbose_flags() -> Result<(), clap::Error> {
-        let quiet = Cli::try_parse_from(["cakwe", "-q", "images"])?;
+        let quiet = Cli::try_parse_from(["cakwe", "-q", "image", "ls"])?;
         assert!(quiet.quiet);
         assert!(!quiet.verbose);
 
@@ -589,7 +589,7 @@ mod tests {
         assert!(!verbose.quiet);
         assert!(verbose.verbose);
 
-        assert!(Cli::try_parse_from(["cakwe", "-q", "--verbose", "images"]).is_err());
+        assert!(Cli::try_parse_from(["cakwe", "-q", "--verbose", "image", "ls"]).is_err());
         Ok(())
     }
 

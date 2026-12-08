@@ -106,7 +106,6 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             ))?;
             Ok(0)
         }
-        Command::Images => list_images(cli).await,
         Command::Image { command } => match command {
             ImageCommand::Ls => list_images(cli).await,
             ImageCommand::Inspect { id } => {
@@ -141,7 +140,6 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Command::Stats => Err(Error::StatsNeedsServer),
         Command::Volume { command } => volume(cli, command).await,
-        Command::Volumes => list_volumes(cli).await,
         Command::Validate { file } => {
             let _config = read_config(file).await?;
             line(format!(

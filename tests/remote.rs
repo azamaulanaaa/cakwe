@@ -116,7 +116,8 @@ fn start_server(
             args.push("--token");
             args.push(token);
         }
-        args.push("images");
+        args.push("image");
+        args.push("ls");
         let output = run_cakwe(&args, None)?;
         if output.status.success() {
             return Ok((server, dir, url));
@@ -130,7 +131,7 @@ fn start_server(
 fn remote_images_volume_and_stats() -> TestResult {
     let (_server, dir, url) = start_server("ops", None)?;
 
-    let images = run_cakwe(&["--server", &url, "images"], None)?;
+    let images = run_cakwe(&["--server", &url, "image", "ls"], None)?;
     assert!(images.status.success(), "stderr: {images:?}");
     assert_eq!(
         String::from_utf8_lossy(&images.stdout).trim(),
@@ -155,7 +156,7 @@ fn remote_images_volume_and_stats() -> TestResult {
         "stdout: {created:?}"
     );
 
-    let volumes = run_cakwe(&["--server", &url, "volumes"], None)?;
+    let volumes = run_cakwe(&["--server", &url, "volume", "ls"], None)?;
     assert!(volumes.status.success(), "stderr: {volumes:?}");
     assert!(
         String::from_utf8_lossy(&volumes.stdout).contains("build-cache"),
@@ -241,7 +242,7 @@ fn addr_and_token_env_select_the_server() -> TestResult {
     let addr = url.strip_prefix("http://").unwrap_or(&url);
 
     let output = run_cakwe_with_env(
-        &["images"],
+        &["image", "ls"],
         None,
         &[("CAKWE_ADDR", addr), ("CAKWE_TOKEN", "secret")],
     )?;
@@ -259,12 +260,15 @@ fn addr_and_token_env_select_the_server() -> TestResult {
 fn remote_requires_the_token() -> TestResult {
     let (_server, dir, url) = start_server("token", Some("secret"))?;
 
-    let denied = run_cakwe(&["--server", &url, "images"], None)?;
+    let denied = run_cakwe(&["--server", &url, "image", "ls"], None)?;
     assert!(!denied.status.success());
     let stderr = String::from_utf8_lossy(&denied.stderr);
     assert!(stderr.contains("no valid token"), "stderr: {stderr}");
 
-    let allowed = run_cakwe(&["--server", &url, "--token", "secret", "images"], None)?;
+    let allowed = run_cakwe(
+        &["--server", &url, "--token", "secret", "image", "ls"],
+        None,
+    )?;
     assert!(allowed.status.success(), "stderr: {allowed:?}");
 
     let _removed = std::fs::remove_dir_all(&dir);

@@ -56,7 +56,6 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
             }
             Err(remote_missing("pull completion"))
         }
-        Command::Images => list_images(&mut client).await,
         Command::Image { command } => match command {
             ImageCommand::Ls => list_images(&mut client).await,
             ImageCommand::Inspect { id } => {
@@ -92,7 +91,6 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Command::Stats => stats(&mut client).await,
         Command::Volume { command } => volume(&mut client, command, cli).await,
-        Command::Volumes => list_volumes(&mut client).await,
         Command::Serve(_) | Command::Validate { .. } | Command::Completions { .. } => {
             Err(Error::ConflictingServeOptions)
         }
