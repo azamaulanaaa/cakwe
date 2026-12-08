@@ -195,6 +195,10 @@ pub struct Pruned {
     pub base_disks: usize,
     /// The size of the removed base disks, in bytes.
     pub base_bytes: u64,
+    /// The number of content objects that were removed.
+    pub objects: usize,
+    /// The size of the removed content objects, in bytes.
+    pub object_bytes: u64,
 }
 
 #[cfg(test)]

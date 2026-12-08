@@ -84,6 +84,10 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                 "removed {} base disks ({} bytes)",
                 reply.base_disks, reply.base_bytes
             ))?;
+            crate::line(format!(
+                "removed {} store objects ({} bytes)",
+                reply.objects, reply.object_bytes
+            ))?;
             Ok(0)
         }
         Command::Stats { live } => {

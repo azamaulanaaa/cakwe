@@ -52,6 +52,23 @@ async fn reads_and_writes_small_objects() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[tokio::test]
+async fn lists_content_objects_with_sizes() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let first = Digest::from_bytes(b"first");
+    let second = Digest::from_bytes(b"second object");
+    store.put_bytes(&first, b"first").await?;
+    store.put_bytes(&second, b"second object").await?;
+    store.put_named("images.record", b"{}".as_slice()).await?;
+
+    let listed = store.list_content().await?;
+
+    assert_eq!(listed.len(), 2, "named objects are not content: {listed:?}");
+    assert!(listed.contains(&(first, 5)));
+    assert!(listed.contains(&(second, 13)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn copies_an_object_through_a_reader_and_writer() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::new(Arc::new(InMemory::new()));
     let bytes = b"layer bytes";

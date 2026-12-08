@@ -167,7 +167,7 @@ Pull and first-run preparation print progress lines to standard error. Each laye
 | `run [-f FILE \| IMAGE [COMMAND...]]` | Run a config file, a `--run` script, or one command in an image |
 | `pull IMAGE` | Pull an OCI image into the store |
 | `images`, `image ls\|inspect\|rm` | List, inspect (by manifest-digest ID), or remove images |
-| `prune` | Remove base disks that no indexed image needs |
+| `prune` | Remove base disks and store objects that no image needs |
 | `stats` | Print store and cache usage |
 | `volume create\|ls\|inspect\|rm\|export`, `volumes` | Manage durable volumes |
 | `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |

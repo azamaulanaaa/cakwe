@@ -459,6 +459,34 @@ impl Store {
         names.sort();
         Ok(names)
     }
+
+    /// List every content object with its size, ordered by digest.
+    ///
+    /// Content objects are the blobs under `blobs/sha256/`. Named objects are
+    /// not content and do not appear in the list.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
+    pub async fn list_content(&self) -> Result<Vec<(Digest, u64)>> {
+        let root = ObjectPath::from("blobs/sha256");
+        let mut stream = self.objects.list(Some(&root));
+        let mut objects = Vec::new();
+
+        while let Some(item) = stream.next().await {
+            let meta = item?;
+            let location = meta.location.to_string();
+            let Some(hex) = location.strip_prefix("blobs/sha256/") else {
+                continue;
+            };
+            let Ok(digest) = Digest::parse(&format!("sha256:{hex}")) else {
+                continue;
+            };
+            objects.push((digest, meta.size));
+        }
+
+        objects.sort();
+        Ok(objects)
+    }
 }
 
 /// Return the object path for a digest.

@@ -38,6 +38,9 @@ pub enum Error {
     /// An image record could not be read or written.
     #[error("the image record is not valid JSON: {0}")]
     RecordJson(#[source] serde_json::Error),
+    /// A stored image manifest is not valid JSON.
+    #[error("the stored image manifest is not valid JSON: {0}")]
+    ManifestJson(#[source] serde_json::Error),
     /// A local file operation failed.
     #[error("the manager could not read or write a local file: {0}")]
     Io(#[from] std::io::Error),
@@ -248,6 +251,7 @@ impl Error {
             Self::VmStart { .. } => "core.vm_start",
             Self::Store(_) => "core.store",
             Self::RecordJson(_) => "core.image_record_json",
+            Self::ManifestJson(_) => "core.manifest_json",
             Self::Io(_) => "core.io",
             Self::MissingImage => "core.missing_image",
             Self::InvalidImageId(_) => "core.invalid_image_id",
@@ -357,6 +361,7 @@ mod tests {
             },
             Error::Store(store),
             Error::RecordJson(json_error()?),
+            Error::ManifestJson(json_error()?),
             Error::Io(std::io::Error::other("test failure")),
             Error::MissingImage,
             Error::InvalidImageId("bad".to_owned()),

@@ -675,6 +675,8 @@ impl CakweService for Service {
         Ok(Response::new(pb::PruneReply {
             base_disks: pruned.base_disks as u64,
             base_bytes: pruned.base_bytes,
+            objects: pruned.objects as u64,
+            object_bytes: pruned.object_bytes,
         }))
     }
 

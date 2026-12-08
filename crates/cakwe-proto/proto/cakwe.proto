@@ -417,6 +417,8 @@ message PruneRequest {}
 message PruneReply {
   uint64 base_disks = 1;
   uint64 base_bytes = 2;
+  uint64 objects = 3;
+  uint64 object_bytes = 4;
 }
 
 message StatsRequest {}

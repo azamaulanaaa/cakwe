@@ -132,6 +132,10 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
                 "removed {} base disks ({} bytes)",
                 pruned.base_disks, pruned.base_bytes
             ))?;
+            line(format!(
+                "removed {} store objects ({} bytes)",
+                pruned.objects, pruned.object_bytes
+            ))?;
             Ok(0)
         }
         Command::Stats { live } => {

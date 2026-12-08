@@ -31,6 +31,7 @@ use crate::resource::{ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volum
 
 mod agent;
 mod cache;
+mod gc;
 mod image;
 mod session;
 mod snapshot;
@@ -248,28 +249,37 @@ impl Cakwe {
         Ok(())
     }
 
-    /// Remove the base disks that no indexed image needs.
+    /// Remove the base disks and content objects that no indexed image needs.
     ///
-    /// The function never touches the object store, which is shared and
-    /// content-addressed. It removes only finished base disks in the cache
-    /// directory whose manifest digest is not in the index, so an in-flight
-    /// build, a crashed build, and unrelated files stay.
+    /// The function removes only finished base disks in the cache directory
+    /// whose manifest digest is not in the index, so an in-flight build, a
+    /// crashed build, and unrelated files stay. It then removes every content
+    /// object that no indexed image reaches. It keeps the named objects: the
+    /// image records and the volumes.
     ///
-    /// Do not remove an image and then prune while a session from that image is
-    /// running: a running overlay may still read its backing file.
+    /// Do not run the function while another process pulls or runs an image.
+    /// A pull writes the content objects before it writes the index record,
+    /// so a concurrent collection can remove them. Do not remove an image and
+    /// then prune while a session from that image is running: a running overlay
+    /// may still read its backing file.
     /// # Errors
     ///
     /// Returns [`crate::Error::Store`] when a store operation fails.
     /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::ManifestJson`] when a stored manifest is not valid.
     /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn prune(&self) -> Result<Pruned> {
+        let records = image::list(&self.store).await?;
         let bases = self.cache_dir.join("bases");
-        let keep = image::list(&self.store)
-            .await?
+        let keep = records
             .iter()
             .map(|record| cache::base_key(&record.id(), self.agent.digest()))
             .collect::<HashSet<_>>();
-        cache::prune(&bases, &keep).await
+        let mut pruned = cache::prune(&bases, &keep).await?;
+        let (objects, object_bytes) = gc::collect(&self.store, &records).await?;
+        pruned.objects = objects;
+        pruned.object_bytes = object_bytes;
+        Ok(pruned)
     }
 
     /// Return every volume, ordered by name.
@@ -1733,13 +1743,22 @@ mod tests {
         std::fs::create_dir_all(&bases)?;
         let base = bases.join(format!("{}.qcow2", "a".repeat(64)));
         std::fs::write(&base, b"disk")?;
+        let orphan = cakwe_store::Digest::from_bytes(b"orphan");
+        manager
+            .store()
+            .put_bytes(&orphan, b"orphan")
+            .await
+            .map_err(Error::Store)?;
 
         assert_eq!(manager.stats().await?.base_disks, 1);
 
         let pruned = manager.prune().await?;
         assert_eq!(pruned.base_disks, 1);
         assert_eq!(pruned.base_bytes, 4);
+        assert_eq!(pruned.objects, 1);
+        assert_eq!(pruned.object_bytes, 6);
         assert!(!base.exists());
+        assert!(!manager.store().has(&orphan).await?);
         assert_eq!(manager.stats().await?.base_disks, 0);
         Ok(())
     }
