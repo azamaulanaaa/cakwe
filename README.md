@@ -8,7 +8,7 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 
 - **One-shot or multi-step runs.** You can run a single command directly. You can also run a YAML job with steps that run in order in one VM boot. The steps stop at the first failure. The process then exits with the failing step's code, or 124 after a timeout.
 - **Cached images and disks.** Cakwe pulls each layer once into a SHA-256 content-addressed store. Cakwe builds a base qcow2 disk once for each image. Each job runs on a fresh overlay disk over that base.
-- **Volumes.** You give each volume a name. A volume holds a build cache between jobs. A successful job saves its volume changes. A failed or timed-out job discards its volume changes.
+- **Volumes.** You give each volume a name. A volume holds a build cache between jobs. A successful job saves its volume changes. A failed or timed-out job discards its volume changes. A missing volume is created on first use. A mount can set the volume size.
 - **Directory snapshots.** You name a host directory in the job configuration or with `--data-dir`. Cakwe spools the directory before the job starts. The guest sees the spool-time content at the mount path. The mount is always writable in the guest. The writable disk is a private per-job copy. Cakwe discards guest writes at the end of the job. Guest writes never return to the host directory.
 - **Layered environments.** Env layers apply in this order: image, job, then step. A higher layer replaces the value below it. `env_unset` removes a name at the job or step layer. Step variables apply to one step only.
 - **Step timeouts and network control.** Step timeouts use values such as `300s`, `5m`, and `1h`. You can disable guest networking per job or for the whole server with `--no-network`.
@@ -144,6 +144,20 @@ Cakwe does not descend into an excluded directory. A negation therefore cannot i
 
 The spool step preserves empty directories, dotfiles, file modes (masked to `0o777`), and modification times. The spool step preserves symlinks as symlinks and never follows them. A FIFO, a socket, or a device file in the snapshot directory is an error. The error names the relative path. Add the path to `.cakweignore` to exclude the file.
 
+## Base disk cache
+
+Cakwe builds one bootable base disk for each image manifest and agent version. Every job from that image starts a private overlay over the base. The base is reused, so a later job does not extract the layers again.
+
+```sh
+cakwe cache ls        # KEY REFERENCE STORED_SIZE
+cakwe cache rm KEY    # remove one disk
+cakwe cache prune     # remove disks that no indexed image needs
+```
+
+`cache rm` refuses a disk that an indexed image uses. Remove the image first. `cakwe prune` is the full sweep. It removes orphaned base disks and store objects.
+
+Do not remove a base disk while a job from that image runs. The running overlay reads the base disk.
+
 ## Server mode
 
 ```sh
@@ -154,7 +168,7 @@ cakwe serve --listen 127.0.0.1:50051 --token secret
 cakwe --server http://127.0.0.1:50051 --token secret run --file cakwe.yaml
 ```
 
-The token can also come from the `CAKWE_TOKEN` environment variable. Set the token with the global `--token` option or with `serve --token`. If you set both options, the values must match. Cakwe refuses a non-loopback listen address with no token. `cakwe validate` always runs locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
+The address can also come from the `CAKWE_ADDR` environment variable. The token can also come from the `CAKWE_TOKEN` environment variable. Set the token with the global `--token` option or with `serve --token`. If you set both options, the values must match. Cakwe refuses a non-loopback listen address with no token. `cakwe validate` always runs locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
 
 ## Command reference
 
@@ -168,7 +182,7 @@ Pull and first-run preparation print progress lines to standard error. Each laye
 | `pull IMAGE` | Pull an OCI image into the store |
 | `image ls\|inspect\|rm` | List, inspect (by manifest-digest ID), or remove images |
 | `prune` | Remove base disks and store objects that no image needs |
-| `stats` | Stream realtime stats from the active server job |
+| `stats` | Stream realtime stats from the active server job (needs a server) |
 | `volume create\|ls\|inspect\|rm\|export` | Manage durable volumes |
 | `cache ls\|rm\|prune` | List, remove, or prune the prepared base disk cache |
 | `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |
