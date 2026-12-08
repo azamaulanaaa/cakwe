@@ -27,15 +27,18 @@ pub(crate) struct Cli {
 
     /// Send commands to a cakwe server instead of a local store.
     ///
-    /// Use a value such as `http://127.0.0.1:50051`. The environment
-    /// variable `CAKWE_SERVER` sets the same value. Without this
-    /// option, the commands run in this process against the local store.
-    #[arg(long, env = "CAKWE_SERVER", value_name = "URL")]
+    /// Use a value such as `http://127.0.0.1:50051` or `127.0.0.1:50051`.
+    /// The environment variable `CAKWE_ADDR` sets the same value. When the
+    /// value is set, cakwe acts as a client and connects to that address.
+    /// Without this option, the commands run in this process against the
+    /// local store.
+    #[arg(long, env = "CAKWE_ADDR", value_name = "URL")]
     pub(crate) server: Option<String>,
 
     /// The bearer token for the cakwe server.
     ///
-    /// The environment variable `CAKWE_TOKEN` sets the same value. For
+    /// The environment variable `CAKWE_TOKEN` sets the same value. A server
+    /// and a client can both read the token from the environment. For
     /// the `serve` command, this value is the token that clients must
     /// send. The `serve` command also accepts `--token` after `serve`.
     #[arg(

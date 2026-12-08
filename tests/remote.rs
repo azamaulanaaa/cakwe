@@ -29,15 +29,27 @@ fn run_cakwe(
     args: &[&str],
     stdin_text: Option<&str>,
 ) -> Result<Output, Box<dyn std::error::Error>> {
+    run_cakwe_with_env(args, stdin_text, &[])
+}
+
+/// Run the `cakwe` binary with the given arguments and extra environment.
+fn run_cakwe_with_env(
+    args: &[&str],
+    stdin_text: Option<&str>,
+    envs: &[(&str, &str)],
+) -> Result<Output, Box<dyn std::error::Error>> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cakwe"));
     command
         .args(args)
         .env_remove("CAKWE_VM_WORKER")
-        .env_remove("CAKWE_SERVER")
+        .env_remove("CAKWE_ADDR")
         .env_remove("CAKWE_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (name, value) in envs {
+        command.env(name, value);
+    }
     let mut child = command.spawn()?;
     if let Some(text) = stdin_text {
         child
@@ -90,7 +102,7 @@ fn start_server(
         .arg("--listen")
         .arg(format!("127.0.0.1:{port}"))
         .env_remove("CAKWE_VM_WORKER")
-        .env_remove("CAKWE_SERVER")
+        .env_remove("CAKWE_ADDR")
         .env_remove("CAKWE_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -221,6 +233,26 @@ fn remote_volume_export_writes_a_directory() -> TestResult {
         "an empty volume exports an empty directory"
     );
 
+    let _removed = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn addr_and_token_env_select_the_server() -> TestResult {
+    let (_server, dir, url) = start_server("env", Some("secret"))?;
+    let addr = url.strip_prefix("http://").unwrap_or(&url);
+
+    let output = run_cakwe_with_env(
+        &["images"],
+        None,
+        &[("CAKWE_ADDR", addr), ("CAKWE_TOKEN", "secret")],
+    )?;
+
+    assert!(output.status.success(), "stderr: {output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "ID REFERENCE PLATFORM LAYER_BYTES"
+    );
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())
 }

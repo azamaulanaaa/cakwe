@@ -134,12 +134,13 @@ impl tonic::service::Interceptor for AuthInterceptor {
     }
 }
 
-/// Connect to the server from the `--server` option.
+/// Connect to the server from the `--server` option or `CAKWE_ADDR`.
 async fn connect(cli: &Cli) -> Result<Client> {
-    let endpoint = cli
+    let server = cli
         .server
-        .clone()
+        .as_deref()
         .ok_or_else(|| Error::RemoteUnavailable("no server address".to_owned()))?;
+    let endpoint = endpoint_text(server);
     let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())
         .map_err(|error| Error::RemoteUnavailable(format!("{endpoint}: {error}")))?
         .connect()
@@ -149,6 +150,18 @@ async fn connect(cli: &Cli) -> Result<Client> {
         channel,
         AuthInterceptor(cli.token.clone()),
     ))
+}
+
+/// Return the endpoint text for `value`.
+///
+/// A value with no scheme gets the `http` scheme, so `127.0.0.1:50051`
+/// and `http://127.0.0.1:50051` both work.
+fn endpoint_text(value: &str) -> String {
+    if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("http://{value}")
+    }
 }
 
 /// Convert a response with a status error to the reply message.
@@ -548,7 +561,7 @@ mod tests {
     use cakwe_core::JobReport;
     use cakwe_proto::pb;
 
-    use super::job_finished_lines;
+    use super::{endpoint_text, job_finished_lines};
     use crate::wire::job_report_from_proto;
 
     /// Build one job report with one step report.
@@ -584,6 +597,19 @@ mod tests {
             host_delta_bytes: None,
             cpu_peak_percent: 90.0,
         })
+    }
+
+    #[test]
+    fn endpoint_text_adds_a_missing_scheme() {
+        assert_eq!(endpoint_text("127.0.0.1:50051"), "http://127.0.0.1:50051");
+        assert_eq!(
+            endpoint_text("http://127.0.0.1:50051"),
+            "http://127.0.0.1:50051"
+        );
+        assert_eq!(
+            endpoint_text("https://cakwe.example"),
+            "https://cakwe.example"
+        );
     }
 
     #[test]
