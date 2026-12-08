@@ -309,16 +309,11 @@ pub struct SnapshotMount {
     /// against the current directory. An absolute value is valid.
     pub dir: String,
     /// The absolute path inside the guest.
+    ///
+    /// The snapshot mount is always writable in the guest. The guest
+    /// writes to a private per-job copy. The manager discards the copy
+    /// at the end of the job. The host directory never changes.
     pub path: String,
-    /// Mount the snapshot read-only. Set this field to `false` for a writable
-    /// copy. The default is `true`. The writable copy exists for the job only.
-    #[serde(default = "default_read_only")]
-    pub read_only: bool,
-}
-
-/// Return the default value for a snapshot mount read-only flag.
-fn default_read_only() -> bool {
-    true
 }
 
 /// One volume that a step mounts.

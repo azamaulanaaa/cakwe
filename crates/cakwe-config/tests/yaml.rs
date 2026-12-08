@@ -66,7 +66,6 @@ resources:
 data_disks:
   - dir: fixtures
     path: /data
-    read_only: false
 steps:
   - name: test
     run: cargo test --locked
@@ -115,7 +114,6 @@ steps:
         assert_eq!(data_disks.len(), 1);
         assert_eq!(data_disks[0].dir, "fixtures");
         assert_eq!(data_disks[0].path, "/data");
-        assert!(!data_disks[0].read_only);
 
         assert_eq!(steps.len(), 2);
         let test = &steps[0];
@@ -157,27 +155,21 @@ steps:
 }
 
 #[test]
-fn read_only_snapshot_mount_defaults_to_true() -> Result<(), Error> {
+fn reject_a_snapshot_mount_with_a_read_only_field() {
     let yaml = r#"
 version: "1"
 image: alpine
 data_disks:
   - dir: fixtures
     path: /data
-steps:
-  - name: read
-    cmd: ["cat", "/data/hello.txt"]
+    read_only: true
+steps: []
 "#;
 
-    let mut seen_version_1 = false;
-    if let CakweConfig::V1 { data_disks, .. } = CakweConfig::from_yaml(yaml)? {
-        seen_version_1 = true;
-        assert_eq!(data_disks.len(), 1);
-        assert!(data_disks[0].read_only);
-    }
-    assert!(seen_version_1, "the test expects version 1");
-
-    Ok(())
+    assert!(
+        CakweConfig::from_yaml(yaml).is_err(),
+        "a snapshot mount must contain no `read_only` field"
+    );
 }
 
 #[test]
