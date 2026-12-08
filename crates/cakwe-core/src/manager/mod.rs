@@ -32,6 +32,7 @@ use crate::resource::{
 };
 
 mod agent;
+mod async_session;
 mod cache;
 mod image;
 mod session;
@@ -42,6 +43,7 @@ mod vm;
 mod volume;
 
 use agent::Agent;
+pub use async_session::AsyncVmSession;
 use image::ImageRecord;
 pub use session::VmSession;
 use session::{SessionDisks, SessionEnv};
@@ -1281,6 +1283,7 @@ mod tests {
         assert_bounds::<crate::monitoring::StepReport>();
         assert_bounds::<crate::monitoring::VmMonitorSample>();
         assert_send::<VmSession>();
+        assert_bounds::<AsyncVmSession>();
     }
 
     /// Build one step report with the given step name.

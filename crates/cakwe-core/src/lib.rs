@@ -173,7 +173,7 @@ pub use job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
     StepResult, VolumeMount,
 };
-pub use manager::{Cakwe, CakweBuilder, RunOptions, VmSession};
+pub use manager::{AsyncVmSession, Cakwe, CakweBuilder, RunOptions, VmSession};
 pub use monitoring::{
     CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,
     MountSnapshot, MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation,
