@@ -91,6 +91,25 @@ pub struct Volume {
     pub stored_bytes: u64,
 }
 
+/// One prepared base disk in the cache.
+///
+/// A base disk is the bootable qcow2 for one image manifest and agent.
+/// `key` is the cache file stem. The manager can rebuild the disk from
+/// the stored image when it is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BaseDisk {
+    /// The cache key: 64 hex characters.
+    pub key: String,
+    /// The size of the qcow2 file in bytes.
+    pub stored_bytes: u64,
+    /// The reference of an indexed image that uses the disk.
+    ///
+    /// The value is `None` when no indexed image uses the disk and
+    /// [`crate::Cakwe::prune_base_disks`] can remove it.
+    pub reference: Option<String>,
+}
+
 /// A volume that the manager wrote to a host directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

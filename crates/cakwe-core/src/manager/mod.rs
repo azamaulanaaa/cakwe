@@ -27,7 +27,9 @@ use crate::job::{
     StepResult, VolumeMount,
 };
 use crate::monitoring::StepReport;
-use crate::resource::{ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName};
+use crate::resource::{
+    BaseDisk, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
+};
 
 mod agent;
 mod cache;
@@ -270,16 +272,100 @@ impl Cakwe {
     /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn prune(&self) -> Result<Pruned> {
         let records = image::list(&self.store).await?;
+        let mut pruned = self.prune_bases(&records).await?;
+        let (objects, object_bytes) = gc::collect(&self.store, &records).await?;
+        pruned.objects = objects;
+        pruned.object_bytes = object_bytes;
+        Ok(pruned)
+    }
+
+    /// Return every prepared base disk, ordered by key.
+    ///
+    /// The record names the reference of the indexed image that uses the
+    /// disk. The reference is `None` when no indexed image uses the disk.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    pub async fn base_disks(&self) -> Result<Vec<BaseDisk>> {
+        let records = image::list(&self.store).await?;
+        let references = records
+            .iter()
+            .map(|record| {
+                (
+                    cache::base_key(&record.id(), self.agent.digest()),
+                    record.reference.clone(),
+                )
+            })
+            .collect();
+        cache::base_disks(&self.cache_dir.join("bases"), &references).await
+    }
+
+    /// Remove one prepared base disk by key.
+    ///
+    /// The key comes from [`Cakwe::base_disks`]. The function refuses a disk
+    /// that an indexed image uses. Remove the image first.
+    ///
+    /// Do not remove a disk while a session that booted from it is running.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidBaseDiskKey`] when the key is not 64 hex
+    /// characters.
+    /// Returns [`crate::Error::BaseDiskInUse`] when an indexed image uses the
+    /// disk.
+    /// Returns [`crate::Error::BaseDiskNotFound`] when the disk is not cached.
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    pub async fn remove_base_disk(&self, key: &str) -> Result<()> {
+        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::InvalidBaseDiskKey(key.to_owned()));
+        }
+        let key = key.to_ascii_lowercase();
+        let records = image::list(&self.store).await?;
+        if let Some(record) = records
+            .iter()
+            .find(|record| cache::base_key(&record.id(), self.agent.digest()) == key)
+        {
+            return Err(Error::BaseDiskInUse {
+                key,
+                reference: record.reference.clone(),
+            });
+        }
+
+        let bases = self.cache_dir.join("bases");
+        if !tokio::fs::try_exists(cache::base_path(&bases, &key)).await? {
+            return Err(Error::BaseDiskNotFound(key));
+        }
+        cache::remove_base(&bases, &key).await
+    }
+
+    /// Remove the prepared base disks that no indexed image needs.
+    ///
+    /// The function keeps an in-flight build and a crashed build, because
+    /// only a finished `.qcow2` file counts.
+    ///
+    /// Do not remove an image and then prune while a session from that image
+    /// is running: a running overlay may still read its backing file.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    pub async fn prune_base_disks(&self) -> Result<Pruned> {
+        let records = image::list(&self.store).await?;
+        self.prune_bases(&records).await
+    }
+
+    /// Remove the base disks that no record in `records` needs.
+    async fn prune_bases(&self, records: &[ImageRecord]) -> Result<Pruned> {
         let bases = self.cache_dir.join("bases");
         let keep = records
             .iter()
             .map(|record| cache::base_key(&record.id(), self.agent.digest()))
             .collect::<HashSet<_>>();
-        let mut pruned = cache::prune(&bases, &keep).await?;
-        let (objects, object_bytes) = gc::collect(&self.store, &records).await?;
-        pruned.objects = objects;
-        pruned.object_bytes = object_bytes;
-        Ok(pruned)
+        cache::prune(&bases, &keep).await
     }
 
     /// Return every volume, ordered by name.
@@ -1751,6 +1837,11 @@ mod tests {
             .map_err(Error::Store)?;
 
         assert_eq!(manager.stats().await?.base_disks, 1);
+        let disks = manager.base_disks().await?;
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].key, "a".repeat(64));
+        assert_eq!(disks[0].reference, None);
+        assert_eq!(disks[0].stored_bytes, 4);
 
         let pruned = manager.prune().await?;
         assert_eq!(pruned.base_disks, 1);
@@ -1760,6 +1851,62 @@ mod tests {
         assert!(!base.exists());
         assert!(!manager.store().has(&orphan).await?);
         assert_eq!(manager.stats().await?.base_disks, 0);
+        assert!(manager.base_disks().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removes_a_base_disk_by_key() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let bases = manager.cache_dir().join("bases");
+        std::fs::create_dir_all(&bases)?;
+        let key = "b".repeat(64);
+        let base = bases.join(format!("{key}.qcow2"));
+        std::fs::write(&base, b"disk")?;
+
+        assert!(matches!(
+            manager.remove_base_disk("bad").await,
+            Err(Error::InvalidBaseDiskKey(_))
+        ));
+        assert!(matches!(
+            manager.remove_base_disk(&"c".repeat(64)).await,
+            Err(Error::BaseDiskNotFound(_))
+        ));
+
+        manager.remove_base_disk(&key).await?;
+        assert!(!base.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_a_base_disk_of_an_indexed_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let record = image::ImageRecord {
+            reference: "docker.io/library/alpine:3.22".to_owned(),
+            platform: "linux/amd64".to_owned(),
+            manifest: cakwe_store::Digest::from_bytes(b"manifest"),
+            layers: Vec::new(),
+            size: 0,
+            env: Vec::new(),
+        };
+        image::save(&manager.store, &record).await?;
+        let key = cache::base_key(&record.id(), manager.agent.digest());
+        let bases = manager.cache_dir().join("bases");
+        std::fs::create_dir_all(&bases)?;
+        std::fs::write(bases.join(format!("{key}.qcow2")), b"disk")?;
+
+        let disks = manager.base_disks().await?;
+        assert_eq!(disks.len(), 1);
+        assert_eq!(
+            disks[0].reference.as_deref(),
+            Some("docker.io/library/alpine:3.22")
+        );
+        assert!(matches!(
+            manager.remove_base_disk(&key).await,
+            Err(Error::BaseDiskInUse { .. })
+        ));
         Ok(())
     }
 }

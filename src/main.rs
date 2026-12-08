@@ -19,7 +19,7 @@ use cakwe_config::CakweConfig;
 use cakwe_core::{Cakwe, ImageId, VolumeName};
 use clap::Parser;
 
-use cli::{Cli, Command, ImageCommand, RunArgs, VolumeCommand};
+use cli::{CacheCommand, Cli, Command, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
 
 fn main() -> ExitCode {
@@ -140,6 +140,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Command::Stats => Err(Error::StatsNeedsServer),
         Command::Volume { command } => volume(cli, command).await,
+        Command::Cache { command } => cache(cli, command).await,
         Command::Validate { file } => {
             let _config = read_config(file).await?;
             line(format!(
@@ -414,6 +415,41 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// Run one cache command.
+async fn cache(cli: &Cli, command: &CacheCommand) -> Result<i32> {
+    let cakwe = cakwe(cli)?;
+    match command {
+        CacheCommand::Ls => {
+            let disks = cakwe.base_disks().await?;
+            let rows = disks
+                .iter()
+                .map(|disk| {
+                    vec![
+                        disk.key.clone(),
+                        disk.reference.clone().unwrap_or_else(|| "-".to_owned()),
+                        table::human_bytes(disk.stored_bytes),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            for text in table::format(&["KEY", "REFERENCE", "STORED_SIZE"], &rows) {
+                line(text)?;
+            }
+        }
+        CacheCommand::Rm { key } => {
+            cakwe.remove_base_disk(key).await?;
+            line(format!("removed base disk {key}"))?;
+        }
+        CacheCommand::Prune => {
+            let pruned = cakwe.prune_base_disks().await?;
+            line(format!(
+                "removed {} base disks ({} bytes)",
+                pruned.base_disks, pruned.base_bytes
+            ))?;
+        }
+    }
+    Ok(0)
 }
 
 /// List volumes.

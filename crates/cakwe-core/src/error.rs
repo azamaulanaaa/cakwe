@@ -91,6 +91,20 @@ pub enum Error {
         /// The size of the stored volume.
         actual: u64,
     },
+    /// The text is not a base disk key.
+    #[error("`{0}` is not a base disk key. Use the 64 hex characters from `cakwe cache ls`.")]
+    InvalidBaseDiskKey(String),
+    /// The base disk is not in the cache.
+    #[error("the base disk `{0}` is not in the cache")]
+    BaseDiskNotFound(String),
+    /// An indexed image uses the base disk.
+    #[error("the base disk `{key}` belongs to the image `{reference}`. Remove the image first.")]
+    BaseDiskInUse {
+        /// The base disk key.
+        key: String,
+        /// The image reference.
+        reference: String,
+    },
     /// A step mounts a volume that the VM did not attach.
     #[error("the volume `{volume}` is not attached to VM `{vm}`")]
     VolumeNotAttached {
@@ -262,6 +276,9 @@ impl Error {
             Self::VolumeBusy(_) => "core.volume_busy",
             Self::VolumeSizeConflict { .. } => "core.volume_size_conflict",
             Self::VolumeSizeMismatch { .. } => "core.volume_size_mismatch",
+            Self::InvalidBaseDiskKey(_) => "core.invalid_base_disk_key",
+            Self::BaseDiskNotFound(_) => "core.base_disk_not_found",
+            Self::BaseDiskInUse { .. } => "core.base_disk_in_use",
             Self::VolumeNotAttached { .. } => "core.volume_not_attached",
             Self::AgentNotStarted { .. } => "core.agent_not_started",
             Self::VolumeMount { .. } => "core.volume_mount",
@@ -379,6 +396,12 @@ mod tests {
                 volume: volume.clone(),
                 wanted: cakwe_disk::MIN_IMAGE_SIZE,
                 actual: 2 * cakwe_disk::MIN_IMAGE_SIZE,
+            },
+            Error::InvalidBaseDiskKey("bad".to_owned()),
+            Error::BaseDiskNotFound("a".repeat(64)),
+            Error::BaseDiskInUse {
+                key: "a".repeat(64),
+                reference: "docker.io/library/alpine:3.22".to_owned(),
             },
             Error::VolumeNotAttached {
                 volume: volume.clone(),

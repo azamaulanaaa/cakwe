@@ -773,6 +773,50 @@ impl CakweService for Service {
             name: name.to_string(),
         }))
     }
+
+    async fn list_base_disks(
+        &self,
+        _request: Request<pb::ListBaseDisksRequest>,
+    ) -> std::result::Result<Response<pb::ListBaseDisksReply>, Status> {
+        eprintln!("{}", rpc_log_line("list_base_disks", None));
+        let disks = self
+            .cakwe
+            .base_disks()
+            .await
+            .map_err(|error| fail(Error::Core(error)))?;
+        Ok(Response::new(pb::ListBaseDisksReply {
+            disks: disks.iter().map(wire::base_disk_to_proto).collect(),
+        }))
+    }
+
+    async fn remove_base_disk(
+        &self,
+        request: Request<pb::RemoveBaseDiskRequest>,
+    ) -> std::result::Result<Response<pb::RemoveBaseDiskReply>, Status> {
+        let key = request.into_inner().key;
+        eprintln!("{}", rpc_log_line("remove_base_disk", Some(key.as_str())));
+        self.cakwe
+            .remove_base_disk(&key)
+            .await
+            .map_err(|error| fail(Error::Core(error)))?;
+        Ok(Response::new(pb::RemoveBaseDiskReply { key }))
+    }
+
+    async fn prune_base_disks(
+        &self,
+        _request: Request<pb::PruneBaseDisksRequest>,
+    ) -> std::result::Result<Response<pb::PruneBaseDisksReply>, Status> {
+        eprintln!("{}", rpc_log_line("prune_base_disks", None));
+        let pruned = self
+            .cakwe
+            .prune_base_disks()
+            .await
+            .map_err(|error| fail(Error::Core(error)))?;
+        Ok(Response::new(pb::PruneBaseDisksReply {
+            base_disks: pruned.base_disks as u64,
+            base_bytes: pruned.base_bytes,
+        }))
+    }
 }
 
 #[cfg(test)]

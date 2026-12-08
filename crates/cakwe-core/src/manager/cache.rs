@@ -1,6 +1,6 @@
 //! Cache stage: one base qcow2 per image manifest.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cakwe_disk::DiskBuilder;
@@ -10,7 +10,7 @@ use cakwe_store::{Digest, Store};
 use super::agent::Agent;
 use super::image::ImageRecord;
 use crate::error::{Error, Result};
-use crate::resource::{ImageId, Pruned};
+use crate::resource::{BaseDisk, ImageId, Pruned};
 
 /// The suffix of a finished base disk.
 const SUFFIX: &str = ".qcow2";
@@ -112,9 +112,14 @@ pub(crate) async fn base_disk(
     Ok(path)
 }
 
+/// Return the path of the finished base disk for `key`.
+pub(crate) fn base_path(bases: &Path, key: &str) -> PathBuf {
+    bases.join(format!("{key}{SUFFIX}"))
+}
+
 /// Remove the base disk for `key`, if it exists.
 pub(crate) async fn remove_base(bases: &Path, key: &str) -> Result<()> {
-    let path = bases.join(format!("{key}{SUFFIX}"));
+    let path = base_path(bases, key);
     match tokio::fs::remove_file(&path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -139,6 +144,37 @@ pub(crate) async fn base_stats(bases: &Path) -> Result<(usize, u64)> {
         }
     }
     Ok((count, bytes))
+}
+
+/// Return every finished base disk, ordered by key.
+///
+/// `references` maps a base key to the reference of an indexed image.
+/// A disk with no entry is not in the index and can be pruned.
+pub(crate) async fn base_disks(
+    bases: &Path,
+    references: &HashMap<String, String>,
+) -> Result<Vec<BaseDisk>> {
+    let mut disks = Vec::new();
+    let mut entries = match tokio::fs::read_dir(bases).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(disks),
+        Err(error) => return Err(error.into()),
+    };
+
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let Some(stem) = base_stem(&path) else {
+            continue;
+        };
+        disks.push(BaseDisk {
+            key: stem.to_owned(),
+            stored_bytes: entry.metadata().await?.len(),
+            reference: references.get(stem).cloned(),
+        });
+    }
+
+    disks.sort_by(|left, right| left.key.cmp(&right.key));
+    Ok(disks)
 }
 
 /// Remove the base disks whose manifest digest is not in `keep`.

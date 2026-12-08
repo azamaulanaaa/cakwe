@@ -97,6 +97,13 @@ pub(crate) enum Command {
         command: VolumeCommand,
     },
 
+    /// Manage the prepared base disk cache.
+    Cache {
+        /// The cache command to run.
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+
     /// Read and check a configuration file. The command runs no job.
     Validate {
         /// The configuration file path. Use `-` to read the standard input.
@@ -309,6 +316,24 @@ pub(crate) enum VolumeCommand {
     },
 }
 
+/// One cache command.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum CacheCommand {
+    /// List the prepared base disks.
+    #[command(alias = "list")]
+    Ls,
+
+    /// Remove one prepared base disk.
+    #[command(alias = "remove")]
+    Rm {
+        /// The base disk key from `cakwe cache ls`.
+        key: String,
+    },
+
+    /// Remove the prepared base disks that no indexed image needs.
+    Prune,
+}
+
 impl Cli {
     /// Return the store directory. Return the default directory when the
     /// command line and the environment set no directory.
@@ -373,7 +398,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{Cli, Command, ImageCommand, parse_timeout, xdg_dir};
+    use super::{CacheCommand, Cli, Command, ImageCommand, parse_timeout, xdg_dir};
 
     #[test]
     fn parses_global_directories() -> Result<(), clap::Error> {
@@ -502,6 +527,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["cakwe", "data-disk", "ls"]).is_err(),
             "the old data disk command must fail as an unknown command"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_cache_commands() -> Result<(), clap::Error> {
+        let list = Cli::try_parse_from(["cakwe", "cache", "ls"])?;
+        assert_eq!(
+            list.command,
+            Command::Cache {
+                command: CacheCommand::Ls
+            }
+        );
+
+        let remove = Cli::try_parse_from(["cakwe", "cache", "rm", "abc"])?;
+        assert_eq!(
+            remove.command,
+            Command::Cache {
+                command: CacheCommand::Rm {
+                    key: "abc".to_owned()
+                }
+            }
         );
         Ok(())
     }

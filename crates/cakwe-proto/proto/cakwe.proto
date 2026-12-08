@@ -57,6 +57,15 @@ service Cakwe {
   // Remove one volume and the data in the volume.
   rpc RemoveVolume(RemoveVolumeRequest) returns (RemoveVolumeReply);
 
+  // List every prepared base disk.
+  rpc ListBaseDisks(ListBaseDisksRequest) returns (ListBaseDisksReply);
+
+  // Remove one prepared base disk.
+  rpc RemoveBaseDisk(RemoveBaseDiskRequest) returns (RemoveBaseDiskReply);
+
+  // Remove the prepared base disks that no indexed image needs.
+  rpc PruneBaseDisks(PruneBaseDisksRequest) returns (PruneBaseDisksReply);
+
 }
 
 // One environment variable. The repeated entry form keeps the order of
@@ -462,4 +471,34 @@ message RemoveVolumeRequest {
 
 message RemoveVolumeReply {
   string name = 1;
+}
+
+// One prepared base disk in the cache.
+message BaseDisk {
+  string key = 1;
+  uint64 stored_bytes = 2;
+  // The reference of an indexed image that uses the disk. The field is
+  // absent when no indexed image uses the disk.
+  optional string reference = 3;
+}
+
+message ListBaseDisksRequest {}
+
+message ListBaseDisksReply {
+  repeated BaseDisk disks = 1;
+}
+
+message RemoveBaseDiskRequest {
+  string key = 1;
+}
+
+message RemoveBaseDiskReply {
+  string key = 1;
+}
+
+message PruneBaseDisksRequest {}
+
+message PruneBaseDisksReply {
+  uint64 base_disks = 1;
+  uint64 base_bytes = 2;
 }

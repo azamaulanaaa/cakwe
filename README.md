@@ -170,6 +170,7 @@ Pull and first-run preparation print progress lines to standard error. Each laye
 | `prune` | Remove base disks and store objects that no image needs |
 | `stats` | Stream realtime stats from the active server job |
 | `volume create\|ls\|inspect\|rm\|export` | Manage durable volumes |
+| `cache ls\|rm\|prune` | List, remove, or prune the prepared base disk cache |
 | `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |
 | `serve [--listen ADDR] [--no-network] [--token TOKEN]` | Start the gRPC server (default `127.0.0.1:50051`) |
 | `completions SHELL` | Print a shell completion script for `SHELL` to standard output |

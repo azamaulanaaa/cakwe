@@ -168,6 +168,24 @@ fn remote_images_volume_and_stats() -> TestResult {
     let stdout = String::from_utf8_lossy(&stats.stdout);
     assert!(stdout.contains("STEP"), "stdout: {stdout}");
 
+    let cache = run_cakwe(&["--server", &url, "cache", "ls"], None)?;
+    assert!(cache.status.success(), "stderr: {cache:?}");
+    assert!(
+        String::from_utf8_lossy(&cache.stdout).contains("KEY"),
+        "stdout: {cache:?}"
+    );
+
+    let bases = dir.join("cache").join("bases");
+    std::fs::create_dir_all(&bases)?;
+    let key = "d".repeat(64);
+    std::fs::write(bases.join(format!("{key}.qcow2")), b"disk")?;
+    let removed = run_cakwe(&["--server", &url, "cache", "rm", &key], None)?;
+    assert!(removed.status.success(), "stderr: {removed:?}");
+    assert!(!bases.join(format!("{key}.qcow2")).exists());
+
+    let pruned = run_cakwe(&["--server", &url, "cache", "prune"], None)?;
+    assert!(pruned.status.success(), "stderr: {pruned:?}");
+
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())
 }

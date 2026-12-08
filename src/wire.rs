@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use cakwe_config::CakweConfig;
 use cakwe_core::{
-    HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome, OutputStream,
-    ProgressEvent, Resources, SnapshotMount, Step, StepOutputChunk, StepReport, StepResult,
-    VmMonitorSample, Volume, VolumeMount, VolumeName,
+    BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome,
+    OutputStream, ProgressEvent, Resources, SnapshotMount, Step, StepOutputChunk, StepReport,
+    StepResult, VmMonitorSample, Volume, VolumeMount, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -854,6 +854,15 @@ pub(crate) fn volume_to_proto(volume: &Volume) -> cakwe_proto::pb::Volume {
     cakwe_proto::pb::Volume {
         name: volume.name.as_str().to_owned(),
         stored_bytes: volume.stored_bytes,
+    }
+}
+
+/// Convert one base disk record to a wire base disk.
+pub(crate) fn base_disk_to_proto(disk: &BaseDisk) -> cakwe_proto::pb::BaseDisk {
+    cakwe_proto::pb::BaseDisk {
+        key: disk.key.clone(),
+        stored_bytes: disk.stored_bytes,
+        reference: disk.reference.clone(),
     }
 }
 

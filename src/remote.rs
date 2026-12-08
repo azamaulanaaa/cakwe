@@ -12,7 +12,7 @@ use cakwe_proto::pb;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
-use crate::cli::{Cli, Command, ImageCommand, RunArgs, VolumeCommand};
+use crate::cli::{CacheCommand, Cli, Command, ImageCommand, RunArgs, VolumeCommand};
 use crate::convert;
 use crate::error::{Error, Result};
 use crate::wire;
@@ -91,6 +91,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Command::Stats => stats(&mut client).await,
         Command::Volume { command } => volume(&mut client, command, cli).await,
+        Command::Cache { command } => cache(&mut client, command).await,
         Command::Serve(_) | Command::Validate { .. } | Command::Completions { .. } => {
             Err(Error::ConflictingServeOptions)
         }
@@ -537,6 +538,58 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
             Err(remote_missing("export completion"))
         }
     }
+}
+
+/// Run one cache command on the server.
+async fn cache(client: &mut Client, command: &CacheCommand) -> Result<i32> {
+    match command {
+        CacheCommand::Ls => list_base_disks(client).await,
+        CacheCommand::Rm { key } => {
+            let reply = call(
+                client
+                    .remove_base_disk(Request::new(pb::RemoveBaseDiskRequest { key: key.clone() }))
+                    .await,
+            )?;
+            crate::line(format!("removed base disk {}", reply.key))?;
+            Ok(0)
+        }
+        CacheCommand::Prune => {
+            let reply = call(
+                client
+                    .prune_base_disks(Request::new(pb::PruneBaseDisksRequest {}))
+                    .await,
+            )?;
+            crate::line(format!(
+                "removed {} base disks ({} bytes)",
+                reply.base_disks, reply.base_bytes
+            ))?;
+            Ok(0)
+        }
+    }
+}
+
+/// List the prepared base disks from the server.
+async fn list_base_disks(client: &mut Client) -> Result<i32> {
+    let reply = call(
+        client
+            .list_base_disks(Request::new(pb::ListBaseDisksRequest {}))
+            .await,
+    )?;
+    let rows = reply
+        .disks
+        .iter()
+        .map(|disk| {
+            vec![
+                disk.key.clone(),
+                disk.reference.clone().unwrap_or_else(|| "-".to_owned()),
+                crate::table::human_bytes(disk.stored_bytes),
+            ]
+        })
+        .collect::<Vec<_>>();
+    for text in crate::table::format(&["KEY", "REFERENCE", "STORED_SIZE"], &rows) {
+        crate::line(text)?;
+    }
+    Ok(0)
 }
 
 /// List volumes from the server.
