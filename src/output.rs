@@ -7,6 +7,8 @@
 //! Guest lines have no prefix. The streams stay apart that way.
 //! A header line on standard error comes before guest stderr.
 //! The header marks the start of the guest stderr block.
+//! One shared terminal lock serializes guest writes and app
+//! lines. A header and the guest bytes after it stay together.
 //! The printer receives chunks during a step.
 //! A first stderr chunk triggers the header line once.
 //! The finish call prints no guest bytes again for a streamed step.
@@ -15,7 +17,7 @@
 //! The finish call prints no report line without a report.
 
 use std::io::{IsTerminal, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cakwe_core::{OutputStream, StepReport};
 
@@ -52,6 +54,11 @@ pub(crate) struct StepOutput<'a> {
 pub(crate) struct StepPrinter<W: Write = std::io::Stdout> {
     /// The renderer for app lines on standard error.
     renderer: Arc<TerminalProgress>,
+    /// The shared terminal lock from the renderer.
+    ///
+    /// Guest writes take this lock. App lines take it too. One
+    /// write unit never lands inside another write unit.
+    terminal_lock: Arc<Mutex<()>>,
     /// The writer for guest bytes on standard output.
     writer: W,
     /// The writer is a terminal. A terminal gets a completed line.
@@ -71,8 +78,10 @@ pub(crate) struct StepPrinter<W: Write = std::io::Stdout> {
 impl StepPrinter<std::io::Stdout> {
     /// Create a printer for the process standard output.
     pub(crate) fn new(renderer: Arc<TerminalProgress>) -> Self {
+        let terminal_lock = renderer.terminal_lock();
         Self {
             renderer,
+            terminal_lock,
             terminal: std::io::stdout().is_terminal(),
             writer: std::io::stdout(),
             current_index: None,
@@ -102,10 +111,12 @@ impl<W: Write> StepPrinter<W> {
         if self.current_index != Some(index) {
             self.reset_step(index);
         }
+        let lock = self.terminal_lock.clone();
+        let _terminal = lock.lock().ok();
         if stream == OutputStream::Stderr {
             if !self.stderr_header_printed {
                 self.renderer
-                    .print_line(&format!("[cakwe] step {index} ({label}) stderr:"));
+                    .print_line_held(&format!("[cakwe] step {index} ({label}) stderr:"));
                 self.stderr_header_printed = true;
             }
             self.streamed_stderr = true;
@@ -178,16 +189,25 @@ impl<W: Write> StepPrinter<W> {
     /// Write one guest block to standard output. Complete the line
     /// on a terminal when the block lacks a trailing newline.
     fn write_block(&mut self, bytes: &[u8]) -> Result<()> {
+        let lock = self.terminal_lock.clone();
+        let _terminal = lock.lock().ok();
         self.writer.write_all(bytes)?;
         self.writer.flush()?;
         self.last_byte = bytes.last().copied();
-        self.complete_line(self.last_byte)
+        self.complete_line_held(self.last_byte)
     }
 
     /// End the line when the guest bytes lack a trailing newline.
     ///
     /// A pipe keeps guest bytes exact. Only a terminal gets the newline.
     fn complete_line(&mut self, last: Option<u8>) -> Result<()> {
+        let lock = self.terminal_lock.clone();
+        let _terminal = lock.lock().ok();
+        self.complete_line_held(last)
+    }
+
+    /// End the line with the terminal lock held.
+    fn complete_line_held(&mut self, last: Option<u8>) -> Result<()> {
         if self.terminal && last.is_some_and(|byte| byte != b'\n') {
             self.writer.write_all(b"\n")?;
             self.writer.flush()?;
@@ -233,8 +253,11 @@ mod tests {
 
     /// Create a printer with an in-memory writer.
     fn printer() -> StepPrinter<Vec<u8>> {
+        let renderer = TerminalProgress::from_env(false, false);
+        let terminal_lock = renderer.terminal_lock();
         StepPrinter {
-            renderer: TerminalProgress::from_env(false, false),
+            renderer,
+            terminal_lock,
             writer: Vec::new(),
             terminal: false,
             current_index: None,

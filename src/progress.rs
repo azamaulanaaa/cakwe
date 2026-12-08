@@ -58,6 +58,11 @@ struct State {
 }
 
 /// A progress renderer for standard error.
+///
+/// Every terminal write takes the terminal lock first. Code that
+/// also needs the state lock takes it second. Guest output writes
+/// through the step printer take the same terminal lock. One app
+/// line or one guest block therefore never lands inside another.
 pub(crate) struct TerminalProgress {
     /// The output mode for this renderer.
     mode: Mode,
@@ -65,6 +70,8 @@ pub(crate) struct TerminalProgress {
     verbose: bool,
     /// The renderer state behind one lock.
     state: Mutex<State>,
+    /// The lock for every write to the terminal. Take it before the state lock.
+    terminal_lock: Arc<Mutex<()>>,
 }
 
 impl TerminalProgress {
@@ -88,7 +95,16 @@ impl TerminalProgress {
             mode,
             verbose,
             state: Mutex::new(State::default()),
+            terminal_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Return the shared terminal lock.
+    ///
+    /// The step printer takes this lock around guest writes. The
+    /// lock order is terminal first and state second, everywhere.
+    pub(crate) fn terminal_lock(&self) -> Arc<Mutex<()>> {
+        self.terminal_lock.clone()
     }
 
     /// Return a sink that sends each event to this renderer.
@@ -102,9 +118,27 @@ impl TerminalProgress {
     /// An active animated line clears first. It draws again after.
     /// Quiet mode still writes the line. The line is not progress.
     pub(crate) fn print_line(&self, line: &str) {
+        let _terminal = self.terminal_lock.lock().ok();
         let Ok(state) = self.state.lock() else {
             return;
         };
+        self.print_line_locked(&state, line);
+    }
+
+    /// Print one finished line. The caller holds the terminal lock.
+    ///
+    /// The caller must hold the lock from [`Self::terminal_lock`].
+    /// The guest printer uses this call to keep a header line and
+    /// its guest block together as one write unit.
+    pub(crate) fn print_line_held(&self, line: &str) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        self.print_line_locked(&state, line);
+    }
+
+    /// Print one finished line with the state lock held.
+    fn print_line_locked(&self, state: &State, line: &str) {
         let width = terminal_width();
         let mut stderr = std::io::stderr().lock();
         if self.mode == Mode::Animated
@@ -128,6 +162,7 @@ impl TerminalProgress {
     /// clear the active line. The caller finishes explicitly so the
     /// result line starts on a clean line.
     pub(crate) fn finish(&self) {
+        let _terminal = self.terminal_lock.lock().ok();
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -145,6 +180,7 @@ impl TerminalProgress {
         if self.mode == Mode::Quiet {
             return;
         }
+        let _terminal = self.terminal_lock.lock().ok();
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -194,6 +230,7 @@ impl Drop for TerminalProgress {
         if self.mode != Mode::Animated {
             return;
         }
+        let _terminal = self.terminal_lock.lock().ok();
         let Ok(state) = self.state.get_mut() else {
             return;
         };
