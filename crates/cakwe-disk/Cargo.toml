@@ -3,7 +3,7 @@ name = "cakwe-disk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Builds bootable root filesystems in qcow2 format from OCI layers in pure Rust, plus job overlays and cache and data disks"
+description = "Builds bootable root filesystems in qcow2 format from OCI layers in pure Rust, plus job overlays, cache disks, directory snapshots, and volume export"
 license = "MIT OR Apache-2.0"
 
 [lints]

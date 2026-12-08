@@ -117,7 +117,6 @@
 
 pub mod builder;
 pub mod cache;
-pub mod data;
 pub mod error;
 pub mod export;
 pub mod ext4;
@@ -126,13 +125,13 @@ mod named;
 pub mod oci;
 pub mod qcow2;
 pub mod size;
+pub mod snapshot;
 pub mod store;
 mod tar;
 
 pub use builder::{DiskBuilder, FromLayers};
 pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
 pub use cakwe_progress::{Progress, ProgressEvent};
-pub use data::{DATA_PREFIX, DiskData};
 pub use error::{Error, Result};
 pub use export::{Exported, export_archive};
 pub use ext4::{Ext4Disk, Ext4Image};
@@ -140,4 +139,5 @@ pub use job::{FromBase, JobDisk, create_job};
 pub use oci::{LayerPlan, OciLayers, PreparedLayers, file_layer};
 pub use qcow2::{QcowImage, convert, convert_with_progress};
 pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, plan_size};
+pub use snapshot::{build_snapshot_qcow2, spool_dir};
 pub use store::StoredDisk;

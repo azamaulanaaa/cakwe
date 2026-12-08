@@ -1,8 +1,8 @@
 //! One named gzip-compressed qcow2 object.
 //!
-//! Volumes and data disks use the same storage: a named object holds a gzip
-//! archive of a qcow2 image. This module owns the common operations. The
-//! wrappers in [`crate::cache`] and [`crate::data`] add their creation path.
+//! Volumes use this storage: a named object holds a gzip archive of a
+//! qcow2 image. This module owns the common operations. The wrapper in
+//! [`crate::cache`] adds the creation path.
 
 use std::path::Path;
 
@@ -30,11 +30,6 @@ impl NamedArchive {
     /// Return the named-object key.
     pub(crate) fn key(&self) -> &str {
         &self.key
-    }
-
-    /// Return the store that holds the disk.
-    pub(crate) fn store(&self) -> &Store {
-        &self.store
     }
 
     /// Return `true` when the store has the disk.

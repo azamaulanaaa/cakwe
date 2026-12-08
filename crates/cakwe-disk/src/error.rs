@@ -45,9 +45,19 @@ pub enum Error {
         requested: u64,
     },
 
-    /// The named data disk is not in the store.
-    #[error("the data disk `{0}` is not in the store")]
-    DataDiskNotFound(String),
+    /// The snapshot directory does not exist or is not a directory.
+    #[error(
+        "the snapshot directory `{0}` does not exist or is not a directory. \
+         Set `dir` to an existing directory."
+    )]
+    InvalidSnapshotDir(PathBuf),
+
+    /// The snapshot directory holds a special file.
+    #[error(
+        "the file `{0}` in the snapshot directory is not a regular file, a directory, \
+         or a symbolic link. Remove the file. Or add the file name to `.cakweignore`."
+    )]
+    SnapshotSpecialFile(PathBuf),
 
     /// A path is not valid UTF-8.
     #[error("the path is not valid UTF-8: `{0}`")]
@@ -88,7 +98,8 @@ impl Error {
             Self::Format(_) => "disk.format",
             Self::Zstd(_) => "disk.zstd",
             Self::DiskNotFound(_) => "disk.not_found",
-            Self::DataDiskNotFound(_) => "disk.data_not_found",
+            Self::InvalidSnapshotDir(_) => "disk.invalid_snapshot_dir",
+            Self::SnapshotSpecialFile(_) => "disk.snapshot_special_file",
             Self::InvalidSize(_) => "disk.invalid_size",
             Self::SizeTooSmall { .. } => "disk.size_too_small",
             Self::InvalidPath(_) => "disk.invalid_path",
@@ -124,7 +135,8 @@ mod tests {
             )),
             Error::Zstd(ruzstd::decoding::errors::FrameDecoderError::NotYetInitialized),
             Error::DiskNotFound(Digest::from_bytes(b"disk")),
-            Error::DataDiskNotFound("disk".to_owned()),
+            Error::InvalidSnapshotDir(std::path::PathBuf::from("missing")),
+            Error::SnapshotSpecialFile(std::path::PathBuf::from("pipe")),
             Error::InvalidSize(1),
             Error::SizeTooSmall {
                 planned: 2,

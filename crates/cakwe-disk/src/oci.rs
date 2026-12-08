@@ -391,8 +391,11 @@ where
     }
 }
 
-/// Return the bytes that one layer needs in the image.
-fn measure_file(path: &Path) -> Result<u64> {
+/// Return the bytes that one tar file needs in an image.
+///
+/// The function counts the footprint of each entry. The function also
+/// counts one block for each directory entry.
+pub(crate) fn measure_file(path: &Path) -> Result<u64> {
     let file = File::open(path)?;
     let mut archive = Archive::new(decompressed(file)?);
     let mut total = 0_u64;
