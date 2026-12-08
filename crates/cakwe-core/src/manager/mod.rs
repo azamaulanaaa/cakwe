@@ -902,8 +902,8 @@ impl Cakwe {
                     on_step,
                     on_sample,
                     on_output,
+                    progress: progress.clone(),
                 },
-                progress.clone(),
             )
             .await?;
 
@@ -949,8 +949,10 @@ impl Cakwe {
                 snapshots.to_vec(),
                 SessionEnv::default(),
                 self.network,
-                JobSinks::default(),
-                self.progress.clone(),
+                JobSinks {
+                    progress: self.progress.clone(),
+                    ..JobSinks::default()
+                },
             )
             .await?;
 
@@ -972,7 +974,6 @@ impl Cakwe {
         env: SessionEnv,
         network: bool,
         sinks: JobSinks,
-        progress: Progress,
     ) -> Result<(
         Vec<StepResult>,
         Vec<crate::monitoring::StepReport>,
@@ -980,8 +981,13 @@ impl Cakwe {
     )> {
         let names = required_volumes(&steps);
         let (directory, attached) = self.prepare_volumes(&names).await?;
-        let attached_snapshots =
-            snapshot::attach(directory.path(), &snapshots, attached.len(), &progress).await?;
+        let attached_snapshots = snapshot::attach(
+            directory.path(),
+            &snapshots,
+            attached.len(),
+            &sinks.progress,
+        )
+        .await?;
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -1122,6 +1128,8 @@ struct JobSinks {
     on_sample: Option<SampleSink>,
     /// The callback for each guest output chunk.
     on_output: Option<OutputCallback>,
+    /// The progress sink for the disk builds of the run.
+    progress: Progress,
 }
 
 /// Wrap a sample callback for use on the sampler and session threads.
