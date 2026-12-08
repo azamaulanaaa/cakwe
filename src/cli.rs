@@ -125,6 +125,13 @@ pub(crate) enum Command {
     /// The server holds the store, the cache, and the VM worker. Clients
     /// connect with `--server`.
     Serve(ServeArgs),
+
+    /// Print a shell completion script to standard output.
+    Completions {
+        /// The shell for the completion script.
+        #[arg(value_name = "SHELL")]
+        shell: clap_complete::Shell,
+    },
 }
 
 /// The arguments for the `serve` command.
@@ -582,6 +589,20 @@ mod tests {
         assert!(verbose.verbose);
 
         assert!(Cli::try_parse_from(["cakwe", "-q", "--verbose", "images"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_completions_command() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe", "completions", "bash"])?;
+        assert_eq!(
+            cli.command,
+            Command::Completions {
+                shell: clap_complete::Shell::Bash
+            }
+        );
+        assert!(Cli::try_parse_from(["cakwe", "completions", "unknownshell"]).is_err());
+        assert!(Cli::try_parse_from(["cakwe", "completions"]).is_err());
         Ok(())
     }
 

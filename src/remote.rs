@@ -105,7 +105,9 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Volume { command } => volume(&mut client, command, cli).await,
         Command::Volumes => list_volumes(&mut client).await,
         Command::DataDisk { command } => data_disk(&mut client, command).await,
-        Command::Serve(_) | Command::Validate { .. } => Err(Error::ConflictingServeOptions),
+        Command::Serve(_) | Command::Validate { .. } | Command::Completions { .. } => {
+            Err(Error::ConflictingServeOptions)
+        }
     }
 }
 

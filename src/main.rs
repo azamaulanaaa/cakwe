@@ -70,13 +70,14 @@ fn line(text: impl std::fmt::Display) -> Result<()> {
 /// Run one CLI command. Return the process exit code for a run command.
 ///
 /// The `serve` command starts a server. The `validate` command always
-/// runs in this process. Each other command runs on the server when the
-/// `--server` option has a value. Each other command runs in this
-/// process when the option has no value.
+/// runs in this process. The `completions` command always runs in this
+/// process. Each other command runs on the server when the `--server`
+/// option has a value. Each other command runs in this process when the
+/// option has no value.
 async fn dispatch(cli: &Cli) -> Result<i32> {
     match &cli.command {
         Command::Serve(args) => return server::serve(cli, args).await,
-        Command::Validate { .. } => {}
+        Command::Validate { .. } | Command::Completions { .. } => {}
         _ => {
             if cli.server.is_some() {
                 return remote::dispatch(cli).await;
@@ -152,6 +153,14 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Serve(args) => server::serve(cli, args).await,
+        Command::Completions { shell } => {
+            let mut command = <Cli as clap::CommandFactory>::command();
+            let mut script = Vec::new();
+            clap_complete::generate(*shell, &mut command, "cakwe", &mut script);
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&script)?;
+            Ok(0)
+        }
     }
 }
 

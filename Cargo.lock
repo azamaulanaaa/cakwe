@@ -240,6 +240,7 @@ dependencies = [
  "cakwe-proto",
  "cakwe-vm",
  "clap",
+ "clap_complete",
  "tempfile",
  "terminal_size",
  "thiserror",
@@ -441,6 +442,15 @@ checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstyle",
  "clap_lex",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
 ]
 
 [[package]]

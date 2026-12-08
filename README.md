@@ -138,6 +138,7 @@ Pull and first-run preparation print Docker-style progress lines to standard err
 | `data-disk create\|ls\|inspect\|rm` | Manage tarball-backed data disks |
 | `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |
 | `serve [--listen ADDR] [--no-network] [--token TOKEN]` | Start the gRPC server (default `127.0.0.1:50051`) |
+| `completions SHELL` | Print a shell completion script for `SHELL` to standard output |
 
 Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=value` (repeatable), `--env-unset NAME`, `-w`/`--workdir PATH`, `--timeout DURATION`, `-v`/`--volume NAME:/path`, `--data NAME:/path[:ro|:rw]`, `--network`/`--no-network` (network is on by default).
 

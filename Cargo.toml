@@ -35,6 +35,7 @@ clap = { version = "4", default-features = false, features = [
     "error-context",
     "env",
 ] }
+clap_complete = "4"
 cakwe-config = { path = "crates/cakwe-config" }
 cakwe-core = { path = "crates/cakwe-core" }
 cakwe-progress = { path = "crates/cakwe-progress" }
