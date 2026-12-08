@@ -207,7 +207,10 @@ The workspace crates are libraries too. `cakwe-core` runs a job against one stor
 use cakwe_core::{Cakwe, Job, RunOptions, Step};
 
 async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    let manager = Cakwe::local("./store", "./cache")?;
+    let manager = Cakwe::builder()
+        .store_dir("./store")
+        .cache_dir("./cache")
+        .build()?;
     let job = Job::new("alpine:3.22").step(Step::sh("echo hello"));
 
     // Run with the defaults.

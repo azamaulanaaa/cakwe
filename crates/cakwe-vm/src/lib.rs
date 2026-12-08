@@ -51,7 +51,7 @@
 //! The type is `#[non_exhaustive]`, so another transport can be added
 //! without breaking callers.
 //!
-//! Use [`VmConfig::builder`] with [`VmBuilder::control`] to choose the
+//! Use [`VmBuilder::new`] with [`VmBuilder::control`] to choose the
 //! control endpoint. The builder is transport-agnostic.
 //!
 //! The host client behind [`Vm::exec`] differs by host: on Unix it is

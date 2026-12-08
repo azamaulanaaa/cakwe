@@ -139,7 +139,10 @@
 //! use cakwe_core::{Job, Cakwe, Step};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let manager = Cakwe::local("/var/lib/cakwe/objects", "/var/lib/cakwe/cache")?;
+//! let manager = Cakwe::builder()
+//!     .store_dir("/var/lib/cakwe/objects")
+//!     .cache_dir("/var/lib/cakwe/cache")
+//!     .build()?;
 //! let job = Job::new("alpine:3.20").step(
 //!     Step::new("/bin/sh")
 //!         .arg("-c")

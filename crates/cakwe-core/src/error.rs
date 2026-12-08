@@ -324,7 +324,7 @@ mod tests {
     }
 
     fn vm_error() -> Result<cakwe_vm::Error, Box<dyn std::error::Error>> {
-        cakwe_vm::VmConfig::builder("/missing/job.qcow2")
+        cakwe_vm::VmBuilder::new("/missing/job.qcow2")
             .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
             .vcpus(0)
             .build()

@@ -36,11 +36,6 @@ pub struct VmConfig {
 }
 
 impl VmConfig {
-    /// Create a builder for `root_disk`.
-    pub fn builder(root_disk: impl Into<PathBuf>) -> VmBuilder {
-        VmBuilder::new(root_disk)
-    }
-
     /// Return the console configuration.
     pub fn console(&self) -> &Console {
         &self.console
@@ -290,13 +285,13 @@ mod tests {
 
     #[test]
     fn builder_requires_a_control_endpoint() {
-        let result = VmConfig::builder("/missing/job.qcow2").build();
+        let result = VmBuilder::new("/missing/job.qcow2").build();
         assert!(matches!(result, Err(Error::MissingControl)));
     }
 
     #[test]
     fn the_builder_rejects_zero_vcpus() {
-        let result = VmConfig::builder("/missing/job.qcow2")
+        let result = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .vcpus(0)
             .build();
@@ -305,7 +300,7 @@ mod tests {
 
     #[test]
     fn builder_accepts_a_control_endpoint() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmConfig::builder("/missing/job.qcow2")
+        let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .build()?;
         assert_eq!(
@@ -318,7 +313,7 @@ mod tests {
     #[test]
     fn includes_console_configuration() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::builder(file.path())
+        let config = VmBuilder::new(file.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .console(Console::new().stdout(ConsoleOutput::Null))
             .build()?;
@@ -334,7 +329,7 @@ mod tests {
     fn validates_disk_attachments() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::builder(root.path())
+        let config = VmBuilder::new(root.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .disk(DiskAttachment::new("vdb", disk.path()))
             .build()?;
@@ -348,7 +343,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
-        let result = VmConfig::builder(root.path())
+        let result = VmBuilder::new(root.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .disk(DiskAttachment::new("vda", disk.path()))
             .build();
@@ -359,7 +354,7 @@ mod tests {
 
     #[test]
     fn rejects_a_missing_root_disk() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmConfig::builder("/missing/job.qcow2")
+        let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .build()?;
         assert!(matches!(config.validate(), Err(Error::MissingRootDisk(_))));
@@ -369,7 +364,7 @@ mod tests {
     #[test]
     fn rejects_zero_vcpus() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let result = VmConfig::builder(file.path())
+        let result = VmBuilder::new(file.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .vcpus(0)
             .build();
@@ -381,7 +376,7 @@ mod tests {
     fn rejects_a_shutdown_timeout_that_overflows_an_instant()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let result = VmConfig::builder(file.path())
+        let result = VmBuilder::new(file.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .shutdown_timeout(Duration::MAX)
             .build();
@@ -392,7 +387,7 @@ mod tests {
     #[test]
     fn rejects_an_empty_idle_command() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let result = VmConfig::builder(file.path())
+        let result = VmBuilder::new(file.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .idle(Vec::<String>::new())
             .build();
@@ -405,7 +400,7 @@ mod tests {
     {
         let file = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::builder(file.path())
+        let config = VmBuilder::new(file.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .shutdown_timeout(Duration::from_secs(3))
             .disk(DiskAttachment::new("vdb", disk.path()))
@@ -423,7 +418,7 @@ mod tests {
     #[test]
     fn rejects_an_overlong_control_socket_path() {
         let long = format!("/{}.sock", "x".repeat(108));
-        let result = VmConfig::builder("/missing/job.qcow2")
+        let result = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket(long))
             .build();
         assert!(
@@ -434,7 +429,7 @@ mod tests {
 
     #[test]
     fn network_is_enabled_by_default() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmConfig::builder("/missing/job.qcow2")
+        let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .build()?;
         assert!(config.network_enabled());
@@ -443,7 +438,7 @@ mod tests {
 
     #[test]
     fn network_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmConfig::builder("/missing/job.qcow2")
+        let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .network(false)
             .network(true)
@@ -456,7 +451,7 @@ mod tests {
     #[test]
     fn disabled_network_round_trips_through_the_worker_config()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmConfig::builder("/missing/job.qcow2")
+        let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .network(false)
             .build()?;
@@ -476,7 +471,7 @@ mod tests {
             .iter()
             .map(|text| text.parse())
             .collect::<std::result::Result<_, _>>()?;
-        let config = VmConfig::builder(file.path())
+        let config = VmBuilder::new(file.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .dns_servers(dns.iter().copied())
             .build()?;

@@ -55,8 +55,7 @@ use session::{SessionDisks, SessionEnv};
 /// resource methods are public, so the cache layout, the base key, and the VM
 /// wiring can change without breaking a caller.
 ///
-/// Build a manager with [`Cakwe::builder`] or
-/// [`Cakwe::local`].
+/// Build a manager with [`Cakwe::builder`].
 ///
 /// The current executable must dispatch [`cakwe_vm::worker_main`] when
 /// [`cakwe_vm::is_worker`] is true; the VM runs in a supervised worker
@@ -96,22 +95,6 @@ impl Cakwe {
     /// Return a builder for a manager.
     pub fn builder() -> CakweBuilder {
         CakweBuilder::new()
-    }
-
-    /// Create a manager backed by a local object store.
-    ///
-    /// `store_dir` holds image layers and disk artifacts. `cache_dir` holds
-    /// prepared base disks and per-VM temporary directories.
-    ///
-    /// Both directories are created when they are missing.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::Io`] when a directory or store cannot be created.
-    pub fn local(store_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Result<Self> {
-        Self::builder()
-            .store_dir(store_dir)
-            .cache_dir(cache_dir)
-            .build()
     }
 
     /// Return the store.
@@ -1408,7 +1391,10 @@ mod tests {
     #[tokio::test]
     async fn reports_empty_stats() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
 
         assert_eq!(manager.stats().await?, Stats::default());
         assert!(manager.images().await?.is_empty());
@@ -1418,7 +1404,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
 
         let result = manager.run(&Job::new("")).await;
 
@@ -1429,7 +1418,10 @@ mod tests {
     #[tokio::test]
     async fn run_with_rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
 
         let result = manager.run_with(&Job::new(""), RunOptions::new()).await;
 
@@ -1440,7 +1432,10 @@ mod tests {
     #[tokio::test]
     async fn run_with_options_rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
 
         let result = manager
             .run_with(&Job::new(""), RunOptions::new().on_sample(|_sample| {}))
@@ -1453,7 +1448,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_unknown_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
         let id = ImageId::new("0".repeat(64));
 
         assert!(matches!(
@@ -1475,7 +1473,10 @@ mod tests {
     async fn remove_image_removes_the_base_disk() -> Result<()> {
         let root = tempfile::tempdir()?;
         let cache = root.path().join("cache");
-        let manager = Cakwe::local(root.path().join("objects"), &cache)?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(&cache)
+            .build()?;
         let record = ImageRecord {
             reference: "test:image".to_owned(),
             platform: "linux/amd64".to_owned(),
@@ -1505,7 +1506,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn creates_lists_and_removes_a_volume() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
         let name: VolumeName = "test:cache".parse()?;
         let size = cakwe_disk::MIN_IMAGE_SIZE;
 
@@ -1533,7 +1537,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn attach_creates_a_missing_volume_and_checks_the_size() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
         let name: VolumeName = "auto-cache".parse()?;
         let directory = tempfile::tempdir()?;
         let request = volume::VolumeRequest {
@@ -1575,7 +1582,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn exports_a_volume_to_a_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
         let name: VolumeName = "test:cache".parse()?;
         let target = root.path().join("cache-out");
 
@@ -1649,7 +1659,10 @@ mod tests {
     #[tokio::test]
     async fn prune_removes_a_base_without_an_index_record() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
         let bases = manager.cache_dir().join("bases");
         std::fs::create_dir_all(&bases)?;
         let base = bases.join(format!("{}.qcow2", "a".repeat(64)));
@@ -1683,7 +1696,10 @@ mod tests {
     #[tokio::test]
     async fn removes_a_base_disk_by_key() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
         let bases = manager.cache_dir().join("bases");
         std::fs::create_dir_all(&bases)?;
         let key = "b".repeat(64);
@@ -1707,7 +1723,10 @@ mod tests {
     #[tokio::test]
     async fn remove_refuses_a_base_disk_of_an_indexed_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
         let record = image::ImageRecord {
             reference: "docker.io/library/alpine:3.22".to_owned(),
             platform: "linux/amd64".to_owned(),
