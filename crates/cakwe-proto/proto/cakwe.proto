@@ -11,18 +11,19 @@ service Cakwe {
   // Return the server version and the protocol version.
   rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfoReply);
 
-  // Run one job. The server sends guest output chunks during each step.
-  // The server sends one event per finished step, then one final event.
-  // The server sends an error event for a setup failure after the stream
-  // starts.
-  rpc RunJob(RunJobRequest) returns (stream RunJobEvent);
+  // Run one job. The client sends the job first. The client then sends
+  // snapshot data chunks for the snapshots that the job mounts. The
+  // server sends guest output chunks during each step. The server sends
+  // one event per finished step, then one final event. The server sends
+  // an error event for a setup failure after the stream starts.
+  rpc RunJob(stream RunJobMessage) returns (stream RunJobEvent);
 
   // Pull one image. The server sends progress events, then a completed
   // event with the image record.
   rpc PullImage(PullImageRequest) returns (stream PullImageEvent);
 
-  // Export one volume as a tar archive. The server sends progress
-  // events and archive chunks. The client writes the archive file.
+  // Export one volume. The server sends progress events and internal
+  // tar transport chunks. The client extracts the chunks to a directory.
   rpc ExportVolume(ExportVolumeRequest) returns (stream ExportVolumeEvent);
 
   // List every image in the local index.
@@ -56,18 +57,6 @@ service Cakwe {
   // Remove one volume and the data in the volume.
   rpc RemoveVolume(RemoveVolumeRequest) returns (RemoveVolumeReply);
 
-  // Create one data disk from a tar stream. The first message carries
-  // the disk name. Each next message carries one data chunk.
-  rpc CreateDataDisk(stream CreateDataDiskMessage) returns (DataDiskReply);
-
-  // List every data disk.
-  rpc ListDataDisks(ListDataDisksRequest) returns (ListDataDisksReply);
-
-  // Return one data disk.
-  rpc GetDataDisk(GetDataDiskRequest) returns (DataDiskReply);
-
-  // Remove one data disk.
-  rpc RemoveDataDisk(RemoveDataDiskRequest) returns (RemoveDataDiskReply);
 }
 
 // One environment variable. The repeated entry form keeps the order of
@@ -83,9 +72,11 @@ message VolumeMount {
   string path = 2;
 }
 
-// One data disk mounted into the whole job.
-message DataMount {
-  string name = 1;
+// One directory snapshot mounted into the whole job. The snapshot id
+// keys the snapshot data chunks in the RunJob stream. The id is not a
+// name in a store.
+message SnapshotMount {
+  string snapshot_id = 1;
   string path = 2;
   bool read_only = 3;
 }
@@ -115,7 +106,7 @@ message Job {
   repeated NamedStep steps = 2;
   repeated EnvEntry env = 3;
   repeated string env_unset = 4;
-  repeated DataMount data = 5;
+  repeated SnapshotMount snapshots = 5;
   bool network = 6;
 }
 
@@ -145,8 +136,21 @@ message ServerInfoReply {
   string version = 2;
 }
 
-message RunJobRequest {
-  Job job = 1;
+// One message in the RunJob client stream. The first message carries
+// the job. Each next message carries one snapshot data chunk.
+message RunJobMessage {
+  oneof message {
+    Job job = 1;
+    SnapshotChunk snapshot = 2;
+  }
+}
+
+// One chunk of one snapshot tar spool. The snapshot id matches the id
+// in one SnapshotMount of the job. The server spools the chunks per
+// snapshot id. The server never reads a host path from the wire.
+message SnapshotChunk {
+  string snapshot_id = 1;
+  bytes data = 2;
 }
 
 message RunJobEvent {
@@ -347,9 +351,6 @@ message PullImageEvent {
 
 message ExportVolumeRequest {
   string name = 1;
-  // The archive name the client wants. The suffix selects plain
-  // tar or gzip. The server writes no file at this path.
-  string archive = 2;
 }
 
 message ExportVolumeEvent {
@@ -416,8 +417,6 @@ message StatsReply {
   uint64 base_bytes = 4;
   uint64 volumes = 5;
   uint64 volume_bytes = 6;
-  uint64 data_disks = 7;
-  uint64 data_bytes = 8;
 }
 
 message Volume {
@@ -449,43 +448,5 @@ message RemoveVolumeRequest {
 }
 
 message RemoveVolumeReply {
-  string name = 1;
-}
-
-message CreateDataDiskMessage {
-  oneof chunk {
-    CreateDataDiskMetadata metadata = 1;
-    bytes data = 2;
-  }
-}
-
-message CreateDataDiskMetadata {
-  string name = 1;
-}
-
-message DataDisk {
-  string name = 1;
-  uint64 stored_bytes = 2;
-}
-
-message ListDataDisksRequest {}
-
-message ListDataDisksReply {
-  repeated DataDisk data_disks = 1;
-}
-
-message GetDataDiskRequest {
-  string name = 1;
-}
-
-message DataDiskReply {
-  DataDisk data_disk = 1;
-}
-
-message RemoveDataDiskRequest {
-  string name = 1;
-}
-
-message RemoveDataDiskReply {
   string name = 1;
 }

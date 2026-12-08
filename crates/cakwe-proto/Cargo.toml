@@ -3,7 +3,7 @@ name = "cakwe-proto"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Provides a gRPC wire protocol (cakwe.v1) for running jobs and managing images, volumes, and data disks on a cakwe server"
+description = "Provides a gRPC wire protocol (cakwe.v1) for running jobs with directory snapshots and managing images and volumes on a cakwe server"
 license = "MIT OR Apache-2.0"
 
 [lints]
