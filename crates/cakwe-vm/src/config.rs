@@ -36,26 +36,6 @@ pub struct VmConfig {
 }
 
 impl VmConfig {
-    /// Create a configuration for `root_disk` with a Unix control socket.
-    ///
-    /// This is the compatibility constructor. Use [`VmConfig::builder`] to
-    /// select the control endpoint explicitly.
-    pub fn new(root_disk: impl Into<PathBuf>, control_socket: impl Into<PathBuf>) -> Self {
-        Self {
-            root_disk: root_disk.into(),
-            control: Control::unix_socket(control_socket),
-            vcpus: 2,
-            memory_mib: 2048,
-            control_timeout: Duration::from_secs(30),
-            shutdown_timeout: Duration::from_secs(10),
-            idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
-            network: true,
-            console: Console::new(),
-            disks: Vec::new(),
-            dns_servers: Vec::new(),
-        }
-    }
-
     /// Create a builder for `root_disk`.
     pub fn builder(root_disk: impl Into<PathBuf>) -> VmBuilder {
         VmBuilder::new(root_disk)
@@ -160,39 +140,6 @@ impl VmConfig {
         &self.control
     }
 
-    /// Set the number of vCPUs.
-    pub fn vcpus(mut self, vcpus: u8) -> Self {
-        self.vcpus = vcpus;
-        self
-    }
-
-    /// Set the guest memory in MiB.
-    pub fn memory_mib(mut self, memory_mib: u32) -> Self {
-        self.memory_mib = memory_mib;
-        self
-    }
-
-    /// Set how long to wait for the guest control endpoint.
-    pub fn control_timeout(mut self, timeout: Duration) -> Self {
-        self.control_timeout = timeout;
-        self
-    }
-
-    /// Set how long to wait for a graceful stop before killing the worker.
-    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
-        self.shutdown_timeout = timeout;
-        self
-    }
-
-    /// Set the idle workload that keeps the guest alive.
-    ///
-    /// The first element is the executable. The workload must exit when it
-    /// receives `SIGTERM`; [`crate::run`] sends that signal after the session.
-    pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.idle = argv.into_iter().map(Into::into).collect();
-        self
-    }
-
     /// Return `true` when the worker enables guest network access at VM boot.
     pub fn network_enabled(&self) -> bool {
         self.network
@@ -206,26 +153,6 @@ impl VmConfig {
     /// Return the guest memory in MiB in the configuration.
     pub fn guest_memory_mib(&self) -> u32 {
         self.memory_mib
-    }
-
-    /// Set guest network access through libkrun TSI.
-    ///
-    /// The worker reads this value at VM boot.
-    /// Code cannot change this value for a running VM.
-    pub fn network(mut self, network: bool) -> Self {
-        self.network = network;
-        self
-    }
-
-    /// Set the DNS servers for the guest resolver.
-    ///
-    /// The worker reads this value at VM boot. The guest agent
-    /// writes the servers to `/etc/resolv.conf` when the file has
-    /// no content. Code cannot change this value for a running VM.
-    /// The last call wins.
-    pub fn dns_servers(mut self, servers: impl IntoIterator<Item = IpAddr>) -> Self {
-        self.dns_servers = servers.into_iter().collect();
-        self
     }
 
     /// Return the DNS servers for the guest resolver.
@@ -377,15 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_unix_socket_constructor() {
-        let config = VmConfig::new("/missing/job.qcow2", "/tmp/cakwe.sock");
-        assert_eq!(
-            config.control(),
-            &Control::UnixSocket(PathBuf::from("/tmp/cakwe.sock"))
-        );
-    }
-
-    #[test]
     fn builder_accepts_a_control_endpoint() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let config = VmConfig::builder("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
@@ -440,16 +358,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_missing_root_disk() {
-        let config = VmConfig::new("/missing/job.qcow2", "/tmp/cakwe.sock");
+    fn rejects_a_missing_root_disk() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmConfig::builder("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .build()?;
         assert!(matches!(config.validate(), Err(Error::MissingRootDisk(_))));
+        Ok(())
     }
 
     #[test]
     fn rejects_zero_vcpus() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::new(file.path(), "/tmp/cakwe.sock").vcpus(0);
-        assert!(matches!(config.validate(), Err(Error::InvalidVcpus)));
+        let result = VmConfig::builder(file.path())
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .vcpus(0)
+            .build();
+        assert!(matches!(result, Err(Error::InvalidVcpus)));
         Ok(())
     }
 
@@ -457,16 +381,22 @@ mod tests {
     fn rejects_a_shutdown_timeout_that_overflows_an_instant()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::new(file.path(), "/tmp/cakwe.sock").shutdown_timeout(Duration::MAX);
-        assert!(matches!(config.validate(), Err(Error::InvalidTimeout(_))));
+        let result = VmConfig::builder(file.path())
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .shutdown_timeout(Duration::MAX)
+            .build();
+        assert!(matches!(result, Err(Error::InvalidTimeout(_))));
         Ok(())
     }
 
     #[test]
     fn rejects_an_empty_idle_command() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let config = VmConfig::new(file.path(), "/tmp/cakwe.sock").idle(Vec::<String>::new());
-        assert!(matches!(config.validate(), Err(Error::EmptyIdle)));
+        let result = VmConfig::builder(file.path())
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .idle(Vec::<String>::new())
+            .build();
+        assert!(matches!(result, Err(Error::EmptyIdle)));
         Ok(())
     }
 
@@ -503,9 +433,12 @@ mod tests {
     }
 
     #[test]
-    fn network_is_enabled_by_default() {
-        let config = VmConfig::new("/missing/job.qcow2", "/tmp/cakwe.sock");
+    fn network_is_enabled_by_default() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmConfig::builder("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .build()?;
         assert!(config.network_enabled());
+        Ok(())
     }
 
     #[test]

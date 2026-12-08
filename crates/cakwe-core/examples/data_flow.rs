@@ -8,7 +8,7 @@
 //! cargo run -p cakwe-core --example data_flow -- ./store ./cache
 //! ```
 
-use cakwe_core::{Cakwe, Job, SnapshotMount, Step};
+use cakwe_core::{Cakwe, Job, RunOptions, SnapshotMount, Step};
 
 fn main() -> anyhow::Result<()> {
     // The VM runs in a supervised worker that re-execs this binary. Dispatch
@@ -58,7 +58,7 @@ async fn run() -> anyhow::Result<()> {
         ));
     let outcome = manager.run(&job).await?;
     for step in &outcome.steps {
-        print_result("writable", step);
+        print_result("writable", &step.result);
     }
     if !outcome.success() {
         anyhow::bail!("the writable snapshot mount did not complete");
@@ -66,7 +66,11 @@ async fn run() -> anyhow::Result<()> {
     let text = outcome
         .steps
         .get(1)
-        .map(|step| String::from_utf8_lossy(&step.stdout).trim().to_owned())
+        .map(|step| {
+            String::from_utf8_lossy(&step.result.stdout)
+                .trim()
+                .to_owned()
+        })
         .unwrap_or_default();
     if text != "temp" {
         anyhow::bail!("the writable mount did not return the written text");
@@ -82,15 +86,18 @@ async fn run() -> anyhow::Result<()> {
     // gone.
     let mount = SnapshotMount::new(spool.clone(), "/data");
     let listed = manager
-        .run_image(&image.id, &[Step::sh("ls /data")], &[mount], &[])
+        .run_with(
+            &Job::new("").snapshot(mount).step(Step::sh("ls /data")),
+            RunOptions::new().image_id(image.id.clone()),
+        )
         .await?;
     for step in &listed.steps {
-        print_result("reset", step);
+        print_result("reset", &step.result);
     }
     let entries = listed
         .steps
         .first()
-        .map(|step| String::from_utf8_lossy(&step.stdout).into_owned())
+        .map(|step| String::from_utf8_lossy(&step.result.stdout).into_owned())
         .unwrap_or_default();
     if entries.contains("scratch.txt") {
         anyhow::bail!("the job copy persisted to the next job");

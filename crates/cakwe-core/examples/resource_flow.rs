@@ -6,7 +6,7 @@
 //! cargo run -p cakwe-core --example resource_flow -- ./store ./cache
 //! ```
 
-use cakwe_core::{Cakwe, Job, Step, VolumeMount, VolumeName};
+use cakwe_core::{Cakwe, Job, RunOptions, Step, VolumeMount, VolumeName};
 use cakwe_disk::MIN_IMAGE_SIZE;
 
 fn main() -> anyhow::Result<()> {
@@ -150,14 +150,17 @@ async fn run() -> anyhow::Result<()> {
     // reader proves that the writer's volume was saved.
     let reader =
         Step::sh("cat /cache/file").volume(VolumeMount::new(volume_name.clone(), "/cache"));
-    let read = manager.run_image(&info.id, &[reader], &[], &[]).await?;
+    let job = Job::new("").step(reader);
+    let read = manager
+        .run_with(&job, RunOptions::new().image_id(info.id.clone()))
+        .await?;
     println!(
-        "run_image read: image={} success={}",
+        "run_with read: image={} success={}",
         read.image_id,
         read.success()
     );
     for step in &read.steps {
-        print_result("reader step", step);
+        print_result("reader step", &step.result);
     }
     if let Some(step) = read.failed() {
         anyhow::bail!(

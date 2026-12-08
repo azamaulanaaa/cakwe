@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::CakweConfig;
-use cakwe_core::{Cakwe, ImageId, VolumeName};
+use cakwe_core::{Cakwe, ImageId, RunOptions, VolumeName};
 use clap::Parser;
 
 use cli::{CacheCommand, Cli, Command, ImageCommand, RunArgs, VolumeCommand};
@@ -281,54 +281,56 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let chunk_labels = labels.clone();
     let mut live_index = 0_u32;
     let outcome = manager
-        .run_with_progress_and_output_events(
+        .run_with(
             &job,
-            move |finished| {
-                live_index += 1;
-                let label = live_index
-                    .checked_sub(1)
-                    .and_then(|index| labels.get(usize::try_from(index).unwrap_or(usize::MAX)))
-                    .map(String::as_str)
-                    .unwrap_or(&finished.result.program);
-                let printed = match printer.lock() {
-                    Ok(mut printer) => printer.finish(output::StepOutput {
-                        index: live_index,
-                        label,
-                        timed_out: finished.result.timed_out,
-                        code: finished.result.code,
-                        stdout: &finished.result.stdout,
-                        stderr: &finished.result.stderr,
-                        truncated: finished.result.stdout_truncated
-                            || finished.result.stderr_truncated,
-                        report: finished.report.as_ref(),
-                    }),
-                    Err(_) => Err(Error::Io(std::io::Error::other(
-                        "the step printer lock is poisoned",
-                    ))),
-                };
-                if let Err(error) = printed {
-                    record_print_error(&callback_error, error);
-                }
-            },
-            |_sample| {},
-            move |chunk| {
-                let label = match chunk.index.checked_sub(1).and_then(|index| {
-                    chunk_labels.get(usize::try_from(index).unwrap_or(usize::MAX))
-                }) {
-                    Some(label) => label.as_str(),
-                    None => "",
-                };
-                let printed = match chunk_printer.lock() {
-                    Ok(mut printer) => printer.chunk(chunk.index, label, chunk.stream, &chunk.data),
-                    Err(_) => Err(Error::Io(std::io::Error::other(
-                        "the step printer lock is poisoned",
-                    ))),
-                };
-                if let Err(error) = printed {
-                    record_print_error(&chunk_error, error);
-                }
-            },
-            renderer.sink(),
+            RunOptions::new()
+                .on_step(move |finished| {
+                    live_index += 1;
+                    let label = live_index
+                        .checked_sub(1)
+                        .and_then(|index| labels.get(usize::try_from(index).unwrap_or(usize::MAX)))
+                        .map(String::as_str)
+                        .unwrap_or(&finished.result.program);
+                    let printed = match printer.lock() {
+                        Ok(mut printer) => printer.finish(output::StepOutput {
+                            index: live_index,
+                            label,
+                            timed_out: finished.result.timed_out,
+                            code: finished.result.code,
+                            stdout: &finished.result.stdout,
+                            stderr: &finished.result.stderr,
+                            truncated: finished.result.stdout_truncated
+                                || finished.result.stderr_truncated,
+                            report: finished.report.as_ref(),
+                        }),
+                        Err(_) => Err(Error::Io(std::io::Error::other(
+                            "the step printer lock is poisoned",
+                        ))),
+                    };
+                    if let Err(error) = printed {
+                        record_print_error(&callback_error, error);
+                    }
+                })
+                .on_output(move |chunk| {
+                    let label = match chunk.index.checked_sub(1).and_then(|index| {
+                        chunk_labels.get(usize::try_from(index).unwrap_or(usize::MAX))
+                    }) {
+                        Some(label) => label.as_str(),
+                        None => "",
+                    };
+                    let printed = match chunk_printer.lock() {
+                        Ok(mut printer) => {
+                            printer.chunk(chunk.index, label, chunk.stream, &chunk.data)
+                        }
+                        Err(_) => Err(Error::Io(std::io::Error::other(
+                            "the step printer lock is poisoned",
+                        ))),
+                    };
+                    if let Err(error) = printed {
+                        record_print_error(&chunk_error, error);
+                    }
+                })
+                .progress(renderer.sink()),
         )
         .await?;
     if let Some(error) = print_error.lock().ok().and_then(|mut slot| slot.take()) {

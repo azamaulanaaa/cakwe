@@ -166,11 +166,12 @@ mod tests {
     use super::*;
 
     fn vm_error() -> std::result::Result<cakwe_vm::Error, Box<dyn std::error::Error>> {
-        let config = cakwe_vm::VmConfig::new("/missing/job.qcow2", "/tmp/cakwe.sock").vcpus(0);
-        match cakwe_vm::Vm::start(&config) {
-            Err(error) => Ok(error),
-            Ok(_) => Err("the VM start must fail".into()),
-        }
+        cakwe_vm::VmConfig::builder("/missing/job.qcow2")
+            .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
+            .vcpus(0)
+            .build()
+            .err()
+            .ok_or_else(|| "the vm config must fail".into())
     }
 
     #[test]

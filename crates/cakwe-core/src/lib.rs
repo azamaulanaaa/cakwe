@@ -126,8 +126,9 @@
 //! * [`Error`] is local to the orchestrator and is not a wire type. A remote
 //!   client maps the server's failure to its own error.
 //!
-//! [`Cakwe::run_with_progress_and_output_events`] receives guest output
-//! chunks during a step. The captured [`StepResult`] stays unchanged.
+//! [`Cakwe::run_with`] receives guest output chunks during a step. The
+//! [`RunOptions`] value selects the callbacks and the progress sink. The
+//! captured [`StepResult`] stays unchanged.
 //! The step callback receives one [`FinishedStep`] value per step.
 //! The value carries the measured [`StepReport`] for that step.
 //! Cancellation can still arrive as a new method later.
@@ -147,7 +148,7 @@
 //!
 //! let outcome = manager.run(&job).await?;
 //! for step in &outcome.steps {
-//!     println!("{} -> {}", step.program, step.code);
+//!     println!("{} -> {}", step.result.program, step.result.code);
 //! }
 //! # Ok(())
 //! # }
@@ -169,7 +170,7 @@ pub use job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
     StepResult, VolumeMount,
 };
-pub use manager::{Cakwe, CakweBuilder, VmSession};
+pub use manager::{Cakwe, CakweBuilder, RunOptions, VmSession};
 pub use monitoring::{
     CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,
     MountSnapshot, MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation,

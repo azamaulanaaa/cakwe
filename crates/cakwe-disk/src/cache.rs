@@ -84,6 +84,7 @@ pub struct DiskCache {
     disk: NamedArchive,
     name: String,
     size: Option<u64>,
+    progress: Option<Progress>,
 }
 
 impl DiskCache {
@@ -96,6 +97,7 @@ impl DiskCache {
             disk: NamedArchive::new(store, format!("{CACHE_PREFIX}{name}")),
             name,
             size: None,
+            progress: None,
         }
     }
 
@@ -108,9 +110,18 @@ impl DiskCache {
         self
     }
 
+    /// Set the progress sink for a new disk build.
+    ///
+    /// The sink reports the disk conversion only when the cache builds a new
+    /// image. A restore from the store reports nothing. The last call wins.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
     /// Return the named-object key that stores this cache.
-    pub fn key(&self) -> String {
-        self.disk.key().to_owned()
+    pub fn key(&self) -> &str {
+        self.disk.key()
     }
 
     /// Return `true` when the store has the cache image.
@@ -141,26 +152,6 @@ impl DiskCache {
     /// Returns [`crate::Error::Store`] when a store operation fails.
     /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
-        self.materialize_with_progress(path, &Progress::noop())
-            .await
-    }
-
-    /// Materialize the cache as a local qcow2 at `path`. Report progress.
-    ///
-    /// When the named image is present, the function restores it. When it is
-    /// absent, the function builds an empty ext4 image, makes it qcow2, and
-    /// stores it under the name.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::InvalidSize`] when the size is not a multiple of one block group.
-    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    pub async fn materialize_with_progress(
-        &self,
-        path: &Path,
-        progress: &Progress,
-    ) -> Result<CachedDisk> {
         if let Some(size) = self.disk.load(path).await? {
             return Ok(CachedDisk {
                 path: path.to_owned(),
@@ -174,7 +165,8 @@ impl DiskCache {
         let disk = Ext4Disk::create(&raw, size, self.name.as_bytes())?;
         disk.finish()?;
 
-        let image = convert_with_progress(&raw, path, progress)?;
+        let progress = self.progress.clone().unwrap_or_else(Progress::noop);
+        let image = convert_with_progress(&raw, path, &progress)?;
         let _ = std::fs::remove_file(&raw);
         self.disk.save(image.path()).await?;
 
@@ -234,7 +226,7 @@ mod tests {
         let path = directory.path().join("cache.qcow2");
 
         let cache = DiskCache::new(store, "fixture");
-        let disk = cache.materialize_with_progress(&path, &progress).await?;
+        let disk = cache.progress(progress).materialize(&path).await?;
         assert!(!disk.loaded(), "the first call must create the disk");
 
         let events = match seen.lock() {

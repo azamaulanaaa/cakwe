@@ -324,11 +324,12 @@ mod tests {
     }
 
     fn vm_error() -> Result<cakwe_vm::Error, Box<dyn std::error::Error>> {
-        let config = cakwe_vm::VmConfig::new("/missing/job.qcow2", "/tmp/cakwe.sock").vcpus(0);
-        match cakwe_vm::Vm::start(&config) {
-            Err(error) => Ok(error),
-            Ok(_) => Err("the vm start must fail".into()),
-        }
+        cakwe_vm::VmConfig::builder("/missing/job.qcow2")
+            .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
+            .vcpus(0)
+            .build()
+            .err()
+            .ok_or_else(|| "the vm config must fail".into())
     }
 
     fn json_error() -> Result<serde_json::Error, Box<dyn std::error::Error>> {
@@ -502,12 +503,7 @@ mod tests {
     #[test]
     fn agent_message_has_no_semicolon() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let volume: VolumeName = "cache".parse()?;
-        // The VM error type is non-exhaustive. Get one instance from a
-        // start that validation rejects.
-        let config = cakwe_vm::VmConfig::new("/missing/job.qcow2", "/tmp/cakwe.sock").vcpus(0);
-        let Err(source) = cakwe_vm::Vm::start(&config) else {
-            return Err("the start must fail".into());
-        };
+        let source = vm_error()?;
         let error = Error::AgentNotStarted {
             disk: volume.to_string(),
             program: "/.cakwe/agent".to_owned(),

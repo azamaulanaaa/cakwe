@@ -24,9 +24,9 @@ use object_store::local::LocalFileSystem;
 use crate::error::{Error, Result};
 use crate::job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
-    StepResult, VolumeMount,
+    VolumeMount,
 };
-use crate::monitoring::StepReport;
+use crate::monitoring::{StepReport, VmMonitorSample};
 use crate::resource::{
     BaseDisk, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
 };
@@ -135,6 +135,16 @@ impl Cakwe {
         self.network
     }
 
+    /// Return a manager that reports progress to `progress`.
+    ///
+    /// The manager shares the store and the cache with this manager. Use it
+    /// when one call needs a different progress sink. The last sink wins.
+    pub fn with_progress(&self, progress: Progress) -> Self {
+        let mut manager = self.clone();
+        manager.progress = progress;
+        manager
+    }
+
     /// Pull `reference` and add it to the local index.
     ///
     /// The function resolves the reference, pulls the missing layers and the
@@ -146,21 +156,7 @@ impl Cakwe {
     /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
     /// Returns [`crate::Error::Store`] when a store operation fails.
     pub async fn pull(&self, reference: &str) -> Result<Image> {
-        self.pull_with_progress(reference, self.progress.clone())
-            .await
-    }
-
-    /// Pull `reference` and report progress to `progress`.
-    ///
-    /// The function behaves like [`Cakwe::pull`]. The sink in `progress`
-    /// replaces the sink from [`CakweBuilder::progress`] for this pull.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::Image`] when the image stage fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    pub async fn pull_with_progress(&self, reference: &str, progress: Progress) -> Result<Image> {
-        Ok(image::pull(&self.store, reference, &progress)
+        Ok(image::pull(&self.store, reference, &self.progress)
             .await?
             .image())
     }
@@ -448,7 +444,8 @@ impl Cakwe {
         cache::build_on_blocking_thread(move || async move {
             DiskCache::new(store, name_text)
                 .size(size)
-                .materialize_with_progress(&path, &progress)
+                .progress(progress)
+                .materialize(&path)
                 .await
         })
         .await?;
@@ -503,27 +500,8 @@ impl Cakwe {
     /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
     /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn export_volume(&self, name: &VolumeName, target: &Path) -> Result<ExportedVolume> {
-        self.export_volume_with_progress(name, target, self.progress.clone())
+        self.export_volume_inner(name, target, self.progress.clone(), true)
             .await
-    }
-
-    /// Write a volume to a directory on this host. Report progress.
-    ///
-    /// The function behaves like [`Cakwe::export_volume`]. The sink in
-    /// `progress` replaces the sink from [`CakweBuilder::progress`] here.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
-    /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
-    /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    pub async fn export_volume_with_progress(
-        &self,
-        name: &VolumeName,
-        target: &Path,
-        progress: Progress,
-    ) -> Result<ExportedVolume> {
-        self.export_volume_inner(name, target, progress, true).await
     }
 
     /// Write a volume as one plain tar file at `archive`.
@@ -538,6 +516,7 @@ impl Cakwe {
     /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
     /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
     /// Returns [`crate::Error::Io`] when a file operation fails.
+    #[doc(hidden)]
     pub async fn export_volume_tar_with_progress(
         &self,
         name: &VolumeName,
@@ -662,31 +641,7 @@ impl Cakwe {
         volumes: &[VolumeName],
         snapshots: &[SnapshotMount],
     ) -> Result<VmSession> {
-        self.boot_with_progress(id, volumes, snapshots, self.progress.clone())
-            .await
-    }
-
-    /// Boot the indexed image and report progress to `progress`.
-    ///
-    /// The function behaves like [`Cakwe::boot`]. The sink in `progress`
-    /// replaces the sink from [`CakweBuilder::progress`] for this boot.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
-    /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
-    /// Returns [`crate::Error::SnapshotSpoolNotFound`] when a spool file is missing.
-    /// Returns [`crate::Error::InvalidMountPath`] when a snapshot mount path is not valid.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
-    pub async fn boot_with_progress(
-        &self,
-        id: &ImageId,
-        volumes: &[VolumeName],
-        snapshots: &[SnapshotMount],
-        progress: Progress,
-    ) -> Result<VmSession> {
+        let progress = self.progress.clone();
         let prepared = self.prepare(id, &progress).await?;
         let requests = volumes
             .iter()
@@ -825,61 +780,28 @@ impl Cakwe {
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     /// Returns [`crate::Error::Join`] when the blocking task fails.
     pub async fn run(&self, job: &Job) -> Result<Outcome> {
-        self.run_with_events(job, |_result| {}).await
+        self.run_with(job, RunOptions::new()).await
     }
 
-    /// Pull `job.image`, prepare it, and run the steps in one VM. Call
-    /// `on_step` after each step finishes.
+    /// Pull `job.image`, prepare it, and run the steps in one VM with options.
     ///
-    /// The function behaves like [`Cakwe::run`]. The difference is the
-    /// callback. The callback receives each [`StepResult`] as the step
-    /// finishes, before the next step starts. The callback runs on the
-    /// blocking thread that runs the steps. The callback must not block
-    /// for long and must not panic. A panic in the callback stops the
-    /// blocking task and returns [`Error::Join`].
-    ///
-    /// The job VM gets guest network access only if the job enables network
-    /// access and the manager enables network access.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
-    /// or step variable name is not valid.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
-    /// or step variable value contains a NUL byte.
-    /// Returns [`crate::Error::Image`] when the image stage fails.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
-    pub async fn run_with_events(
-        &self,
-        job: &Job,
-        on_step: impl FnMut(StepResult) + Send + 'static,
-    ) -> Result<Outcome> {
-        self.run_job(
-            job,
-            Some(step_sink(on_step)),
-            None,
-            None,
-            self.progress.clone(),
-        )
-        .await
-    }
-
-    /// Pull `job.image`, prepare it, and run the steps in one VM. Call
-    /// `on_step` after each step finishes. Call `on_sample` for each
-    /// measured realtime sample during the run.
-    ///
-    /// The function behaves like [`Cakwe::run_with_events`]. The sample
-    /// callback runs on the sampler thread and on the session thread. The
-    /// callback must not block for long and must not panic. A panic in a
+    /// The options select the image source, the callbacks, and the progress
+    /// sink. An image id in the options runs an indexed image without a
+    /// registry request. The callbacks run on the thread that runs the steps.
+    /// A callback must not block for long and must not panic. A panic in a
     /// callback stops the blocking task and returns [`Error::Join`].
     ///
+    /// Every snapshot in [`Job::snapshot`] is built from its spool file at
+    /// boot and mounted for the whole job. The caller must keep each spool
+    /// file until this call returns.
+    ///
     /// The job VM gets guest network access only if the job enables network
     /// access and the manager enables network access.
+    ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
+    /// Returns [`crate::Error::MissingImage`] when the job image is empty and
+    /// the options set no image id.
     /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
     /// or step variable name is not valid.
     /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
@@ -888,112 +810,25 @@ impl Cakwe {
     /// Returns [`crate::Error::Disk`] when a disk operation fails.
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     /// Returns [`crate::Error::Join`] when the blocking task fails.
-    pub async fn run_with_monitor_events(
-        &self,
-        job: &Job,
-        on_step: impl FnMut(StepResult) + Send + 'static,
-        on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
-    ) -> Result<Outcome> {
-        self.run_with_progress_events(job, on_step, on_sample, self.progress.clone())
-            .await
-    }
-
-    /// Pull `job.image`, prepare it, and run the steps in one VM.
-    ///
-    /// The function behaves like [`Cakwe::run_with_monitor_events`]. It also
-    /// reports the pull and base disk steps to `progress`. The sink in
-    /// `progress` replaces the sink from [`CakweBuilder::progress`] here.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
-    /// or step variable name is not valid.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
-    /// or step variable value contains a NUL byte.
-    /// Returns [`crate::Error::Image`] when the image stage fails.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
-    pub async fn run_with_progress_events(
-        &self,
-        job: &Job,
-        on_step: impl FnMut(StepResult) + Send + 'static,
-        on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
-        progress: Progress,
-    ) -> Result<Outcome> {
-        self.run_job(
-            job,
-            Some(step_sink(on_step)),
-            Some(monitor_sample_sink(on_sample)),
-            None,
+    pub async fn run_with(&self, job: &Job, options: RunOptions) -> Result<Outcome> {
+        let RunOptions {
+            image_id,
+            on_step,
+            on_sample,
+            on_output,
             progress,
-        )
-        .await
-    }
+        } = options;
+        let progress = progress.unwrap_or_else(|| self.progress.clone());
 
-    /// Pull `job.image`, prepare it, and run the steps in one VM.
-    ///
-    /// The function behaves like [`Cakwe::run_with_progress_events`]. It also
-    /// calls `on_output` for each guest output chunk during a step.
-    /// The chunk carries the one-based step index. The chunk carries the
-    /// guest stream. The chunk carries the chunk bytes.
-    /// Chunks from one stream arrive in the order the guest wrote the bytes.
-    /// The chunks hold the captured bytes. Bytes past the capture cap drop
-    /// from the chunks and from the [`StepResult`].
-    /// The `on_output` callback runs on the session execution thread during
-    /// the step. The callback runs before `on_step` for the same step.
-    /// The `on_step` callback receives one [`FinishedStep`] value per step.
-    /// The value carries the [`StepResult`] for the step.
-    /// The value carries the [`StepReport`] for the step.
-    /// The report is `None` when the session stores no report for the step.
-    /// The callback must not block for long. The callback must not panic.
-    /// A panic in the callback stops the blocking task. The call returns
-    /// [`Error::Join`].
-    /// The sink in `progress` replaces the sink from [`CakweBuilder::progress`] here.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
-    /// or step variable name is not valid.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
-    /// or step variable value contains a NUL byte.
-    /// Returns [`crate::Error::Image`] when the image stage fails.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
-    pub async fn run_with_progress_and_output_events(
-        &self,
-        job: &Job,
-        on_step: impl FnMut(FinishedStep) + Send + 'static,
-        on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
-        on_output: impl FnMut(StepOutputChunk) + Send + 'static,
-        progress: Progress,
-    ) -> Result<Outcome> {
-        let on_output: OutputCallback = Arc::new(Mutex::new(Some(Box::new(on_output))));
-        self.run_job(
-            job,
-            Some(Box::new(on_step)),
-            Some(monitor_sample_sink(on_sample)),
-            Some(on_output),
-            progress,
-        )
-        .await
-    }
-
-    /// Run one job with the step sink, the sample sink, and the output sink.
-    async fn run_job(
-        &self,
-        job: &Job,
-        on_step: Option<StepSink>,
-        on_sample: Option<SampleSink>,
-        on_output: Option<OutputCallback>,
-        progress: Progress,
-    ) -> Result<Outcome> {
-        if job.image.trim().is_empty() {
-            return Err(Error::MissingImage);
-        }
-
-        let record = image::pull(&self.store, &job.image, &progress).await?;
+        let record = match image_id {
+            Some(id) => image::load(&self.store, &id).await?,
+            None => {
+                if job.image.trim().is_empty() {
+                    return Err(Error::MissingImage);
+                }
+                image::pull(&self.store, &job.image, &progress).await?
+            }
+        };
         let prepared = self.prepare_record(&record, &progress).await?;
         let env = SessionEnv {
             image_env: Vec::new(),
@@ -1001,7 +836,12 @@ impl Cakwe {
             env_unset: job.env_unset.clone(),
         };
         let network = self.network && job.network;
-        let (steps, step_reports, job_report) = self
+        let on_output: Option<OutputCallback> = on_output.map(|callback| {
+            Arc::new(Mutex::new(Some(
+                Box::new(callback) as Box<dyn FnMut(StepOutputChunk) + Send>
+            )))
+        });
+        let (steps, job_report) = self
             .execute(ExecuteRequest {
                 prepared,
                 steps: job.steps.clone(),
@@ -1012,9 +852,9 @@ impl Cakwe {
                 resources: job.resources,
                 sinks: JobSinks {
                     on_step,
-                    on_sample,
+                    on_sample: on_sample.map(monitor_sample_sink),
                     on_output,
-                    progress: progress.clone(),
+                    progress,
                 },
             })
             .await?;
@@ -1022,60 +862,6 @@ impl Cakwe {
         Ok(Outcome {
             image_id: record.id(),
             steps,
-            step_reports,
-            job_report: Some(job_report),
-        })
-    }
-
-    /// Run the steps against an indexed image without resolving a reference.
-    ///
-    /// The function never contacts a registry, so it works offline as long as
-    /// the image is in the local index. It stops at the first failing step, like
-    /// [`Cakwe::run`]. Every snapshot in `snapshots` is built from its
-    /// spool file and mounted for the whole session. Every volume in
-    /// `job_volumes` is mounted for the whole session. The mount is always
-    /// writable in the guest. The caller must keep each spool file until
-    /// this call returns. The session VM gets guest network
-    /// access only if the manager enables network access.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a step
-    /// variable name is not valid.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a step
-    /// variable value contains a NUL byte.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
-    pub async fn run_image(
-        &self,
-        id: &ImageId,
-        steps: &[Step],
-        snapshots: &[SnapshotMount],
-        job_volumes: &[VolumeMount],
-    ) -> Result<Outcome> {
-        let record = image::load(&self.store, id).await?;
-        let prepared = self.prepare_record(&record, &self.progress).await?;
-        let (results, step_reports, job_report) = self
-            .execute(ExecuteRequest {
-                prepared,
-                steps: steps.to_vec(),
-                snapshots: snapshots.to_vec(),
-                job_volumes: job_volumes.to_vec(),
-                env: SessionEnv::default(),
-                network: self.network,
-                resources: Resources::default(),
-                sinks: JobSinks {
-                    progress: self.progress.clone(),
-                    ..JobSinks::default()
-                },
-            })
-            .await?;
-
-        Ok(Outcome {
-            image_id: record.id(),
-            steps: results,
-            step_reports,
             job_report: Some(job_report),
         })
     }
@@ -1085,11 +871,7 @@ impl Cakwe {
     async fn execute(
         &self,
         request: ExecuteRequest,
-    ) -> Result<(
-        Vec<StepResult>,
-        Vec<crate::monitoring::StepReport>,
-        crate::monitoring::JobReport,
-    )> {
+    ) -> Result<(Vec<FinishedStep>, crate::monitoring::JobReport)> {
         let ExecuteRequest {
             prepared,
             steps,
@@ -1141,11 +923,7 @@ impl Cakwe {
         start: SessionStart<'_>,
         steps: &[Step],
         mut sinks: JobSinks,
-    ) -> Result<(
-        Vec<StepResult>,
-        Vec<crate::monitoring::StepReport>,
-        crate::monitoring::JobReport,
-    )> {
+    ) -> Result<(Vec<FinishedStep>, crate::monitoring::JobReport)> {
         let mut session = self.start_session(start)?;
         session.set_sample_sink(sinks.on_sample);
         let current_step = Arc::new(AtomicU32::new(0));
@@ -1176,18 +954,18 @@ impl Cakwe {
             let reports_before = session.step_reports().len();
             let result = session.exec(step)?;
             let step_failed = !result.success();
-            results.push(result.clone());
+            let report = step_report_for(reports_before, session.step_reports());
+            let finished = FinishedStep::new(result, report);
             if let Some(on_step) = sinks.on_step.as_mut() {
-                let report = step_report_for(reports_before, session.step_reports());
-                on_step(FinishedStep::new(result, report));
+                on_step(finished.clone());
             }
+            results.push(finished);
             if step_failed {
                 failed = true;
                 break;
             }
         }
 
-        let step_reports = session.step_reports().to_vec();
         let job_report = session.job_report();
 
         session.stop()?;
@@ -1195,21 +973,89 @@ impl Cakwe {
             session.save_volumes()?;
         }
 
-        Ok((results, step_reports, job_report))
+        Ok((results, job_report))
+    }
+}
+
+/// Options for one job run.
+///
+/// Start with [`RunOptions::new`] and chain the setters. The default runs the
+/// job with no callbacks and the manager progress sink. A new option is one
+/// method, not a new run function.
+#[derive(Default)]
+pub struct RunOptions {
+    image_id: Option<ImageId>,
+    on_step: Option<StepSink>,
+    on_sample: Option<Box<dyn FnMut(VmMonitorSample) + Send>>,
+    on_output: Option<Box<dyn FnMut(StepOutputChunk) + Send>>,
+    progress: Option<Progress>,
+}
+
+impl RunOptions {
+    /// Create the default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run the indexed image instead of pulling the job reference.
+    ///
+    /// The image id replaces the image pull. The job image text can be empty.
+    pub fn image_id(mut self, id: ImageId) -> Self {
+        self.image_id = Some(id);
+        self
+    }
+
+    /// Call `callback` after each step finishes.
+    ///
+    /// The callback runs on the thread that runs the steps. It must not block
+    /// for long and must not panic. The last callback wins.
+    pub fn on_step(mut self, callback: impl FnMut(FinishedStep) + Send + 'static) -> Self {
+        self.on_step = Some(Box::new(callback));
+        self
+    }
+
+    /// Call `callback` for each measured realtime sample.
+    ///
+    /// The callback runs on the sampler thread and on the session thread. It
+    /// must not block for long and must not panic. The last callback wins.
+    pub fn on_sample(mut self, callback: impl FnMut(VmMonitorSample) + Send + 'static) -> Self {
+        self.on_sample = Some(Box::new(callback));
+        self
+    }
+
+    /// Call `callback` for each guest output chunk during a step.
+    ///
+    /// The callback runs on the session execution thread. It must not block
+    /// for long and must not panic. The last callback wins.
+    pub fn on_output(mut self, callback: impl FnMut(StepOutputChunk) + Send + 'static) -> Self {
+        self.on_output = Some(Box::new(callback));
+        self
+    }
+
+    /// Report progress to `progress` instead of the manager sink.
+    ///
+    /// The last sink wins.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RunOptions")
+            .field("image_id", &self.image_id)
+            .field("on_step", &self.on_step.is_some())
+            .field("on_sample", &self.on_sample.is_some())
+            .field("on_output", &self.on_output.is_some())
+            .field("progress", &self.progress.is_some())
+            .finish()
     }
 }
 
 /// The callback that receives each finished step as the step finishes.
 type StepSink = Box<dyn FnMut(FinishedStep) + Send>;
-
-/// Wrap a step result callback for use as a step sink.
-///
-/// The wrapper drops the step report.
-/// The wrapper keeps the older run signatures unchanged.
-fn step_sink(on_step: impl FnMut(StepResult) + Send + 'static) -> StepSink {
-    let mut on_step = on_step;
-    Box::new(move |finished: FinishedStep| on_step(finished.result))
-}
 
 /// Return the report that the step at `reports_before` added.
 ///
@@ -1491,27 +1337,6 @@ mod tests {
     }
 
     #[test]
-    fn step_sink_forwards_only_the_result() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mut sink = step_sink(move |result| {
-            let _sent = sender.send(result.program.clone());
-        });
-        let result = StepResult {
-            program: "build".to_owned(),
-            code: 0,
-            timed_out: false,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-        };
-
-        sink(FinishedStep::new(result, Some(report("build"))));
-
-        assert_eq!(receiver.recv().ok(), Some("build".to_owned()));
-    }
-
-    #[test]
     fn build_requires_a_store() {
         let result = Cakwe::builder().cache_dir(std::env::temp_dir()).build();
         assert!(matches!(result, Err(Error::MissingStore)));
@@ -1602,23 +1427,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_with_events_rejects_an_empty_image() -> Result<()> {
+    async fn run_with_rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
 
-        let result = manager.run_with_events(&Job::new(""), |_result| {}).await;
+        let result = manager.run_with(&Job::new(""), RunOptions::new()).await;
 
         assert!(matches!(result, Err(Error::MissingImage)));
         Ok(())
     }
 
     #[tokio::test]
-    async fn monitor_events_reject_an_empty_image() -> Result<()> {
+    async fn run_with_options_rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
 
         let result = manager
-            .run_with_monitor_events(&Job::new(""), |_result| {}, |_sample| {})
+            .run_with(&Job::new(""), RunOptions::new().on_sample(|_sample| {}))
             .await;
 
         assert!(matches!(result, Err(Error::MissingImage)));

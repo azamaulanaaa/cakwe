@@ -51,9 +51,8 @@
 //! The type is `#[non_exhaustive]`, so another transport can be added
 //! without breaking callers.
 //!
-//! [`VmConfig::new`] keeps the original Unix-socket constructor. Use
-//! [`VmBuilder::new`] with [`VmBuilder::control`] to choose the control
-//! endpoint explicitly. The builder is transport-agnostic.
+//! Use [`VmConfig::builder`] with [`VmBuilder::control`] to choose the
+//! control endpoint. The builder is transport-agnostic.
 //!
 //! The host client behind [`Vm::exec`] differs by host: on Unix it is
 //! upstream's `krun-init-blob` controller; on Windows it is this

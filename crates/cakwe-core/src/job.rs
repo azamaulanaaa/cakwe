@@ -526,10 +526,8 @@ impl StepOutputChunk {
 pub struct Outcome {
     /// The image that ran, after the reference resolved.
     pub image_id: ImageId,
-    /// The steps that ran, in order.
-    pub steps: Vec<StepResult>,
-    /// The measured reports of the steps that ran, in order.
-    pub step_reports: Vec<StepReport>,
+    /// The steps that ran, in order, with their measured reports.
+    pub steps: Vec<FinishedStep>,
     /// The measured report of the whole job.
     pub job_report: Option<JobReport>,
 }
@@ -537,19 +535,23 @@ pub struct Outcome {
 impl Outcome {
     /// Return `true` when every step that ran exited with code zero.
     pub fn success(&self) -> bool {
-        self.steps.iter().all(StepResult::success)
+        self.steps.iter().all(|step| step.result.success())
     }
 
-    /// Return the first failing step, if any.
+    /// Return the first failing step result, if any.
     pub fn failed(&self) -> Option<&StepResult> {
-        self.steps.iter().find(|step| !step.success())
+        self.steps
+            .iter()
+            .find(|step| !step.result.success())
+            .map(|step| &step.result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ImageId, Job, Outcome, Resources, SnapshotMount, Step, StepResult, VolumeMount, VolumeName,
+        FinishedStep, ImageId, Job, Outcome, Resources, SnapshotMount, Step, StepResult,
+        VolumeMount, VolumeName,
     };
 
     fn id() -> ImageId {
@@ -566,6 +568,10 @@ mod tests {
             stdout_truncated: false,
             stderr_truncated: false,
         }
+    }
+
+    fn finished(code: i32) -> FinishedStep {
+        FinishedStep::new(result(code), None)
     }
 
     #[test]
@@ -658,8 +664,7 @@ mod tests {
         assert!(
             Outcome {
                 image_id: id(),
-                steps: vec![result(0), result(0)],
-                step_reports: Vec::new(),
+                steps: vec![finished(0), finished(0)],
                 job_report: None,
             }
             .success()
@@ -667,8 +672,7 @@ mod tests {
         assert!(
             !Outcome {
                 image_id: id(),
-                steps: vec![result(0), result(3)],
-                step_reports: Vec::new(),
+                steps: vec![finished(0), finished(3)],
                 job_report: None,
             }
             .success()
@@ -677,7 +681,6 @@ mod tests {
             Outcome {
                 image_id: id(),
                 steps: Vec::new(),
-                step_reports: Vec::new(),
                 job_report: None,
             }
             .success()
@@ -688,8 +691,7 @@ mod tests {
     fn failed_returns_the_first_failure() {
         let outcome = Outcome {
             image_id: id(),
-            steps: vec![result(0), result(2), result(3)],
-            step_reports: Vec::new(),
+            steps: vec![finished(0), finished(2), finished(3)],
             job_report: None,
         };
 
@@ -704,8 +706,7 @@ mod tests {
         assert!(
             !Outcome {
                 image_id: id(),
-                steps: vec![step],
-                step_reports: Vec::new(),
+                steps: vec![FinishedStep::new(step, None)],
                 job_report: None,
             }
             .success()
