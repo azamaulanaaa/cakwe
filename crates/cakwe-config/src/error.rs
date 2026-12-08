@@ -95,11 +95,12 @@ pub enum Error {
         "`{0}` is not a valid volume name. Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`."
     )]
     InvalidVolumeName(String),
-    /// The data disk name is not valid.
+    /// The snapshot directory text is not valid.
     #[error(
-        "`{0}` is not a valid data disk name. Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`."
+        "`{0}` is not a valid snapshot directory. Set `dir` to a non-empty directory path. \
+         The path must contain no NUL byte."
     )]
-    InvalidDataDiskName(String),
+    InvalidSnapshotDir(String),
     /// The mount path is not valid.
     #[error(
         "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
@@ -137,7 +138,7 @@ impl Error {
             Self::ConflictingEnvironmentVariable(_) => "config.conflicting_environment_variable",
             Self::InvalidWorkingDirectory(_) => "config.invalid_working_directory",
             Self::InvalidVolumeName(_) => "config.invalid_volume_name",
-            Self::InvalidDataDiskName(_) => "config.invalid_data_disk_name",
+            Self::InvalidSnapshotDir(_) => "config.invalid_snapshot_dir",
             Self::InvalidMountPath(_) => "config.invalid_mount_path",
             Self::DuplicateMountPath(_) => "config.duplicate_mount_path",
             Self::ZeroVcpus => "config.zero_vcpus",
@@ -188,7 +189,7 @@ mod tests {
             Error::ConflictingEnvironmentVariable("FOO".to_owned()),
             Error::InvalidWorkingDirectory("relative".to_owned()),
             Error::InvalidVolumeName("bad/name".to_owned()),
-            Error::InvalidDataDiskName("bad/name".to_owned()),
+            Error::InvalidSnapshotDir(String::new()),
             Error::InvalidMountPath("relative".to_owned()),
             Error::DuplicateMountPath("/data".to_owned()),
             Error::ZeroVcpus,

@@ -48,7 +48,7 @@ pub mod error;
 /// The cakwe configuration model.
 pub mod cakwe;
 pub use cakwe::{
-    CakweConfig, CakweConfigStep, DataMount, Resources, VolumeMount, parse_timeout, validate_cwd,
-    validate_env_name,
+    CakweConfig, CakweConfigStep, Resources, SnapshotMount, VolumeMount, parse_timeout,
+    validate_cwd, validate_env_name,
 };
 pub use error::{Error, Result};

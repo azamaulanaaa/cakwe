@@ -3,7 +3,7 @@ name = "cakwe-config"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Provides YAML types and validation for cakwe job files: image, ordered steps, layered env, volumes, data disks, and resources"
+description = "Provides YAML types and validation for cakwe job files: image, ordered steps, layered env, volumes, directory snapshots, and resources"
 license = "MIT OR Apache-2.0"
 
 [lints]

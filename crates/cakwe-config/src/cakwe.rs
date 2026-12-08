@@ -19,7 +19,7 @@ const DEFAULT_VCPUS: u8 = 2;
 /// `resources.memory_mib` receives the same limit that `cakwe-vm` uses today.
 const DEFAULT_MEMORY_MIB: u32 = 2048;
 
-/// The maximum length of a volume name or a data disk name, in bytes.
+/// The maximum length of a volume name, in bytes.
 ///
 /// The limit matches the name rules in `cakwe-core`. Change the limit in
 /// both crates at the same time, or core rejects a name that config accepts.
@@ -69,8 +69,8 @@ pub enum CakweConfig {
         /// the field. See the crate documentation for the network
         /// setting in `cakwe-core`.
         resources: Resources,
-        /// The data disks to mount for the whole job.
-        data_disks: Vec<DataMount>,
+        /// The directory snapshots to mount for the whole job.
+        data_disks: Vec<SnapshotMount>,
         /// The steps to run, in order.
         steps: Vec<CakweConfigStep>,
     },
@@ -114,9 +114,9 @@ struct V1Fields {
     /// The VM resource limits.
     #[serde(default)]
     resources: Resources,
-    /// The data disks to mount for the whole job.
+    /// The directory snapshots to mount for the whole job.
     #[serde(default)]
-    data_disks: Vec<DataMount>,
+    data_disks: Vec<SnapshotMount>,
     /// The steps to run, in order.
     #[serde(default)]
     steps: Vec<CakweConfigStep>,
@@ -291,22 +291,32 @@ impl Default for Resources {
     }
 }
 
-/// One data disk that the job mounts for the whole session.
+/// One directory snapshot that the job mounts for the whole session.
+///
+/// The snapshot holds the content of the host directory `dir` at the time
+/// that the caller spools the directory. The guest sees the snapshot at
+/// `path`. Host changes after the spool step are not visible in the guest.
+/// Guest writes to the snapshot are discarded. The snapshot never writes
+/// to the host directory.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct DataMount {
-    /// The data disk name.
-    pub name: String,
+pub struct SnapshotMount {
+    /// The host directory to snapshot.
+    ///
+    /// A relative value resolves against the directory that contains the
+    /// configuration file. For standard input, a relative value resolves
+    /// against the current directory. An absolute value is valid.
+    pub dir: String,
     /// The absolute path inside the guest.
     pub path: String,
-    /// Mount the disk read-only. Set this field to `false` for a writable
-    /// copy. The default is `true`.
+    /// Mount the snapshot read-only. Set this field to `false` for a writable
+    /// copy. The default is `true`. The writable copy exists for the job only.
     #[serde(default = "default_read_only")]
     pub read_only: bool,
 }
 
-/// Return the default value for a data mount read-only flag.
+/// Return the default value for a snapshot mount read-only flag.
 fn default_read_only() -> bool {
     true
 }
@@ -503,16 +513,18 @@ pub fn validate_cwd(cwd: &str) -> Result<()> {
     }
 }
 
-/// Check each data disk in the list.
+/// Check each snapshot mount in the list.
 ///
-/// A path must not repeat in the list. The check does not compare a data
-/// path with a step volume path. A step can mount a volume over a data
-/// path for that step.
-fn validate_data_disks(data_disks: &[DataMount]) -> Result<()> {
+/// A guest path must not repeat in the list. The check does not compare a
+/// snapshot path with a step volume path. A step can mount a volume over a
+/// snapshot path for that step. The check validates the `dir` text only.
+/// The check does not access the filesystem. The caller resolves the
+/// directory and checks that the directory exists.
+fn validate_data_disks(data_disks: &[SnapshotMount]) -> Result<()> {
     let mut paths = BTreeSet::new();
     for disk in data_disks {
-        if !valid_name(&disk.name) {
-            return Err(Error::InvalidDataDiskName(disk.name.clone()));
+        if disk.dir.trim().is_empty() || disk.dir.contains('\0') {
+            return Err(Error::InvalidSnapshotDir(disk.dir.clone()));
         }
         validate_mount_path(&disk.path)?;
         if !paths.insert(disk.path.clone()) {
@@ -625,7 +637,7 @@ fn validate_mount_path(path: &str) -> Result<()> {
     }
 }
 
-/// Return `true` when the text is a valid volume name or data disk name.
+/// Return `true` when the text is a valid volume name.
 ///
 /// The check follows the name rules in `cakwe-core`. The text must
 /// contain 1 to 180 bytes. Each byte must be an ASCII letter, an ASCII

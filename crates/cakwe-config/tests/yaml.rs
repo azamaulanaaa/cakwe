@@ -64,7 +64,7 @@ timeout: "600s"
 resources:
   vcpus: 4
 data_disks:
-  - name: fixtures
+  - dir: fixtures
     path: /data
     read_only: false
 steps:
@@ -113,7 +113,7 @@ steps:
         assert_eq!(resources.memory_mib, 2048);
         assert!(resources.network);
         assert_eq!(data_disks.len(), 1);
-        assert_eq!(data_disks[0].name, "fixtures");
+        assert_eq!(data_disks[0].dir, "fixtures");
         assert_eq!(data_disks[0].path, "/data");
         assert!(!data_disks[0].read_only);
 
@@ -157,12 +157,12 @@ steps:
 }
 
 #[test]
-fn read_only_data_mount_defaults_to_true() -> Result<(), Error> {
+fn read_only_snapshot_mount_defaults_to_true() -> Result<(), Error> {
     let yaml = r#"
 version: "1"
 image: alpine
 data_disks:
-  - name: fixtures
+  - dir: fixtures
     path: /data
 steps:
   - name: read
@@ -445,7 +445,7 @@ steps:
 }
 
 #[test]
-fn reject_bad_volume_and_data_names() {
+fn reject_bad_volume_names() {
     let volume = r#"
 version: "1"
 image: alpine
@@ -456,23 +456,62 @@ steps:
       - name: "bad/name"
         path: /cache
 "#;
-    let data = r#"
-version: "1"
-image: alpine
-data_disks:
-  - name: "bad/name"
-    path: /data
-steps: []
-"#;
 
     assert!(matches!(
         CakweConfig::from_yaml(volume),
         Err(Error::InvalidVolumeName(_))
     ));
+}
+
+#[test]
+fn reject_a_snapshot_mount_without_a_dir() {
+    let yaml = r#"
+version: "1"
+image: alpine
+data_disks:
+  - path: /data
+steps: []
+"#;
+
+    assert!(
+        CakweConfig::from_yaml(yaml).is_err(),
+        "a snapshot mount must contain a `dir` field"
+    );
+}
+
+#[test]
+fn reject_an_empty_snapshot_dir() {
+    let yaml = r#"
+version: "1"
+image: alpine
+data_disks:
+  - dir: ""
+    path: /data
+steps: []
+"#;
+
     assert!(matches!(
-        CakweConfig::from_yaml(data),
-        Err(Error::InvalidDataDiskName(_))
+        CakweConfig::from_yaml(yaml),
+        Err(Error::InvalidSnapshotDir(_))
     ));
+}
+
+#[test]
+fn reject_a_snapshot_mount_with_a_name_field() {
+    let yaml = r#"
+version: "1"
+image: alpine
+data_disks:
+  - name: fixtures
+    dir: fixtures
+    path: /data
+steps: []
+"#;
+
+    assert!(
+        CakweConfig::from_yaml(yaml).is_err(),
+        "a snapshot mount must contain no `name` field"
+    );
 }
 
 #[test]
@@ -510,9 +549,9 @@ steps:
 version: "1"
 image: alpine
 data_disks:
-  - name: one
+  - dir: one
     path: /data
-  - name: two
+  - dir: two
     path: /data
 steps: []
 "#;
