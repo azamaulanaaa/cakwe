@@ -19,12 +19,20 @@ pub const GROUP_ALIGN: u64 = 8 * BLOCK_SIZE as u64 * BLOCK_SIZE as u64;
 /// The smallest image that the builder creates.
 pub const MIN_IMAGE_SIZE: u64 = GROUP_ALIGN;
 
+/// The smallest slack that the planner adds to a measured payload.
+///
+/// A guest needs room to install tools and write build output.
+/// The floor keeps that room on small images.
+/// The base disk cache key includes this value. A policy change
+/// therefore rebuilds cached base disks at the new size.
+pub const PLAN_SLACK_MIN: u64 = 512 * 1024 * 1024;
+
 /// Return the image size for a measured payload.
 ///
-/// The function adds 20 percent and 32 MiB of slack, applies the minimum, and
-/// rounds up to [`GROUP_ALIGN`].
+/// The function adds the larger of 20 percent and [`PLAN_SLACK_MIN`]
+/// of slack, applies the minimum, and rounds up to [`GROUP_ALIGN`].
 pub fn plan_size(measured: u64) -> u64 {
-    let slack = measured / 5 + 32 * 1024 * 1024;
+    let slack = (measured / 5).max(PLAN_SLACK_MIN);
     let wanted = measured.saturating_add(slack).max(MIN_IMAGE_SIZE);
     wanted.div_ceil(GROUP_ALIGN).saturating_mul(GROUP_ALIGN)
 }
@@ -46,7 +54,8 @@ mod tests {
     #[test]
     fn the_minimum_is_one_group() {
         assert_eq!(MIN_IMAGE_SIZE, 128 * 1024 * 1024);
-        assert_eq!(plan_size(0), MIN_IMAGE_SIZE);
+        assert_eq!(PLAN_SLACK_MIN, 512 * 1024 * 1024);
+        assert_eq!(plan_size(0), PLAN_SLACK_MIN);
     }
 
     #[test]
@@ -57,8 +66,8 @@ mod tests {
     }
 
     #[test]
-    fn a_small_image_uses_the_minimum() {
-        assert_eq!(plan_size(10 * 1024 * 1024), MIN_IMAGE_SIZE);
+    fn a_small_image_gets_the_slack_floor() {
+        assert_eq!(plan_size(10 * 1024 * 1024), 640 * 1024 * 1024);
     }
 
     #[test]

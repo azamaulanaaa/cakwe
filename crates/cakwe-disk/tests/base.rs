@@ -123,7 +123,7 @@ async fn sets_the_disk_size() -> Result<()> {
     let store = Store::new(Arc::new(InMemory::new()));
     let layer = layer_tar("etc/hostname", b"alpine")?;
     let digest = Digest::from_bytes(&layer);
-    let wanted = 2 * GROUP_ALIGN;
+    let wanted = 8 * GROUP_ALIGN;
 
     let base = DiskBuilder::new(store)
         .layer(Cursor::new(layer), digest)

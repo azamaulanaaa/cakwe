@@ -38,14 +38,17 @@ where
 
 /// Return the base-disk key for `image` built with `agent`.
 ///
-/// The key is a sha256 over the manifest digest and the agent digest, so a new
-/// agent invalidates every base disk. The result is 64 hex characters, which
-/// keeps the existing finished-base check valid.
+/// The key is a sha256 over the manifest digest, the agent digest, and
+/// the disk size policy, so a new agent or a new policy invalidates
+/// every base disk. The result is 64 hex characters, which keeps the
+/// existing finished-base check valid.
 pub(crate) fn base_key(image: &ImageId, agent: &Digest) -> String {
-    let mut material = Vec::with_capacity(129);
+    let mut material = Vec::with_capacity(160);
     material.extend_from_slice(image.as_str().as_bytes());
     material.push(b':');
     material.extend_from_slice(agent.hex().as_bytes());
+    material.push(b':');
+    material.extend_from_slice(&cakwe_disk::PLAN_SLACK_MIN.to_le_bytes());
     Digest::from_bytes(material).hex().to_owned()
 }
 
