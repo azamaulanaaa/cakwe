@@ -162,6 +162,19 @@ fn error_info(error: &Error) -> pb::ErrorInfo {
     }
 }
 
+/// Build one server request log line.
+///
+/// The line starts with the `[cakwe] rpc` prefix and the method name.
+/// The line adds a `target=` field when the caller gives a target.
+/// The helper accepts no token value or environment value.
+#[must_use]
+fn rpc_log_line(method: &str, target: Option<&str>) -> String {
+    match target {
+        Some(target) => format!("[cakwe] rpc {method} target={target}"),
+        None => format!("[cakwe] rpc {method}"),
+    }
+}
+
 /// Return the temporary archive suffix for one client archive name.
 ///
 /// A name without a known suffix keeps its last suffix. The disk
@@ -202,6 +215,7 @@ impl CakweService for Service {
         &self,
         _request: Request<pb::GetServerInfoRequest>,
     ) -> std::result::Result<Response<pb::ServerInfoReply>, Status> {
+        eprintln!("{}", rpc_log_line("get_server_info", None));
         Ok(Response::new(pb::ServerInfoReply {
             api_version: "cakwe.v1".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -216,6 +230,7 @@ impl CakweService for Service {
             .into_inner()
             .job
             .ok_or_else(|| fail(Error::MissingRunCommand))?;
+        eprintln!("{}", rpc_log_line("run_job", Some(wire_job.image.as_str())));
         let (job, names) = wire::job_from_proto(wire_job).map_err(fail)?;
 
         let (events, receiver) =
@@ -306,6 +321,7 @@ impl CakweService for Service {
         &self,
         _request: Request<pb::WatchMonitorRequest>,
     ) -> std::result::Result<Response<Self::WatchMonitorStream>, Status> {
+        eprintln!("{}", rpc_log_line("watch_monitor", None));
         let sender = match self.live.lock() {
             Ok(slot) => slot.clone(),
             Err(_) => None,
@@ -336,6 +352,7 @@ impl CakweService for Service {
         request: Request<pb::PullImageRequest>,
     ) -> std::result::Result<Response<Self::PullImageStream>, Status> {
         let reference = request.into_inner().image;
+        eprintln!("{}", rpc_log_line("pull_image", Some(reference.as_str())));
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::PullImageEvent, Status>>(64);
         let cakwe = self.cakwe.clone();
@@ -377,6 +394,7 @@ impl CakweService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("export_volume", Some(name.as_str())));
         let suffix = archive_suffix(&request.archive);
 
         let (events, receiver) =
@@ -490,6 +508,7 @@ impl CakweService for Service {
         &self,
         _request: Request<pb::ListImagesRequest>,
     ) -> std::result::Result<Response<pb::ListImagesReply>, Status> {
+        eprintln!("{}", rpc_log_line("list_images", None));
         let images = self
             .cakwe
             .images()
@@ -509,6 +528,7 @@ impl CakweService for Service {
             .id
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("get_image", Some(id.as_str())));
         let image = self
             .cakwe
             .image(&id)
@@ -528,6 +548,7 @@ impl CakweService for Service {
             .id
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("remove_image", Some(id.as_str())));
         self.cakwe
             .remove_image(&id)
             .await
@@ -539,6 +560,7 @@ impl CakweService for Service {
         &self,
         _request: Request<pb::PruneRequest>,
     ) -> std::result::Result<Response<pb::PruneReply>, Status> {
+        eprintln!("{}", rpc_log_line("prune", None));
         let pruned = self
             .cakwe
             .prune()
@@ -554,6 +576,7 @@ impl CakweService for Service {
         &self,
         _request: Request<pb::StatsRequest>,
     ) -> std::result::Result<Response<pb::StatsReply>, Status> {
+        eprintln!("{}", rpc_log_line("stats", None));
         let stats = self
             .cakwe
             .stats()
@@ -575,6 +598,7 @@ impl CakweService for Service {
         &self,
         _request: Request<pb::ListVolumesRequest>,
     ) -> std::result::Result<Response<pb::ListVolumesReply>, Status> {
+        eprintln!("{}", rpc_log_line("list_volumes", None));
         let volumes = self
             .cakwe
             .volumes()
@@ -594,6 +618,7 @@ impl CakweService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("get_volume", Some(name.as_str())));
         let volume = self
             .cakwe
             .volume(&name)
@@ -613,6 +638,7 @@ impl CakweService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("create_volume", Some(name.as_str())));
         let volume = self
             .cakwe
             .create_volume(&name, request.size)
@@ -632,6 +658,7 @@ impl CakweService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("remove_volume", Some(name.as_str())));
         self.cakwe
             .remove_volume(&name)
             .await
@@ -671,6 +698,7 @@ impl CakweService for Service {
         let name: DataDiskName = name_text
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("create_data_disk", Some(name.as_str())));
 
         let count = UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
         let spool = std::env::temp_dir().join(format!(
@@ -700,6 +728,7 @@ impl CakweService for Service {
         &self,
         _request: Request<pb::ListDataDisksRequest>,
     ) -> std::result::Result<Response<pb::ListDataDisksReply>, Status> {
+        eprintln!("{}", rpc_log_line("list_data_disks", None));
         let disks = self
             .cakwe
             .data_disks()
@@ -719,6 +748,7 @@ impl CakweService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("get_data_disk", Some(name.as_str())));
         let disk = self
             .cakwe
             .data_disk(&name)
@@ -738,6 +768,7 @@ impl CakweService for Service {
             .name
             .parse()
             .map_err(|error| fail(Error::Core(error)))?;
+        eprintln!("{}", rpc_log_line("remove_data_disk", Some(name.as_str())));
         self.cakwe
             .remove_data_disk(&name)
             .await
@@ -781,7 +812,7 @@ async fn spool_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{server_token, token_matches};
+    use super::{rpc_log_line, server_token, token_matches};
     use crate::error::Error;
 
     #[test]
@@ -803,6 +834,19 @@ mod tests {
             server_token(Some("one"), Some("two")),
             Err(Error::ConflictingTokens)
         ));
+    }
+
+    #[test]
+    fn rpc_log_line_has_the_method_without_a_target() {
+        assert_eq!(rpc_log_line("list_images", None), "[cakwe] rpc list_images");
+    }
+
+    #[test]
+    fn rpc_log_line_has_the_target_when_the_caller_gives_one() {
+        assert_eq!(
+            rpc_log_line("get_volume", Some("build-cache")),
+            "[cakwe] rpc get_volume target=build-cache"
+        );
     }
 
     #[test]
