@@ -164,13 +164,24 @@ fn run(config: VmConfig) -> Result<()> {
     )?;
 
     #[cfg(unix)]
-    let init = InitConfig::builder()
+    let mut init_builder = InitConfig::builder()
         .args(&idle)
         .control_socket(socket)
-        .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None)
-        .build();
+        .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None);
+    #[cfg(unix)]
+    if !config.dns_servers.is_empty() {
+        let joined = config
+            .dns_servers
+            .iter()
+            .map(std::net::IpAddr::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        init_builder = init_builder.env_var(&format!("CAKWE_DNS_SERVERS={joined}"));
+    }
+    #[cfg(unix)]
+    let init = init_builder.build();
     #[cfg(windows)]
-    let guest_config = guest_config_json(&idle)?;
+    let guest_config = guest_config_json(&idle, &config.dns_servers)?;
 
     let mut overlay = FsOverlay::new();
     add_mount_points(&mut overlay)?;
@@ -321,14 +332,23 @@ fn apply_init_windows<'a>(
 /// as the process args, the root-disk remount env for `/dev/vda` (ext4),
 /// and the control server on the default vsock port.
 #[cfg(windows)]
-fn guest_config_json(idle: &[&str]) -> Result<Vec<u8>> {
+fn guest_config_json(idle: &[&str], dns_servers: &[std::net::IpAddr]) -> Result<Vec<u8>> {
+    let mut env = vec![
+        format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
+        "KRUN_BLOCK_ROOT_FSTYPE=ext4".to_owned(),
+    ];
+    if !dns_servers.is_empty() {
+        let joined = dns_servers
+            .iter()
+            .map(std::net::IpAddr::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        env.push(format!("CAKWE_DNS_SERVERS={joined}"));
+    }
     let json = serde_json::json!({
         "process": {
             "args": idle,
-            "env": [
-                format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
-                "KRUN_BLOCK_ROOT_FSTYPE=ext4",
-            ],
+            "env": env,
         },
         "control_server": {
             "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,

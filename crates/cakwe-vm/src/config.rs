@@ -1,5 +1,6 @@
 //! Configuration for one job VM.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,8 @@ pub struct VmConfig {
     pub(crate) network: bool,
     pub(crate) console: Console,
     pub(crate) disks: Vec<DiskAttachment>,
+    #[serde(default)]
+    pub(crate) dns_servers: Vec<IpAddr>,
 }
 
 impl VmConfig {
@@ -49,6 +52,7 @@ impl VmConfig {
             network: true,
             console: Console::new(),
             disks: Vec::new(),
+            dns_servers: Vec::new(),
         }
     }
 
@@ -145,6 +149,7 @@ impl VmBuilder {
             network: true,
             console: Console::new(),
             disks: Vec::new(),
+            dns_servers: Vec::new(),
         }
     }
 }
@@ -211,6 +216,22 @@ impl VmConfig {
         self.network = network;
         self
     }
+
+    /// Set the DNS servers for the guest resolver.
+    ///
+    /// The worker reads this value at VM boot. The guest agent
+    /// writes the servers to `/etc/resolv.conf` when the file has
+    /// no content. Code cannot change this value for a running VM.
+    /// The last call wins.
+    pub fn dns_servers(mut self, servers: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.dns_servers = servers.into_iter().collect();
+        self
+    }
+
+    /// Return the DNS servers for the guest resolver.
+    pub fn dns_server_list(&self) -> &[IpAddr] {
+        &self.dns_servers
+    }
 }
 
 /// Builds a [`crate::Vm`] or its [`VmConfig`].
@@ -226,6 +247,7 @@ pub struct VmBuilder {
     network: bool,
     console: Console,
     disks: Vec<DiskAttachment>,
+    dns_servers: Vec<IpAddr>,
 }
 
 impl VmBuilder {
@@ -274,6 +296,16 @@ impl VmBuilder {
         self
     }
 
+    /// Set the DNS servers for the guest resolver.
+    ///
+    /// The worker reads this value at VM boot. The guest agent
+    /// writes the servers to `/etc/resolv.conf` when the file has
+    /// no content. Code cannot change this value for a running VM.
+    pub fn dns_servers(mut self, servers: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.dns_servers = servers.into_iter().collect();
+        self
+    }
+
     /// Set the console output destinations.
     pub fn console(mut self, console: Console) -> Self {
         self.console = console;
@@ -317,6 +349,7 @@ impl VmBuilder {
             network: self.network,
             console: self.console,
             disks: self.disks,
+            dns_servers: self.dns_servers,
         };
         config.validate_structure()?;
         Ok(config)
@@ -499,6 +532,26 @@ mod tests {
         let decoded: VmConfig = serde_json::from_slice(&json)?;
 
         assert!(!decoded.network_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn dns_servers_round_trip_through_the_worker_config()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        let dns: Vec<IpAddr> = ["100.96.0.1", "2001:4860:4860::8888"]
+            .iter()
+            .map(|text| text.parse())
+            .collect::<std::result::Result<_, _>>()?;
+        let config = VmConfig::builder(file.path())
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .dns_servers(dns.iter().copied())
+            .build()?;
+
+        let json = serde_json::to_vec(&config)?;
+        let decoded: VmConfig = serde_json::from_slice(&json)?;
+
+        assert_eq!(decoded.dns_server_list(), dns.as_slice());
         Ok(())
     }
 }

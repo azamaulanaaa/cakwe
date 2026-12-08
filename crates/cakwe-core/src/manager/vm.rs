@@ -1,6 +1,7 @@
 //! VM stage: build and start the supervised VM.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::path::Path;
 
 use cakwe_vm::{Console, ConsoleOutput, Control, DiskAttachment, Vm, VmBuilder};
@@ -37,6 +38,7 @@ pub(crate) fn start(
     let mut builder = VmBuilder::new(overlay.to_path_buf())
         .control(Control::unix_socket(socket.to_path_buf()))
         .network(network)
+        .dns_servers(host_dns_servers())
         .console(
             Console::new()
                 .stdout(ConsoleOutput::File(console.to_path_buf()))
@@ -50,6 +52,46 @@ pub(crate) fn start(
     let vm = builder.start()?;
     vm.probe()?;
     Ok(vm)
+}
+
+/// Return the DNS servers from the host resolver file.
+///
+/// The guest agent writes these servers to `/etc/resolv.conf`.
+/// A missing or unreadable file gives no servers.
+/// Non-Unix hosts have no resolver file path here. They give none.
+fn host_dns_servers() -> Vec<IpAddr> {
+    #[cfg(unix)]
+    {
+        let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        parse_resolv_conf(&text)
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+/// Parse the nameserver addresses from one resolver file text.
+///
+/// Comment lines and invalid addresses drop out. Duplicates drop
+/// out. Order stays as in the file.
+fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
+    let mut servers: Vec<IpAddr> = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(address) = fields.next() else {
+            continue;
+        };
+        if let Ok(server) = address.parse::<IpAddr>()
+            && !servers.contains(&server)
+        {
+            servers.push(server);
+        }
+    }
+    servers
 }
 
 /// Return a core error for a VM start failure.
@@ -299,5 +341,26 @@ mod tests {
         );
         assert_eq!(error.code(), "core.vm");
         Ok(())
+    }
+
+    #[test]
+    fn resolv_conf_nameservers_parse_in_order() {
+        let text = "nameserver 100.96.0.1\nnameserver 2001:4860:4860::8888\n";
+        let servers = parse_resolv_conf(text);
+        assert_eq!(servers.len(), 2, "both servers must parse: {servers:?}");
+        assert_eq!(servers[0].to_string(), "100.96.0.1");
+        assert_eq!(servers[1].to_string(), "2001:4860:4860::8888");
+    }
+
+    #[test]
+    fn resolv_conf_parser_skips_comments_and_bad_lines() {
+        let text = "# comment\n; comment\nnameserver\nnameserver not-an-ip\nsearch example.com\nnameserver 8.8.8.8 extra\nnameserver 8.8.8.8\n";
+        let servers = parse_resolv_conf(text);
+        assert_eq!(
+            servers.len(),
+            1,
+            "one valid server must remain: {servers:?}"
+        );
+        assert_eq!(servers[0].to_string(), "8.8.8.8");
     }
 }

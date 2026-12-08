@@ -18,6 +18,7 @@
 
 use std::ffi::CString;
 use std::io::Write;
+use std::net::IpAddr;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -513,9 +514,57 @@ fn field(values: &[u64], index: usize) -> u64 {
 /// The default `SIGTERM` action ends the process. That is the same contract as
 /// the shell idle workload that the agent replaces.
 fn idle() -> ExitCode {
+    write_resolv_conf();
     loop {
         std::thread::park();
     }
+}
+
+/// Write the DNS servers from the environment to the resolver file.
+///
+/// The manager passes the host servers in `CAKWE_DNS_SERVERS`.
+/// A file with content stays unchanged. A missing file gets the
+/// servers. A failure to write stays silent. The idle loop still
+/// keeps the VM alive.
+fn write_resolv_conf() {
+    let value = std::env::var("CAKWE_DNS_SERVERS").unwrap_or_default();
+    let servers = dns_servers_from_env(&value);
+    let _written = write_resolv_conf_at(std::path::Path::new("/etc/resolv.conf"), &servers);
+}
+
+/// Parse comma separated DNS server addresses.
+///
+/// Invalid entries drop out. Order stays as in the value.
+fn dns_servers_from_env(value: &str) -> Vec<IpAddr> {
+    value
+        .split(',')
+        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .collect()
+}
+
+/// Return the resolver file content for `servers`.
+fn resolv_conf_content(servers: &[IpAddr]) -> String {
+    let mut content = String::new();
+    for server in servers {
+        content.push_str(&format!("nameserver {server}\n"));
+    }
+    content
+}
+
+/// Write the resolver file at `path` when it has no content.
+///
+/// Return `true` when the function wrote the file. Return `false`
+/// for no servers and for a file with content already.
+fn write_resolv_conf_at(path: &std::path::Path, servers: &[IpAddr]) -> std::io::Result<bool> {
+    if servers.is_empty() {
+        return Ok(false);
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    if !existing.trim().is_empty() {
+        return Ok(false);
+    }
+    std::fs::write(path, resolv_conf_content(servers))?;
+    Ok(true)
 }
 
 /// Convert `text` into a C string.
@@ -526,8 +575,9 @@ fn cstring(text: &str) -> std::io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, mount_from_fields, parse_cgroup_cpu_usage, parse_cgroup_io, parse_cpu_stat,
-        parse_disk_stats, parse_mem_available, parse_net_dev, reset_peak_files,
+        Cli, Command, dns_servers_from_env, mount_from_fields, parse_cgroup_cpu_usage,
+        parse_cgroup_io, parse_cpu_stat, parse_disk_stats, parse_mem_available, parse_net_dev,
+        reset_peak_files, write_resolv_conf_at,
     };
     use clap::Parser;
 
@@ -744,5 +794,61 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(values).is_err(), "{values:?}");
         }
+    }
+
+    #[test]
+    fn dns_servers_parse_from_the_env_value() {
+        let servers = dns_servers_from_env("100.96.0.1, 2001:4860:4860::8888,bad,,8.8.8.8");
+        assert_eq!(servers.len(), 3, "valid servers must remain: {servers:?}");
+        assert_eq!(servers[0].to_string(), "100.96.0.1");
+        assert_eq!(servers[1].to_string(), "2001:4860:4860::8888");
+        assert!(dns_servers_from_env("").is_empty());
+    }
+
+    #[test]
+    fn resolv_conf_writes_only_when_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = peak_test_dir("resolv");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        let servers = dns_servers_from_env("100.96.0.1,8.8.8.8");
+        let path = directory.join("resolv.conf");
+
+        assert!(
+            write_resolv_conf_at(&path, &servers)?,
+            "missing file must be written"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "nameserver 100.96.0.1\nnameserver 8.8.8.8\n"
+        );
+
+        let again = write_resolv_conf_at(&path, &servers)?;
+        assert!(!again, "a full file must stay unchanged");
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "nameserver 100.96.0.1\nnameserver 8.8.8.8\n"
+        );
+
+        std::fs::write(&path, "nameserver 1.1.1.1\n")?;
+        let kept = write_resolv_conf_at(&path, &servers)?;
+        assert!(!kept, "an existing file must stay unchanged");
+        assert_eq!(std::fs::read_to_string(&path)?, "nameserver 1.1.1.1\n");
+
+        let empty = directory.join("empty.conf");
+        std::fs::write(&empty, "")?;
+        assert!(
+            write_resolv_conf_at(&empty, &servers)?,
+            "empty file must be written"
+        );
+
+        let none = directory.join("none.conf");
+        assert!(
+            !write_resolv_conf_at(&none, &[])?,
+            "no servers must write nothing"
+        );
+        assert!(!none.exists(), "no file must appear without servers");
+
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
     }
 }
