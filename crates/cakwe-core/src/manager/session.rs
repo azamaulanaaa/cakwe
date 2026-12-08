@@ -489,7 +489,7 @@ impl VmSession {
             }
         }
         self.monitor
-            .begin_step(step.program.clone(), step_started_at, paths.clone());
+            .begin_step(step.label().to_owned(), step_started_at, paths.clone());
         let before = match fetch_snapshot(vm, &paths) {
             Ok(snapshot) => {
                 let taken = TakenSnapshot {
@@ -532,7 +532,7 @@ impl VmSession {
             self.monitor.allocation(),
             self.monitor.started_at(),
             self.sample_sink.clone(),
-            step.program.clone(),
+            step.label().to_owned(),
             step_started_at,
         );
         let result = run_step(vm, step, &command, self.output_sink.as_ref());
@@ -564,7 +564,7 @@ impl VmSession {
         if matches!((&result, &unmounted), (Ok(_), Ok(()))) {
             let time_taken = step_started_at.elapsed();
             self.monitor
-                .finish_step(&step.program, before.as_ref(), after.as_ref(), time_taken);
+                .finish_step(step.label(), before.as_ref(), after.as_ref(), time_taken);
         }
         self.monitor.clear_current_step();
 

@@ -286,17 +286,27 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let callback_error = print_error.clone();
     let chunk_error = print_error.clone();
-    let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
+    let labels: Vec<String> = job
+        .steps
+        .iter()
+        .map(|step| step.label().to_owned())
+        .collect();
+    let chunk_labels = labels.clone();
     let mut live_index = 0_u32;
     let outcome = manager
         .run_with_progress_and_output_events(
             &job,
             move |finished| {
                 live_index += 1;
+                let label = live_index
+                    .checked_sub(1)
+                    .and_then(|index| labels.get(usize::try_from(index).unwrap_or(usize::MAX)))
+                    .map(String::as_str)
+                    .unwrap_or(&finished.result.program);
                 let printed = match printer.lock() {
                     Ok(mut printer) => printer.finish(output::StepOutput {
                         index: live_index,
-                        label: &finished.result.program,
+                        label,
                         timed_out: finished.result.timed_out,
                         code: finished.result.code,
                         stdout: &finished.result.stdout,
@@ -315,13 +325,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             },
             |_sample| {},
             move |chunk| {
-                let label =
-                    match chunk.index.checked_sub(1).and_then(|index| {
-                        programs.get(usize::try_from(index).unwrap_or(usize::MAX))
-                    }) {
-                        Some(program) => program.as_str(),
-                        None => "",
-                    };
+                let label = match chunk.index.checked_sub(1).and_then(|index| {
+                    chunk_labels.get(usize::try_from(index).unwrap_or(usize::MAX))
+                }) {
+                    Some(label) => label.as_str(),
+                    None => "",
+                };
                 let printed = match chunk_printer.lock() {
                     Ok(mut printer) => printer.chunk(chunk.index, label, chunk.stream, &chunk.data),
                     Err(_) => Err(Error::Io(std::io::Error::other(

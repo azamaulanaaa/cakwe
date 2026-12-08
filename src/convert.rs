@@ -120,6 +120,7 @@ fn step_from_config(
     for (name, value) in step.env {
         core_step = core_step.env(name, value);
     }
+    core_step = core_step.name(step.name);
     for name in step.env_unset {
         core_step = core_step.env_unset(name);
     }
@@ -433,6 +434,8 @@ steps:
         assert_eq!(job.env, [("CI".to_owned(), "true".to_owned())]);
         assert_eq!(job.env_unset, ["IMAGE_ONLY"]);
         assert_eq!(job.steps.len(), 2);
+        assert_eq!(job.steps[0].name, "test");
+        assert_eq!(job.steps[1].name, "lint");
         assert_eq!(job.steps[0].program, "/bin/sh");
         assert_eq!(job.steps[0].args, ["-c", "cargo test --locked"]);
         assert_eq!(

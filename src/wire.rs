@@ -136,8 +136,9 @@ pub(crate) fn job_from_proto(
     let mut names = Vec::with_capacity(job.steps.len());
     for named in job.steps {
         let step = named.step.ok_or(Error::MissingRunCommand)?;
-        names.push(named.name);
-        core = core.step(step_from_proto(step)?);
+        let name = named.name;
+        core = core.step(step_from_proto(step)?.name(name.clone()));
+        names.push(name);
     }
 
     Ok((core.network(job.network), names))
@@ -931,6 +932,7 @@ mod tests {
         assert_eq!(back.resources, Resources::new(4, 4096));
         assert_eq!(back.steps.len(), 1);
         let step = &back.steps[0];
+        assert_eq!(step.name, "test");
         assert_eq!(step.program, "/bin/sh");
         assert_eq!(step.args, ["-c", "cargo test"]);
         assert_eq!(

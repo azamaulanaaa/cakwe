@@ -200,6 +200,11 @@ pub struct Step {
     pub program: String,
     /// The arguments after `argv[0]`.
     pub args: Vec<String>,
+    /// The step name for messages and reports.
+    ///
+    /// The name is not passed to the guest. An empty name means the step
+    /// has no name, and [`Step::label`] returns the program instead.
+    pub name: String,
     /// The environment variables for the process, as name/value pairs.
     ///
     /// The guest process receives exactly these variables, the job variables
@@ -246,6 +251,25 @@ impl Step {
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
         self
+    }
+
+    /// Set the step name for messages and reports.
+    ///
+    /// The name is not passed to the guest. The last call wins.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Return the label for messages and reports.
+    ///
+    /// The label is the name when it is set, or the program.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.program
+        } else {
+            &self.name
+        }
     }
 
     /// Set one environment variable.
@@ -584,6 +608,16 @@ mod tests {
         assert_eq!(step.volumes[0].volume, name);
         assert_eq!(step.volumes[0].path, "/cache");
         Ok(())
+    }
+
+    #[test]
+    fn a_step_label_is_the_name_or_the_program() {
+        let step = Step::new("zig");
+        assert_eq!(step.label(), "zig");
+
+        let step = step.name("build");
+        assert_eq!(step.name, "build");
+        assert_eq!(step.label(), "build");
     }
 
     #[test]
