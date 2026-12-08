@@ -133,7 +133,7 @@ pub use builder::{DiskBuilder, FromLayers};
 pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
-pub use export::{Exported, export_archive};
+pub use export::{Exported, export_to_dir, extract_tar_to_dir, write_tar};
 pub use ext4::{Ext4Disk, Ext4Image};
 pub use job::{FromBase, JobDisk, create_job};
 pub use oci::{LayerPlan, OciLayers, PreparedLayers, file_layer};

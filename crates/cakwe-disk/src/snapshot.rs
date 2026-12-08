@@ -487,7 +487,7 @@ mod tests {
 
     use super::{IgnoreRule, build_snapshot_qcow2, is_ignored, parse_ignore_rules, spool_dir};
     use crate::error::{Error, Result};
-    use crate::export::export_archive;
+    use crate::export::export_to_dir;
     use cakwe_progress::Progress;
 
     /// Create one source directory with the given relative files.
@@ -874,10 +874,16 @@ mod tests {
         assert!(size > 0, "the virtual size must be positive");
         assert_eq!(crate::qcow2::size(&qcow2)?, size);
 
-        let archive = out.path().join("snapshot.tar");
-        export_archive(&qcow2, &archive, &Progress::noop())?;
-        assert_eq!(tar_text(&archive, "hello.txt")?, "hello\n");
-        assert_eq!(tar_text(&archive, "sub/run.sh")?, "#!/bin/sh\n");
+        let extracted = out.path().join("extracted");
+        export_to_dir(&qcow2, &extracted, &Progress::noop())?;
+        assert_eq!(
+            std::fs::read_to_string(extracted.join("hello.txt"))?,
+            "hello\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(extracted.join("sub/run.sh"))?,
+            "#!/bin/sh\n"
+        );
         drop(source_dir);
         Ok(())
     }

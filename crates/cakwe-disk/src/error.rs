@@ -82,11 +82,21 @@ pub enum Error {
     #[error("the ext4 reader stopped with an error: {0}")]
     Read(#[from] arcbox_ext4::error::ReadError),
 
-    /// The archive name has an unsupported suffix.
+    /// The export target does not satisfy the target policy.
+    #[error("`{path}` is not a valid export target. {detail}")]
+    InvalidExportTarget {
+        /// The export target path.
+        path: PathBuf,
+        /// One STE sentence that states the problem and the fix.
+        detail: String,
+    },
+
+    /// One tar entry name is not a safe relative path.
     #[error(
-        "the archive name `{0}` does not end in `.tar` or `.tar.gz`. Use a `.tar` or `.tar.gz` name."
+        "the export entry `{0}` is not a safe relative path. \
+         The entry must contain no absolute prefix and no `..` component."
     )]
-    UnsupportedArchive(PathBuf),
+    InvalidExportEntry(String),
 }
 
 impl Error {
@@ -106,7 +116,8 @@ impl Error {
             Self::InvalidLayerPath(_) => "disk.invalid_layer_path",
             Self::LayerDigest { .. } => "disk.layer_digest",
             Self::Read(_) => "disk.read",
-            Self::UnsupportedArchive(_) => "disk.unsupported_archive",
+            Self::InvalidExportTarget { .. } => "disk.invalid_export_target",
+            Self::InvalidExportEntry(_) => "disk.invalid_export_entry",
         }
     }
 }
@@ -149,7 +160,11 @@ mod tests {
                 actual: Digest::from_bytes(b"actual"),
             },
             Error::Read(arcbox_ext4::error::ReadError::InvalidSuperBlock),
-            Error::UnsupportedArchive(std::path::PathBuf::from("volume.zip")),
+            Error::InvalidExportTarget {
+                path: std::path::PathBuf::from("out"),
+                detail: "The target directory is not empty.".to_owned(),
+            },
+            Error::InvalidExportEntry("../evil".to_owned()),
         ];
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
@@ -184,15 +199,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_archive_states_the_problem_and_the_fix() {
-        let error = Error::UnsupportedArchive(std::path::PathBuf::from("volume.zip"));
+    fn invalid_export_target_states_the_problem_and_the_fix() {
+        let error = Error::InvalidExportTarget {
+            path: std::path::PathBuf::from("out"),
+            detail: "The target directory is not empty.".to_owned(),
+        };
 
         assert_eq!(
             error.to_string(),
-            "the archive name `volume.zip` does not end in `.tar` or `.tar.gz`. \
-             Use a `.tar` or `.tar.gz` name."
+            "`out` is not a valid export target. The target directory is not empty."
         );
-        assert_eq!(error.code(), "disk.unsupported_archive");
+        assert_eq!(error.code(), "disk.invalid_export_target");
         assert!(
             !error.to_string().contains(';'),
             "the message must contain no semicolon: {error}"
