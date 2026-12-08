@@ -74,11 +74,10 @@ message VolumeMount {
 
 // One directory snapshot mounted into the whole job. The snapshot id
 // keys the snapshot data chunks in the RunJob stream. The id is not a
-// name in a store.
+// name in a store. The snapshot mount is always writable in the guest.
 message SnapshotMount {
   string snapshot_id = 1;
   string path = 2;
-  bool read_only = 3;
 }
 
 // One process to run inside the guest.
