@@ -12,7 +12,7 @@ use cakwe_vm::{
     ExecCapture, ExecRequest, OutputStream as VmOutputStream, Vm, VmState, exec_capture_with,
 };
 
-use super::data::{self, AttachedData};
+use super::snapshot::{self, AttachedSnapshot};
 use super::volume::{self, AttachedVolume};
 use crate::error::{Error, Result};
 use crate::job::{OutputStream, Step, StepResult, VolumeMount};
@@ -72,7 +72,7 @@ pub(crate) struct SessionEnv {
 /// The session is created by [`crate::Cakwe::boot`]. Dropping it stops
 /// the VM when it is still running and removes the per-VM directory.
 ///
-/// Drop can block for a long time. Drop unmounts each mounted data disk.
+/// Drop can block for a long time. Drop unmounts each mounted snapshot.
 /// One unmount waits up to the agent timeout of 30 seconds. Drop then stops
 /// the VM. The stop waits up to the shutdown timeout before it kills the
 /// worker. Call [`VmSession::stop`] first to observe errors from these steps.
@@ -83,10 +83,11 @@ pub(crate) struct SessionEnv {
 /// the guest, so an image needs no shell and no mount tools. A distroless image
 /// works because every base image contains the agent.
 ///
-/// Data disks are mounted when the session starts, and they stay mounted until
-/// `stop` or `delete`. A data disk is read-only by default, and `DataMount`
-/// can request a writable private copy. The manager never saves a data disk, so
-/// a session cannot change the stored data.
+/// Snapshots are mounted when the session starts, and they stay mounted until
+/// `stop` or `delete`. A snapshot is read-only by default, and
+/// [`crate::SnapshotMount`] can request a writable private copy. The
+/// manager never saves a snapshot disk, so a session cannot change the
+/// host directory.
 ///
 /// A manual session does not save volume changes: `stop` and `delete` discard
 /// them. The recipes [`crate::Cakwe::run`] and
@@ -96,8 +97,8 @@ pub struct VmSession {
     image: ImageId,
     vm: Option<Vm>,
     volumes: Vec<AttachedVolume>,
-    data: Vec<AttachedData>,
-    data_mounted: bool,
+    snapshots: Vec<AttachedSnapshot>,
+    snapshots_mounted: bool,
     env: SessionEnv,
     monitor: MonitorAccumulator,
     sample_sink: Option<SampleSink>,
@@ -107,9 +108,9 @@ pub struct VmSession {
 }
 
 impl VmSession {
-    /// Create a session around a running VM and mount its data disks.
+    /// Create a session around a running VM and mount its snapshots.
     ///
-    /// The session resets the guest cgroup peaks before the data mounts.
+    /// The session resets the guest cgroup peaks before the snapshot mounts.
     /// The reset makes the cgroup peaks cover the job only.
     /// A failed reset does not fail the session.
     /// The session captures host disk sizes at start for the job report.
@@ -119,7 +120,7 @@ impl VmSession {
         vm: Vm,
         directory: tempfile::TempDir,
         volumes: Vec<AttachedVolume>,
-        data: Vec<AttachedData>,
+        snapshots: Vec<AttachedSnapshot>,
         env: SessionEnv,
     ) -> Result<Self> {
         // Check the image and session layers here. A job with no steps
@@ -145,10 +146,10 @@ impl VmSession {
                 &volume.path,
             ));
         }
-        for entry in &data {
+        for entry in &snapshots {
             host_starts.push(HostDiskStart::capture(
-                "data",
-                entry.name.as_str(),
+                "snapshot",
+                entry.mount.path.as_str(),
                 &entry.path,
             ));
         }
@@ -157,8 +158,8 @@ impl VmSession {
             image,
             vm: Some(vm),
             volumes,
-            data,
-            data_mounted: false,
+            snapshots,
+            snapshots_mounted: false,
             env,
             monitor: MonitorAccumulator::new(Instant::now(), allocation),
             sample_sink: None,
@@ -170,58 +171,63 @@ impl VmSession {
         if let Some(vm) = session.vm.as_ref() {
             let _ = agent_step(vm, &reset_peaks_step(), "monitor");
         }
-        session.mount_data()?;
+        session.mount_snapshots()?;
         Ok(session)
     }
 
-    /// Mount every attached data disk for the session.
-    fn mount_data(&mut self) -> Result<()> {
-        self.data_mounted = false;
+    /// Mount every attached snapshot for the session.
+    fn mount_snapshots(&mut self) -> Result<()> {
+        self.snapshots_mounted = false;
 
         let Some(vm) = self.vm.as_ref() else {
             return Err(Error::SessionStopped);
         };
 
-        let mut mounted: Vec<&AttachedData> = Vec::with_capacity(self.data.len());
-        for entry in &self.data {
-            let result = match agent_step(vm, &data::mount_step(entry), entry.name.as_str()) {
-                Ok(result) => result,
-                Err(error) => {
-                    // Keep the mount error. Cleanup is best effort here.
-                    let _ = unmount_data_all(vm, &mounted);
-                    return Err(error);
-                }
-            };
+        let mut mounted: Vec<&AttachedSnapshot> = Vec::with_capacity(self.snapshots.len());
+        for entry in &self.snapshots {
+            let result =
+                match agent_step(vm, &snapshot::mount_step(entry), entry.mount.path.as_str()) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // Keep the mount error. Cleanup is best effort here.
+                        let _ = unmount_snapshots_all(vm, &mounted);
+                        return Err(error);
+                    }
+                };
 
             if result.code != 0 {
-                let _ = unmount_data_all(vm, &mounted);
-                return Err(data_mount_error(entry, &result));
+                let _ = unmount_snapshots_all(vm, &mounted);
+                return Err(snapshot_mount_error(entry, &result));
             }
             mounted.push(entry);
         }
 
-        self.data_mounted = true;
+        self.snapshots_mounted = true;
         Ok(())
     }
 
-    /// Unmount every data disk in reverse order, returning the first failure.
-    fn unmount_data(&mut self) -> Result<()> {
-        if !self.data_mounted {
+    /// Unmount every snapshot in reverse order, returning the first failure.
+    fn unmount_snapshots(&mut self) -> Result<()> {
+        if !self.snapshots_mounted {
             return Ok(());
         }
-        self.data_mounted = false;
+        self.snapshots_mounted = false;
 
         let Some(vm) = self.vm.as_ref() else {
             return Ok(());
         };
 
         let mut failure = None;
-        for entry in self.data.iter().rev() {
-            match agent_step(vm, &data::unmount_step(entry), entry.name.as_str()) {
+        for entry in self.snapshots.iter().rev() {
+            match agent_step(
+                vm,
+                &snapshot::unmount_step(entry),
+                entry.mount.path.as_str(),
+            ) {
                 Ok(result) if result.code == 0 => {}
                 Ok(result) => {
                     if failure.is_none() {
-                        failure = Some(data_unmount_error(entry, &result));
+                        failure = Some(snapshot_unmount_error(entry, &result));
                     }
                 }
                 Err(error) => {
@@ -258,7 +264,7 @@ impl VmSession {
 
     /// Take one realtime monitor sample from the guest.
     ///
-    /// The sample paths are `/` and the data disk mount paths.
+    /// The sample paths are `/` and the snapshot mount paths.
     /// The sample paths also include the current step volume paths.
     /// The function prints nothing.
     /// The function updates the peaks and the sample history.
@@ -273,7 +279,7 @@ impl VmSession {
     pub fn sample(&mut self) -> Result<VmMonitorSample> {
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
         let mut paths = vec!["/".to_owned()];
-        for entry in &self.data {
+        for entry in &self.snapshots {
             if !paths.contains(&entry.mount.path) {
                 paths.push(entry.mount.path.clone());
             }
@@ -382,10 +388,10 @@ impl VmSession {
             resolved.push((mount, attached));
         }
 
-        // The monitor paths are the root path, the data disk paths, and the
+        // The monitor paths are the root path, the snapshot paths, and the
         // step volume paths. A failed before snapshot keeps the step result.
         let mut paths = vec!["/".to_owned()];
-        for entry in &self.data {
+        for entry in &self.snapshots {
             if !paths.contains(&entry.mount.path) {
                 paths.push(entry.mount.path.clone());
             }
@@ -511,10 +517,10 @@ impl VmSession {
     /// # Errors
     ///
     /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
-    /// Returns [`crate::Error::DataUnmount`] when the guest cannot unmount a data disk.
+    /// Returns [`crate::Error::SnapshotUnmount`] when the guest cannot unmount a snapshot.
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     pub fn stop(&mut self) -> Result<()> {
-        let unmount = self.unmount_data();
+        let unmount = self.unmount_snapshots();
         let stopped = match self.vm.take() {
             Some(vm) => Ok(vm.stop()?),
             None => Ok(()),
@@ -800,16 +806,20 @@ fn unmount_error(mount: &VolumeMount, result: &StepResult) -> Error {
     }
 }
 
-/// Unmount every data disk in reverse order, returning the first failure.
-fn unmount_data_all(vm: &Vm, mounted: &[&AttachedData]) -> Result<()> {
+/// Unmount every snapshot in reverse order, returning the first failure.
+fn unmount_snapshots_all(vm: &Vm, mounted: &[&AttachedSnapshot]) -> Result<()> {
     let mut failure = None;
 
     for entry in mounted.iter().rev().copied() {
-        match agent_step(vm, &data::unmount_step(entry), entry.name.as_str()) {
+        match agent_step(
+            vm,
+            &snapshot::unmount_step(entry),
+            entry.mount.path.as_str(),
+        ) {
             Ok(result) if result.code == 0 => {}
             Ok(result) => {
                 if failure.is_none() {
-                    failure = Some(data_unmount_error(entry, &result));
+                    failure = Some(snapshot_unmount_error(entry, &result));
                 }
             }
             Err(error) => {
@@ -826,21 +836,19 @@ fn unmount_data_all(vm: &Vm, mounted: &[&AttachedData]) -> Result<()> {
     }
 }
 
-/// Build the error for a failed data mount.
-fn data_mount_error(data: &AttachedData, result: &StepResult) -> Error {
-    Error::DataMount {
-        disk: data.name.clone(),
-        path: data.mount.path.clone(),
+/// Build the error for a failed snapshot mount.
+fn snapshot_mount_error(snapshot: &AttachedSnapshot, result: &StepResult) -> Error {
+    Error::SnapshotMount {
+        path: snapshot.mount.path.clone(),
         code: result.code,
         detail: detail(&result.stderr),
     }
 }
 
-/// Build the error for a failed data unmount.
-fn data_unmount_error(data: &AttachedData, result: &StepResult) -> Error {
-    Error::DataUnmount {
-        disk: data.name.clone(),
-        path: data.mount.path.clone(),
+/// Build the error for a failed snapshot unmount.
+fn snapshot_unmount_error(snapshot: &AttachedSnapshot, result: &StepResult) -> Error {
+    Error::SnapshotUnmount {
+        path: snapshot.mount.path.clone(),
         code: result.code,
         detail: detail(&result.stderr),
     }
@@ -860,10 +868,10 @@ fn detail(bytes: &[u8]) -> String {
 
 impl Drop for VmSession {
     fn drop(&mut self) {
-        // Drop unmounts each data disk and then stops the VM. One unmount
+        // Drop unmounts each snapshot and then stops the VM. One unmount
         // can wait up to the 30 second agent timeout. The stop can wait up
         // to the VM shutdown timeout. Call `stop` first to observe errors.
-        let _ = self.unmount_data();
+        let _ = self.unmount_snapshots();
         if let Some(vm) = self.vm.take() {
             let _ = vm.stop();
         }

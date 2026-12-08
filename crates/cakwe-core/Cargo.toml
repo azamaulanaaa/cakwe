@@ -3,7 +3,7 @@ name = "cakwe-core"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Turns OCI images into booted libkrun VMs and manages images, volumes, data disks, and VM sessions"
+description = "Turns OCI images into booted libkrun VMs and manages images, volumes, directory snapshots, and VM sessions"
 license = "MIT OR Apache-2.0"
 
 [lints]

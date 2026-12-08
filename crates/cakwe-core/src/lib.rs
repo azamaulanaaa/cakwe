@@ -27,8 +27,6 @@
 //!   [`Cakwe::prune`], [`Cakwe::stats`]
 //! * volumes: [`Cakwe::volumes`], [`Cakwe::volume`],
 //!   [`Cakwe::create_volume`], [`Cakwe::remove_volume`]
-//! * data disks: [`Cakwe::data_disks`], [`Cakwe::data_disk`],
-//!   [`Cakwe::create_data_disk`], [`Cakwe::remove_data_disk`]
 //! * VMs: [`Cakwe::boot`], the only way to create a [`VmSession`];
 //!   the session has `exec`, `pause`, `resume`, `stop`, and `delete`
 //! * recipes: [`Cakwe::run`] for a reference and
@@ -55,16 +53,18 @@
 //! job discards the changes, so a broken build cannot overwrite a good cache.
 //! A manual [`VmSession`] discards volume changes on `stop` or `delete`.
 //!
-//! # Data disks
+//! # Snapshots
 //!
-//! A data disk holds user data. It has a name and a mount path. Create it
-//! once from a tar with [`Cakwe::create_data_disk`]. Then mount it for
-//! a job with [`Job::data_disk`] or [`Cakwe::boot`].
+//! A snapshot holds the content of one host directory at the spool
+//! moment. Spool the directory to one tar file. Then mount the snapshot
+//! for a job with [`Job::snapshot`] or [`Cakwe::boot`]. The snapshot has
+//! no name. The snapshot is job-scoped and ephemeral.
 //!
-//! The block device and the mount are read-only by default.
-//! [`DataMount::writable`] gives one job a private writable copy instead. The
-//! manager never saves a data disk. Both modes discard the job's changes, so
-//! the next job starts from the stored image.
+//! The snapshot is not a live mount. Host changes after the spool step
+//! are not visible in the guest. The block device and the mount are
+//! read-only by default. [`SnapshotMount::writable`] gives one job a
+//! private writable copy. The manager discards guest writes in both
+//! modes. Guest writes never return to the host directory.
 //!
 //! # Environment variables
 //!
@@ -90,7 +90,7 @@
 //! # Terms
 //!
 //! - A *volume* is a named, durable cache disk that jobs can attach.
-//! - A *data disk* is a named disk that jobs mount, read-only by default.
+//! - A *snapshot* is a job-scoped disk built from one spooled host directory.
 //! - A *base disk* is the immutable disk that the manager builds from an image.
 //! - An *overlay* is the writable disk on top of a base disk.
 //! - A *distroless* image has no shell and no package manager.
@@ -162,7 +162,7 @@ pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use job::{
-    DataMount, FinishedStep, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult,
+    FinishedStep, Job, Outcome, OutputStream, SnapshotMount, Step, StepOutputChunk, StepResult,
 };
 pub use manager::{Cakwe, CakweBuilder, VmSession};
 pub use monitoring::{
@@ -171,6 +171,5 @@ pub use monitoring::{
     VmMonitorSample,
 };
 pub use resource::{
-    DataDisk, DataDiskName, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume,
-    VolumeName,
+    ExportedVolume, Image, ImageId, Pruned, Stats, VmId, VmStatus, Volume, VolumeName,
 };

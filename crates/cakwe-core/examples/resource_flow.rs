@@ -55,13 +55,8 @@ async fn run() -> anyhow::Result<()> {
 
     let stats = manager.stats().await?;
     println!(
-        "stats: images={} layer_bytes={} base_disks={} base_bytes={} data_disks={} data_bytes={}",
-        stats.images,
-        stats.layer_bytes,
-        stats.base_disks,
-        stats.base_bytes,
-        stats.data_disks,
-        stats.data_bytes
+        "stats: images={} layer_bytes={} base_disks={} base_bytes={}",
+        stats.images, stats.layer_bytes, stats.base_disks, stats.base_bytes,
     );
 
     let volume_name: VolumeName = "build-cache".parse()?;
@@ -82,15 +77,13 @@ async fn run() -> anyhow::Result<()> {
 
     let stats = manager.stats().await?;
     println!(
-        "stats: images={} layer_bytes={} base_disks={} base_bytes={} volumes={} volume_bytes={} data_disks={} data_bytes={}",
+        "stats: images={} layer_bytes={} base_disks={} base_bytes={} volumes={} volume_bytes={}",
         stats.images,
         stats.layer_bytes,
         stats.base_disks,
         stats.base_bytes,
         stats.volumes,
-        stats.volume_bytes,
-        stats.data_disks,
-        stats.data_bytes
+        stats.volume_bytes
     );
 
     // A recipe that writes to the volume. run() saves the volume after a

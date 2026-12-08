@@ -1,14 +1,13 @@
 //! The cakwe: the public façade over the image, cache, and VM stages.
 //!
 //! [`Cakwe`] owns the host resources: the object store, the base-disk
-//! cache, the durable volumes, the data disks, and the booted VMs. It
+//! cache, the durable volumes, and the booted VMs. It
 //! exposes the resource lifecycle (`pull`, `image`, `images`, `stats`,
 //! `remove_image`, `prune`, `volumes`, `volume`, `create_volume`,
-//! `remove_volume`, `export_volume`, `data_disks`, `data_disk`, `create_data_disk`,
-//! `remove_data_disk`, `boot`) and two recipes, [`Cakwe::run`] and
-//! [`Cakwe::run_image`], that compose them.
+//! `remove_volume`, `export_volume`, `boot`) and two recipes,
+//! [`Cakwe::run`] and [`Cakwe::run_image`], that compose them.
 //!
-//! The `agent`, `image`, `cache`, `data`, `vm`, and `session` modules are private to this
+//! The `agent`, `image`, `cache`, `snapshot`, `vm`, and `session` modules are private to this
 //! module. The cache layout, the base key, and the VM wiring are therefore not
 //! part of the API.
 
@@ -17,26 +16,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cakwe_disk::{CACHE_PREFIX, DATA_PREFIX, DiskCache, DiskData, create_job};
+use cakwe_disk::{CACHE_PREFIX, DiskCache, create_job};
 use cakwe_progress::Progress;
 use cakwe_store::Store;
 use object_store::local::LocalFileSystem;
-use tokio::io::AsyncRead;
 
 use crate::error::{Error, Result};
 use crate::job::{
-    DataMount, FinishedStep, Job, Outcome, OutputStream, Step, StepOutputChunk, StepResult,
+    FinishedStep, Job, Outcome, OutputStream, SnapshotMount, Step, StepOutputChunk, StepResult,
 };
 use crate::monitoring::StepReport;
-use crate::resource::{
-    DataDisk, DataDiskName, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
-};
+use crate::resource::{ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName};
 
 mod agent;
 mod cache;
-mod data;
 mod image;
 mod session;
+mod snapshot;
 mod vm;
 mod volume;
 
@@ -202,7 +198,6 @@ impl Cakwe {
     pub async fn stats(&self) -> Result<Stats> {
         let images = image::list(&self.store).await?;
         let volumes = self.volumes().await?;
-        let data = self.data_disks().await?;
         let (base_disks, base_bytes) = cache::base_stats(&self.cache_dir.join("bases")).await?;
 
         Ok(Stats {
@@ -216,10 +211,6 @@ impl Cakwe {
             volume_bytes: volumes.iter().fold(0_u64, |total, volume| {
                 total.saturating_add(volume.stored_bytes)
             }),
-            data_disks: data.len(),
-            data_bytes: data
-                .iter()
-                .fold(0_u64, |total, disk| total.saturating_add(disk.stored_bytes)),
         })
     }
 
@@ -392,15 +383,19 @@ impl Cakwe {
         Ok(())
     }
 
-    /// Write a volume to a tar archive on this host.
+    /// Write a volume to a directory on this host.
     ///
     /// The function reads the stored volume image. It runs no guest. The
-    /// archive holds the volume tree from its root. Entry names are
-    /// relative to the root. The archive name must end in `.tar` or
-    /// `.tar.gz`, so the name selects plain or gzip compression.
+    /// target directory holds the volume tree from its root.
     ///
-    /// The function holds the volume lock while it reads the image. A
-    /// failure leaves an existing file at `archive` unchanged.
+    /// The target must not exist, or must be an existing empty directory.
+    /// A non-empty directory, a regular file, and a symbolic link target
+    /// are errors. The function extracts into a sibling temporary
+    /// directory in the parent of the target. The function then renames
+    /// the temporary directory into place. A failure leaves a
+    /// pre-existing target unchanged.
+    ///
+    /// The function holds the volume lock while it reads the image.
     ///
     /// Fails with [`Error::VolumeNotFound`] when the name is not stored.
     /// Fails with [`Error::VolumeBusy`] when a session holds the volume.
@@ -410,12 +405,12 @@ impl Cakwe {
     /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
     /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
     /// Returns [`crate::Error::Io`] when a file operation fails.
-    pub async fn export_volume(&self, name: &VolumeName, archive: &Path) -> Result<ExportedVolume> {
-        self.export_volume_with_progress(name, archive, self.progress.clone())
+    pub async fn export_volume(&self, name: &VolumeName, target: &Path) -> Result<ExportedVolume> {
+        self.export_volume_with_progress(name, target, self.progress.clone())
             .await
     }
 
-    /// Write a volume to a tar archive on this host. Report progress.
+    /// Write a volume to a directory on this host. Report progress.
     ///
     /// The function behaves like [`Cakwe::export_volume`]. The sink in
     /// `progress` replaces the sink from [`CakweBuilder::progress`] here.
@@ -428,8 +423,44 @@ impl Cakwe {
     pub async fn export_volume_with_progress(
         &self,
         name: &VolumeName,
+        target: &Path,
+        progress: Progress,
+    ) -> Result<ExportedVolume> {
+        self.export_volume_inner(name, target, progress, true).await
+    }
+
+    /// Write a volume as one plain tar file at `archive`.
+    ///
+    /// The tar file is an internal transport format only. The server
+    /// uses the file to stream volume content to a remote client. The
+    /// client extracts the tar stream to a directory. No user selects
+    /// this tar file as an export result.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
+    /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
+    /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
+    /// Returns [`crate::Error::Io`] when a file operation fails.
+    pub async fn export_volume_tar_with_progress(
+        &self,
+        name: &VolumeName,
         archive: &Path,
         progress: Progress,
+    ) -> Result<ExportedVolume> {
+        self.export_volume_inner(name, archive, progress, false)
+            .await
+    }
+
+    /// Export one volume to a directory or to one internal tar file.
+    ///
+    /// Set `to_dir` to `true` for a directory target. Set `to_dir` to
+    /// `false` for one plain tar file at `target`.
+    async fn export_volume_inner(
+        &self,
+        name: &VolumeName,
+        target: &Path,
+        progress: Progress,
+        to_dir: bool,
     ) -> Result<ExportedVolume> {
         let cache = DiskCache::new(self.store.clone(), name.as_str());
         if !cache.exists().await? {
@@ -449,9 +480,13 @@ impl Cakwe {
                 source,
             })?;
 
-        let archive = archive.to_path_buf();
+        let target = target.to_path_buf();
         let exported = match cache::build_on_blocking_thread(move || async move {
-            cakwe_disk::export_archive(&qcow2, &archive, &progress)
+            if to_dir {
+                cakwe_disk::export_to_dir(&qcow2, &target, &progress)
+            } else {
+                cakwe_disk::write_tar(&qcow2, &target, &progress)
+            }
         })
         .await
         {
@@ -472,144 +507,6 @@ impl Cakwe {
         })
     }
 
-    /// Create a data disk from a tar stream.
-    ///
-    /// The tar may be compressed with gzip or zstd. The manager builds an ext4
-    /// image, converts it to qcow2, and stores it under `data.<name>`. Jobs
-    /// mount the disk read-only by default, and the manager never saves it.
-    ///
-    /// The reader is async because the caller usually streams from the object
-    /// store or a network source. The disk layer spools the tar for its two
-    /// build passes.
-    ///
-    /// Fails with [`Error::DataDiskExists`] when the name is taken.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::DataDiskExists`] when the name is taken.
-    /// Returns [`crate::Error::DataDiskCreate`] when the disk stage fails.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    pub async fn create_data_disk(
-        &self,
-        name: &DataDiskName,
-        mut tar: impl AsyncRead + Send + Unpin,
-    ) -> Result<DataDisk> {
-        let disk = DiskData::new(self.store.clone(), name.as_str());
-        if disk.exists().await? {
-            return Err(Error::DataDiskExists(name.clone()));
-        }
-
-        // Spool the tar first. The reader has no `'static` bound, so the
-        // blocking build needs an owned file instead of the reader.
-        let spool = tempfile::Builder::new()
-            .prefix("data-")
-            .tempdir_in(&self.cache_dir)?;
-        let spool_path = spool.path().join("data.tar");
-        let mut output = tokio::fs::File::create(&spool_path)
-            .await
-            .map_err(|source| Error::DataDiskCreate {
-                disk: name.clone(),
-                source: source.into(),
-            })?;
-        tokio::io::copy(&mut tar, &mut output)
-            .await
-            .map_err(|source| Error::DataDiskCreate {
-                disk: name.clone(),
-                source: source.into(),
-            })?;
-        output
-            .sync_all()
-            .await
-            .map_err(|source| Error::DataDiskCreate {
-                disk: name.clone(),
-                source: source.into(),
-            })?;
-        drop(output);
-        let file =
-            tokio::fs::File::open(&spool_path)
-                .await
-                .map_err(|source| Error::DataDiskCreate {
-                    disk: name.clone(),
-                    source: source.into(),
-                })?;
-
-        let store = self.store.clone();
-        let name_text = name.as_str().to_owned();
-        let progress = self.progress.clone();
-        let stored = cache::build_on_blocking_thread(move || async move {
-            DiskData::new(store, name_text)
-                .create_with_progress(file, &progress)
-                .await
-        })
-        .await
-        .map_err(|error| match error {
-            Error::Disk(source) => Error::DataDiskCreate {
-                disk: name.clone(),
-                source,
-            },
-            error => error,
-        })?;
-
-        Ok(DataDisk {
-            name: name.clone(),
-            stored_bytes: stored,
-        })
-    }
-
-    /// Return every data disk, ordered by name.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    pub async fn data_disks(&self) -> Result<Vec<DataDisk>> {
-        let mut disks = Vec::new();
-        for (text, size) in self.named_sizes(DATA_PREFIX).await? {
-            let Ok(name) = text.parse::<DataDiskName>() else {
-                continue;
-            };
-            disks.push(DataDisk {
-                name,
-                stored_bytes: size,
-            });
-        }
-        disks.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(disks)
-    }
-
-    /// Return one data disk.
-    ///
-    /// Fails with [`Error::DataDiskNotFound`] when the name is not stored.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::DataDiskNotFound`] when the name is not stored.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    pub async fn data_disk(&self, name: &DataDiskName) -> Result<DataDisk> {
-        let disk = DiskData::new(self.store.clone(), name.as_str());
-        let size = disk
-            .stored_size()
-            .await?
-            .ok_or_else(|| Error::DataDiskNotFound(name.clone()))?;
-        Ok(DataDisk {
-            name: name.clone(),
-            stored_bytes: size,
-        })
-    }
-
-    /// Remove a data disk.
-    ///
-    /// Fails with [`Error::DataDiskNotFound`] when the name is not stored. Do
-    /// not remove a data disk while a session has it mounted.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::DataDiskNotFound`] when the name is not stored.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    pub async fn remove_data_disk(&self, name: &DataDiskName) -> Result<()> {
-        let disk = DiskData::new(self.store.clone(), name.as_str());
-        if !disk.exists().await? {
-            return Err(Error::DataDiskNotFound(name.clone()));
-        }
-        disk.delete().await?;
-        Ok(())
-    }
-
     /// Load `id` and materialize its base disk.
     async fn prepare(&self, id: &ImageId, progress: &Progress) -> Result<Prepared> {
         let record = image::load(&self.store, id).await?;
@@ -627,18 +524,19 @@ impl Cakwe {
         })
     }
 
-    /// Boot the indexed image with `volumes` and `data` attached.
+    /// Boot the indexed image with `volumes` and `snapshots` attached.
     ///
-    /// Every volume and data disk must already exist. A missing volume is
-    /// [`Error::VolumeNotFound`] and a missing data disk is
-    /// [`Error::DataDiskNotFound`]. The call materializes the base disk, the
-    /// volume images, and the data images on the async side and starts the VM
-    /// on a blocking thread, so it is safe to call from a Tokio runtime. It is
-    /// the only way to create a [`VmSession`]; the session methods are blocking,
-    /// so run them on a blocking thread.
+    /// Every volume must already exist. A missing volume is
+    /// [`Error::VolumeNotFound`]. The call materializes the base disk and
+    /// the volume images on the async side. The call builds each snapshot
+    /// disk from its spool file during this call. The caller must keep
+    /// each spool file until this call returns. The call then starts the
+    /// VM on a blocking thread, so it is safe to call from a Tokio
+    /// runtime. It is the only way to create a [`VmSession`]; the session
+    /// methods are blocking, so run them on a blocking thread.
     ///
-    /// A step selects a volume with [`Step::volume`]. Data disks are mounted
-    /// once for the whole session at the path in each [`DataMount`], read-only
+    /// A step selects a volume with [`Step::volume`]. Snapshots are mounted
+    /// once for the whole session at the path in each [`SnapshotMount`], read-only
     /// by default. Mounting runs the injected agent in the guest. The image
     /// needs no shell and no mount tools, so a distroless image works.
     ///
@@ -655,8 +553,8 @@ impl Cakwe {
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
     /// Returns [`crate::Error::VolumeNotFound`] when a volume is not stored.
     /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
-    /// Returns [`crate::Error::DataDiskNotFound`] when a data disk is not stored.
-    /// Returns [`crate::Error::InvalidMountPath`] when a data mount path is not valid.
+    /// Returns [`crate::Error::SnapshotSpoolNotFound`] when a spool file is missing.
+    /// Returns [`crate::Error::InvalidMountPath`] when a snapshot mount path is not valid.
     /// Returns [`crate::Error::Disk`] when a disk operation fails.
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     /// Returns [`crate::Error::Io`] when a file operation fails.
@@ -665,9 +563,9 @@ impl Cakwe {
         &self,
         id: &ImageId,
         volumes: &[VolumeName],
-        data: &[DataMount],
+        snapshots: &[SnapshotMount],
     ) -> Result<VmSession> {
-        self.boot_with_progress(id, volumes, data, self.progress.clone())
+        self.boot_with_progress(id, volumes, snapshots, self.progress.clone())
             .await
     }
 
@@ -680,8 +578,8 @@ impl Cakwe {
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
     /// Returns [`crate::Error::VolumeNotFound`] when a volume is not stored.
     /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
-    /// Returns [`crate::Error::DataDiskNotFound`] when a data disk is not stored.
-    /// Returns [`crate::Error::InvalidMountPath`] when a data mount path is not valid.
+    /// Returns [`crate::Error::SnapshotSpoolNotFound`] when a spool file is missing.
+    /// Returns [`crate::Error::InvalidMountPath`] when a snapshot mount path is not valid.
     /// Returns [`crate::Error::Disk`] when a disk operation fails.
     /// Returns [`crate::Error::Vm`] when the VM stage fails.
     /// Returns [`crate::Error::Io`] when a file operation fails.
@@ -690,13 +588,13 @@ impl Cakwe {
         &self,
         id: &ImageId,
         volumes: &[VolumeName],
-        data: &[DataMount],
+        snapshots: &[SnapshotMount],
         progress: Progress,
     ) -> Result<VmSession> {
         let prepared = self.prepare(id, &progress).await?;
         let (directory, attached) = self.prepare_volumes(volumes).await?;
-        let attached_data =
-            data::attach(&self.store, directory.path(), data, attached.len()).await?;
+        let attached_snapshots =
+            snapshot::attach(directory.path(), snapshots, attached.len(), &progress).await?;
         let network = self.network;
         let manager = self.clone();
 
@@ -705,7 +603,7 @@ impl Cakwe {
                 prepared: &prepared,
                 directory,
                 volumes: attached,
-                data: attached_data,
+                snapshots: attached_snapshots,
                 network,
                 env: SessionEnv::default(),
             })
@@ -733,7 +631,7 @@ impl Cakwe {
             prepared,
             directory,
             volumes,
-            data,
+            snapshots,
             network,
             env,
         } = start;
@@ -744,7 +642,7 @@ impl Cakwe {
         let console = directory.path().join("console.log");
         let disks = volume::disks(&volumes)
             .into_iter()
-            .chain(data::disks(&data))
+            .chain(snapshot::disks(&snapshots))
             .collect();
         let vm = match vm::start(
             &overlay,
@@ -773,7 +671,7 @@ impl Cakwe {
             vm,
             directory,
             volumes,
-            data,
+            snapshots,
             env,
         )
     }
@@ -786,9 +684,11 @@ impl Cakwe {
     /// setup failures are returned as [`Error`]. A job with no steps succeeds
     /// when the guest boots and the probe passes.
     ///
-    /// Every data disk in [`Job::data_disk`] is attached at boot and mounted
-    /// for the whole job. The mount is read-only unless the job requests a
-    /// writable copy.
+    /// Every snapshot in [`Job::snapshot`] is built from its spool file at
+    /// boot and mounted for the whole job. The caller must keep each spool
+    /// file until this call returns. The mount is read-only unless the job
+    /// requests a writable copy. Guest writes are discarded. The host
+    /// directory does not change.
     ///
     /// Every step receives the OCI image variables first. The image layer
     /// is the same for every run of the image, as with a container. Every
@@ -994,7 +894,7 @@ impl Cakwe {
             .execute(
                 prepared,
                 job.steps.clone(),
-                job.data.clone(),
+                job.snapshots.clone(),
                 env,
                 network,
                 JobSinks {
@@ -1002,6 +902,7 @@ impl Cakwe {
                     on_sample,
                     on_output,
                 },
+                progress.clone(),
             )
             .await?;
 
@@ -1017,10 +918,11 @@ impl Cakwe {
     ///
     /// The function never contacts a registry, so it works offline as long as
     /// the image is in the local index. It stops at the first failing step, like
-    /// [`Cakwe::run`]. Every data disk in `data` is attached and mounted
-    /// for the whole session, read-only unless the mount requests a writable
-    /// copy. The session VM gets guest network access only if the manager
-    /// enables network access.
+    /// [`Cakwe::run`]. Every snapshot in `snapshots` is built from its
+    /// spool file and mounted for the whole session, read-only unless the
+    /// mount requests a writable copy. The caller must keep each spool
+    /// file until this call returns. The session VM gets guest network
+    /// access only if the manager enables network access.
     /// # Errors
     ///
     /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
@@ -1035,7 +937,7 @@ impl Cakwe {
         &self,
         id: &ImageId,
         steps: &[Step],
-        data: &[DataMount],
+        snapshots: &[SnapshotMount],
     ) -> Result<Outcome> {
         let record = image::load(&self.store, id).await?;
         let prepared = self.prepare_record(&record, &self.progress).await?;
@@ -1043,10 +945,11 @@ impl Cakwe {
             .execute(
                 prepared,
                 steps.to_vec(),
-                data.to_vec(),
+                snapshots.to_vec(),
                 SessionEnv::default(),
                 self.network,
                 JobSinks::default(),
+                self.progress.clone(),
             )
             .await?;
 
@@ -1058,16 +961,17 @@ impl Cakwe {
         })
     }
 
-    /// Attach the step volumes and data disks, run the steps on a blocking
+    /// Attach the step volumes and snapshots, run the steps on a blocking
     /// thread, and save.
     async fn execute(
         &self,
         prepared: Prepared,
         steps: Vec<Step>,
-        data: Vec<DataMount>,
+        snapshots: Vec<SnapshotMount>,
         env: SessionEnv,
         network: bool,
         sinks: JobSinks,
+        progress: Progress,
     ) -> Result<(
         Vec<StepResult>,
         Vec<crate::monitoring::StepReport>,
@@ -1075,8 +979,8 @@ impl Cakwe {
     )> {
         let names = required_volumes(&steps);
         let (directory, attached) = self.prepare_volumes(&names).await?;
-        let attached_data =
-            data::attach(&self.store, directory.path(), &data, attached.len()).await?;
+        let attached_snapshots =
+            snapshot::attach(directory.path(), &snapshots, attached.len(), &progress).await?;
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -1085,7 +989,7 @@ impl Cakwe {
                     prepared: &prepared,
                     directory,
                     volumes: attached,
-                    data: attached_data,
+                    snapshots: attached_snapshots,
                     network,
                     env,
                 },
@@ -1255,7 +1159,7 @@ struct SessionStart<'a> {
     prepared: &'a Prepared,
     directory: tempfile::TempDir,
     volumes: Vec<volume::AttachedVolume>,
-    data: Vec<data::AttachedData>,
+    snapshots: Vec<snapshot::AttachedSnapshot>,
     /// Enable guest network access in the VM at boot.
     network: bool,
     env: SessionEnv,
@@ -1638,24 +1542,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn creates_a_data_disk() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
-        let name: DataDiskName = "fixture".parse()?;
-        let (_, bytes) = cakwe_disk::file_layer("/hello.txt", 0o644, b"hello")?;
-
-        let disk = manager.create_data_disk(&name, bytes.as_slice()).await?;
-
-        assert_eq!(disk.name, name);
-        assert!(disk.stored_bytes > 0);
-        assert_eq!(
-            manager.data_disk(&name).await?.stored_bytes,
-            disk.stored_bytes
-        );
-        Ok(())
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn creates_lists_and_removes_a_volume() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1685,32 +1571,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn exports_a_volume_to_a_tar_archive() -> Result<()> {
+    async fn exports_a_volume_to_a_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = Cakwe::local(root.path().join("objects"), root.path().join("cache"))?;
         let name: VolumeName = "test:cache".parse()?;
-        let archive = root.path().join("cache.tar");
+        let target = root.path().join("cache-out");
 
         assert!(matches!(
-            manager.export_volume(&name, &archive).await,
+            manager.export_volume(&name, &target).await,
             Err(Error::VolumeNotFound(_))
         ));
+        assert!(!target.exists(), "no target stays after a failure");
 
         manager
             .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
             .await?;
-        let exported = manager.export_volume(&name, &archive).await?;
+        let exported = manager.export_volume(&name, &target).await?;
 
-        // An empty volume holds the root entry only.
-        assert_eq!(exported.entries, 1, "entry count");
+        // An empty volume writes an empty directory.
+        assert_eq!(exported.entries, 0, "entry count");
         assert_eq!(exported.skipped, 0, "skipped count");
-        assert!(exported.bytes > 0, "archive bytes");
-        let file = std::fs::File::open(&archive)?;
-        assert_eq!(
-            tar::Archive::new(file).entries()?.count(),
-            1,
-            "tar entry count"
-        );
+        assert_eq!(exported.bytes, 0, "regular file bytes");
+        assert!(target.is_dir(), "the target is a directory");
+        let mut entries = std::fs::read_dir(&target)?;
+        assert!(entries.next().is_none(), "the directory is empty");
         Ok(())
     }
 

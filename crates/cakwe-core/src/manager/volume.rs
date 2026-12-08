@@ -138,7 +138,7 @@ const MAX_VOLUMES: usize = (LAST_DEVICE - FIRST_DEVICE + 1) as usize;
 
 /// Return the device id and local path for attachment `index`.
 ///
-/// `kind` names the file, for example `volume` or `data`.
+/// `kind` names the file, for example `volume` or `snapshot`.
 pub(crate) fn slot(directory: &Path, kind: &str, index: usize) -> Result<(String, PathBuf)> {
     let id = device_id(index)?;
     let path = directory.join(format!("{kind}-{index}.qcow2"));

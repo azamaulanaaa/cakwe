@@ -1,6 +1,6 @@
 //! Errors from job orchestration.
 
-use crate::resource::{DataDiskName, ImageId, VmId, VolumeName};
+use crate::resource::{ImageId, VmId, VolumeName};
 
 /// An error while preparing or running a job.
 ///
@@ -77,7 +77,7 @@ pub enum Error {
         "the guest did not start the cakwe agent `{program}` for the disk `{disk}`: {source}. Build the base image again with this cakwe version"
     )]
     AgentNotStarted {
-        /// The volume or data disk name.
+        /// The volume name or the snapshot mount path.
         disk: String,
         /// The agent path that the guest did not start.
         program: String,
@@ -122,7 +122,7 @@ pub enum Error {
         #[source]
         source: cakwe_disk::Error,
     },
-    /// A volume could not be exported to a tar archive.
+    /// A volume could not be exported to a directory.
     #[error("the manager could not export the volume `{volume}`: {source}")]
     VolumeExport {
         /// The volume name.
@@ -131,33 +131,15 @@ pub enum Error {
         #[source]
         source: cakwe_disk::Error,
     },
-    /// A data disk could not be created.
-    #[error("the manager could not create the data disk `{disk}`: {source}")]
-    DataDiskCreate {
-        /// The data disk name.
-        disk: DataDiskName,
-        /// The disk error.
-        #[source]
-        source: cakwe_disk::Error,
-    },
-    /// The data disk does not exist.
-    #[error("the data disk `{0}` does not exist")]
-    DataDiskNotFound(DataDiskName),
-    /// The data disk already exists.
-    #[error("the data disk `{0}` already exists")]
-    DataDiskExists(DataDiskName),
-    /// The text is not a valid data disk name.
+    /// The snapshot spool file does not exist.
     #[error(
-        "`{0}` is not a valid data disk name. Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`."
+        "the snapshot spool file `{0}` does not exist. \
+         Spool the snapshot directory again and start the job again."
     )]
-    InvalidDataDiskName(String),
-    /// The guest could not mount a data disk.
-    #[error(
-        "the guest could not mount the data disk `{disk}` at `{path}` (exit code {code}): {detail}"
-    )]
-    DataMount {
-        /// The data disk name.
-        disk: DataDiskName,
+    SnapshotSpoolNotFound(std::path::PathBuf),
+    /// The guest could not mount a snapshot.
+    #[error("the guest could not mount the snapshot at `{path}` (exit code {code}): {detail}")]
+    SnapshotMount {
         /// The path inside the guest.
         path: String,
         /// The guest exit code.
@@ -165,13 +147,9 @@ pub enum Error {
         /// The captured standard error, trimmed.
         detail: String,
     },
-    /// The guest could not unmount a data disk.
-    #[error(
-        "the guest could not unmount the data disk `{disk}` from `{path}` (exit code {code}): {detail}"
-    )]
-    DataUnmount {
-        /// The data disk name.
-        disk: DataDiskName,
+    /// The guest could not unmount a snapshot.
+    #[error("the guest could not unmount the snapshot from `{path}` (exit code {code}): {detail}")]
+    SnapshotUnmount {
         /// The path inside the guest.
         path: String,
         /// The guest exit code.
@@ -260,12 +238,9 @@ impl Error {
             Self::VolumeUnmount { .. } => "core.volume_unmount",
             Self::VolumeSave { .. } => "core.volume_save",
             Self::VolumeExport { .. } => "core.volume_export",
-            Self::DataDiskCreate { .. } => "core.data_disk_create",
-            Self::DataDiskNotFound(_) => "core.data_disk_not_found",
-            Self::DataDiskExists(_) => "core.data_disk_exists",
-            Self::InvalidDataDiskName(_) => "core.invalid_data_disk_name",
-            Self::DataMount { .. } => "core.data_mount",
-            Self::DataUnmount { .. } => "core.data_unmount",
+            Self::SnapshotSpoolNotFound(_) => "core.snapshot_spool_not_found",
+            Self::SnapshotMount { .. } => "core.snapshot_mount",
+            Self::SnapshotUnmount { .. } => "core.snapshot_unmount",
             Self::InvalidMountPath(_) => "core.invalid_mount_path",
             Self::InvalidEnvironmentVariableName(_) => "core.invalid_environment_variable_name",
             Self::InvalidEnvironmentVariableValue { .. } => {
@@ -293,7 +268,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::Error;
-    use crate::resource::{DataDiskName, ImageId, VmId, VolumeName};
+    use crate::resource::{ImageId, VmId, VolumeName};
 
     #[test]
     fn error_is_send_and_sync() {
@@ -346,7 +321,6 @@ mod tests {
             .err()
             .ok_or("the digest parse must fail")?;
         let volume: VolumeName = "cache".parse()?;
-        let data: DataDiskName = "data".parse()?;
         let errors = [
             Error::Image(image),
             Error::Disk(disk_error()?),
@@ -394,21 +368,13 @@ mod tests {
                 volume: volume.clone(),
                 source: disk_error()?,
             },
-            Error::DataDiskCreate {
-                disk: data.clone(),
-                source: disk_error()?,
-            },
-            Error::DataDiskNotFound(data.clone()),
-            Error::DataDiskExists(data.clone()),
-            Error::InvalidDataDiskName("bad name".to_owned()),
-            Error::DataMount {
-                disk: data.clone(),
+            Error::SnapshotSpoolNotFound(std::path::PathBuf::from("/tmp/snapshot.tar")),
+            Error::SnapshotMount {
                 path: "/data".to_owned(),
                 code: 1,
                 detail: "test failure".to_owned(),
             },
-            Error::DataUnmount {
-                disk: data,
+            Error::SnapshotUnmount {
                 path: "/data".to_owned(),
                 code: 1,
                 detail: "test failure".to_owned(),

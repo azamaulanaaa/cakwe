@@ -9,8 +9,10 @@
 //! candidates for a shared protocol crate: it can take this module verbatim and
 //! [`crate`] can re-export it, so `cakwe_core::Job` keeps working for callers.
 
+use std::path::PathBuf;
+
 use crate::monitoring::{JobReport, StepReport};
-use crate::resource::{DataDiskName, ImageId, VolumeName};
+use crate::resource::{ImageId, VolumeName};
 
 /// One job: an image and the steps to run inside it.
 ///
@@ -35,8 +37,8 @@ pub struct Job {
     /// also removes the default `PATH`. A step can set the name again with
     /// [`Step::env`] to restore its own value for that step.
     pub env_unset: Vec<String>,
-    /// The data disks to mount for the whole job.
-    pub data: Vec<DataMount>,
+    /// The directory snapshots to mount for the whole job.
+    pub snapshots: Vec<SnapshotMount>,
     /// Enable guest network access in the job VM.
     ///
     /// The VM reads this value at boot. The value applies to every step.
@@ -54,7 +56,7 @@ impl Default for Job {
             steps: Vec::new(),
             env: Vec::new(),
             env_unset: Vec::new(),
-            data: Vec::new(),
+            snapshots: Vec::new(),
             network: true,
         }
     }
@@ -68,7 +70,7 @@ impl Job {
             steps: Vec::new(),
             env: Vec::new(),
             env_unset: Vec::new(),
-            data: Vec::new(),
+            snapshots: Vec::new(),
             network: true,
         }
     }
@@ -103,14 +105,14 @@ impl Job {
         self
     }
 
-    /// Mount one data disk for the whole job.
+    /// Mount one directory snapshot for the whole job.
     ///
-    /// The manager attaches every data disk at boot and mounts it once at
+    /// The manager builds the snapshot disk at boot and mounts it once at
     /// `mount.path`. The mount is read-only by default. A writable mount is a
-    /// private copy. The manager discards the copy when the job ends, so the
-    /// next job starts from the stored image.
-    pub fn data_disk(mut self, mount: DataMount) -> Self {
-        self.data.push(mount);
+    /// private copy for the job. The manager discards the copy when the job
+    /// ends. Guest writes never return to the host directory.
+    pub fn snapshot(mut self, mount: SnapshotMount) -> Self {
+        self.snapshots.push(mount);
         self
     }
 
@@ -256,41 +258,59 @@ pub struct VolumeMount {
     pub path: String,
 }
 
-/// One data disk mounted into the VM.
+/// One directory snapshot mounted into the VM.
 ///
-/// The manager attaches the disk at boot and mounts it once for the whole
-/// session. The disk is read-only by default. Call [`DataMount::writable`] to
-/// give the job a private writable copy. The manager never saves a data disk.
-/// The next job starts from the stored image in both modes.
+/// The snapshot is a spool tar file with the content of one host
+/// directory at the spool moment. The manager builds a qcow2 disk from
+/// the spool at boot. The manager mounts the disk once for the whole
+/// session at `path`.
+///
+/// The snapshot is not a live mount. Host changes after the spool step
+/// are not visible in the guest. The mount is read-only by default.
+/// Call [`SnapshotMount::writable`] to give the job a private writable
+/// copy. Guest writes are discarded at the end of the job. Guest
+/// writes never return to the host directory.
+///
+/// # Spool ownership
+///
+/// The caller owns the file at `spool`. The caller must keep the spool
+/// file until the manager returns from the run or boot call. The
+/// manager reads the spool and builds the slot disk during that call.
+/// The manager does not keep the spool after the call returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct DataMount {
-    /// The data disk to mount.
-    pub disk: DataDiskName,
+pub struct SnapshotMount {
+    /// The spool tar file for the snapshot.
+    ///
+    /// Spool a host directory to this file before the run. Keep the
+    /// file until the run or boot call returns.
+    pub spool: PathBuf,
     /// The absolute path inside the guest.
     pub path: String,
-    /// Mount the disk read-only. Set this to `false` for a writable copy. The
-    /// default is `true`.
+    /// Mount the snapshot read-only. Set this to `false` for a writable
+    /// copy. The default is `true`.
     pub read_only: bool,
 }
 
-impl DataMount {
-    /// Mount `disk` at `path` for the whole VM, read-only.
+impl SnapshotMount {
+    /// Mount the snapshot at `spool` at `path` for the whole VM, read-only.
     ///
-    /// The path must be absolute and contain only letters, digits, `/`, `.`,
-    /// `-`, `_`, and `:`.
-    pub fn new(disk: DataDiskName, path: impl Into<String>) -> Self {
+    /// The `spool` file must hold one plain tar file with the snapshot
+    /// content. The caller must keep the file until the run or boot
+    /// call returns. The path must be absolute and contain only
+    /// letters, digits, `/`, `.`, `-`, `_`, and `:`.
+    pub fn new(spool: impl Into<PathBuf>, path: impl Into<String>) -> Self {
         Self {
-            disk,
+            spool: spool.into(),
             path: path.into(),
             read_only: true,
         }
     }
 
-    /// Give this job a writable copy of the disk.
+    /// Give this job a writable copy of the snapshot.
     ///
-    /// The copy exists only for the session. The manager discards it when the
-    /// session stops, so the next job starts from the stored image.
+    /// The copy exists only for the session. The manager discards the
+    /// copy when the session stops. The host directory never changes.
     pub fn writable(mut self) -> Self {
         self.read_only = false;
         self
@@ -428,8 +448,7 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataMount, ImageId, Job, Outcome, Step, StepResult, VolumeName};
-    use crate::resource::DataDiskName;
+    use super::{ImageId, Job, Outcome, SnapshotMount, Step, StepResult, VolumeName};
 
     fn id() -> ImageId {
         ImageId::new("0".repeat(64))
@@ -490,15 +509,14 @@ mod tests {
     }
 
     #[test]
-    fn data_mounts_are_read_only_by_default() -> crate::error::Result<()> {
-        let name: DataDiskName = "fixtures".parse()?;
-        let mount = DataMount::new(name.clone(), "/data");
+    fn snapshot_mounts_are_read_only_by_default() {
+        let spool = std::path::PathBuf::from("/tmp/snapshot.tar");
+        let mount = SnapshotMount::new(spool.clone(), "/data");
 
         assert!(mount.read_only);
-        assert_eq!(mount.disk, name);
+        assert_eq!(mount.spool, spool);
         assert_eq!(mount.path, "/data");
         assert!(!mount.writable().read_only);
-        Ok(())
     }
 
     #[test]
