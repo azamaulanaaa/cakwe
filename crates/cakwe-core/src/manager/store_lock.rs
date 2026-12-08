@@ -33,7 +33,7 @@ impl StoreLock {
             Ok::<_, std::io::Error>(Self { _file: file })
         })
         .await
-        .map_err(Error::Join)?
+        .map_err(Error::from)?
         .map_err(Error::from)
     }
 

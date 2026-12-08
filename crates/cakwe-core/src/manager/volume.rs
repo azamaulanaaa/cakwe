@@ -17,7 +17,7 @@ use cakwe_disk::DiskCache;
 use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, InputError, ResourceError, Result};
 use crate::job::{Step, VolumeMount};
 use crate::resource::{DEFAULT_VOLUME_SIZE, VolumeName};
 
@@ -74,11 +74,11 @@ pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Ve
         {
             Some(request) => match (request.size, mount.size) {
                 (Some(first), Some(second)) if first != second => {
-                    return Err(Error::VolumeSizeConflict {
+                    return Err(Error::Resource(ResourceError::VolumeSizeConflict {
                         volume: mount.volume.clone(),
                         first,
                         second,
-                    });
+                    }));
                 }
                 (None, Some(size)) => request.size = Some(size),
                 _ => {}
@@ -106,7 +106,7 @@ pub(crate) async fn attach(
     requests: &[VolumeRequest],
 ) -> Result<Vec<AttachedVolume>> {
     if requests.len() > MAX_VOLUMES {
-        return Err(Error::TooManyVolumes(requests.len()));
+        return Err(Error::Input(InputError::TooManyVolumes(requests.len())));
     }
 
     let locks = cache_dir.join("locks");
@@ -123,11 +123,11 @@ pub(crate) async fn attach(
         if let Some(wanted) = request.size
             && disk.size() != wanted
         {
-            return Err(Error::VolumeSizeMismatch {
+            return Err(Error::Resource(ResourceError::VolumeSizeMismatch {
                 volume: name.clone(),
                 wanted,
                 actual: disk.size(),
-            });
+            }));
         }
 
         attached.push(AttachedVolume {
@@ -162,7 +162,7 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
             byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':')
         })
     {
-        return Err(Error::InvalidMountPath(path.to_owned()));
+        return Err(Error::Input(InputError::InvalidMountPath(path.to_owned())));
     }
     Ok(())
 }
@@ -220,11 +220,12 @@ pub(crate) fn slot(directory: &Path, kind: &str, index: usize) -> Result<(String
 
 /// Return the device id for the volume at `index`.
 pub(crate) fn device_id(index: usize) -> Result<String> {
-    let offset = u8::try_from(index).map_err(|_| Error::DeviceIdOverflow(index))?;
+    let offset =
+        u8::try_from(index).map_err(|_| Error::Input(InputError::DeviceIdOverflow(index)))?;
     let letter = FIRST_DEVICE
         .checked_add(offset)
         .filter(|letter| *letter <= LAST_DEVICE)
-        .ok_or(Error::DeviceIdOverflow(index))?;
+        .ok_or(Error::Input(InputError::DeviceIdOverflow(index)))?;
     Ok(format!("vd{}", letter as char))
 }
 
@@ -254,7 +255,9 @@ impl VolumeLock {
 
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(Error::VolumeBusy(name.clone())),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(Error::Resource(ResourceError::VolumeBusy(name.clone())))
+            }
             Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
         }
     }
@@ -279,7 +282,7 @@ mod tests {
         for path in ["relative", "/has space", "/quote'"] {
             assert!(matches!(
                 validate_path(path),
-                Err(Error::InvalidMountPath(_))
+                Err(Error::Input(InputError::InvalidMountPath(_)))
             ));
         }
     }
@@ -292,7 +295,7 @@ mod tests {
         let first = VolumeLock::acquire(root.path(), &name)?;
         assert!(matches!(
             VolumeLock::acquire(root.path(), &name),
-            Err(Error::VolumeBusy(_))
+            Err(Error::Resource(ResourceError::VolumeBusy(_)))
         ));
 
         drop(first);

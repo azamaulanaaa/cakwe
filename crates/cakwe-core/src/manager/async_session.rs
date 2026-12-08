@@ -35,7 +35,7 @@ impl AsyncVmSession {
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session was taken.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    /// Returns [`crate::Error`] when the blocking task fails.
     pub async fn call<R>(
         &self,
         function: impl FnOnce(&mut VmSession) -> R + Send + 'static,
@@ -73,7 +73,7 @@ impl AsyncVmSession {
         let session = self.slot.take().await?;
         tokio::task::spawn_blocking(move || session.delete())
             .await
-            .map_err(Error::Join)?
+            .map_err(Error::from)?
     }
 }
 
@@ -109,7 +109,7 @@ impl<T: Send + 'static> AsyncSlot<T> {
             Ok(function(value))
         })
         .await
-        .map_err(Error::Join)?
+        .map_err(Error::from)?
     }
 
     /// Take the value out of the slot.

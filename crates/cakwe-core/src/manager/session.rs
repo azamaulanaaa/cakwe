@@ -14,7 +14,7 @@ use cakwe_vm::{
 
 use super::snapshot::{self, AttachedSnapshot};
 use super::volume::{self, AttachedVolume};
-use crate::error::{Error, Result};
+use crate::error::{Error, GuestError, HostError, InputError, Result};
 use crate::job::{OutputStream, Step, StepResult, VolumeMount};
 use crate::monitoring::{
     GuestSnapshot, HostDiskStart, JobReport, MonitorAccumulator, SampleLineKey, StepReport,
@@ -92,8 +92,8 @@ pub(crate) struct SessionEnv {
 /// host directory.
 ///
 /// A manual session does not save volume changes: `stop` and `delete` discard
-/// them. The recipes [`crate::Cakwe::run`] and
-/// [`crate::Cakwe::run_image`] save the volumes after a successful job.
+/// them. The recipe [`crate::Cakwe::run`] saves the volumes after a successful
+/// job.
 pub struct VmSession {
     id: VmId,
     image: ImageId,
@@ -211,9 +211,11 @@ impl VmSession {
                 .volumes
                 .iter()
                 .find(|attached| attached.name == mount.volume)
-                .ok_or_else(|| Error::VolumeNotAttached {
-                    volume: mount.volume.clone(),
-                    vm: self.id,
+                .ok_or_else(|| {
+                    Error::Input(InputError::VolumeNotAttached {
+                        volume: mount.volume.clone(),
+                        vm: self.id,
+                    })
                 })?;
             let result = match agent_step(
                 vm,
@@ -348,11 +350,11 @@ impl VmSession {
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
-    /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
-    /// Returns [`crate::Error::MonitorSnapshot`] when the agent output is not one JSON object.
-    /// Returns [`crate::Error::MonitorSnapshotExit`] when the agent exits with an error code.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
+    /// Returns [`crate::Error`] when the guest does not start the agent.
+    /// Returns [`crate::Error`] when the agent output is not one JSON object.
+    /// Returns [`crate::Error`] when the agent exits with an error code.
+    /// Returns [`crate::Error`] when the VM stage fails.
+    /// Returns [`crate::Error`] when an output reader thread stops early.
     pub fn sample(&mut self) -> Result<VmMonitorSample> {
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
         let mut paths = vec!["/".to_owned()];
@@ -433,18 +435,18 @@ impl VmSession {
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a
+    /// Returns [`crate::Error`] when a
     /// variable name is not valid.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a
+    /// Returns [`crate::Error`] when a
     /// variable value contains a NUL byte.
-    /// Returns [`crate::Error::InvalidMountPath`] when a mount path is not valid.
-    /// Returns [`crate::Error::VolumeNotAttached`] when a volume is not attached.
-    /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
-    /// Returns [`crate::Error::VolumeMount`] when the guest cannot mount a volume.
-    /// Returns [`crate::Error::VolumeUnmount`] when the guest cannot unmount a volume.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
+    /// Returns [`crate::Error`] when a mount path is not valid.
+    /// Returns [`crate::Error`] when a volume is not attached.
+    /// Returns [`crate::Error`] when the guest does not start the agent.
+    /// Returns [`crate::Error`] when the guest cannot mount a volume.
+    /// Returns [`crate::Error`] when the guest cannot unmount a volume.
+    /// Returns [`crate::Error`] when a file operation fails.
+    /// Returns [`crate::Error`] when the VM stage fails.
+    /// Returns [`crate::Error`] when an output reader thread stops early.
     pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
         let step_started_at = Instant::now();
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
@@ -463,9 +465,11 @@ impl VmSession {
                 .volumes
                 .iter()
                 .find(|attached| attached.name == mount.volume)
-                .ok_or_else(|| Error::VolumeNotAttached {
-                    volume: mount.volume.clone(),
-                    vm: self.id,
+                .ok_or_else(|| {
+                    Error::Input(InputError::VolumeNotAttached {
+                        volume: mount.volume.clone(),
+                        vm: self.id,
+                    })
                 })?;
             resolved.push((mount, attached));
         }
@@ -579,7 +583,7 @@ impl VmSession {
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error`] when the VM stage fails.
     pub fn pause(&mut self) -> Result<()> {
         self.vm.as_mut().ok_or(Error::SessionStopped)?.pause()?;
         Ok(())
@@ -589,7 +593,7 @@ impl VmSession {
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error`] when the VM stage fails.
     pub fn resume(&mut self) -> Result<()> {
         self.vm.as_mut().ok_or(Error::SessionStopped)?.resume()?;
         Ok(())
@@ -599,13 +603,13 @@ impl VmSession {
     ///
     /// The guest process table is destroyed. The per-VM directory stays until
     /// the session is dropped or [`VmSession::delete`] is called. Volume
-    /// changes are not saved; use [`crate::Cakwe::run`] or
-    /// [`crate::Cakwe::run_image`] for a job that persists them.
+    /// changes are not saved; use [`crate::Cakwe::run`] for a job that
+    /// persists them.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
-    /// Returns [`crate::Error::SnapshotUnmount`] when the guest cannot unmount a snapshot.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
+    /// Returns [`crate::Error`] when the guest does not start the agent.
+    /// Returns [`crate::Error`] when the guest cannot unmount a snapshot.
+    /// Returns [`crate::Error`] when the VM stage fails.
     pub fn stop(&mut self) -> Result<()> {
         let volumes = self.unmount_job_volumes();
         let unmount = self.unmount_snapshots();
@@ -636,18 +640,16 @@ impl VmSession {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(Error::Runtime)?;
+            .map_err(|error| Error::Host(HostError::Runtime(error)))?;
 
         runtime.block_on(async {
             for volume in &self.volumes {
-                volume
-                    .cache
-                    .save(&volume.path)
-                    .await
-                    .map_err(|source| Error::VolumeSave {
+                volume.cache.save(&volume.path).await.map_err(|source| {
+                    Error::Guest(GuestError::VolumeSave {
                         volume: volume.name.clone(),
                         source,
-                    })?;
+                    })
+                })?;
             }
             Ok::<(), Error>(())
         })
@@ -702,20 +704,21 @@ fn reset_peaks_step() -> Step {
 /// The host parses that byte stream as internal data transport.
 /// # Errors
 ///
-/// Returns [`crate::Error::AgentNotStarted`] when the guest does not start the agent.
-/// Returns [`crate::Error::MonitorSnapshot`] when the agent output is not one JSON object.
-/// Returns [`crate::Error::MonitorSnapshotExit`] when the agent exits with an error code.
-/// Returns [`crate::Error::Vm`] when the VM stage fails.
-/// Returns [`crate::Error::ReaderPanicked`] when an output reader thread stops early.
+/// Returns [`crate::Error`] when the guest does not start the agent.
+/// Returns [`crate::Error`] when the agent output is not one JSON object.
+/// Returns [`crate::Error`] when the agent exits with an error code.
+/// Returns [`crate::Error`] when the VM stage fails.
+/// Returns [`crate::Error`] when an output reader thread stops early.
 fn fetch_snapshot(vm: &Vm, paths: &[String]) -> Result<GuestSnapshot> {
     let result = agent_step(vm, &stats_step(paths), "monitor")?;
     if result.code != 0 || result.timed_out {
-        return Err(Error::MonitorSnapshotExit {
+        return Err(Error::Guest(GuestError::MonitorSnapshotExit {
             code: result.code,
             detail: detail(&result.stderr),
-        });
+        }));
     }
-    serde_json::from_slice(&result.stdout).map_err(Error::MonitorSnapshot)
+    serde_json::from_slice(&result.stdout)
+        .map_err(|error| Error::Guest(GuestError::MonitorSnapshot(error)))
 }
 
 /// Send one sample to the sink when the display identity changed.
@@ -855,10 +858,12 @@ fn agent_step(vm: &Vm, step: &Step, disk: &str) -> Result<StepResult> {
     // keeps this path identical to a step with no job variables: the agent
     // receives only the default `PATH`.
     let command = command(&SessionEnv::default(), step)?;
-    run_step(vm, step, &command, None).map_err(|error| Error::AgentNotStarted {
-        disk: disk.to_owned(),
-        program: step.program.clone(),
-        source: vm_error_source(error),
+    run_step(vm, step, &command, None).map_err(|error| {
+        Error::Guest(GuestError::AgentNotStarted {
+            disk: disk.to_owned(),
+            program: step.program.clone(),
+            source: vm_error_source(error),
+        })
     })
 }
 
@@ -868,30 +873,30 @@ fn agent_step(vm: &Vm, step: &Step, disk: &str) -> Result<StepResult> {
 /// error with the same message.
 fn vm_error_source(error: Error) -> cakwe_vm::Error {
     match error {
-        Error::Vm(source) => source,
-        Error::Io(source) => source.into(),
+        Error::Host(HostError::Vm(source)) => source,
+        Error::Host(HostError::Io(source)) => source.into(),
         other => std::io::Error::other(other.to_string()).into(),
     }
 }
 
 /// Build the error for a failed mount.
 fn mount_error(mount: &VolumeMount, result: &StepResult) -> Error {
-    Error::VolumeMount {
+    Error::Guest(GuestError::VolumeMount {
         volume: mount.volume.clone(),
         path: mount.path.clone(),
         code: result.code,
         detail: detail(&result.stderr),
-    }
+    })
 }
 
 /// Build the error for a failed unmount.
 fn unmount_error(mount: &VolumeMount, result: &StepResult) -> Error {
-    Error::VolumeUnmount {
+    Error::Guest(GuestError::VolumeUnmount {
         volume: mount.volume.clone(),
         path: mount.path.clone(),
         code: result.code,
         detail: detail(&result.stderr),
-    }
+    })
 }
 
 /// Unmount every snapshot in reverse order, returning the first failure.
@@ -926,20 +931,20 @@ fn unmount_snapshots_all(vm: &Vm, mounted: &[&AttachedSnapshot]) -> Result<()> {
 
 /// Build the error for a failed snapshot mount.
 fn snapshot_mount_error(snapshot: &AttachedSnapshot, result: &StepResult) -> Error {
-    Error::SnapshotMount {
+    Error::Guest(GuestError::SnapshotMount {
         path: snapshot.mount.path.clone(),
         code: result.code,
         detail: detail(&result.stderr),
-    }
+    })
 }
 
 /// Build the error for a failed snapshot unmount.
 fn snapshot_unmount_error(snapshot: &AttachedSnapshot, result: &StepResult) -> Error {
-    Error::SnapshotUnmount {
+    Error::Guest(GuestError::SnapshotUnmount {
         path: snapshot.mount.path.clone(),
         code: result.code,
         detail: detail(&result.stderr),
-    }
+    })
 }
 
 /// Trim captured standard error to a bounded detail string.
@@ -1038,7 +1043,7 @@ fn run_step_streaming(
         forward_output_chunks(receiver, || handle.is_finished(), sink);
         match handle.join() {
             Ok(result) => Ok(result?),
-            Err(_) => Err(Error::ReaderPanicked),
+            Err(_) => Err(Error::Host(HostError::ReaderPanicked)),
         }
     })
 }
@@ -1112,9 +1117,9 @@ struct Command {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a variable
+/// Returns [`crate::Error`] when a variable
 /// name is not valid.
-/// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a variable
+/// Returns [`crate::Error`] when a variable
 /// value contains a NUL byte.
 fn command(session_env: &SessionEnv, step: &Step) -> Result<Command> {
     let (program, argv) = if step.program.contains('/') {
@@ -1181,9 +1186,9 @@ fn environment(session_env: &SessionEnv, step: &Step) -> Result<Vec<String>> {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a variable
+/// Returns [`crate::Error`] when a variable
 /// name is not valid.
-/// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a variable
+/// Returns [`crate::Error`] when a variable
 /// value contains a NUL byte.
 fn apply_layer(
     variables: &mut Vec<(String, String)>,
@@ -1213,7 +1218,7 @@ fn apply_layer(
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::InvalidEnvironmentVariableName`] when the name
+/// Returns [`crate::Error`] when the name
 /// is not valid.
 fn validate_environment_name(name: &str) -> Result<()> {
     let mut characters = name.chars();
@@ -1227,7 +1232,9 @@ fn validate_environment_name(name: &str) -> Result<()> {
     if first_is_valid && rest_is_valid {
         Ok(())
     } else {
-        Err(Error::InvalidEnvironmentVariableName(name.to_owned()))
+        Err(Error::Input(InputError::InvalidEnvironmentVariableName(
+            name.to_owned(),
+        )))
     }
 }
 
@@ -1238,13 +1245,13 @@ fn validate_environment_name(name: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when the value
+/// Returns [`crate::Error`] when the value
 /// contains a NUL byte.
 fn validate_environment_value(name: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
-        Err(Error::InvalidEnvironmentVariableValue {
+        Err(Error::Input(InputError::InvalidEnvironmentVariableValue {
             name: name.to_owned(),
-        })
+        }))
     } else {
         Ok(())
     }
@@ -1538,7 +1545,7 @@ mod tests {
             let step = Step::new("/bin/true").env(name, "x");
 
             assert!(
-                matches!(command(&SessionEnv::default(), &step), Err(Error::InvalidEnvironmentVariableName(invalid)) if invalid == name),
+                matches!(command(&SessionEnv::default(), &step), Err(Error::Input(InputError::InvalidEnvironmentVariableName(invalid))) if invalid == name),
                 "name {name:?}"
             );
         }
@@ -1550,7 +1557,7 @@ mod tests {
 
         assert!(matches!(
             command(&SessionEnv::default(), &step),
-            Err(Error::InvalidEnvironmentVariableName(invalid)) if invalid == "A=B"
+            Err(Error::Input(InputError::InvalidEnvironmentVariableName(invalid))) if invalid == "A=B"
         ));
     }
 
@@ -1561,7 +1568,7 @@ mod tests {
 
         assert!(matches!(
             command(&session, &step),
-            Err(Error::InvalidEnvironmentVariableName(invalid)) if invalid == "A=B"
+            Err(Error::Input(InputError::InvalidEnvironmentVariableName(invalid))) if invalid == "A=B"
         ));
     }
 
@@ -1571,7 +1578,7 @@ mod tests {
 
         assert!(matches!(
             command(&SessionEnv::default(), &step),
-            Err(Error::InvalidEnvironmentVariableValue { name }) if name == "FOO"
+            Err(Error::Input(InputError::InvalidEnvironmentVariableValue { name })) if name == "FOO"
         ));
     }
 

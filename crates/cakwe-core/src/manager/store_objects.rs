@@ -13,7 +13,7 @@ use cakwe_store::{Digest, Store};
 use serde::Deserialize;
 
 use super::image::ImageRecord;
-use crate::error::{Error, Result};
+use crate::error::{Error, HostError, Result};
 
 /// Remove every content object that no indexed image needs.
 ///
@@ -27,8 +27,8 @@ use crate::error::{Error, Result};
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::Store`] when a store operation fails.
-/// Returns [`crate::Error::ManifestJson`] when a stored manifest is not
+/// Returns [`crate::Error`] when a store operation fails.
+/// Returns [`crate::Error`] when a stored manifest is not
 /// valid JSON.
 pub(crate) async fn remove_unreachable(
     store: &Store,
@@ -108,7 +108,7 @@ struct ManifestLinks {
 
 /// Parse the referenced digests from one manifest or index.
 fn manifest_links(bytes: &[u8]) -> Result<ManifestLinks> {
-    serde_json::from_slice(bytes).map_err(Error::ManifestJson)
+    serde_json::from_slice(bytes).map_err(|error| Error::Host(HostError::ManifestJson(error)))
 }
 
 #[cfg(test)]
@@ -119,7 +119,7 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::remove_unreachable;
-    use crate::error::{Error, Result};
+    use crate::error::{Error, HostError, Result};
     use crate::manager::image::ImageRecord;
 
     /// Build one image record for `manifest` with `layers`.
@@ -190,7 +190,10 @@ mod tests {
 
         let result = remove_unreachable(&store, &[record(bad.clone(), Vec::new())]).await;
 
-        assert!(matches!(result, Err(Error::ManifestJson(_))));
+        assert!(matches!(
+            result,
+            Err(Error::Host(HostError::ManifestJson(_)))
+        ));
         assert!(store.has(&bad).await?, "a failed walk must delete nothing");
         Ok(())
     }

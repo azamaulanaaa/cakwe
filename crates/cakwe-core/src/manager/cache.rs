@@ -32,7 +32,7 @@ where
         runtime.block_on(build())
     })
     .await
-    .map_err(Error::Join)?;
+    .map_err(Error::from)?;
     Ok(built?)
 }
 

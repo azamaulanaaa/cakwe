@@ -8,7 +8,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, InputError, Result};
 
 /// The default virtual size of a new volume, in bytes.
 ///
@@ -44,7 +44,7 @@ impl FromStr for ImageId {
     /// name the same digest compare equal.
     fn from_str(text: &str) -> Result<Self> {
         if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(Error::InvalidImageId(text.to_owned()));
+            return Err(Error::Input(InputError::InvalidImageId(text.to_owned())));
         }
         Ok(Self(text.to_ascii_lowercase()))
     }
@@ -75,7 +75,7 @@ impl FromStr for VolumeName {
 
     fn from_str(text: &str) -> Result<Self> {
         if !valid_name(text) {
-            return Err(Error::InvalidVolumeName(text.to_owned()));
+            return Err(Error::Input(InputError::InvalidVolumeName(text.to_owned())));
         }
         Ok(Self(text.to_owned()))
     }

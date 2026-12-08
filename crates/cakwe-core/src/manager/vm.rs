@@ -6,7 +6,7 @@ use std::path::Path;
 
 use cakwe_vm::{Console, ConsoleOutput, Control, DiskAttachment, Vm, VmBuilder};
 
-use crate::error::Error;
+use crate::error::{Error, HostError};
 use crate::job::Resources;
 
 /// The maximum number of lines in a console tail.
@@ -106,12 +106,12 @@ fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
 pub(crate) fn start_error(source: cakwe_vm::Error, console: &Path) -> Error {
     let console_tail = read_console_tail(console);
     if console_tail.is_empty() {
-        Error::Vm(source)
+        Error::Host(HostError::Vm(source))
     } else {
-        Error::VmStart {
+        Error::Host(HostError::VmStart {
             source,
             console_tail,
-        }
+        })
     }
 }
 
@@ -324,7 +324,7 @@ mod tests {
         let error = start_error(vm_error()?, &path);
 
         assert!(
-            matches!(error, Error::Vm(_)),
+            matches!(error, Error::Host(HostError::Vm(_))),
             "the error must stay a plain VM error"
         );
         assert_eq!(error.code(), "core.vm");
@@ -341,7 +341,7 @@ mod tests {
         let error = start_error(vm_error()?, &path);
 
         assert!(
-            matches!(error, Error::Vm(_)),
+            matches!(error, Error::Host(HostError::Vm(_))),
             "the error must stay a plain VM error"
         );
         assert_eq!(error.code(), "core.vm");

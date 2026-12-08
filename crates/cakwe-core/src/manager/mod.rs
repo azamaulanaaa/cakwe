@@ -21,7 +21,7 @@ use cakwe_progress::Progress;
 use cakwe_store::Store;
 use object_store::local::LocalFileSystem;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
     VolumeMount,
@@ -138,9 +138,9 @@ impl Cakwe {
     /// again replaces its record, so a moved tag points at its new manifest.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Image`] when the image stage fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error`] when the image stage fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a store operation fails.
     pub async fn pull(&self, reference: &str) -> Result<Image> {
         let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
         Ok(image::pull(&self.store, reference, &self.progress)
@@ -150,12 +150,12 @@ impl Cakwe {
 
     /// Return one image from the local index.
     ///
-    /// Fails with [`Error::ImageNotFound`] when the id is not indexed.
+    /// Fails with [`crate::Error`] when the id is not indexed.
     /// # Errors
     ///
-    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error`] when the id is not indexed.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
     pub async fn image(&self, id: &ImageId) -> Result<Image> {
         Ok(image::load(&self.store, id).await?.image())
     }
@@ -163,8 +163,8 @@ impl Cakwe {
     /// Return every image in the local index, ordered by reference.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
     pub async fn images(&self) -> Result<Vec<Image>> {
         Ok(image::list(&self.store)
             .await?
@@ -179,9 +179,9 @@ impl Cakwe {
     /// content-addressed store. Base-disk sizes come from the cache directory.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn stats(&self) -> Result<Stats> {
         let images = image::list(&self.store).await?;
         let volumes = self.volumes().await?;
@@ -212,13 +212,13 @@ impl Cakwe {
     /// running overlay may still read the base disk.
     /// # Errors
     ///
-    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when the id is not indexed.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn remove_image(&self, id: &ImageId) -> Result<()> {
         if !image::remove(&self.store, id).await? {
-            return Err(Error::ImageNotFound(id.clone()));
+            return Err(Error::Resource(ResourceError::ImageNotFound(id.clone())));
         }
 
         // Another reference may still point at the same digest.
@@ -247,10 +247,10 @@ impl Cakwe {
     /// skips the store sweep when a pull holds the store lock.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::ManifestJson`] when a stored manifest is not valid.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a stored manifest is not valid.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn prune(&self) -> Result<Pruned> {
         let records = image::list(&self.store).await?;
         let mut pruned = self.prune_bases(&records).await?;
@@ -269,9 +269,9 @@ impl Cakwe {
     /// disk. The reference is `None` when no indexed image uses the disk.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn base_disks(&self) -> Result<Vec<BaseDisk>> {
         let records = image::list(&self.store).await?;
         let references = records
@@ -294,17 +294,17 @@ impl Cakwe {
     /// Do not remove a disk while a session that booted from it is running.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidBaseDiskKey`] when the key is not 64 hex
+    /// Returns [`crate::Error`] when the key is not 64 hex
     /// characters.
-    /// Returns [`crate::Error::BaseDiskInUse`] when an indexed image uses the
+    /// Returns [`crate::Error`] when an indexed image uses the
     /// disk.
-    /// Returns [`crate::Error::BaseDiskNotFound`] when the disk is not cached.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when the disk is not cached.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn remove_base_disk(&self, key: &str) -> Result<()> {
         if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(Error::InvalidBaseDiskKey(key.to_owned()));
+            return Err(Error::Input(InputError::InvalidBaseDiskKey(key.to_owned())));
         }
         let key = key.to_ascii_lowercase();
         let records = image::list(&self.store).await?;
@@ -312,15 +312,15 @@ impl Cakwe {
             .iter()
             .find(|record| cache::base_key(&record.id(), self.agent.digest()) == key)
         {
-            return Err(Error::BaseDiskInUse {
+            return Err(Error::Resource(ResourceError::BaseDiskInUse {
                 key,
                 reference: record.reference.clone(),
-            });
+            }));
         }
 
         let bases = self.cache_dir.join("bases");
         if !tokio::fs::try_exists(cache::base_path(&bases, &key)).await? {
-            return Err(Error::BaseDiskNotFound(key));
+            return Err(Error::Resource(ResourceError::BaseDiskNotFound(key)));
         }
         cache::remove_base(&bases, &key).await
     }
@@ -334,9 +334,9 @@ impl Cakwe {
     /// is running: a running overlay may still read its backing file.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::RecordJson`] when an image record is not valid.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn prune_base_disks(&self) -> Result<Pruned> {
         let records = image::list(&self.store).await?;
         self.prune_bases(&records).await
@@ -355,7 +355,7 @@ impl Cakwe {
     /// Return every volume, ordered by name.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::Error`] when a store operation fails.
     pub async fn volumes(&self) -> Result<Vec<Volume>> {
         let mut volumes = Vec::new();
         for (text, size) in self.named_sizes(CACHE_PREFIX).await? {
@@ -388,17 +388,17 @@ impl Cakwe {
 
     /// Return one volume.
     ///
-    /// Fails with [`Error::VolumeNotFound`] when the name is not stored.
+    /// Fails with [`crate::Error`] when the name is not stored.
     /// # Errors
     ///
-    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error`] when the name is not stored.
+    /// Returns [`crate::Error`] when a disk operation fails.
     pub async fn volume(&self, name: &VolumeName) -> Result<Volume> {
         let cache = DiskCache::new(self.store.clone(), name.as_str());
         let size = cache
             .stored_size()
             .await?
-            .ok_or_else(|| Error::VolumeNotFound(name.clone()))?;
+            .ok_or_else(|| Error::Resource(ResourceError::VolumeNotFound(name.clone())))?;
         Ok(Volume {
             name: name.clone(),
             stored_bytes: size,
@@ -408,18 +408,18 @@ impl Cakwe {
     /// Create an empty volume.
     ///
     /// `size` is the virtual disk size and must be a multiple of 128 MiB; the
-    /// disk builder rejects other values. Fails with [`Error::VolumeExists`]
+    /// disk builder rejects other values. Fails with [`crate::Error`]
     /// when the name is taken.
     /// # Errors
     ///
-    /// Returns [`crate::Error::VolumeExists`] when the name is taken.
-    /// Returns [`crate::Error::VolumeNotFound`] when the new volume is not stored.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when the name is taken.
+    /// Returns [`crate::Error`] when the new volume is not stored.
+    /// Returns [`crate::Error`] when a disk operation fails.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn create_volume(&self, name: &VolumeName, size: u64) -> Result<Volume> {
         let cache = DiskCache::new(self.store.clone(), name.as_str()).size(size);
         if cache.exists().await? {
-            return Err(Error::VolumeExists(name.clone()));
+            return Err(Error::Resource(ResourceError::VolumeExists(name.clone())));
         }
 
         let directory = tempfile::Builder::new()
@@ -441,7 +441,7 @@ impl Cakwe {
         let size = cache
             .stored_size()
             .await?
-            .ok_or_else(|| Error::VolumeNotFound(name.clone()))?;
+            .ok_or_else(|| Error::Resource(ResourceError::VolumeNotFound(name.clone())))?;
         Ok(Volume {
             name: name.clone(),
             stored_bytes: size,
@@ -450,16 +450,16 @@ impl Cakwe {
 
     /// Remove a volume and its data.
     ///
-    /// Fails with [`Error::VolumeNotFound`] when the name is not stored. Do not
+    /// Fails with [`crate::Error`] when the name is not stored. Do not
     /// remove a volume while a session has it mounted.
     /// # Errors
     ///
-    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
+    /// Returns [`crate::Error`] when the name is not stored.
+    /// Returns [`crate::Error`] when a disk operation fails.
     pub async fn remove_volume(&self, name: &VolumeName) -> Result<()> {
         let cache = DiskCache::new(self.store.clone(), name.as_str());
         if !cache.exists().await? {
-            return Err(Error::VolumeNotFound(name.clone()));
+            return Err(Error::Resource(ResourceError::VolumeNotFound(name.clone())));
         }
         cache.delete().await?;
         Ok(())
@@ -479,14 +479,14 @@ impl Cakwe {
     ///
     /// The function holds the volume lock while it reads the image.
     ///
-    /// Fails with [`Error::VolumeNotFound`] when the name is not stored.
-    /// Fails with [`Error::VolumeBusy`] when a session holds the volume.
+    /// Fails with [`crate::Error`] when the name is not stored.
+    /// Fails with [`crate::Error`] when a session holds the volume.
     /// # Errors
     ///
-    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
-    /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
-    /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when the name is not stored.
+    /// Returns [`crate::Error`] when a session holds the volume.
+    /// Returns [`crate::Error`] when the disk stage fails.
+    /// Returns [`crate::Error`] when a file operation fails.
     pub async fn export_volume(&self, name: &VolumeName, target: &Path) -> Result<ExportedVolume> {
         self.export_volume_inner(name, target, self.progress.clone(), true)
             .await
@@ -500,10 +500,10 @@ impl Cakwe {
     /// this tar file as an export result.
     /// # Errors
     ///
-    /// Returns [`crate::Error::VolumeNotFound`] when the name is not stored.
-    /// Returns [`crate::Error::VolumeBusy`] when a session holds the volume.
-    /// Returns [`crate::Error::VolumeExport`] when the disk stage fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::Error`] when the name is not stored.
+    /// Returns [`crate::Error`] when a session holds the volume.
+    /// Returns [`crate::Error`] when the disk stage fails.
+    /// Returns [`crate::Error`] when a file operation fails.
     #[doc(hidden)]
     pub async fn export_volume_tar_with_progress(
         &self,
@@ -528,7 +528,7 @@ impl Cakwe {
     ) -> Result<ExportedVolume> {
         let cache = DiskCache::new(self.store.clone(), name.as_str());
         if !cache.exists().await? {
-            return Err(Error::VolumeNotFound(name.clone()));
+            return Err(Error::Resource(ResourceError::VolumeNotFound(name.clone())));
         }
 
         let _lock = volume::VolumeLock::acquire(&self.cache_dir.join("locks"), name)?;
@@ -536,13 +536,12 @@ impl Cakwe {
             .prefix("export-")
             .tempdir_in(&self.cache_dir)?;
         let qcow2 = directory.path().join("volume.qcow2");
-        cache
-            .materialize(&qcow2)
-            .await
-            .map_err(|source| Error::VolumeExport {
+        cache.materialize(&qcow2).await.map_err(|source| {
+            Error::Guest(GuestError::VolumeExport {
                 volume: name.clone(),
                 source,
-            })?;
+            })
+        })?;
 
         let target = target.to_path_buf();
         let exported = match cache::build_on_blocking_thread(move || async move {
@@ -555,11 +554,11 @@ impl Cakwe {
         .await
         {
             Ok(exported) => exported,
-            Err(Error::Disk(source)) => {
-                return Err(Error::VolumeExport {
+            Err(Error::Host(HostError::Disk(source))) => {
+                return Err(Error::Guest(GuestError::VolumeExport {
                     volume: name.clone(),
                     source,
-                });
+                }));
             }
             Err(error) => return Err(error),
         };
@@ -615,14 +614,14 @@ impl Cakwe {
     /// network access. See [`Cakwe::network`].
     /// # Errors
     ///
-    /// Returns [`crate::Error::ImageNotFound`] when the id is not indexed.
-    /// Returns [`crate::Error::VolumeBusy`] when a volume lock is held.
-    /// Returns [`crate::Error::SnapshotSpoolNotFound`] when a spool file is missing.
-    /// Returns [`crate::Error::InvalidMountPath`] when a snapshot mount path is not valid.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    /// Returns [`crate::Error`] when the id is not indexed.
+    /// Returns [`crate::Error`] when a volume lock is held.
+    /// Returns [`crate::Error`] when a spool file is missing.
+    /// Returns [`crate::Error`] when a snapshot mount path is not valid.
+    /// Returns [`crate::Error`] when a disk operation fails.
+    /// Returns [`crate::Error`] when the VM stage fails.
+    /// Returns [`crate::Error`] when a file operation fails.
+    /// Returns [`crate::Error`] when the blocking task fails.
     pub async fn boot(
         &self,
         id: &ImageId,
@@ -657,7 +656,7 @@ impl Cakwe {
             })
         })
         .await
-        .map_err(Error::Join)?
+        .map_err(Error::from)?
     }
 
     /// Create the session directory and attach `requests` into it.
@@ -754,19 +753,19 @@ impl Cakwe {
     /// The job VM gets guest network access only if the job enables network
     /// access and the manager enables network access.
     ///
-    /// Use [`Cakwe::run_image`] to run an already indexed image without
+    /// Use [`RunOptions::image_id`] to run an already indexed image without
     /// a registry request.
     /// # Errors
     ///
-    /// Returns [`crate::Error::MissingImage`] when the job image is empty.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
+    /// Returns [`crate::Error`] when the job image is empty.
+    /// Returns [`crate::Error`] when a job
     /// or step variable name is not valid.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
+    /// Returns [`crate::Error`] when a job
     /// or step variable value contains a NUL byte.
-    /// Returns [`crate::Error::Image`] when the image stage fails.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    /// Returns [`crate::Error`] when the image stage fails.
+    /// Returns [`crate::Error`] when a disk operation fails.
+    /// Returns [`crate::Error`] when the VM stage fails.
+    /// Returns [`crate::Error`] when the blocking task fails.
     pub async fn run(&self, job: &Job) -> Result<Outcome> {
         self.run_with(job, RunOptions::new()).await
     }
@@ -777,7 +776,7 @@ impl Cakwe {
     /// sink. An image id in the options runs an indexed image without a
     /// registry request. The callbacks run on the thread that runs the steps.
     /// A callback must not block for long and must not panic. A panic in a
-    /// callback stops the blocking task and returns [`Error::Join`].
+    /// callback stops the blocking task and returns [`crate::Error`].
     ///
     /// Every snapshot in [`Job::snapshot`] is built from its spool file at
     /// boot and mounted for the whole job. The caller must keep each spool
@@ -788,16 +787,16 @@ impl Cakwe {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::MissingImage`] when the job image is empty and
+    /// Returns [`crate::Error`] when the job image is empty and
     /// the options set no image id.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableName`] when a job
+    /// Returns [`crate::Error`] when a job
     /// or step variable name is not valid.
-    /// Returns [`crate::Error::InvalidEnvironmentVariableValue`] when a job
+    /// Returns [`crate::Error`] when a job
     /// or step variable value contains a NUL byte.
-    /// Returns [`crate::Error::Image`] when the image stage fails.
-    /// Returns [`crate::Error::Disk`] when a disk operation fails.
-    /// Returns [`crate::Error::Vm`] when the VM stage fails.
-    /// Returns [`crate::Error::Join`] when the blocking task fails.
+    /// Returns [`crate::Error`] when the image stage fails.
+    /// Returns [`crate::Error`] when a disk operation fails.
+    /// Returns [`crate::Error`] when the VM stage fails.
+    /// Returns [`crate::Error`] when the blocking task fails.
     pub async fn run_with(&self, job: &Job, options: RunOptions) -> Result<Outcome> {
         let RunOptions {
             image_id,
@@ -812,7 +811,7 @@ impl Cakwe {
             Some(id) => image::load(&self.store, &id).await?,
             None => {
                 if job.image.trim().is_empty() {
-                    return Err(Error::MissingImage);
+                    return Err(Error::Input(InputError::MissingImage));
                 }
                 let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
                 image::pull(&self.store, &job.image, &progress).await?
@@ -899,7 +898,7 @@ impl Cakwe {
             )
         })
         .await
-        .map_err(Error::Join)?
+        .map_err(Error::from)?
     }
 
     /// Boot a prepared image and run the steps until one fails.
@@ -1229,12 +1228,14 @@ impl CakweBuilder {
     /// store directory and the cache directory when they do not exist.
     /// # Errors
     ///
-    /// Returns [`crate::Error::MissingStore`] when no store is set.
-    /// Returns [`crate::Error::MissingCacheDir`] when no cache directory is set.
-    /// Returns [`crate::Error::Io`] when a directory cannot be created.
+    /// Returns [`crate::Error`] when no store is set.
+    /// Returns [`crate::Error`] when no cache directory is set.
+    /// Returns [`crate::Error`] when a directory cannot be created.
     pub fn build(self) -> Result<Cakwe> {
-        let source = self.source.ok_or(Error::MissingStore)?;
-        let cache_dir = self.cache_dir.ok_or(Error::MissingCacheDir)?;
+        let source = self.source.ok_or(Error::Host(HostError::MissingStore))?;
+        let cache_dir = self
+            .cache_dir
+            .ok_or(Error::Host(HostError::MissingCacheDir))?;
 
         let store = match source {
             Source::Store(store) => store,
@@ -1329,14 +1330,17 @@ mod tests {
     #[test]
     fn build_requires_a_store() {
         let result = Cakwe::builder().cache_dir(std::env::temp_dir()).build();
-        assert!(matches!(result, Err(Error::MissingStore)));
+        assert!(matches!(result, Err(Error::Host(HostError::MissingStore))));
     }
 
     #[test]
     fn build_requires_a_cache_dir() {
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
         let result = Cakwe::builder().store(store).build();
-        assert!(matches!(result, Err(Error::MissingCacheDir)));
+        assert!(matches!(
+            result,
+            Err(Error::Host(HostError::MissingCacheDir))
+        ));
     }
 
     #[test]
@@ -1418,7 +1422,10 @@ mod tests {
 
         let result = manager.run(&Job::new("")).await;
 
-        assert!(matches!(result, Err(Error::MissingImage)));
+        assert!(matches!(
+            result,
+            Err(Error::Input(InputError::MissingImage))
+        ));
         Ok(())
     }
 
@@ -1432,7 +1439,10 @@ mod tests {
 
         let result = manager.run_with(&Job::new(""), RunOptions::new()).await;
 
-        assert!(matches!(result, Err(Error::MissingImage)));
+        assert!(matches!(
+            result,
+            Err(Error::Input(InputError::MissingImage))
+        ));
         Ok(())
     }
 
@@ -1448,7 +1458,10 @@ mod tests {
             .run_with(&Job::new(""), RunOptions::new().on_sample(|_sample| {}))
             .await;
 
-        assert!(matches!(result, Err(Error::MissingImage)));
+        assert!(matches!(
+            result,
+            Err(Error::Input(InputError::MissingImage))
+        ));
         Ok(())
     }
 
@@ -1463,15 +1476,15 @@ mod tests {
 
         assert!(matches!(
             manager.boot(&id, &[], &[]).await,
-            Err(Error::ImageNotFound(_))
+            Err(Error::Resource(ResourceError::ImageNotFound(_)))
         ));
         assert!(matches!(
             manager.image(&id).await,
-            Err(Error::ImageNotFound(_))
+            Err(Error::Resource(ResourceError::ImageNotFound(_)))
         ));
         assert!(matches!(
             manager.remove_image(&id).await,
-            Err(Error::ImageNotFound(_))
+            Err(Error::Resource(ResourceError::ImageNotFound(_)))
         ));
         Ok(())
     }
@@ -1529,14 +1542,14 @@ mod tests {
         assert_eq!(volumes[0].name, name);
         assert!(matches!(
             manager.create_volume(&name, size).await,
-            Err(Error::VolumeExists(_))
+            Err(Error::Resource(ResourceError::VolumeExists(_)))
         ));
 
         manager.remove_volume(&name).await?;
         assert!(manager.volumes().await?.is_empty());
         assert!(matches!(
             manager.volume(&name).await,
-            Err(Error::VolumeNotFound(_))
+            Err(Error::Resource(ResourceError::VolumeNotFound(_)))
         ));
         Ok(())
     }
@@ -1581,7 +1594,7 @@ mod tests {
                 &[larger]
             )
             .await,
-            Err(Error::VolumeSizeMismatch { .. })
+            Err(Error::Resource(ResourceError::VolumeSizeMismatch { .. }))
         ));
         Ok(())
     }
@@ -1629,7 +1642,7 @@ mod tests {
 
         assert!(matches!(
             manager.export_volume(&name, &target).await,
-            Err(Error::VolumeNotFound(_))
+            Err(Error::Resource(ResourceError::VolumeNotFound(_)))
         ));
         assert!(!target.exists(), "no target stays after a failure");
 
@@ -1689,7 +1702,7 @@ mod tests {
         ];
         assert!(matches!(
             volume::requests(&[], &steps),
-            Err(Error::VolumeSizeConflict { .. })
+            Err(Error::Resource(ResourceError::VolumeSizeConflict { .. }))
         ));
         Ok(())
     }
@@ -1710,7 +1723,7 @@ mod tests {
             .store()
             .put_bytes(&orphan, b"orphan")
             .await
-            .map_err(Error::Store)?;
+            .map_err(Error::from)?;
 
         assert_eq!(manager.stats().await?.base_disks, 1);
         let disks = manager.base_disks().await?;
@@ -1743,7 +1756,7 @@ mod tests {
             .store()
             .put_bytes(&orphan, b"orphan")
             .await
-            .map_err(Error::Store)?;
+            .map_err(Error::from)?;
 
         let pull = store_lock::StoreLock::shared(manager.cache_dir()).await?;
         let held = manager.prune().await?;
@@ -1773,11 +1786,11 @@ mod tests {
 
         assert!(matches!(
             manager.remove_base_disk("bad").await,
-            Err(Error::InvalidBaseDiskKey(_))
+            Err(Error::Input(InputError::InvalidBaseDiskKey(_)))
         ));
         assert!(matches!(
             manager.remove_base_disk(&"c".repeat(64)).await,
-            Err(Error::BaseDiskNotFound(_))
+            Err(Error::Resource(ResourceError::BaseDiskNotFound(_)))
         ));
 
         manager.remove_base_disk(&key).await?;
@@ -1814,7 +1827,7 @@ mod tests {
         );
         assert!(matches!(
             manager.remove_base_disk(&key).await,
-            Err(Error::BaseDiskInUse { .. })
+            Err(Error::Resource(ResourceError::BaseDiskInUse { .. }))
         ));
         Ok(())
     }

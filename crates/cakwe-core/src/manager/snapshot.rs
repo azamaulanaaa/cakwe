@@ -28,7 +28,7 @@ use cakwe_progress::Progress;
 use cakwe_vm::DiskAttachment;
 
 use super::volume;
-use crate::error::{Error, Result};
+use crate::error::{Error, GuestError, Result};
 use crate::job::{SnapshotMount, Step};
 
 /// A snapshot disk built for one session.
@@ -65,7 +65,9 @@ pub(crate) async fn attach(
     for (offset, mount) in mounts.iter().enumerate() {
         volume::validate_path(&mount.path)?;
         if !mount.spool.is_file() {
-            return Err(Error::SnapshotSpoolNotFound(mount.spool.clone()));
+            return Err(Error::Guest(GuestError::SnapshotSpoolNotFound(
+                mount.spool.clone(),
+            )));
         }
 
         let (id, path) = volume::slot(directory, "snapshot", first_index + offset)?;
@@ -76,8 +78,8 @@ pub(crate) async fn attach(
             cakwe_disk::build_snapshot_qcow2(&spool, &target, &build_progress)
         })
         .await
-        .map_err(Error::Join)?
-        .map_err(Error::Disk)?;
+        .map_err(Error::from)?
+        .map_err(Error::from)?;
 
         attached.push(AttachedSnapshot {
             id,
@@ -122,7 +124,7 @@ mod tests {
     use cakwe_progress::Progress;
 
     use super::{AttachedSnapshot, attach, disks, mount_step};
-    use crate::error::{Error, Result};
+    use crate::error::{Error, GuestError, InputError, Result};
     use crate::job::SnapshotMount;
 
     /// Write one plain tar spool file with one `hello.txt` entry.
@@ -150,7 +152,7 @@ mod tests {
 
         assert!(matches!(
             attach(directory.path(), &mounts, 0, &Progress::noop()).await,
-            Err(Error::InvalidMountPath(_))
+            Err(Error::Input(InputError::InvalidMountPath(_)))
         ));
         Ok(())
     }
@@ -163,7 +165,7 @@ mod tests {
 
         assert!(matches!(
             attach(directory.path(), &mounts, 0, &Progress::noop()).await,
-            Err(Error::SnapshotSpoolNotFound(path)) if path == spool
+            Err(Error::Guest(GuestError::SnapshotSpoolNotFound(path))) if path == spool
         ));
         Ok(())
     }

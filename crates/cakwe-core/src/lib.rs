@@ -29,9 +29,8 @@
 //!   [`Cakwe::create_volume`], [`Cakwe::remove_volume`]
 //! * VMs: [`Cakwe::boot`], the only way to create a [`VmSession`];
 //!   the session has `exec`, `pause`, `resume`, `stop`, and `delete`
-//! * recipes: [`Cakwe::run`] for a reference and
-//!   [`Cakwe::run_image`] for an indexed image without a registry
-//!   request
+//! * recipes: [`Cakwe::run`] and [`Cakwe::run_with`], with
+//!   [`RunOptions::image_id`] for an indexed image
 //!
 //! The image id is the manifest digest ([`ImageId`]), not a tag, so a moved tag
 //! never reuses a base disk built from different content.
@@ -50,7 +49,7 @@
 //! agent creates the mount point and calls `mount(2)` and `umount2(2)`
 //! directly, so the image needs no shell and no mount tools. A distroless
 //! image works because every base image contains the agent. A mount that
-//! cannot start the agent fails with [`Error::AgentNotStarted`].
+//! cannot start the agent fails with [`crate::Error`].
 //!
 //! A successful job saves the volume after the VM stops. A failed or timed-out
 //! job discards the changes, so a broken build cannot overwrite a good cache.

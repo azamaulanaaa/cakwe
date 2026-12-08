@@ -5,7 +5,7 @@ use cakwe_progress::Progress;
 use cakwe_store::{Digest, Store};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, HostError, ResourceError, Result};
 use crate::resource::{Image, ImageId};
 
 /// The index key prefix for image records.
@@ -58,14 +58,14 @@ pub(crate) async fn list(store: &Store) -> Result<Vec<ImageRecord>> {
     Ok(records)
 }
 
-/// Return the record for `id`, or [`Error::ImageNotFound`].
+/// Return the record for `id`, or [`crate::Error`].
 pub(crate) async fn load(store: &Store, id: &ImageId) -> Result<ImageRecord> {
     for record in list(store).await? {
         if record.id() == *id {
             return Ok(record);
         }
     }
-    Err(Error::ImageNotFound(id.clone()))
+    Err(Error::Resource(ResourceError::ImageNotFound(id.clone())))
 }
 
 /// Remove the records for `id` and report whether anything was removed.
@@ -164,12 +164,12 @@ impl ImageRecord {
 
     /// Serialize the record for the store.
     fn to_json(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(self).map_err(Error::RecordJson)
+        serde_json::to_vec(self).map_err(|error| Error::Host(HostError::RecordJson(error)))
     }
 
     /// Parse a record from the store.
     fn from_json(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes).map_err(Error::RecordJson)
+        serde_json::from_slice(bytes).map_err(|error| Error::Host(HostError::RecordJson(error)))
     }
 }
 
@@ -258,13 +258,15 @@ mod tests {
 
     #[test]
     fn a_record_without_env_parses_with_no_variables() -> Result<()> {
-        let mut value = serde_json::to_value(record()).map_err(Error::RecordJson)?;
+        let mut value = serde_json::to_value(record())
+            .map_err(|error| Error::Host(HostError::RecordJson(error)))?;
         value
             .as_object_mut()
             .ok_or_else(|| std::io::Error::other("the record must be a JSON object"))?
             .remove("env");
 
-        let bytes = serde_json::to_vec(&value).map_err(Error::RecordJson)?;
+        let bytes = serde_json::to_vec(&value)
+            .map_err(|error| Error::Host(HostError::RecordJson(error)))?;
         let parsed = ImageRecord::from_json(&bytes)?;
 
         assert_eq!(parsed.env, Vec::<String>::new());
