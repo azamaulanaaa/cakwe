@@ -186,6 +186,14 @@ impl TerminalProgress {
         };
         if self.mode == Mode::Animated {
             let width = terminal_width();
+            if progress_complete(event) {
+                if let Some(active) = state.active.take() {
+                    let mut stderr = std::io::stderr().lock();
+                    clear_active(&mut stderr, &active, width);
+                    let _ = stderr.flush();
+                }
+                return;
+            }
             if let Some(raw_line) = transient_line(event, &state, self.verbose, width) {
                 let due = state
                     .last_drawn
@@ -439,6 +447,36 @@ fn progress_value(done: u64, total: u64) -> String {
 /// Return `true` when the event index is past the image layers.
 fn is_internal_layer(state: &State, index: usize) -> bool {
     state.base_layers.is_some_and(|layers| index >= layers)
+}
+
+/// Return `true` when a progress event reaches its total.
+///
+/// A completion event clears the active line at once. The draw
+/// throttle must never swallow the final event. A swallowed final
+/// event leaves the last drawn bar on screen for good.
+fn progress_complete(event: &ProgressEvent) -> bool {
+    let (done, total) = match event {
+        ProgressEvent::LayerDownloadProgress {
+            done_bytes,
+            total_bytes,
+            ..
+        }
+        | ProgressEvent::LayerExtractProgress {
+            done_bytes,
+            total_bytes,
+            ..
+        }
+        | ProgressEvent::DiskConvertProgress {
+            done_bytes,
+            total_bytes,
+        }
+        | ProgressEvent::ExportProgress {
+            done_bytes,
+            total_bytes,
+        } => (*done_bytes, *total_bytes),
+        _ => return false,
+    };
+    total > 0 && done >= total
 }
 
 /// Format the active line for one progress event, if the event has one.
@@ -945,6 +983,31 @@ mod tests {
         assert!(!has_active, "finish must clear the active line");
 
         renderer.finish();
+        Ok(())
+    }
+
+    #[test]
+    fn completion_event_clears_the_active_line() -> Result<(), Box<dyn std::error::Error>> {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_event(&ProgressEvent::DiskConvertProgress {
+            done_bytes: 94,
+            total_bytes: 100,
+        });
+        let has_active = match renderer.state.lock() {
+            Ok(state) => state.active.is_some(),
+            Err(_) => return Err("the test lock must stay valid".into()),
+        };
+        assert!(has_active, "partial progress must draw an active line");
+
+        renderer.report_event(&ProgressEvent::DiskConvertProgress {
+            done_bytes: 100,
+            total_bytes: 100,
+        });
+        let has_active = match renderer.state.lock() {
+            Ok(state) => state.active.is_some(),
+            Err(_) => return Err("the test lock must stay valid".into()),
+        };
+        assert!(!has_active, "completion must clear the active line at once");
         Ok(())
     }
 }
