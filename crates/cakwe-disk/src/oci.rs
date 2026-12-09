@@ -281,36 +281,78 @@ impl OciLayers {
 /// Returns [`crate::Error::InvalidLayerPath`] when the path has parent or current segments.
 /// Returns [`crate::Error::Io`] when a tar write fails.
 pub fn file_layer(path: &str, mode: u32, bytes: &[u8]) -> Result<(Digest, Vec<u8>)> {
-    if !path.starts_with('/') || path.len() < 2 {
-        return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+    files_layer(&[LayerFile::new(path, mode, bytes)])
+}
+
+/// One regular file in an injected layer.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerFile<'a> {
+    path: &'a str,
+    mode: u32,
+    bytes: &'a [u8],
+}
+
+impl<'a> LayerFile<'a> {
+    /// Create one layer file.
+    ///
+    /// The path must be absolute and must not contain `.` or `..` segments.
+    /// The mode is the Unix permission bits. The layer keeps the bytes until
+    /// [`files_layer`] returns.
+    pub fn new(path: &'a str, mode: u32, bytes: &'a [u8]) -> Self {
+        Self { path, mode, bytes }
     }
-    // Reject parent and current segments. The component iterator hides a
-    // current segment after the root. The segment scan catches that case.
-    let has_dot_segment = path
-        .split('/')
-        .any(|segment| segment == ".." || segment == ".");
-    let has_dot_component = Path::new(path).components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    });
-    if has_dot_segment || has_dot_component {
-        return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+}
+
+/// Build one tar layer that holds several regular files.
+///
+/// Each path must be absolute and must not contain `.` or `..` segments. The
+/// files are written in the order given, with fixed owner and time values, so
+/// the same input always produces the same digest. The caller can use this
+/// function to put the agent and the qemu-user binary in one injected layer.
+/// # Errors
+///
+/// Returns [`crate::Error::EmptyLayer`] when the list is empty.
+/// Returns [`crate::Error::InvalidLayerPath`] when a path is not safe.
+/// Returns [`crate::Error::Io`] when a tar write fails.
+pub fn files_layer(files: &[LayerFile<'_>]) -> Result<(Digest, Vec<u8>)> {
+    if files.is_empty() {
+        return Err(Error::EmptyLayer);
     }
 
     let mut archive = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut archive);
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(bytes.len() as u64);
-        header.set_mode(mode);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_cksum();
-        builder.append_data(&mut header, path.trim_start_matches('/'), bytes)?;
+        for file in files {
+            let path = file.path;
+            if !path.starts_with('/') || path.len() < 2 {
+                return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+            }
+            // Reject parent and current segments. The component iterator hides
+            // a current segment after the root. The segment scan catches that
+            // case.
+            let has_dot_segment = path
+                .split('/')
+                .any(|segment| segment == ".." || segment == ".");
+            let has_dot_component = Path::new(path).components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            });
+            if has_dot_segment || has_dot_component {
+                return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+            }
+
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(file.bytes.len() as u64);
+            header.set_mode(file.mode);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder.append_data(&mut header, path.trim_start_matches('/'), file.bytes)?;
+        }
         builder.finish()?;
     }
 
@@ -417,7 +459,7 @@ mod tests {
 
     use tar::Archive;
 
-    use super::file_layer;
+    use super::{LayerFile, file_layer, files_layer};
     use crate::error::{Error, Result};
     use cakwe_store::Digest;
 
@@ -446,6 +488,38 @@ mod tests {
         assert_eq!(entry.header().uid()?, 0);
         assert_eq!(entry.header().mtime()?, 0);
         Ok(())
+    }
+
+    #[test]
+    fn a_multi_file_layer_keeps_every_entry() -> Result<()> {
+        let first = files_layer(&[
+            LayerFile::new("/.cakwe/agent", 0o755, b"agent"),
+            LayerFile::new("/.cakwe/qemu-aarch64-static", 0o755, b"qemu"),
+        ])?;
+        let second = files_layer(&[
+            LayerFile::new("/.cakwe/agent", 0o755, b"agent"),
+            LayerFile::new("/.cakwe/qemu-aarch64-static", 0o755, b"qemu"),
+        ])?;
+        assert_eq!(first, second);
+
+        let mut archive = Archive::new(first.1.as_slice());
+        let mut entries = Vec::new();
+        for entry in archive.entries()? {
+            entries.push(entry?.path()?.into_owned());
+        }
+        assert_eq!(
+            entries,
+            [
+                Path::new(".cakwe/agent").to_path_buf(),
+                Path::new(".cakwe/qemu-aarch64-static").to_path_buf(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_layer_is_rejected() {
+        assert!(matches!(files_layer(&[]), Err(Error::EmptyLayer)));
     }
 
     #[test]

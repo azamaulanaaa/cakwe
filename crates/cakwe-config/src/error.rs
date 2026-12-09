@@ -13,6 +13,9 @@ pub enum Error {
     /// The configuration has no image reference.
     #[error("the configuration has no image. Set `image` to an image reference.")]
     MissingImage,
+    /// The platform text is not valid, or cakwe cannot run it as a workload.
+    #[error(transparent)]
+    Platform(#[from] cakwe_platform::Error),
     /// A step has no name.
     ///
     /// The `step` value is the 1-based position of the step in the list.
@@ -126,6 +129,7 @@ impl Error {
         match self {
             Self::Yaml(_) => "config.yaml",
             Self::MissingImage => "config.missing_image",
+            Self::Platform(error) => error.code(),
             Self::MissingStepName { .. } => "config.missing_step_name",
             Self::DuplicateStepName(_) => "config.duplicate_step_name",
             Self::MissingStepCommand { .. } => "config.missing_step_command",
@@ -168,6 +172,15 @@ mod tests {
         Ok(vec![
             yaml,
             Error::MissingImage,
+            cakwe_platform::Error::InvalidPlatform {
+                text: "linux".to_owned(),
+                reason: cakwe_platform::PlatformError::PartCount { parts: 1 },
+            }
+            .into(),
+            cakwe_platform::Error::UnsupportedPlatform {
+                text: "windows/amd64".to_owned(),
+            }
+            .into(),
             Error::MissingStepName { step: 1 },
             Error::DuplicateStepName("test".to_owned()),
             Error::MissingStepCommand {

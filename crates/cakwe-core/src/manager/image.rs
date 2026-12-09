@@ -1,6 +1,6 @@
 //! Image stage: resolve and pull an image, and keep the local image index.
 
-use cakwe_image::{ImageBuilder, PulledImage};
+use cakwe_image::{ImageBuilder, Platform, PulledImage};
 use cakwe_progress::Progress;
 use cakwe_store::{Digest, Store};
 use serde::{Deserialize, Serialize};
@@ -11,32 +11,51 @@ use crate::resource::{Image, ImageId};
 /// The index key prefix for image records.
 const PREFIX: &str = "images.";
 
-/// Pull `reference`, write its index record, and return the record.
+/// Pull `reference` for `platform`, write its index record, and return the record.
 ///
-/// The record replaces any earlier record for the same normalized reference, so
-/// a moved tag points at its new manifest. The record is written only after the
-/// layers and the manifest are in the store.
+/// The record replaces any earlier record for the same normalized reference
+/// and platform, so a moved tag points at its new manifest. The same reference
+/// can stay indexed for several platforms at the same time. The record is
+/// written only after the layers and the manifest are in the store.
 pub(crate) async fn pull(
     store: &Store,
     reference: &str,
+    platform: &Platform,
     progress: &Progress,
 ) -> Result<ImageRecord> {
-    let pulled = resolve(store, reference, progress).await?;
-    let record = ImageRecord::from_pulled(&pulled);
+    let pulled = resolve(store, reference, platform, progress).await?;
+    let mut record = ImageRecord::from_pulled(&pulled);
+    let existing = read(store, &record.key()).await?;
+    carry_base_key(&mut record, existing.as_ref());
     save(store, &record).await?;
     Ok(record)
 }
 
-/// Pull `reference` into `store` and return the resolved image.
+/// Pull `reference` for `platform` into `store` and return the resolved image.
 pub(crate) async fn resolve(
     store: &Store,
     reference: &str,
+    platform: &Platform,
     progress: &Progress,
 ) -> Result<PulledImage> {
     Ok(ImageBuilder::new(reference, store.clone())?
+        .platform(platform.clone())
         .progress(progress.clone())
         .pull()
         .await?)
+}
+
+/// Keep the base key when the new pull has the same manifest.
+///
+/// The key stays valid because it covers the manifest, the injected layer, and
+/// the size policy. A changed agent or qemu binary produces a new key on the
+/// next base build. A new pull must not hide a usable base disk.
+fn carry_base_key(record: &mut ImageRecord, existing: Option<&ImageRecord>) {
+    if let Some(existing) = existing
+        && existing.manifest == record.manifest
+    {
+        record.base_key = existing.base_key.clone();
+    }
 }
 
 /// Write the index record for `record`.
@@ -46,7 +65,7 @@ pub(crate) async fn save(store: &Store, record: &ImageRecord) -> Result<()> {
     Ok(())
 }
 
-/// Return every image record in the index, ordered by reference.
+/// Return every image record in the index, ordered by reference and platform.
 pub(crate) async fn list(store: &Store) -> Result<Vec<ImageRecord>> {
     let mut records = Vec::new();
     for name in store.list_named(PREFIX).await? {
@@ -54,7 +73,11 @@ pub(crate) async fn list(store: &Store) -> Result<Vec<ImageRecord>> {
             records.push(record);
         }
     }
-    records.sort_by(|left, right| left.reference.cmp(&right.reference));
+    records.sort_by(|left, right| {
+        left.reference
+            .cmp(&right.reference)
+            .then_with(|| left.platform.to_string().cmp(&right.platform.to_string()))
+    });
     Ok(records)
 }
 
@@ -101,7 +124,15 @@ pub(crate) struct ImageRecord {
     /// The normalized reference that pulled the image.
     pub(crate) reference: String,
     /// The platform that was resolved.
-    pub(crate) platform: String,
+    #[serde(with = "platform_text")]
+    pub(crate) platform: Platform,
+    /// The base-disk key for this record, once the base disk is built.
+    ///
+    /// The value is `None` before the first base build. A metadata command
+    /// then does not resolve an emulator, so a foreign image stays listable
+    /// and removable without qemu.
+    #[serde(default)]
+    pub(crate) base_key: Option<String>,
     /// The digest of the platform manifest.
     #[serde(with = "digest_text")]
     pub(crate) manifest: Digest,
@@ -123,7 +154,8 @@ impl ImageRecord {
         let metadata = image.metadata();
         Self {
             reference: metadata.source.reference().to_string(),
-            platform: metadata.source.platform().to_string(),
+            platform: metadata.source.platform().clone(),
+            base_key: None,
             manifest: metadata.manifest_digest.clone(),
             layers: metadata
                 .layers
@@ -148,17 +180,24 @@ impl ImageRecord {
         Image {
             id: self.id(),
             reference: self.reference.clone(),
-            platform: self.platform.clone(),
+            platform: self.platform.to_string(),
             layer_bytes: self.size,
         }
     }
 
     /// Return the index key for this record.
     ///
-    /// The key is derived from the normalized reference, so pulling the same
-    /// reference again replaces the record instead of adding a duplicate.
+    /// The key is derived from the normalized reference and the platform, so
+    /// pulling the same reference for the same platform replaces the record
+    /// instead of adding a duplicate. The same reference can stay indexed for
+    /// several platforms at the same time.
     fn key(&self) -> String {
-        let hash = Digest::from_bytes(self.reference.as_bytes());
+        let platform = self.platform.to_string();
+        let mut material = Vec::with_capacity(self.reference.len() + platform.len() + 1);
+        material.extend_from_slice(self.reference.as_bytes());
+        material.push(0);
+        material.extend_from_slice(platform.as_bytes());
+        let hash = Digest::from_bytes(material);
         format!("{PREFIX}{}", hash.hex())
     }
 
@@ -185,6 +224,21 @@ pub(crate) fn image_env(entries: &[String]) -> Vec<(String, String)> {
         .filter_map(|entry| entry.split_once('='))
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect()
+}
+
+/// Serialize a platform as its OCI text form.
+mod platform_text {
+    use cakwe_image::Platform;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(platform: &Platform, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&platform.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Platform, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 /// Serialize a digest as its OCI text form.
@@ -234,7 +288,8 @@ mod tests {
     fn record() -> ImageRecord {
         ImageRecord {
             reference: "docker.io/library/alpine:3.20".to_owned(),
-            platform: "linux/amd64".to_owned(),
+            platform: Platform::linux_amd64(),
+            base_key: None,
             manifest: digest(1),
             layers: vec![digest(3), digest(4)],
             size: 42,
@@ -297,5 +352,32 @@ mod tests {
         let record = record();
         assert_eq!(record.key(), record.key());
         assert_eq!(record.id(), ImageId::new(digest(1).hex()));
+    }
+
+    #[test]
+    fn a_new_pull_keeps_the_base_key_for_the_same_manifest() {
+        let mut new = record();
+        let mut old = record();
+        old.base_key = Some("base".to_owned());
+
+        super::carry_base_key(&mut new, Some(&old));
+        assert_eq!(new.base_key.as_deref(), Some("base"));
+
+        new.base_key = None;
+        old.manifest = digest(9);
+        super::carry_base_key(&mut new, Some(&old));
+        assert_eq!(new.base_key, None);
+    }
+
+    #[test]
+    fn one_reference_keeps_one_record_per_platform() {
+        let amd64 = record();
+        let mut arm64 = record();
+        arm64.platform = Platform::linux_arm64();
+
+        assert_ne!(amd64.key(), arm64.key());
+        let mut moved = amd64.clone();
+        moved.manifest = digest(9);
+        assert_eq!(amd64.key(), moved.key());
     }
 }

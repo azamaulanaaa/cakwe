@@ -463,7 +463,8 @@ impl CakweService for Service {
         &self,
         request: Request<pb::PullImageRequest>,
     ) -> std::result::Result<Response<Self::PullImageStream>, Status> {
-        let reference = request.into_inner().image;
+        let request = request.into_inner();
+        let reference = request.image;
         eprintln!("{}", rpc_log_line("pull_image", Some(reference.as_str())));
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::PullImageEvent, Status>>(64);
@@ -478,16 +479,28 @@ impl CakweService for Service {
                 };
                 let _sent = progress_events.try_send(Ok(wire_event));
             });
-            let event = match cakwe.with_progress(progress).pull(&reference).await {
+            let manager = cakwe.with_progress(progress);
+            let pulled = match request.platform {
+                Some(platform) => match crate::convert::parse_platform(&platform) {
+                    Ok(platform) => manager
+                        .pull_with(
+                            &reference,
+                            cakwe_core::PullOptions::new().platform(platform),
+                        )
+                        .await
+                        .map_err(Error::from),
+                    Err(error) => Err(error),
+                },
+                None => manager.pull(&reference).await.map_err(Error::from),
+            };
+            let event = match pulled {
                 Ok(image) => pb::PullImageEvent {
                     event: Some(pb::pull_image_event::Event::Completed(pb::ImageReply {
                         image: Some(wire::image_to_proto(&image)),
                     })),
                 },
                 Err(error) => pb::PullImageEvent {
-                    event: Some(pb::pull_image_event::Event::Error(error_info(
-                        &Error::Core(error),
-                    ))),
+                    event: Some(pb::pull_image_event::Event::Error(error_info(&error))),
                 },
             };
             let sent = events.send(Ok(event)).await;

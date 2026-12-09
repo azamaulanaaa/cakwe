@@ -22,12 +22,16 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
     let mut client = connect(cli).await?;
     match &cli.command {
         Command::Run(args) => run(&mut client, args, cli).await,
-        Command::Pull { image } => {
+        Command::Pull { image, platform } => {
+            if let Some(platform) = platform {
+                crate::convert::parse_platform(platform)?;
+            }
             let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
             let progress_sink = renderer.sink();
             let mut stream = client
                 .pull_image(Request::new(pb::PullImageRequest {
                     image: image.clone(),
+                    platform: platform.clone(),
                 }))
                 .await
                 .map_err(remote_error)?

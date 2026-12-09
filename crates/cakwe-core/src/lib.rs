@@ -22,7 +22,7 @@
 //! [`Cakwe`] also exposes the resource lifecycle, and
 //! [`Cakwe::run`] is only a recipe over it:
 //!
-//! * images: [`Cakwe::pull`], [`Cakwe::image`],
+//! * images: [`Cakwe::pull`], [`Cakwe::pull_with`], [`Cakwe::image`],
 //!   [`Cakwe::images`], [`Cakwe::remove_image`],
 //!   [`Cakwe::prune`], [`Cakwe::stats`]
 //! * volumes: [`Cakwe::volumes`], [`Cakwe::volume`],
@@ -89,6 +89,20 @@
 //! every VM on one manager. [`Job::network`] with `false` disables network
 //! access for one job.
 //! A VM has network access only if the manager and the job both enable it.
+//!
+//! # Workload platforms
+//!
+//! [`Job::platform`] selects the image platform. The guest kernel always uses
+//! the host architecture. A job with `linux/<host architecture>` runs natively.
+//! A job with another platform, such as `linux/arm64` on an x86_64 host, pulls
+//! that manifest and runs its programs under qemu-user. The manager injects a
+//! static qemu binary into the base disk and registers it in `binfmt_misc`
+//! before the first step. Set `CAKWE_QEMU_<TARGET>_BIN` or `CAKWE_QEMU_BIN` to
+//! choose the host binary, or install `qemu-<target>-static`.
+//!
+//! Use [`Cakwe::pull_with`] with [`PullOptions`] to index a foreign manifest
+//! without running it. A foreign image can be listed and removed without the
+//! qemu binary. The binary is needed only when a job boots the image.
 //!
 //! # Terms
 //!
@@ -166,13 +180,14 @@ mod monitoring;
 mod resource;
 
 pub use cakwe_disk::GROUP_ALIGN;
+pub use cakwe_image::{Platform, WorkloadError};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
     StepResult, VolumeMount,
 };
-pub use manager::{AsyncVmSession, Cakwe, CakweBuilder, RunOptions, VmSession};
+pub use manager::{AsyncVmSession, Cakwe, CakweBuilder, PullOptions, RunOptions, VmSession};
 pub use monitoring::{
     CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,
     MountSnapshot, MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation,

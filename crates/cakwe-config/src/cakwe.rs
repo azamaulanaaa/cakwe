@@ -47,6 +47,13 @@ pub enum CakweConfig {
     V1 {
         /// The OCI (Open Container Initiative) image reference.
         image: String,
+        /// The workload platform for image resolution, for example
+        /// `linux/arm64` on an x86_64 host.
+        ///
+        /// The value is `None` for the guest platform, which is
+        /// `linux/<host architecture>`. A different platform needs a static
+        /// qemu-user binary on the host.
+        platform: Option<String>,
         /// The environment variables for every step, in document order.
         ///
         /// This list is the job layer. The OCI image variables sit below
@@ -89,6 +96,7 @@ pub enum CakweConfig {
 /// The field names of version 1, apart from `version`.
 const V1_FIELD_NAMES: &[&str] = &[
     "image",
+    "platform",
     "env",
     "env_unset",
     "cwd",
@@ -110,6 +118,9 @@ const V1_FIELD_NAMES: &[&str] = &[
 struct V1Fields {
     /// The OCI (Open Container Initiative) image reference.
     image: String,
+    /// The workload platform for image resolution.
+    #[serde(default)]
+    platform: Option<String>,
     /// The environment variables for every step, in document order.
     #[serde(default, deserialize_with = "deserialize_env")]
     env: Vec<(String, String)>,
@@ -197,6 +208,7 @@ impl<'de> Deserialize<'de> for CakweConfig {
                     .map_err(|error| A::Error::custom(error.to_string()))?;
                 let V1Fields {
                     image,
+                    platform,
                     env,
                     env_unset,
                     cwd,
@@ -209,6 +221,7 @@ impl<'de> Deserialize<'de> for CakweConfig {
 
                 Ok(CakweConfig::V1 {
                     image,
+                    platform,
                     env,
                     env_unset,
                     cwd,
@@ -245,6 +258,7 @@ impl CakweConfig {
     fn validate(&self) -> Result<()> {
         let Self::V1 {
             image,
+            platform,
             env,
             env_unset,
             cwd,
@@ -257,6 +271,9 @@ impl CakweConfig {
 
         if image.trim().is_empty() {
             return Err(Error::MissingImage);
+        }
+        if let Some(platform) = platform {
+            validate_platform(platform)?;
         }
         validate_env(env, env_unset)?;
         if let Some(cwd) = cwd {
@@ -524,6 +541,15 @@ pub fn parse_timeout(text: &str) -> std::result::Result<Duration, String> {
         .checked_mul(multiplier)
         .map(Duration::from_secs)
         .ok_or(message)
+}
+
+/// Check that the platform is a supported workload.
+///
+/// The parser and the architecture table live in [`cakwe_platform`], so the
+/// configuration, CLI, and core layers accept exactly the same values.
+fn validate_platform(text: &str) -> Result<()> {
+    cakwe_platform::Platform::parse_workload(text)?;
+    Ok(())
 }
 
 /// Check one environment layer.

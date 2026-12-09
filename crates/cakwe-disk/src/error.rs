@@ -67,6 +67,10 @@ pub enum Error {
     #[error("the layer path must be absolute: `{0}`")]
     InvalidLayerPath(PathBuf),
 
+    /// A layer has no files.
+    #[error("the layer has no files. Add at least one file to the layer.")]
+    EmptyLayer,
+
     /// The layer bytes do not match the layer digest.
     #[error(
         "the layer with digest `{expected}` has different bytes. The actual digest is `{actual}`"
@@ -114,6 +118,7 @@ impl Error {
             Self::SizeTooSmall { .. } => "disk.size_too_small",
             Self::InvalidPath(_) => "disk.invalid_path",
             Self::InvalidLayerPath(_) => "disk.invalid_layer_path",
+            Self::EmptyLayer => "disk.empty_layer",
             Self::LayerDigest { .. } => "disk.layer_digest",
             Self::Read(_) => "disk.read",
             Self::InvalidExportTarget { .. } => "disk.invalid_export_target",
@@ -155,6 +160,7 @@ mod tests {
             },
             Error::InvalidPath(std::path::PathBuf::from("path")),
             Error::InvalidLayerPath(std::path::PathBuf::from("path")),
+            Error::EmptyLayer,
             Error::LayerDigest {
                 expected: Digest::from_bytes(b"expected"),
                 actual: Digest::from_bytes(b"actual"),

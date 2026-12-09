@@ -133,6 +133,63 @@ On a real Windows host, the build pulls the image, then fails at VM start with `
 
 The test host had Windows Hypervisor Platform enabled (`HypervisorPlatform` enabled, `HypervisorPresent` true, `hypervisorlaunchtype` Auto). The failure still occurred with WHP enabled, and the guest console produced no output. This rules out host virtualization configuration as the cause. No cakwe-side fix is applied or known; the remaining work is in the libkrun/WHP guest boot path.
 
+## Foreign-architecture workloads
+
+A job can run the userland of another architecture. For example, an x86_64
+host can run a `linux/arm64` image. The guest kernel stays native, because
+libkrun uses KVM or HVF and has no TCG. cakwe injects a static qemu-user
+binary and registers it with `binfmt_misc` before the first step. Every step
+then runs the foreign programs under qemu-user.
+
+Select the platform in the configuration file:
+
+```yaml
+version: "1"
+image: alpine:3.22
+platform: linux/arm64
+steps:
+  - name: machine
+    cmd: ["uname", "-m"]
+```
+
+Or use `--platform` with an ad-hoc run:
+
+```sh
+cakwe run --platform linux/arm64 alpine:3.22 uname -m
+```
+
+`cakwe pull --platform linux/arm64 alpine:3.22` indexes the foreign manifest.
+The same reference can stay indexed for more than one platform.
+
+cakwe looks for the qemu binary in this order:
+
+1. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
+2. `CAKWE_QEMU_BIN`.
+3. `qemu-<target>-static` in `/usr/bin`, `/usr/local/bin`, `/bin`, or `PATH`.
+4. The object store.
+
+Every architecture with a qemu-user target is accepted. cakwe tests amd64 and
+arm64 by default. For another target, provide the interpreter with
+`CAKWE_QEMU_<TARGET>_BIN` or `qemu-<target>-static`. If the interpreter is
+missing, the job fails with `core.missing_emulator`.
+
+Use the target-specific variable when one server runs more than one foreign
+platform. The global variable applies to one target at a time.
+
+The binary must be statically linked and built for the guest architecture.
+For an x86_64 guest that runs an arm64 workload, use a Linux x86_64
+`qemu-aarch64-static`. Do not use the foreign `qemu-aarch64` package from the
+foreign image. That package needs the emulation that it provides.
+
+Limits:
+
+- Expect a slowdown of 5 to 20 times. Use a cross toolchain for pure builds.
+- qemu-user does not emulate every kernel feature. Setuid and file
+  capabilities, some `ptrace` and `io_uring` cases, and kernel modules are
+  unreliable.
+- The guest kernel is always Linux. A foreign workload on a macOS host still
+  needs a Linux guest binary, and the macOS guest path is not working yet.
+
 ## Quickstart
 
 ```sh
@@ -335,6 +392,7 @@ Run `cargo doc --open` for the full API.
 - `crates/cakwe-proto/` — the `cakwe.v1` gRPC wire protocol
 - `crates/cakwe-vm/` — libkrun VM boot, supervised worker, and in-guest exec
 - `crates/cakwe-disk/` — builds ext4 and qcow2 disks from OCI layers in pure Rust, plus overlays, cache disks, directory snapshots, and volume export to a directory
+- `crates/cakwe-platform/` — OCI platforms, qemu-user targets, and binfmt entries
 - `crates/cakwe-image/` — OCI reference resolution and layer pulling
 - `crates/cakwe-progress/` — progress events for pull, rootfs build, and cache steps
 - `crates/cakwe-store/` — object store keyed by SHA-256 digest

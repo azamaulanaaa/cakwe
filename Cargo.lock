@@ -237,6 +237,7 @@ dependencies = [
  "cakwe-config",
  "cakwe-core",
  "cakwe-disk",
+ "cakwe-platform",
  "cakwe-progress",
  "cakwe-proto",
  "cakwe-vm",
@@ -264,6 +265,7 @@ dependencies = [
 name = "cakwe-config"
 version = "0.1.0"
 dependencies = [
+ "cakwe-platform",
  "serde",
  "serde_norway",
  "thiserror",
@@ -276,6 +278,7 @@ dependencies = [
  "anyhow",
  "cakwe-disk",
  "cakwe-image",
+ "cakwe-platform",
  "cakwe-progress",
  "cakwe-store",
  "cakwe-vm",
@@ -313,6 +316,7 @@ dependencies = [
 name = "cakwe-image"
 version = "0.1.0"
 dependencies = [
+ "cakwe-platform",
  "cakwe-progress",
  "cakwe-store",
  "futures-util",
@@ -321,6 +325,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "cakwe-platform"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

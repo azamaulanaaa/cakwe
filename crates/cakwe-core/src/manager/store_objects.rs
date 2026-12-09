@@ -121,12 +121,14 @@ mod tests {
     use super::remove_unreachable;
     use crate::error::{Error, HostError, Result};
     use crate::manager::image::ImageRecord;
+    use cakwe_image::Platform;
 
     /// Build one image record for `manifest` with `layers`.
     fn record(manifest: Digest, layers: Vec<Digest>) -> ImageRecord {
         ImageRecord {
             reference: "docker.io/library/alpine:3.20".to_owned(),
-            platform: "linux/amd64".to_owned(),
+            platform: Platform::linux_amd64(),
+            base_key: None,
             manifest,
             layers,
             size: 0,

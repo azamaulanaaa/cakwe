@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::CakweConfig;
-use cakwe_core::{Cakwe, ImageId, RunOptions, VolumeName};
+use cakwe_core::{Cakwe, ImageId, PullOptions, RunOptions, VolumeName};
 use clap::Parser;
 
 use cli::{CacheCommand, Cli, Command, ImageCommand, RunArgs, VolumeCommand};
@@ -97,9 +97,15 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
 
     match &cli.command {
         Command::Run(args) => run(cli, args).await,
-        Command::Pull { image } => {
+        Command::Pull { image, platform } => {
             let cakwe = cakwe(cli)?;
-            let image = cakwe.pull(image).await?;
+            let image = match platform {
+                Some(platform) => {
+                    let options = PullOptions::new().platform(convert::parse_platform(platform)?);
+                    cakwe.pull_with(image, options).await?
+                }
+                None => cakwe.pull(image).await?,
+            };
             line(format!(
                 "pulled {} {} {} {}",
                 image.id, image.reference, image.platform, image.layer_bytes

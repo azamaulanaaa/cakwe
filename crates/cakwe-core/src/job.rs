@@ -5,11 +5,15 @@
 //! but the types are `#[non_exhaustive]`, so new fields can be added without
 //! breaking a caller that reads them.
 //!
-//! The module has no dependency on the image, disk, or VM crates. The types are
-//! candidates for a shared protocol crate: it can take this module verbatim and
-//! [`crate`] can re-export it, so `cakwe_core::Job` keeps working for callers.
+//! The module has no dependency on the disk or VM crates. The only external
+//! type is [`Platform`], a pure value type from `cakwe-platform`. The types are
+//! candidates for a shared protocol crate: it can take this module and the
+//! platform crate, and [`crate`] can re-export them, so `cakwe_core::Job`
+//! keeps working for callers.
 
 use std::path::PathBuf;
+
+use cakwe_image::Platform;
 
 use crate::monitoring::{JobReport, StepReport};
 use crate::resource::{ImageId, VolumeName};
@@ -51,6 +55,14 @@ impl Default for Resources {
 pub struct Job {
     /// The OCI image reference, for example `alpine:3.20`.
     pub image: String,
+    /// The workload platform, or `None` for the guest platform.
+    ///
+    /// The guest platform is `linux/<host architecture>`, which runs
+    /// natively. `None` and `Some(Platform::guest())` have the same effect.
+    /// A different platform, such as `linux/arm64` on an x86_64 host, selects
+    /// that image from the index and runs its programs under qemu-user. The
+    /// host needs a static qemu-user binary for the architecture.
+    pub platform: Option<Platform>,
     /// The steps to run, in order.
     pub steps: Vec<Step>,
     /// The environment variables for every step, as name/value pairs.
@@ -89,6 +101,7 @@ impl Default for Job {
     fn default() -> Self {
         Self {
             image: String::new(),
+            platform: None,
             steps: Vec::new(),
             env: Vec::new(),
             env_unset: Vec::new(),
@@ -105,6 +118,7 @@ impl Job {
     pub fn new(image: impl Into<String>) -> Self {
         Self {
             image: image.into(),
+            platform: None,
             steps: Vec::new(),
             env: Vec::new(),
             env_unset: Vec::new(),
@@ -113,6 +127,20 @@ impl Job {
             resources: Resources::default(),
             network: true,
         }
+    }
+
+    /// Set the workload platform for image resolution.
+    ///
+    /// Use this method for an image of another architecture, for example
+    /// `linux/arm64` on an x86_64 host. The guest kernel stays native. The
+    /// image content and the step programs run under qemu-user. A platform
+    /// equal to the guest platform keeps the native path.
+    ///
+    /// The host needs a static qemu-user binary for a foreign architecture.
+    /// Set `CAKWE_QEMU_BIN`, or install `qemu-<arch>-static`.
+    pub fn platform(mut self, platform: Platform) -> Self {
+        self.platform = Some(platform);
+        self
     }
 
     /// Set one environment variable for every step.

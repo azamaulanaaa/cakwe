@@ -62,6 +62,30 @@ enum Command {
     },
     /// Write zero to the cgroup peak files when the files exist.
     ResetPeaks,
+    /// Manage the qemu-user `binfmt_misc` interpreters.
+    Binfmt {
+        /// The binfmt request to run.
+        #[command(subcommand)]
+        command: BinfmtCommand,
+    },
+}
+
+/// One `binfmt_misc` request.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum BinfmtCommand {
+    /// Register the interpreter for one architecture.
+    Register {
+        /// The qemu target name, for example `aarch64`.
+        target: String,
+        /// The magic bytes as lowercase hex.
+        magic: String,
+        /// The mask bytes as lowercase hex.
+        mask: String,
+        /// The interpreter path inside the guest.
+        interpreter: String,
+    },
+    /// Print the registered qemu entries.
+    Status,
 }
 
 fn main() -> ExitCode {
@@ -77,6 +101,15 @@ fn main() -> ExitCode {
         Command::Idle => return idle(),
         Command::Stats { paths } => print_stats(&paths),
         Command::ResetPeaks => reset_peaks(),
+        Command::Binfmt { command } => match command {
+            BinfmtCommand::Register {
+                target,
+                magic,
+                mask,
+                interpreter,
+            } => register_binfmt(&target, &magic, &mask, &interpreter),
+            BinfmtCommand::Status => print_binfmt_status(),
+        },
     };
 
     match result {
@@ -129,6 +162,136 @@ fn reset_peak_files(directory: &std::path::Path) {
     if path.exists() {
         let _ = std::fs::write(&path, "0");
     }
+}
+
+/// The `binfmt_misc` mount point.
+const BINFMT_DIR: &str = "/proc/sys/fs/binfmt_misc";
+
+/// Register the qemu-user interpreter for one architecture.
+///
+/// The function mounts `binfmt_misc` when it is missing and writes the entry
+/// for the target. The entry uses the `F` flag, so the kernel pins the
+/// interpreter at registration. A second registration of the same name
+/// replaces the first entry. The caller passes the qemu magic and mask, so the
+/// table has one source in the manager.
+fn register_binfmt(
+    target: &str,
+    magic: &str,
+    mask: &str,
+    interpreter: &str,
+) -> std::io::Result<()> {
+    if !valid_target(target) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("`{target}` is not a qemu target name. Use ASCII letters, digits, or `_`."),
+        ));
+    }
+
+    ensure_binfmt_misc()?;
+
+    let name = format!("qemu-{target}");
+    let entry = format!(
+        ":{name}:M::{}:{}:{interpreter}:F\n",
+        escape_hex(magic)?,
+        escape_hex(mask)?
+    );
+    match write_binfmt(&entry) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A stale entry can keep an old interpreter. Remove it and retry.
+            let _ = std::fs::remove_file(format!("{BINFMT_DIR}/{name}"));
+            write_binfmt(&entry)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Print the registered qemu entries, one per line.
+fn print_binfmt_status() -> std::io::Result<()> {
+    let directory = std::fs::read_dir(BINFMT_DIR)?;
+    for entry in directory {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("qemu-") {
+            println!("{}", name.to_string_lossy());
+        }
+    }
+    Ok(())
+}
+
+/// Mount `binfmt_misc` when its register file is missing.
+///
+/// The function mounts first, because procfs can reject a new directory. It
+/// creates the mount point only when procfs reports that the directory is
+/// missing.
+fn ensure_binfmt_misc() -> std::io::Result<()> {
+    let directory = std::path::Path::new(BINFMT_DIR);
+    if directory.join("register").exists() {
+        return Ok(());
+    }
+    match mount_binfmt() {
+        Ok(()) => Ok(()),
+        Err(error) if error == rustix::io::Errno::NOENT => {
+            std::fs::create_dir_all(directory)?;
+            match mount_binfmt() {
+                Ok(()) => Ok(()),
+                Err(error) if error == rustix::io::Errno::BUSY => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) if error == rustix::io::Errno::BUSY => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Mount the `binfmt_misc` filesystem.
+fn mount_binfmt() -> rustix::io::Result<()> {
+    mount(
+        c"binfmt_misc",
+        c"/proc/sys/fs/binfmt_misc",
+        c"binfmt_misc",
+        MountFlags::empty(),
+        c"",
+    )
+}
+
+/// Write one entry to the binfmt register file.
+fn write_binfmt(entry: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("{BINFMT_DIR}/register"))?;
+    file.write_all(entry.as_bytes())
+}
+
+/// Check that the target name is safe for a binfmt entry.
+///
+/// A target name cannot contain the colon that separates the entry fields.
+fn valid_target(target: &str) -> bool {
+    !target.is_empty()
+        && target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Encode hex bytes for the binfmt register file.
+///
+/// The caller passes lowercase or uppercase hex. The kernel accepts `\xHH`
+/// escapes for any byte. The encoding keeps the line free of whitespace and
+/// colons.
+fn escape_hex(hex: &str) -> std::io::Result<String> {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the binfmt magic or mask is not even-length hex. Use two hex digits for each byte.",
+        ));
+    }
+    let mut text = String::with_capacity(hex.len() * 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        text.push_str("\\x");
+        text.push(char::from(pair[0]));
+        text.push(char::from(pair[1]));
+    }
+    Ok(text)
 }
 
 /// The divisor for sysinfo load values. The kernel scales loads by 65536.
@@ -575,9 +738,9 @@ fn cstring(text: &str) -> std::io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, dns_servers_from_env, mount_from_fields, parse_cgroup_cpu_usage,
+        Cli, Command, dns_servers_from_env, escape_hex, mount_from_fields, parse_cgroup_cpu_usage,
         parse_cgroup_io, parse_cpu_stat, parse_disk_stats, parse_mem_available, parse_net_dev,
-        reset_peak_files, write_resolv_conf_at,
+        reset_peak_files, valid_target, write_resolv_conf_at,
     };
     use clap::Parser;
 
@@ -850,5 +1013,26 @@ mod tests {
 
         std::fs::remove_dir_all(&directory)?;
         Ok(())
+    }
+
+    #[test]
+    fn escapes_hex_for_the_binfmt_register_file() -> std::io::Result<()> {
+        assert_eq!(escape_hex("7f454c46")?, "\\x7f\\x45\\x4c\\x46");
+        assert_eq!(escape_hex("")?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bad_hex_for_the_binfmt_register_file() {
+        assert!(escape_hex("7f4").is_err());
+        assert!(escape_hex("zz").is_err());
+    }
+
+    #[test]
+    fn a_binfmt_target_has_no_separator() {
+        assert!(valid_target("aarch64"));
+        assert!(valid_target("x86_64"));
+        assert!(!valid_target("aarch64:bad"));
+        assert!(!valid_target(""));
     }
 }

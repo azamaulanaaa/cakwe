@@ -66,12 +66,19 @@ pub(crate) struct Cli {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum Command {
     /// Run a configuration file, or run one command in an image.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
 
     /// Pull an OCI image into the local store.
     Pull {
         /// The image reference, for example `alpine:3.20`.
         image: String,
+
+        /// The workload platform to pull, for example `linux/arm64`.
+        ///
+        /// The default is `linux/<host architecture>`. A different platform
+        /// needs a static qemu-user binary only when a job runs the image.
+        #[arg(long = "platform", value_name = "OS/ARCH")]
+        platform: Option<String>,
     },
 
     /// Manage images in the local store.
@@ -234,6 +241,15 @@ pub(crate) struct RunArgs {
     /// Disable guest network access.
     #[arg(long = "no-network")]
     pub(crate) no_network: bool,
+
+    /// Run the image of another platform, for example `linux/arm64`.
+    ///
+    /// The guest kernel stays native. The image content and the step programs
+    /// run under qemu-user. The host needs a static qemu-user binary for the
+    /// architecture. Set `CAKWE_QEMU_BIN`, or install
+    /// `qemu-<arch>-static`.
+    #[arg(long = "platform", value_name = "OS/ARCH")]
+    pub(crate) platform: Option<String>,
 }
 
 impl RunArgs {
@@ -252,6 +268,7 @@ impl RunArgs {
             || !self.data_dir.is_empty()
             || self.network
             || self.no_network
+            || self.platform.is_some()
     }
 
     /// Return the guest network setting for the job.

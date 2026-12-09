@@ -79,6 +79,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
     let spools = unique_spools(job);
     cakwe_proto::pb::Job {
         image: job.image.clone(),
+        platform: job.platform.as_ref().map(ToString::to_string),
         steps: job
             .steps
             .iter()
@@ -113,6 +114,9 @@ pub(crate) fn job_from_proto(
     spools: &BTreeMap<String, PathBuf>,
 ) -> Result<(Job, Vec<String>)> {
     let mut core = Job::new(job.image);
+    if let Some(platform) = job.platform {
+        core = core.platform(crate::convert::parse_platform(&platform)?);
+    }
     for entry in job.env {
         core = core.env(entry.name, entry.value);
     }
@@ -896,6 +900,7 @@ mod tests {
         let volume: VolumeName = "cargo:test".parse()?;
         let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
         let job = Job::new("alpine:3.20")
+            .platform(crate::convert::parse_platform("linux/arm64")?)
             .env("CI", "true")
             .env_unset("IMAGE_ONLY")
             .snapshot(SnapshotMount::new(spool.clone(), "/data"))
@@ -928,6 +933,10 @@ mod tests {
 
         assert_eq!(back_names, ["test"]);
         assert_eq!(back.image, "alpine:3.20");
+        assert_eq!(
+            back.platform.as_ref().map(ToString::to_string).as_deref(),
+            Some("linux/arm64")
+        );
         assert!(!back.network);
         assert_eq!(back.env, [("CI".to_owned(), "true".to_owned())]);
         assert_eq!(back.env_unset, ["IMAGE_ONLY"]);
@@ -989,6 +998,7 @@ mod tests {
     fn job_from_proto_rejects_an_unknown_snapshot_id() {
         let wire = cakwe_proto::pb::Job {
             image: "alpine:3.20".to_owned(),
+            platform: None,
             steps: Vec::new(),
             env: Vec::new(),
             env_unset: Vec::new(),

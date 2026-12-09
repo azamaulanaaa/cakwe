@@ -94,6 +94,27 @@ pub enum InputError {
     /// The text is not a base disk key.
     #[error("`{0}` is not a base disk key. Use the 64 hex characters from `cakwe cache ls`.")]
     InvalidBaseDiskKey(String),
+    /// The workload platform is not valid or is not supported.
+    #[error(transparent)]
+    Platform(#[from] cakwe_platform::Error),
+    /// The host has no static qemu-user binary for the workload architecture.
+    #[error(
+        "the platform `{platform}` needs a static qemu-user binary for `{target}`. Set `CAKWE_QEMU_<TARGET>_BIN` or `CAKWE_QEMU_BIN`, or install `qemu-{target}-static`."
+    )]
+    MissingEmulator {
+        /// The requested platform.
+        platform: String,
+        /// The qemu target name.
+        target: String,
+    },
+    /// The qemu-user binary is not usable.
+    #[error("the qemu-user binary `{path}` is not valid: {reason}")]
+    InvalidEmulator {
+        /// The host path.
+        path: String,
+        /// Why the file cannot be used.
+        reason: String,
+    },
 }
 
 /// A missing, busy, or mismatched resource.
@@ -288,6 +309,18 @@ pub enum GuestError {
         /// The captured standard error, trimmed.
         detail: String,
     },
+    /// The guest could not register the qemu-user interpreter.
+    #[error(
+        "the guest could not register the qemu-{target} binfmt interpreter (exit code {code}): {detail}"
+    )]
+    BinfmtRegister {
+        /// The qemu target name.
+        target: String,
+        /// The guest exit code.
+        code: i32,
+        /// The captured standard error, trimmed.
+        detail: String,
+    },
     /// The guest agent returned output that is not valid JSON.
     #[error(
         "the guest monitor snapshot is not valid. The agent must print one JSON object to standard output: {0}"
@@ -334,6 +367,9 @@ impl InputError {
             Self::UnknownSnapshotId(_) => "core.unknown_snapshot_id",
             Self::MissingSnapshotId(_) => "core.missing_snapshot_id",
             Self::InvalidBaseDiskKey(_) => "core.invalid_base_disk_key",
+            Self::Platform(error) => error.code(),
+            Self::MissingEmulator { .. } => "core.missing_emulator",
+            Self::InvalidEmulator { .. } => "core.invalid_emulator",
         }
     }
 }
@@ -387,6 +423,7 @@ impl GuestError {
             Self::SnapshotSpoolNotFound(_) => "core.snapshot_spool_not_found",
             Self::SnapshotMount { .. } => "core.snapshot_mount",
             Self::SnapshotUnmount { .. } => "core.snapshot_unmount",
+            Self::BinfmtRegister { .. } => "core.binfmt_register",
             Self::MonitorSnapshot(_) => "core.monitor_snapshot",
             Self::MonitorSnapshotExit { .. } => "core.monitor_snapshot_exit",
         }
@@ -396,6 +433,12 @@ impl GuestError {
 impl From<cakwe_image::Error> for Error {
     fn from(error: cakwe_image::Error) -> Self {
         Self::Host(HostError::Image(error))
+    }
+}
+
+impl From<cakwe_platform::Error> for Error {
+    fn from(error: cakwe_platform::Error) -> Self {
+        Self::Input(InputError::Platform(error))
     }
 }
 
@@ -519,6 +562,20 @@ mod tests {
             InputError::UnknownSnapshotId("snapshot-9".to_owned()).into(),
             InputError::MissingSnapshotId("snapshot-0".to_owned()).into(),
             InputError::InvalidBaseDiskKey("bad".to_owned()).into(),
+            cakwe_platform::Error::UnsupportedPlatform {
+                text: "windows/amd64".to_owned(),
+            }
+            .into(),
+            InputError::MissingEmulator {
+                platform: "linux/arm64".to_owned(),
+                target: "aarch64".to_owned(),
+            }
+            .into(),
+            InputError::InvalidEmulator {
+                path: "/usr/bin/qemu-aarch64-static".to_owned(),
+                reason: "the file is not an ELF binary".to_owned(),
+            }
+            .into(),
             ResourceError::ImageNotFound(ImageId::new("0".repeat(64))).into(),
             ResourceError::VolumeNotFound(volume.clone()).into(),
             ResourceError::VolumeExists(volume.clone()).into(),
@@ -597,6 +654,12 @@ mod tests {
             .into(),
             GuestError::SnapshotUnmount {
                 path: "/data".to_owned(),
+                code: 1,
+                detail: "test failure".to_owned(),
+            }
+            .into(),
+            GuestError::BinfmtRegister {
+                target: "aarch64".to_owned(),
                 code: 1,
                 detail: "test failure".to_owned(),
             }

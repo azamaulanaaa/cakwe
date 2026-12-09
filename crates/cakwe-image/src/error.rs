@@ -1,42 +1,5 @@
 //! Error and result types.
 
-/// An error from platform parsing.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PlatformError {
-    /// The text does not have two or three parts.
-    #[error("the platform does not have two or three parts: it has {parts}")]
-    PartCount {
-        /// The number of parts in the input.
-        parts: usize,
-    },
-
-    /// One part is empty.
-    #[error("part {part} is empty")]
-    EmptyPart {
-        /// The one-based position of the empty part.
-        part: usize,
-    },
-
-    /// One part contains whitespace.
-    #[error("part {part} contains whitespace")]
-    Whitespace {
-        /// The one-based position of the part with whitespace.
-        part: usize,
-    },
-}
-
-impl PlatformError {
-    /// Return a stable code for this error.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::PartCount { .. } => "image.platform.part_count",
-            Self::EmptyPart { .. } => "image.platform.empty_part",
-            Self::Whitespace { .. } => "image.platform.whitespace",
-        }
-    }
-}
-
 /// An error from image resolution or pulling.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -45,15 +8,9 @@ pub enum Error {
     #[error("the image reference is not valid: {0}")]
     Reference(#[from] oci_client::ParseError),
 
-    /// The platform is not valid.
-    #[error("`{text}` is not a valid platform: {reason}")]
-    InvalidPlatform {
-        /// The input text.
-        text: String,
-        /// The reason the text is not valid.
-        #[source]
-        reason: PlatformError,
-    },
+    /// The platform is not valid or is not a supported workload.
+    #[error(transparent)]
+    Platform(#[from] cakwe_platform::Error),
 
     /// The image index has no manifest for the platform.
     #[error(
@@ -121,7 +78,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Reference(_) => "image.reference",
-            Self::InvalidPlatform { .. } => "image.invalid_platform",
+            Self::Platform(error) => error.code(),
             Self::PlatformNotFound { .. } => "image.platform_not_found",
             Self::NestedIndex { .. } => "image.nested_index",
             Self::Registry(_) => "image.registry",
@@ -148,7 +105,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Error, PlatformError};
+    use super::Error;
+    use cakwe_platform::PlatformError;
 
     fn json_error() -> Result<serde_json::Error, Box<dyn std::error::Error>> {
         serde_json::from_str::<serde_json::Value>("{")
@@ -166,10 +124,10 @@ mod tests {
             .ok_or("the digest parse must fail")?;
         let errors = [
             reference,
-            Error::InvalidPlatform {
+            Error::Platform(cakwe_platform::Error::InvalidPlatform {
                 text: "linux".to_owned(),
                 reason: PlatformError::PartCount { parts: 1 },
-            },
+            }),
             Error::PlatformNotFound {
                 platform: "linux/amd64".to_owned(),
                 available: "none".to_owned(),
@@ -211,17 +169,17 @@ mod tests {
 
     #[test]
     fn platform_reason_names_the_part() {
-        let error = Error::InvalidPlatform {
+        let error = Error::Platform(cakwe_platform::Error::InvalidPlatform {
             text: "linux//amd64".to_owned(),
             reason: PlatformError::EmptyPart { part: 2 },
-        };
+        });
         assert_eq!(
             error.to_string(),
             "`linux//amd64` is not a valid platform: part 2 is empty"
         );
-        assert_eq!(error.code(), "image.invalid_platform");
-        if let Error::InvalidPlatform { reason, .. } = &error {
-            assert_eq!(reason.code(), "image.platform.empty_part");
+        assert_eq!(error.code(), "platform.invalid");
+        if let Error::Platform(cakwe_platform::Error::InvalidPlatform { reason, .. }) = &error {
+            assert_eq!(reason.code(), "platform.empty_part");
         }
     }
 }

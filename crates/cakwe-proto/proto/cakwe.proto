@@ -128,6 +128,9 @@ message Job {
   bool network = 6;
   repeated VolumeMount volumes = 7;
   Resources resources = 8;
+  // The workload platform, for example `linux/arm64`. Absent means the guest
+  // platform, `linux/<host architecture>`.
+  optional string platform = 9;
 }
 
 // The result of one step.
@@ -359,6 +362,8 @@ message WatchMonitorRequest {}
 
 message PullImageRequest {
   string image = 1;
+  // The workload platform to pull. Absent means the guest platform.
+  optional string platform = 2;
 }
 
 message PullImageEvent {

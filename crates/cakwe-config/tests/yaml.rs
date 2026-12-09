@@ -19,6 +19,7 @@ steps:
     let mut seen_version_1 = false;
     if let CakweConfig::V1 {
         image,
+        platform,
         env,
         env_unset,
         cwd,
@@ -31,6 +32,7 @@ steps:
     {
         seen_version_1 = true;
         assert_eq!(image, "alpine");
+        assert_eq!(platform, None);
         assert!(env.is_empty());
         assert!(env_unset.is_empty());
         assert_eq!(cwd, None);
@@ -94,6 +96,7 @@ steps:
     let mut seen_version_1 = false;
     if let CakweConfig::V1 {
         image,
+        platform,
         env,
         env_unset,
         cwd,
@@ -106,6 +109,7 @@ steps:
     {
         seen_version_1 = true;
         assert_eq!(image, "alpine:3.20");
+        assert_eq!(platform, None);
         assert_eq!(
             env,
             [
@@ -676,6 +680,73 @@ steps:
             CakweConfig::from_yaml(yaml),
             Err(Error::ConflictingEnvironmentVariable(_))
         ));
+    }
+}
+
+#[test]
+fn accepts_a_supported_workload_platform() -> Result<(), Box<dyn std::error::Error>> {
+    let yaml = r#"
+version: "1"
+image: alpine
+platform: linux/arm64
+steps: []
+"#;
+    let config = CakweConfig::from_yaml(yaml)?;
+    if let CakweConfig::V1 { platform, .. } = config {
+        assert_eq!(platform.as_deref(), Some("linux/arm64"));
+    }
+    Ok(())
+}
+
+#[test]
+fn accepts_an_injectable_workload_platform() -> Result<(), Box<dyn std::error::Error>> {
+    let yaml = r#"
+version: "1"
+image: alpine
+platform: linux/riscv64
+steps: []
+"#;
+    let config = CakweConfig::from_yaml(yaml)?;
+    if let CakweConfig::V1 { platform, .. } = config {
+        assert_eq!(platform.as_deref(), Some("linux/riscv64"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_a_malformed_platform() {
+    for yaml in [
+        "version: \"1\"\nimage: alpine\nplatform: linux\nsteps: []\n",
+        "version: \"1\"\nimage: alpine\nplatform: linux/\nsteps: []\n",
+        "version: \"1\"\nimage: alpine\nplatform: linux/arm 64\nsteps: []\n",
+    ] {
+        assert!(
+            matches!(
+                CakweConfig::from_yaml(yaml),
+                Err(Error::Platform(
+                    cakwe_platform::Error::InvalidPlatform { .. }
+                ))
+            ),
+            "the platform must be rejected: {yaml}"
+        );
+    }
+}
+
+#[test]
+fn rejects_a_platform_without_a_qemu_target() {
+    for yaml in [
+        "version: \"1\"\nimage: alpine\nplatform: windows/amd64\nsteps: []\n",
+        "version: \"1\"\nimage: alpine\nplatform: linux/loongarch64\nsteps: []\n",
+    ] {
+        assert!(
+            matches!(
+                CakweConfig::from_yaml(yaml),
+                Err(Error::Platform(
+                    cakwe_platform::Error::UnsupportedPlatform { .. }
+                ))
+            ),
+            "the platform must be unsupported: {yaml}"
+        );
     }
 }
 

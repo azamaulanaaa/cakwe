@@ -11,12 +11,14 @@
 //! module. The cache layout, the base key, and the VM wiring are therefore not
 //! part of the API.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cakwe_disk::{CACHE_PREFIX, DiskCache, create_job};
+use cakwe_image::Platform;
+use cakwe_platform::{Error as WorkloadError, Execution};
 use cakwe_progress::Progress;
 use cakwe_store::Store;
 use object_store::local::LocalFileSystem;
@@ -34,6 +36,7 @@ use crate::resource::{
 mod agent;
 mod async_session;
 mod cache;
+mod emulator;
 mod image;
 mod session;
 mod snapshot;
@@ -44,6 +47,7 @@ mod volume;
 
 use agent::Agent;
 pub use async_session::AsyncVmSession;
+use emulator::BinfmtRegistration;
 use image::ImageRecord;
 pub use session::VmSession;
 use session::{SessionDisks, SessionEnv};
@@ -79,6 +83,8 @@ pub struct Cakwe {
     idle: Option<Vec<String>>,
     network: bool,
     agent: Arc<Agent>,
+    /// The injected layers for foreign platforms, keyed by platform.
+    injected: Arc<Mutex<HashMap<Platform, Arc<Agent>>>>,
     progress: Progress,
 }
 
@@ -131,21 +137,40 @@ impl Cakwe {
         manager
     }
 
-    /// Pull `reference` and add it to the local index.
+    /// Pull `reference` for the guest platform and add it to the local index.
     ///
     /// The function resolves the reference, pulls the missing layers and the
     /// manifest, and writes the index record last. Pulling the same reference
-    /// again replaces its record, so a moved tag points at its new manifest.
+    /// again for the same platform replaces its record, so a moved tag points
+    /// at its new manifest. Use [`Cakwe::pull_with`] to select another
+    /// platform.
     /// # Errors
     ///
     /// Returns [`crate::Error`] when the image stage fails.
     /// Returns [`crate::Error`] when an image record is not valid.
     /// Returns [`crate::Error`] when a store operation fails.
     pub async fn pull(&self, reference: &str) -> Result<Image> {
+        self.pull_with(reference, PullOptions::new()).await
+    }
+
+    /// Pull `reference` with `options` and add it to the local index.
+    ///
+    /// The same reference can stay indexed for several platforms at the same
+    /// time. A different platform needs a static qemu-user binary on the host
+    /// only when the image runs.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] when the image stage fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a store operation fails.
+    pub async fn pull_with(&self, reference: &str, options: PullOptions) -> Result<Image> {
+        let platform = options.platform.unwrap_or_else(Platform::guest);
         let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
-        Ok(image::pull(&self.store, reference, &self.progress)
-            .await?
-            .image())
+        Ok(
+            image::pull(&self.store, reference, &platform, &self.progress)
+                .await?
+                .image(),
+        )
     }
 
     /// Return one image from the local index.
@@ -160,7 +185,7 @@ impl Cakwe {
         Ok(image::load(&self.store, id).await?.image())
     }
 
-    /// Return every image in the local index, ordered by reference.
+    /// Return every image in the local index, ordered by reference and platform.
     /// # Errors
     ///
     /// Returns [`crate::Error`] when a store operation fails.
@@ -217,6 +242,8 @@ impl Cakwe {
     /// Returns [`crate::Error`] when an image record is not valid.
     /// Returns [`crate::Error`] when a file operation fails.
     pub async fn remove_image(&self, id: &ImageId) -> Result<()> {
+        let record = image::load(&self.store, id).await?;
+        let key = self.record_base_key(&record);
         if !image::remove(&self.store, id).await? {
             return Err(Error::Resource(ResourceError::ImageNotFound(id.clone())));
         }
@@ -226,8 +253,7 @@ impl Cakwe {
             .await?
             .iter()
             .any(|record| record.id() == *id);
-        if !shared {
-            let key = cache::base_key(id, self.agent.digest());
+        if !shared && let Some(key) = key {
             cache::remove_base(&self.cache_dir.join("bases"), &key).await?;
         }
 
@@ -274,15 +300,12 @@ impl Cakwe {
     /// Returns [`crate::Error`] when a file operation fails.
     pub async fn base_disks(&self) -> Result<Vec<BaseDisk>> {
         let records = image::list(&self.store).await?;
-        let references = records
-            .iter()
-            .map(|record| {
-                (
-                    cache::base_key(&record.id(), self.agent.digest()),
-                    record.reference.clone(),
-                )
-            })
-            .collect();
+        let mut references = HashMap::with_capacity(records.len());
+        for record in &records {
+            if let Some(key) = self.record_base_key(record) {
+                references.insert(key, record.reference.clone());
+            }
+        }
         cache::base_disks(&self.cache_dir.join("bases"), &references).await
     }
 
@@ -308,14 +331,13 @@ impl Cakwe {
         }
         let key = key.to_ascii_lowercase();
         let records = image::list(&self.store).await?;
-        if let Some(record) = records
-            .iter()
-            .find(|record| cache::base_key(&record.id(), self.agent.digest()) == key)
-        {
-            return Err(Error::Resource(ResourceError::BaseDiskInUse {
-                key,
-                reference: record.reference.clone(),
-            }));
+        for record in &records {
+            if self.record_base_key(record).as_deref() == Some(key.as_str()) {
+                return Err(Error::Resource(ResourceError::BaseDiskInUse {
+                    key,
+                    reference: record.reference.clone(),
+                }));
+            }
         }
 
         let bases = self.cache_dir.join("bases");
@@ -347,7 +369,7 @@ impl Cakwe {
         let bases = self.cache_dir.join("bases");
         let keep = records
             .iter()
-            .map(|record| cache::base_key(&record.id(), self.agent.digest()))
+            .filter_map(|record| self.record_base_key(record))
             .collect::<HashSet<_>>();
         cache::prune(&bases, &keep).await
     }
@@ -576,14 +598,82 @@ impl Cakwe {
         self.prepare_record(&record, progress).await
     }
 
+    /// Return the base-disk key for a record when it is known.
+    ///
+    /// A record stores the key after the first base build. A native record
+    /// written before that field existed still falls back to the plain agent
+    /// digest. A foreign record without a stored key has no base disk.
+    fn record_base_key(&self, record: &ImageRecord) -> Option<String> {
+        record.base_key.clone().or_else(|| {
+            (record.platform.execution() == Execution::Native)
+                .then(|| cache::base_key(&record.id(), self.agent.digest()))
+        })
+    }
+
+    /// Return the injected layer and workload mode for one platform.
+    ///
+    /// A native platform uses the plain agent. A foreign platform adds the
+    /// qemu-user binary to the layer, so the layer digest also keys the base
+    /// disk on the emulator content.
+    async fn injection(&self, platform: &Platform) -> Result<Injection> {
+        match platform.execution() {
+            Execution::Native => Ok(Injection {
+                agent: self.agent.clone(),
+                workload: Workload::Native,
+            }),
+            Execution::Emulated(binfmt) => {
+                let registration = || {
+                    Workload::Emulated(BinfmtRegistration::new(
+                        binfmt,
+                        emulator::guest_path(binfmt.target()),
+                    ))
+                };
+                if let Ok(map) = self.injected.lock()
+                    && let Some(agent) = map.get(platform)
+                {
+                    return Ok(Injection {
+                        agent: agent.clone(),
+                        workload: registration(),
+                    });
+                }
+
+                let emulator = emulator::resolve(&self.store, platform, binfmt).await?;
+                let agent = Arc::new(Agent::with_emulator(&emulator)?);
+                if let Ok(mut map) = self.injected.lock() {
+                    map.insert(platform.clone(), agent.clone());
+                }
+                Ok(Injection {
+                    agent,
+                    workload: registration(),
+                })
+            }
+            // `Execution` is non-exhaustive, so a future value also fails
+            // safely as an unsupported platform.
+            _ => Err(Error::Input(InputError::Platform(
+                WorkloadError::UnsupportedPlatform {
+                    text: platform.to_string(),
+                },
+            ))),
+        }
+    }
+
     /// Materialize the base disk for a record that is already loaded.
     async fn prepare_record(&self, record: &ImageRecord, progress: &Progress) -> Result<Prepared> {
         let bases = self.cache_dir.join("bases");
-        let base = cache::base_disk(&self.store, &bases, record, &self.agent, progress).await?;
+        let injection = self.injection(&record.platform).await?;
+        let base =
+            cache::base_disk(&self.store, &bases, record, &injection.agent, progress).await?;
+        let key = cache::base_key(&record.id(), injection.agent.digest());
+        if record.base_key.as_deref() != Some(key.as_str()) {
+            let mut saved = record.clone();
+            saved.base_key = Some(key);
+            image::save(&self.store, &saved).await?;
+        }
         Ok(Prepared {
             info: record.image(),
             base,
             env: image::image_env(&record.env),
+            workload: injection.workload,
         })
     }
 
@@ -726,6 +816,7 @@ impl Cakwe {
                 snapshots,
             },
             env,
+            prepared.workload.clone(),
         )
     }
 
@@ -814,7 +905,8 @@ impl Cakwe {
                     return Err(Error::Input(InputError::MissingImage));
                 }
                 let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
-                image::pull(&self.store, &job.image, &progress).await?
+                let platform = job.platform.clone().unwrap_or_else(Platform::guest);
+                image::pull(&self.store, &job.image, &platform, &progress).await?
             }
         };
         let prepared = self.prepare_record(&record, &progress).await?;
@@ -965,6 +1057,30 @@ impl Cakwe {
     }
 }
 
+/// Options for one image pull.
+///
+/// The default pulls the guest platform. Use [`PullOptions::platform`] to
+/// select another workload platform.
+#[derive(Clone, Debug, Default)]
+pub struct PullOptions {
+    platform: Option<Platform>,
+}
+
+impl PullOptions {
+    /// Create the default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pull `platform` instead of the guest platform.
+    ///
+    /// The last call wins.
+    pub fn platform(mut self, platform: Platform) -> Self {
+        self.platform = Some(platform);
+        self
+    }
+}
+
 /// Options for one job run.
 ///
 /// Start with [`RunOptions::new`] and chain the setters. The default runs the
@@ -1105,6 +1221,23 @@ struct Prepared {
     base: PathBuf,
     /// The OCI image environment variables, as name/value pairs.
     env: Vec<(String, String)>,
+    /// How the workload runs in the guest.
+    workload: Workload,
+}
+
+/// The injected agent layer and the workload mode that it supports.
+struct Injection {
+    agent: Arc<Agent>,
+    workload: Workload,
+}
+
+/// How a job's programs run in the guest.
+#[derive(Clone)]
+pub(crate) enum Workload {
+    /// The workload uses the guest architecture.
+    Native,
+    /// The workload uses another architecture and runs under qemu-user.
+    Emulated(BinfmtRegistration),
 }
 
 /// The inputs for one job execution.
@@ -1255,6 +1388,7 @@ impl CakweBuilder {
             idle,
             network,
             agent,
+            injected: Arc::new(Mutex::new(HashMap::new())),
             progress: self.progress.unwrap_or_default(),
         })
     }
@@ -1499,7 +1633,8 @@ mod tests {
             .build()?;
         let record = ImageRecord {
             reference: "test:image".to_owned(),
-            platform: "linux/amd64".to_owned(),
+            platform: Platform::linux_amd64(),
+            base_key: None,
             manifest: cakwe_store::Digest::from_bytes(b"image"),
             layers: Vec::new(),
             size: 0,
@@ -1519,6 +1654,35 @@ mod tests {
         manager.remove_image(&id).await?;
 
         assert!(!base.exists());
+        assert!(manager.images().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_foreign_record_without_a_base_does_not_need_qemu() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+        let platform = if Platform::guest() == Platform::linux_amd64() {
+            Platform::linux_arm64()
+        } else {
+            Platform::linux_amd64()
+        };
+        let record = image::ImageRecord {
+            reference: "docker.io/library/alpine:3.22".to_owned(),
+            platform,
+            base_key: None,
+            manifest: cakwe_store::Digest::from_bytes(b"foreign"),
+            layers: Vec::new(),
+            size: 0,
+            env: Vec::new(),
+        };
+        image::save(&manager.store, &record).await?;
+
+        assert!(manager.base_disks().await?.is_empty());
+        manager.remove_image(&record.id()).await?;
         assert!(manager.images().await?.is_empty());
         Ok(())
     }
@@ -1807,7 +1971,8 @@ mod tests {
             .build()?;
         let record = image::ImageRecord {
             reference: "docker.io/library/alpine:3.22".to_owned(),
-            platform: "linux/amd64".to_owned(),
+            platform: Platform::linux_amd64(),
+            base_key: None,
             manifest: cakwe_store::Digest::from_bytes(b"manifest"),
             layers: Vec::new(),
             size: 0,

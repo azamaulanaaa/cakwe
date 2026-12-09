@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cakwe_config::{CakweConfig, CakweConfigStep};
-use cakwe_core::{Job, SnapshotMount, Step, VolumeMount, VolumeName};
+use cakwe_core::{Job, Platform, SnapshotMount, Step, VolumeMount, VolumeName};
 
 use crate::cli::RunArgs;
 use crate::error::{Error, Result};
@@ -38,6 +38,7 @@ pub(crate) fn job_from_config(
 ) -> Result<(Job, tempfile::TempDir)> {
     let CakweConfig::V1 {
         image,
+        platform,
         env,
         env_unset,
         cwd,
@@ -54,6 +55,9 @@ pub(crate) fn job_from_config(
     let network = resources.network;
 
     let mut job = Job::new(image);
+    if let Some(platform) = platform {
+        job = job.platform(parse_platform(&platform)?);
+    }
     for (name, value) in env {
         job = job.env(name, value);
     }
@@ -204,6 +208,9 @@ pub(crate) fn job_from_run_args(
 
     let network = args.network_enabled();
     let mut job = Job::new(image.clone()).step(step);
+    if let Some(platform) = &args.platform {
+        job = job.platform(parse_platform(platform)?);
+    }
     let mut spool_requests = Vec::with_capacity(args.data_dir.len());
     for spec in &args.data_dir {
         let (host_dir, path) = parse_data_dir_spec(spec)?;
@@ -216,6 +223,11 @@ pub(crate) fn job_from_run_args(
     }
 
     Ok((job.network(network), spools))
+}
+
+/// Parse a workload platform with the shared platform parser.
+pub(crate) fn parse_platform(text: &str) -> Result<Platform> {
+    Ok(Platform::parse_workload(text)?)
 }
 
 /// Split an environment assignment at the first `=`.
@@ -433,7 +445,7 @@ mod tests {
                 "the test expects a run command",
             ));
         };
-        Ok(args)
+        Ok(*args)
     }
 
     #[test]
@@ -774,6 +786,29 @@ steps:
             matches!(result, Err(Error::DuplicateMountPath(_))),
             "a repeated guest path must fail: {result:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn adhoc_run_accepts_a_workload_platform() -> TestResult {
+        let args = run_args(&["--platform", "linux/arm64", "alpine:3.20", "uname", "-m"])?;
+        let (job, _spools) = super::job_from_run_args(&args, std::path::Path::new("."))?;
+        assert_eq!(
+            job.platform.as_ref().map(ToString::to_string).as_deref(),
+            Some("linux/arm64")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adhoc_run_rejects_a_bad_workload_platform() -> TestResult {
+        let args = run_args(&["--platform", "windows/amd64", "alpine:3.20", "true"])?;
+        assert!(matches!(
+            super::job_from_run_args(&args, std::path::Path::new(".")),
+            Err(Error::Platform(
+                cakwe_core::WorkloadError::UnsupportedPlatform { .. }
+            ))
+        ));
         Ok(())
     }
 

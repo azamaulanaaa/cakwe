@@ -34,6 +34,9 @@ pub(crate) enum Error {
     /// The configuration version is not supported.
     #[error("the configuration version is not supported. Use version `1` in the configuration.")]
     UnsupportedConfigVersion,
+    /// The platform text is not valid, or cakwe cannot run it as a workload.
+    #[error(transparent)]
+    Platform(#[from] cakwe_core::WorkloadError),
     /// A resource value is outside the range of its field.
     #[error("the resource `{field}` has the value {value}. Use a value from 1 to {max}.")]
     InvalidResource {
@@ -165,6 +168,7 @@ impl Error {
             Self::MissingRunCommand => "cli.missing_run_command",
             Self::ConflictingRunMode => "cli.conflicting_run_mode",
             Self::UnsupportedConfigVersion => "cli.unsupported_config_version",
+            Self::Platform(error) => error.code(),
             Self::InvalidResource { .. } => "cli.invalid_resource",
             Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
             Self::InvalidEnvLine { .. } => "cli.invalid_env_line",
@@ -212,6 +216,15 @@ mod tests {
             Error::MissingRunCommand,
             Error::ConflictingRunMode,
             Error::UnsupportedConfigVersion,
+            cakwe_core::WorkloadError::InvalidPlatform {
+                text: "linux".to_owned(),
+                reason: cakwe_platform::PlatformError::PartCount { parts: 1 },
+            }
+            .into(),
+            cakwe_core::WorkloadError::UnsupportedPlatform {
+                text: "windows/amd64".to_owned(),
+            }
+            .into(),
             Error::InvalidResource {
                 field: "vcpus",
                 value: 256,

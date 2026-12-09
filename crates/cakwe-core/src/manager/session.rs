@@ -12,6 +12,9 @@ use cakwe_vm::{
     ExecCapture, ExecRequest, OutputStream as VmOutputStream, Vm, VmState, exec_capture_with,
 };
 
+use super::Workload;
+use super::agent;
+use super::emulator::BinfmtRegistration;
 use super::snapshot::{self, AttachedSnapshot};
 use super::volume::{self, AttachedVolume};
 use crate::error::{Error, GuestError, HostError, InputError, Result};
@@ -136,6 +139,7 @@ impl VmSession {
         directory: tempfile::TempDir,
         disks: SessionDisks,
         env: SessionEnv,
+        workload: Workload,
     ) -> Result<Self> {
         let SessionDisks {
             volumes,
@@ -189,6 +193,9 @@ impl VmSession {
             _directory: directory,
         };
         session.monitor.set_host_disks(host_starts);
+        if let (Workload::Emulated(registration), Some(vm)) = (&workload, session.vm.as_ref()) {
+            register_binfmt(vm, registration)?;
+        }
         if let Some(vm) = session.vm.as_ref() {
             let _ = agent_step(vm, &reset_peaks_step(), "monitor");
         }
@@ -847,6 +854,30 @@ fn stop_sampler(sampler: Option<Sampler>, monitor: &mut MonitorAccumulator) {
     {
         monitor.merge_from(other);
     }
+}
+
+/// Register the qemu-user interpreter for a foreign workload.
+///
+/// The agent mounts `binfmt_misc` when it is missing and writes the entry for
+/// the target. The entry pins the interpreter, so the guest keeps the exact
+/// binary that the base disk injected.
+fn register_binfmt(vm: &Vm, registration: &BinfmtRegistration) -> Result<()> {
+    let step = Step::new(agent::PATH)
+        .arg("binfmt")
+        .arg("register")
+        .arg(registration.target)
+        .arg(registration.magic.as_str())
+        .arg(registration.mask.as_str())
+        .arg(registration.guest_path.as_str());
+    let result = agent_step(vm, &step, "emulation")?;
+    if result.code == 0 {
+        return Ok(());
+    }
+    Err(Error::Guest(GuestError::BinfmtRegister {
+        target: registration.target.to_owned(),
+        code: result.code,
+        detail: detail(&result.stderr),
+    }))
 }
 
 /// Run one agent command, and report a failed start as a typed error.

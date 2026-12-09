@@ -2,9 +2,10 @@
 
 use std::io::Cursor;
 
-use cakwe_disk::file_layer;
+use cakwe_disk::{LayerFile, file_layer, files_layer};
 use cakwe_store::Digest;
 
+use super::emulator::Emulator;
 use crate::error::Result;
 
 /// The agent path inside the guest.
@@ -29,6 +30,19 @@ impl Agent {
     /// Build the layer from the embedded binary.
     pub(crate) fn new() -> Result<Self> {
         let (digest, bytes) = file_layer(PATH, MODE, BINARY)?;
+        Ok(Self { digest, bytes })
+    }
+
+    /// Build the layer with the agent and one qemu-user binary.
+    ///
+    /// The qemu binary lands at `/.cakwe/qemu-<target>-static`. The layer
+    /// digest then covers both binaries, so a base disk built for a foreign
+    /// platform is invalidated when the agent or the emulator changes.
+    pub(crate) fn with_emulator(emulator: &Emulator) -> Result<Self> {
+        let (digest, bytes) = files_layer(&[
+            LayerFile::new(PATH, MODE, BINARY),
+            LayerFile::new(emulator.guest_path(), MODE, emulator.bytes()),
+        ])?;
         Ok(Self { digest, bytes })
     }
 

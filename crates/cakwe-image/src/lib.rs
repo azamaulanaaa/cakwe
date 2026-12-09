@@ -52,9 +52,9 @@ pub mod resolve;
 pub use builder::{ImageBuilder, PulledImage};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use cakwe_store::{Digest, Store};
-pub use error::{Error, PlatformError, Result};
+pub use error::{Error, Result};
 pub use metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
-pub use platform::{Architecture, Os, Platform};
+pub use platform::{Architecture, Binfmt, Execution, Os, Platform, PlatformError, WorkloadError};
 pub use resolve::{ResolvedImage, Resolver};
 
 pub use oci_client::Reference;
