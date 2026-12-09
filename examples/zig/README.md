@@ -52,7 +52,7 @@ Setup creates no volume. Cakwe creates the `zig-cache` volume when the job
 first mounts it. Run this command from the repository root:
 
 ```sh
-cakwe run --file example/zig/cakwe.yaml
+cakwe run --file examples/zig/cakwe.yaml
 ```
 
 The job installs Zig with `apk`. It then runs format, test, build,
