@@ -177,9 +177,6 @@ impl TerminalProgress {
 
     /// Render one progress event.
     fn report_event(&self, event: &ProgressEvent) {
-        if self.mode == Mode::Quiet {
-            return;
-        }
         let _terminal = self.terminal_lock.lock().ok();
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -210,7 +207,7 @@ impl TerminalProgress {
                 return;
             }
         }
-        let lines = pinned_lines(event, &mut state, self.verbose);
+        let lines = event_lines(self.mode, event, &mut state, self.verbose);
         if lines.is_empty() {
             return;
         }
@@ -568,6 +565,17 @@ fn layer_progress_line(
     layer_line(digest, &format!("{verb} {bar_text}{suffix}"))
 }
 
+/// Return the lines to pin for one event in the given mode.
+///
+/// Quiet mode returns no lines. The function calls [`pinned_lines`]
+/// for the other modes.
+fn event_lines(mode: Mode, event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<String> {
+    if mode == Mode::Quiet {
+        return Vec::new();
+    }
+    pinned_lines(event, state, verbose)
+}
+
 /// Format the finished lines for one event.
 ///
 /// The function updates the base layer count for agent detection.
@@ -660,14 +668,8 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
                 Vec::new()
             }
         }
-        ProgressEvent::BaseDiskReady { .. } => vec!["[cakwe] base disk cached".to_owned()],
-        ProgressEvent::BaseDiskCached { .. } => {
-            if verbose {
-                vec!["[cakwe] base disk already cached".to_owned()]
-            } else {
-                Vec::new()
-            }
-        }
+        ProgressEvent::BaseDiskReady { .. } => vec!["[cakwe] base disk ready".to_owned()],
+        ProgressEvent::BaseDiskCached { .. } => vec!["[cakwe] base disk cached".to_owned()],
         _ => Vec::new(),
     }
 }
@@ -677,8 +679,9 @@ mod tests {
     use cakwe_progress::ProgressEvent;
 
     use super::{
-        Mode, State, bar_with_width, display_reference, fit_bar_width, fit_line, percent,
-        pinned_lines, progress_value, repository, select_mode, short_digest, transient_line,
+        Mode, State, bar_with_width, display_reference, event_lines, fit_bar_width, fit_line,
+        percent, pinned_lines, progress_value, repository, select_mode, short_digest,
+        transient_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -858,6 +861,72 @@ mod tests {
                 None,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn fresh_base_disk_reports_ready_and_not_cached() {
+        let mut state = State::default();
+        let ready = ProgressEvent::BaseDiskReady {
+            manifest_digest: "sha256:abc".to_owned(),
+            virtual_bytes: 10,
+            stored_bytes: 5,
+        };
+        let lines = event_lines(Mode::Plain, &ready, &mut state, false);
+        assert_eq!(lines, ["[cakwe] base disk ready"]);
+        assert!(
+            !lines.iter().any(|line| line.contains("cached")),
+            "a fresh build must not claim a cache hit: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn cached_base_disk_reports_cached_without_verbose() {
+        let mut state = State::default();
+        let cached = ProgressEvent::BaseDiskCached {
+            manifest_digest: "sha256:abc".to_owned(),
+        };
+        let lines = event_lines(Mode::Plain, &cached, &mut state, false);
+        assert_eq!(lines, ["[cakwe] base disk cached"]);
+    }
+
+    #[test]
+    fn quiet_mode_reports_no_base_disk_lines() {
+        let mut state = State::default();
+        let events = [
+            ProgressEvent::BaseDiskReady {
+                manifest_digest: "sha256:abc".to_owned(),
+                virtual_bytes: 10,
+                stored_bytes: 5,
+            },
+            ProgressEvent::BaseDiskCached {
+                manifest_digest: "sha256:abc".to_owned(),
+            },
+        ];
+        for event in &events {
+            let lines = event_lines(Mode::Quiet, event, &mut state, false);
+            assert!(lines.is_empty(), "quiet mode must stay silent: {event:?}");
+        }
+    }
+
+    #[test]
+    fn verbose_mode_keeps_the_base_disk_lines() {
+        let mut state = State::default();
+        let ready = ProgressEvent::BaseDiskReady {
+            manifest_digest: "sha256:abc".to_owned(),
+            virtual_bytes: 10,
+            stored_bytes: 5,
+        };
+        let cached = ProgressEvent::BaseDiskCached {
+            manifest_digest: "sha256:abc".to_owned(),
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &ready, &mut state, true),
+            ["[cakwe] base disk ready"]
+        );
+        assert_eq!(
+            event_lines(Mode::Plain, &cached, &mut state, true),
+            ["[cakwe] base disk cached"]
         );
     }
 
