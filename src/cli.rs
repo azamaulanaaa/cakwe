@@ -25,6 +25,14 @@ pub(crate) struct Cli {
     #[arg(long, env = "CAKWE_CACHE_DIR", value_name = "DIR")]
     pub(crate) cache_dir: Option<PathBuf>,
 
+    /// The directory that holds qemu-user binaries for foreign workloads.
+    ///
+    /// The directory must contain `qemu-<target>-static` files. The
+    /// environment variable `CAKWE_QEMU_DIR` sets the same value. cakwe does
+    /// not bundle qemu. The default is next to the executable.
+    #[arg(long = "qemu-dir", env = "CAKWE_QEMU_DIR", value_name = "DIR")]
+    pub(crate) qemu_dir: Option<PathBuf>,
+
     /// Send commands to a cakwe server instead of a local store.
     ///
     /// Use a value such as `http://127.0.0.1:50051` or `127.0.0.1:50051`.
@@ -371,6 +379,26 @@ impl Cli {
     /// command line and the environment set no directory.
     pub(crate) fn cache_dir(&self) -> PathBuf {
         self.cache_dir.clone().unwrap_or_else(default_cache_dir)
+    }
+
+    /// Return the qemu directory, or the directory next to the executable.
+    pub(crate) fn qemu_dir(&self) -> Option<PathBuf> {
+        self.qemu_dir.clone().or_else(default_qemu_dir)
+    }
+}
+
+/// Return the directory next to the executable for bundled qemu files.
+///
+/// The release can place `qemu-<target>-static` in `qemu/` or directly next
+/// to the binary. The manager checks the specific target file.
+fn default_qemu_dir() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    let nested = directory.join("qemu");
+    if nested.is_dir() {
+        Some(nested)
+    } else {
+        Some(directory.to_path_buf())
     }
 }
 

@@ -3,6 +3,7 @@
 mod cli;
 mod convert;
 mod error;
+mod libkrunfw;
 mod monitor;
 mod output;
 mod progress;
@@ -32,6 +33,10 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
+    if let Err(error) = libkrunfw::prepare() {
+        eprintln!("cakwe: {error}");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -191,12 +196,18 @@ fn build_cakwe_with_progress(
     network: bool,
     progress_sink: cakwe_core::Progress,
 ) -> Result<Cakwe> {
-    Ok(Cakwe::builder()
+    let mut builder = Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
         .network(network)
-        .progress(progress_sink)
-        .build()?)
+        .progress(progress_sink);
+    if let Some(directory) = cli.qemu_dir() {
+        builder = builder.qemu_dir(directory);
+    }
+    if let Some(directory) = libkrunfw::directory() {
+        builder = builder.library_dir(directory);
+    }
+    Ok(builder.build()?)
 }
 
 /// Read a configuration file as YAML text. Use `-` for the standard input.
@@ -265,12 +276,18 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     };
 
     let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
-    let manager = Cakwe::builder()
+    let mut builder = Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
         .network(job.network)
-        .progress(renderer.sink())
-        .build()?;
+        .progress(renderer.sink());
+    if let Some(directory) = cli.qemu_dir() {
+        builder = builder.qemu_dir(directory);
+    }
+    if let Some(directory) = libkrunfw::directory() {
+        builder = builder.library_dir(directory);
+    }
+    let manager = builder.build()?;
     let printer = std::sync::Arc::new(std::sync::Mutex::new(output::StepPrinter::new(
         renderer.clone(),
     )));

@@ -17,7 +17,7 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 
 ## Requirements
 
-- Your host must run Linux (x86_64 or arm64) with KVM, or macOS (arm64) with HVF. AArch64 Linux and Windows build with a warning; their VMs do not reach the guest control server. On Windows, the ext4 formatter cannot build the root disk: it treats the root path component as a child name and stops with `the ext4 formatter stopped with an error: / not found`. The libkrun/WHP VM path also does not boot a guest: the guest never reaches the agent and the control channel is reset with `An existing connection was forcibly closed by the remote host. (os error 10054)`. The Windows libkrunfw artifacts are not published either. Builds embed libkrunfw. Set `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` to embed a given library. Otherwise the build runs `zig build -Dlibkrunfw-target=<name>` for every known target. The build cross-builds from an x86_64 Linux host; any other host needs `CAKWE_LIBKRUNFW_BIN`. With either path, cakwe embeds the library — no system libkrunfw needed at runtime.
+- Your host must run Linux (x86_64 or arm64) with KVM, or macOS (arm64) with HVF. AArch64 Linux and Windows build with a warning; their VMs do not reach the guest control server. On Windows, the ext4 formatter cannot build the root disk: it treats the root path component as a child name and stops with `the ext4 formatter stopped with an error: / not found`. The libkrun/WHP VM path also does not boot a guest: the guest never reaches the agent and the control channel is reset with `An existing connection was forcibly closed by the remote host. (os error 10054)`. The Windows libkrunfw artifacts are not published either. The `cakwe` CLI build embeds libkrunfw. Set `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` to embed a given library. Otherwise the build runs `zig build -Dlibkrunfw-target=<name>` for every known target. The build cross-builds from an x86_64 Linux host; any other host needs `CAKWE_LIBKRUNFW_BIN`. With either path, the CLI embeds the library, so no system libkrunfw is needed at runtime. The `cakwe-vm` and `cakwe-core` libraries do not build or embed libkrunfw. They load the system library or a runtime directory that the application sets.
 - You need Rust 1.89 or newer to build cakwe.
 - Add the musl target for the embedded guest agent: `rustup target add x86_64-unknown-linux-musl`.
 - Use your host architecture in the target name.
@@ -25,9 +25,9 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 
 ### The embedded libkrunfw library
 
-Every non-docs build embeds a libkrunfw library. Docs.rs builds are the only exception: they build documentation only and embed nothing.
+The `cakwe` CLI embeds a libkrunfw library. The `cakwe-vm` and `cakwe-core` libraries do not. They load the system libkrunfw or a directory that the application sets. Docs.rs builds are the only CLI exception: they build documentation only and embed nothing.
 
-The build takes the library from one of two sources:
+The CLI build takes the library from one of two sources:
 
 1. `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` embeds that file.
 2. Otherwise, for a known target on an x86_64 Linux host, the build runs `zig build -Dlibkrunfw-target=<name>`. It compiles the guest kernel and the libkrunfw ABI from source with Zig, then caches the result under `target/libkrunfw-zig/`.
@@ -163,15 +163,20 @@ The same reference can stay indexed for more than one platform.
 
 cakwe looks for the qemu binary in this order:
 
-1. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
-2. `CAKWE_QEMU_BIN`.
-3. `qemu-<target>-static` in `/usr/bin`, `/usr/local/bin`, `/bin`, or `PATH`.
-4. The object store.
+1. `--qemu-dir` or `CAKWE_QEMU_DIR`. The default is next to the executable.
+2. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
+3. `CAKWE_QEMU_BIN`.
+4. `qemu-<target>-static` in `/usr/bin`, `/usr/local/bin`, `/bin`, or `PATH`.
+5. The object store.
+
+cakwe does not bundle qemu. The application owns that payload. A release that
+ships qemu must include its GPL notice and source offer. The
+`cakwe-vm` and `cakwe-core` libraries do not build or bundle qemu.
 
 Every architecture with a qemu-user target is accepted. cakwe tests amd64 and
 arm64 by default. For another target, provide the interpreter with
-`CAKWE_QEMU_<TARGET>_BIN` or `qemu-<target>-static`. If the interpreter is
-missing, the job fails with `core.missing_emulator`.
+`--qemu-dir`, `CAKWE_QEMU_<TARGET>_BIN`, or `qemu-<target>-static`. If the
+interpreter is missing, the job fails with `core.missing_emulator`.
 
 Use the target-specific variable when one server runs more than one foreign
 platform. The global variable applies to one target at a time.
@@ -202,7 +207,7 @@ cargo build --release
 ./target/release/cakwe run --run 'echo hello' alpine:3.20
 ```
 
-Put global options before the subcommand. Global options are `--store-dir`, `--cache-dir`, `--server`, and `--token`. For example: `cakwe --store-dir ./store --cache-dir ./cache run ...`.
+Put global options before the subcommand. Global options are `--store-dir`, `--cache-dir`, `--qemu-dir`, `--server`, and `--token`. For example: `cakwe --store-dir ./store --cache-dir ./cache run ...`.
 
 ## Configuration files
 
@@ -411,4 +416,4 @@ cargo deny check         # advisories, bans, licenses, and sources with all feat
 
 This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
 
-The libkrunfw library and the Zig build driver are LGPL-2.1-only. The bundled guest kernel is GPL-2.0-only. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+The libkrunfw library and the Zig build driver are LGPL-2.1-only. The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only. The `cakwe-vm` and `cakwe-core` libraries do not embed either. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

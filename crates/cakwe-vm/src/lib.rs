@@ -112,14 +112,11 @@
 //! control channel is reset with `os error 10054`. The guest image must contain
 //! the idle command, by default `/bin/sh` and `sleep`.
 //!
-//! A build embeds libkrunfw instead of requiring it on the host.
-//! Set `CAKWE_LIBKRUNFW_BIN` to embed a given library. Otherwise the
-//! build runs `zig build -Dlibkrunfw-target=<name>`, which compiles the
-//! kernel and ABI wrapper from source on an x86_64 Linux host. Other hosts
-//! need `CAKWE_LIBKRUNFW_BIN`; build every variant with
-//! `zig build -Dlibkrunfw-target=all`. [`Vm::start`] extracts the embedded
-//! copy to a cache directory and points the worker's loader search path at
-//! it. The resulting binary needs no system libkrunfw.
+//! This crate does not build or embed libkrunfw. The host needs a compatible
+//! libkrunfw, or the application can call [`VmBuilder::library_dir`] with a
+//! directory that holds the library. The worker then gets that directory on
+//! its loader search path. The `cakwe` CLI owns the bundled copy and passes
+//! the directory through the builder.
 //!
 //! # Terms
 //!
@@ -146,7 +143,6 @@ pub mod control;
 pub mod disk;
 pub mod error;
 pub mod exec;
-mod kernel;
 pub mod state;
 pub mod vm;
 #[cfg(windows)]

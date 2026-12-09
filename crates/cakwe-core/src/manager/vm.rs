@@ -2,7 +2,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cakwe_vm::{Console, ConsoleOutput, Control, DiskAttachment, Vm, VmBuilder};
 
@@ -28,15 +28,36 @@ const CONSOLE_TAIL_READ_BYTES: u64 = 64 * 1024;
 /// access at VM boot. `resources` sets the vCPU count and the guest memory.
 ///
 /// The caller maps a failure with [`start_error`] before the directory drops.
-pub(crate) fn start(
-    overlay: &Path,
-    socket: &Path,
-    console: &Path,
-    idle: Option<&[String]>,
-    network: bool,
-    resources: Resources,
-    disks: Vec<DiskAttachment>,
-) -> std::result::Result<Vm, cakwe_vm::Error> {
+pub(crate) struct VmStart<'a> {
+    /// The writable root disk.
+    pub(crate) overlay: &'a Path,
+    /// The host control socket.
+    pub(crate) socket: &'a Path,
+    /// The guest console log.
+    pub(crate) console: &'a Path,
+    /// The idle entrypoint, when the job sets one.
+    pub(crate) idle: Option<&'a [String]>,
+    /// Extra directories for the worker's loader search path.
+    pub(crate) library_dirs: &'a [PathBuf],
+    /// Enable guest network access.
+    pub(crate) network: bool,
+    /// The VM resource limits.
+    pub(crate) resources: Resources,
+    /// The attached data disks.
+    pub(crate) disks: Vec<DiskAttachment>,
+}
+
+pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Error> {
+    let VmStart {
+        overlay,
+        socket,
+        console,
+        idle,
+        library_dirs,
+        network,
+        resources,
+        disks,
+    } = start;
     let mut builder = VmBuilder::new(overlay.to_path_buf())
         .control(Control::unix_socket(socket.to_path_buf()))
         .network(network)
@@ -51,6 +72,9 @@ pub(crate) fn start(
         .disks(disks);
     if let Some(idle) = idle {
         builder = builder.idle(idle.iter().map(String::as_str));
+    }
+    for directory in library_dirs {
+        builder = builder.library_dir(directory);
     }
 
     let vm = builder.start()?;

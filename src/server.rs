@@ -51,11 +51,17 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         eprintln!("warning: the server has no token. Clients need no token.");
     }
 
-    let cakwe = CoreCakwe::builder()
+    let mut builder = CoreCakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
-        .network(!args.no_network)
-        .build()?;
+        .network(!args.no_network);
+    if let Some(directory) = cli.qemu_dir() {
+        builder = builder.qemu_dir(directory);
+    }
+    if let Some(directory) = crate::libkrunfw::directory() {
+        builder = builder.library_dir(directory);
+    }
+    let cakwe = builder.build()?;
     let service = Service {
         cakwe,
         live: Arc::new(Mutex::new(None)),

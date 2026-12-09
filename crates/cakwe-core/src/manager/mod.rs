@@ -82,6 +82,10 @@ pub struct Cakwe {
     cache_dir: PathBuf,
     idle: Option<Vec<String>>,
     network: bool,
+    /// The application-provided qemu directory for foreign workloads.
+    qemu_dir: Option<PathBuf>,
+    /// Extra directories for the VM worker's loader search path.
+    library_dirs: Vec<PathBuf>,
     agent: Arc<Agent>,
     /// The injected layers for foreign platforms, keyed by platform.
     injected: Arc<Mutex<HashMap<Platform, Arc<Agent>>>>,
@@ -94,6 +98,8 @@ impl std::fmt::Debug for Cakwe {
             .field("cache_dir", &self.cache_dir)
             .field("idle", &self.idle)
             .field("network", &self.network)
+            .field("qemu_dir", &self.qemu_dir)
+            .field("library_dirs", &self.library_dirs)
             .field("progress", &self.progress)
             .field("agent", &self.agent.digest())
             .finish_non_exhaustive()
@@ -637,7 +643,9 @@ impl Cakwe {
                     });
                 }
 
-                let emulator = emulator::resolve(&self.store, platform, binfmt).await?;
+                let emulator =
+                    emulator::resolve(&self.store, platform, binfmt, self.qemu_dir.as_deref())
+                        .await?;
                 let agent = Arc::new(Agent::with_emulator(&emulator)?);
                 if let Ok(mut map) = self.injected.lock() {
                     map.insert(platform.clone(), agent.clone());
@@ -783,15 +791,16 @@ impl Cakwe {
             .into_iter()
             .chain(snapshot::disks(&snapshots))
             .collect();
-        let vm = match vm::start(
-            &overlay,
-            &socket,
-            &console,
-            self.idle.as_deref(),
+        let vm = match vm::start(vm::VmStart {
+            overlay: &overlay,
+            socket: &socket,
+            console: &console,
+            idle: self.idle.as_deref(),
+            library_dirs: &self.library_dirs,
             network,
             resources,
             disks,
-        ) {
+        }) {
             Ok(vm) => vm,
             // Read the tail before the return drops the session directory.
             Err(source) => return Err(vm::start_error(source, &console)),
@@ -1277,6 +1286,8 @@ pub struct CakweBuilder {
     cache_dir: Option<PathBuf>,
     idle: Option<Vec<String>>,
     network: Option<bool>,
+    qemu_dir: Option<PathBuf>,
+    library_dirs: Vec<PathBuf>,
     progress: Option<Progress>,
 }
 
@@ -1346,6 +1357,29 @@ impl CakweBuilder {
         self
     }
 
+    /// Set the directory that holds qemu-user binaries for foreign workloads.
+    ///
+    /// The application owns this payload. `cakwe-core` does not build or bundle
+    /// qemu. The directory must contain `qemu-<target>-static` files, for
+    /// example `qemu-aarch64-static`. The manager checks this directory before
+    /// the environment and the host path. A missing file falls back to those
+    /// sources. The last call wins.
+    pub fn qemu_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.qemu_dir = Some(directory.into());
+        self
+    }
+
+    /// Add a directory to the VM worker's dynamic-loader search path.
+    ///
+    /// The application can use this for a runtime library such as libkrunfw.
+    /// The manager does not inspect the directory. Directories are passed to
+    /// the worker in call order, and each is prepended to the loader path, so
+    /// the last directory has the highest priority.
+    pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.library_dirs.push(directory.into());
+        self
+    }
+
     /// Set the progress sink for pull and base disk steps.
     ///
     /// The default sink drops each event. A per-call progress method
@@ -1387,6 +1421,8 @@ impl CakweBuilder {
             cache_dir,
             idle,
             network,
+            qemu_dir: self.qemu_dir,
+            library_dirs: self.library_dirs,
             agent,
             injected: Arc::new(Mutex::new(HashMap::new())),
             progress: self.progress.unwrap_or_default(),

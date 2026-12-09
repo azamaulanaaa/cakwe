@@ -70,8 +70,15 @@ pub(crate) async fn resolve(
     store: &Store,
     platform: &Platform,
     binfmt: Binfmt,
+    qemu_dir: Option<&Path>,
 ) -> Result<Emulator> {
-    resolve_with(store, platform, binfmt, configured_path(binfmt.target())).await
+    resolve_with(
+        store,
+        platform,
+        binfmt,
+        configured_path(binfmt.target(), qemu_dir),
+    )
+    .await
 }
 
 /// Resolve one emulator with an explicit host path.
@@ -137,9 +144,17 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 /// Return the host path that supplies the emulator, if any.
 ///
-/// `CAKWE_QEMU_BIN` wins over the standard names. The function checks the
-/// standard directories and then `PATH`.
-fn configured_path(target: &str) -> Option<PathBuf> {
+/// The application-provided directory wins. Then the target-specific variable,
+/// the global variable, the standard directories, and `PATH`.
+fn configured_path(target: &str, qemu_dir: Option<&Path>) -> Option<PathBuf> {
+    let name = format!("qemu-{target}-static");
+    if let Some(directory) = qemu_dir {
+        let candidate = directory.join(&name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
     let key = format!(
         "CAKWE_QEMU_{}_BIN",
         target.to_ascii_uppercase().replace('-', "_")
@@ -151,7 +166,6 @@ fn configured_path(target: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
 
-    let name = format!("qemu-{target}-static");
     for directory in ["/usr/bin", "/usr/local/bin", "/bin"] {
         let candidate = Path::new(directory).join(&name);
         if candidate.is_file() {

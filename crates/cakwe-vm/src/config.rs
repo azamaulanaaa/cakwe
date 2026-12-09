@@ -33,6 +33,9 @@ pub struct VmConfig {
     pub(crate) disks: Vec<DiskAttachment>,
     #[serde(default)]
     pub(crate) dns_servers: Vec<IpAddr>,
+    /// Extra directories for the worker's dynamic-loader search path.
+    #[serde(default)]
+    pub(crate) library_dirs: Vec<PathBuf>,
 }
 
 impl VmConfig {
@@ -125,6 +128,7 @@ impl VmBuilder {
             console: Console::new(),
             disks: Vec::new(),
             dns_servers: Vec::new(),
+            library_dirs: Vec::new(),
         }
     }
 }
@@ -154,6 +158,11 @@ impl VmConfig {
     pub fn dns_server_list(&self) -> &[IpAddr] {
         &self.dns_servers
     }
+
+    /// Return the extra directories for the worker's loader search path.
+    pub fn library_dir_list(&self) -> &[PathBuf] {
+        &self.library_dirs
+    }
 }
 
 /// Builds a [`crate::Vm`] or its [`VmConfig`].
@@ -170,6 +179,7 @@ pub struct VmBuilder {
     console: Console,
     disks: Vec<DiskAttachment>,
     dns_servers: Vec<IpAddr>,
+    library_dirs: Vec<PathBuf>,
 }
 
 impl VmBuilder {
@@ -228,6 +238,17 @@ impl VmBuilder {
         self
     }
 
+    /// Add a directory to the worker's dynamic-loader search path.
+    ///
+    /// The directory is prepended before the worker starts. This is the
+    /// generic hook for a runtime library such as libkrunfw. Add the system
+    /// default by leaving the list empty. Multiple directories are prepended
+    /// in call order, so the last directory has the highest priority.
+    pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.library_dirs.push(directory.into());
+        self
+    }
+
     /// Set the console output destinations.
     pub fn console(mut self, console: Console) -> Self {
         self.console = console;
@@ -272,6 +293,7 @@ impl VmBuilder {
             console: self.console,
             disks: self.disks,
             dns_servers: self.dns_servers,
+            library_dirs: self.library_dirs,
         };
         config.validate_structure()?;
         Ok(config)
@@ -322,6 +344,16 @@ mod tests {
             config.console().stdout_output(),
             ConsoleOutput::Null
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn includes_library_directories() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmBuilder::new("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .library_dir("/tmp/cakwe-lib")
+            .build()?;
+        assert_eq!(config.library_dir_list(), [PathBuf::from("/tmp/cakwe-lib")]);
         Ok(())
     }
 

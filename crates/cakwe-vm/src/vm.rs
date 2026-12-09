@@ -102,16 +102,6 @@ impl Vm {
         let status_file = tempfile::NamedTempFile::new()?;
 
         let executable = std::env::current_exe()?;
-        // Publish an embedded libkrunfw (when the build embedded one) to
-        // the worker's dynamic-loader search path, so the worker's
-        // by-soname load finds it without a system installation.
-        let libkrunfw_dir = match crate::kernel::embedded() {
-            Some(bytes) => Some(crate::kernel::ensure_extracted(
-                bytes,
-                crate::kernel::LIBKRUNFW_SONAME,
-            )?),
-            None => None,
-        };
         let mut command_builder = Command::new(executable);
         command_builder
             .env(WORKER_ENV, "1")
@@ -120,8 +110,8 @@ impl Vm {
             .stdin(Stdio::piped())
             .stdout(console_stdio(config.console.stdout_output())?)
             .stderr(console_stdio(config.console.stderr_output())?);
-        if let Some(dir) = &libkrunfw_dir {
-            prepend_loader_search_path(&mut command_builder, dir);
+        for directory in &config.library_dirs {
+            prepend_loader_search_path(&mut command_builder, directory);
         }
         let mut child = command_builder.spawn().map_err(Error::WorkerSpawn)?;
 
@@ -1111,9 +1101,9 @@ fn path_str(path: &Path) -> Result<&str> {
 
 /// Put `dir` first on the worker child's loader search path.
 ///
-/// libkrun loads libkrunfw by bare soname, so the directory holding
-/// the extracted embedded copy must win the search: `LD_LIBRARY_PATH`
-/// on Linux, `DYLD_LIBRARY_PATH` on macOS, and `PATH` on Windows
+/// A runtime library can load by bare soname, so the application directory
+/// must win the search: `LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH`
+/// on macOS, and `PATH` on Windows
 /// (LoadLibrary searches PATH after the executable directory, and the
 /// worker is a re-exec of this executable, whose directory normally
 /// holds no libkrunfw.dll).

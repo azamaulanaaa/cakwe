@@ -96,9 +96,10 @@
 //! the host architecture. A job with `linux/<host architecture>` runs natively.
 //! A job with another platform, such as `linux/arm64` on an x86_64 host, pulls
 //! that manifest and runs its programs under qemu-user. The manager injects a
-//! static qemu binary into the base disk and registers it in `binfmt_misc`
-//! before the first step. Set `CAKWE_QEMU_<TARGET>_BIN` or `CAKWE_QEMU_BIN` to
-//! choose the host binary, or install `qemu-<target>-static`.
+//! qemu binary supplied by the application into the base disk and registers it
+//! in `binfmt_misc` before the first step. Set [`CakweBuilder::qemu_dir`],
+//! `CAKWE_QEMU_<TARGET>_BIN`, or `CAKWE_QEMU_BIN` to choose the binary.
+//! `cakwe-core` does not build or bundle qemu.
 //!
 //! Use [`Cakwe::pull_with`] with [`PullOptions`] to index a foreign manifest
 //! without running it. A foreign image can be listed and removed without the
