@@ -388,7 +388,7 @@ fn artifact_arch(data: &[u8]) -> Option<Arch> {
             };
         }
     }
-    if data.len() >= 8 && &data[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
+    if data.len() >= 8 && data[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
         let cpu = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
         return match cpu {
             0x0100_0007 => Some(Arch::X86_64),
