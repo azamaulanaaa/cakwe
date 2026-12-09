@@ -251,6 +251,12 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                     progress_sink.report(&progress_event);
                 }
             }
+            Some(pb::run_job_event::Event::StepStarted(started)) => {
+                let started = wire::step_started_from_proto(started);
+                let program = program_for(started.index, &programs);
+                let label = step_label(&started.name, program);
+                printer.start(started.index, &label);
+            }
             Some(pb::run_job_event::Event::StepFinished(finished)) => {
                 let report = finished.report.map(wire::step_report_from_proto);
                 if report.is_some() {
@@ -273,12 +279,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
             }
             Some(pb::run_job_event::Event::StepOutputChunk(wire_chunk)) => {
                 let (chunk, name) = wire::step_output_chunk_from_proto(wire_chunk);
-                let program = chunk
-                    .index
-                    .checked_sub(1)
-                    .and_then(|index| programs.get(usize::try_from(index).unwrap_or(usize::MAX)))
-                    .map(String::as_str)
-                    .unwrap_or_default();
+                let program = program_for(chunk.index, &programs);
                 let label = step_label(&name, program);
                 printer.chunk(chunk.index, &label, chunk.stream, &chunk.data)?;
             }
@@ -308,12 +309,26 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
 fn job_finished_lines(report: &cakwe_core::JobReport, seen_step_report: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if !seen_step_report {
-        for step in &report.steps {
-            lines.push(crate::monitor::format_step_report(step));
+        for (position, step) in report.steps.iter().enumerate() {
+            let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
+            lines.push(crate::monitor::format_step_report(
+                step,
+                index,
+                &step.step_name,
+            ));
         }
     }
     lines.push(crate::monitor::format_job_report(report));
     lines
+}
+
+/// Return the step program for the one-based `index`, or an empty string.
+fn program_for(index: u32, programs: &[String]) -> &str {
+    index
+        .checked_sub(1)
+        .and_then(|index| programs.get(usize::try_from(index).unwrap_or(usize::MAX)))
+        .map(String::as_str)
+        .unwrap_or_default()
 }
 
 /// Format the step label from the config name and the program.
@@ -681,7 +696,7 @@ mod tests {
 
         assert_eq!(lines.len(), 2, "lines: {lines:?}");
         assert!(
-            lines[0].starts_with("[cakwe] step build "),
+            lines[0].starts_with("[cakwe] step 1 (build): "),
             "first line: {}",
             lines[0]
         );

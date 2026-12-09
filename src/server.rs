@@ -334,8 +334,10 @@ impl CakweService for Service {
             }
             let mut index = 0_u32;
             let event_names = Arc::new(names);
+            let start_names = event_names.clone();
             let chunk_names = event_names.clone();
             let step_events = events.clone();
+            let start_events = step_events.clone();
             let sample_events = events.clone();
             let chunk_events = events.clone();
             let progress_events = events.clone();
@@ -352,6 +354,22 @@ impl CakweService for Service {
                 .run_with(
                     &job,
                     RunOptions::new()
+                        .on_step_start(move |started| {
+                            let name = start_names
+                                .get(
+                                    usize::try_from(started.index.saturating_sub(1))
+                                        .unwrap_or(usize::MAX),
+                                )
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut wire_started = wire::step_started_to_proto(&started);
+                            wire_started.name = name;
+                            let event = pb::RunJobEvent {
+                                event: Some(pb::run_job_event::Event::StepStarted(wire_started)),
+                            };
+                            let sent = start_events.blocking_send(Ok(event));
+                            let _ = sent;
+                        })
                         .on_step(move |finished_step| {
                             index += 1;
                             let name = event_names

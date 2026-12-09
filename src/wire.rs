@@ -12,8 +12,8 @@ use std::time::Duration;
 use cakwe_config::CakweConfig;
 use cakwe_core::{
     BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome,
-    OutputStream, ProgressEvent, Resources, SnapshotMount, Step, StepOutputChunk, StepReport,
-    StepResult, VmMonitorSample, Volume, VolumeMount, VolumeName,
+    OutputStream, ProgressEvent, Resources, SnapshotMount, StartedStep, Step, StepOutputChunk,
+    StepReport, StepResult, VmMonitorSample, Volume, VolumeMount, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -252,6 +252,19 @@ fn env_to_proto(env: &[(String, String)]) -> Vec<cakwe_proto::pb::EnvEntry> {
 /// `u64` range converts to `u64::MAX` milliseconds.
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Convert one core started step to a wire started step.
+pub(crate) fn step_started_to_proto(step: &StartedStep) -> cakwe_proto::pb::StepStarted {
+    cakwe_proto::pb::StepStarted {
+        index: step.index,
+        name: step.name.clone(),
+    }
+}
+
+/// Convert one wire started step to a core started step.
+pub(crate) fn step_started_from_proto(step: cakwe_proto::pb::StepStarted) -> StartedStep {
+    StartedStep::new(step.index, step.name)
 }
 
 /// Convert one step result to a wire step result.
@@ -888,11 +901,13 @@ mod tests {
         job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto, progress_from_proto,
         progress_to_proto, resources_from_proto, step_output_chunk_from_proto,
         step_output_chunk_to_proto, step_report_from_proto, step_report_to_proto,
+        step_started_from_proto, step_started_to_proto,
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
     use cakwe_core::{
-        Job, OutputStream, ProgressEvent, Resources, SnapshotMount, Step, VolumeMount, VolumeName,
+        Job, OutputStream, ProgressEvent, Resources, SnapshotMount, StartedStep, Step, VolumeMount,
+        VolumeName,
     };
 
     #[test]
@@ -1221,6 +1236,18 @@ mod tests {
             let back = step_output_chunk_to_proto(&chunk, &name);
             assert_eq!(back, *wire, "chunk must round-trip: {wire:?}");
         }
+    }
+
+    #[test]
+    fn step_started_round_trips_through_the_wire() {
+        let started = StartedStep::new(2, "build");
+
+        let wire = step_started_to_proto(&started);
+        let back = step_started_from_proto(wire);
+
+        assert_eq!(back, started, "the started step must round-trip");
+        assert_eq!(back.index, 2);
+        assert_eq!(back.name, "build");
     }
 
     #[test]

@@ -25,8 +25,8 @@ use object_store::local::LocalFileSystem;
 
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
-    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
-    VolumeMount,
+    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
+    StepOutputChunk, VolumeMount,
 };
 use crate::monitoring::{StepReport, VmMonitorSample};
 use crate::resource::{
@@ -901,6 +901,7 @@ impl Cakwe {
         let RunOptions {
             image_id,
             on_step,
+            on_step_start,
             on_sample,
             on_output,
             progress,
@@ -941,6 +942,7 @@ impl Cakwe {
                 resources: job.resources,
                 sinks: JobSinks {
                     on_step,
+                    on_step_start,
                     on_sample: on_sample.map(monitor_sample_sink),
                     on_output,
                     progress,
@@ -1036,10 +1038,11 @@ impl Cakwe {
         let mut failed = false;
 
         for (position, step) in steps.iter().enumerate() {
-            current_step.store(
-                u32::try_from(position + 1).unwrap_or(u32::MAX),
-                Ordering::Relaxed,
-            );
+            let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
+            current_step.store(index, Ordering::Relaxed);
+            if let Some(on_step_start) = sinks.on_step_start.as_mut() {
+                on_step_start(StartedStep::new(index, step.label()));
+            }
             let reports_before = session.step_reports().len();
             let result = session.exec(step)?;
             let step_failed = !result.success();
@@ -1099,6 +1102,7 @@ impl PullOptions {
 pub struct RunOptions {
     image_id: Option<ImageId>,
     on_step: Option<StepSink>,
+    on_step_start: Option<StartSink>,
     on_sample: Option<Box<dyn FnMut(VmMonitorSample) + Send>>,
     on_output: Option<Box<dyn FnMut(StepOutputChunk) + Send>>,
     progress: Option<Progress>,
@@ -1124,6 +1128,15 @@ impl RunOptions {
     /// for long and must not panic. The last callback wins.
     pub fn on_step(mut self, callback: impl FnMut(FinishedStep) + Send + 'static) -> Self {
         self.on_step = Some(Box::new(callback));
+        self
+    }
+
+    /// Call `callback` before each step starts.
+    ///
+    /// The callback runs on the thread that runs the steps. It must not block
+    /// for long and must not panic. The last callback wins.
+    pub fn on_step_start(mut self, callback: impl FnMut(StartedStep) + Send + 'static) -> Self {
+        self.on_step_start = Some(Box::new(callback));
         self
     }
 
@@ -1160,12 +1173,16 @@ impl std::fmt::Debug for RunOptions {
             .debug_struct("RunOptions")
             .field("image_id", &self.image_id)
             .field("on_step", &self.on_step.is_some())
+            .field("on_step_start", &self.on_step_start.is_some())
             .field("on_sample", &self.on_sample.is_some())
             .field("on_output", &self.on_output.is_some())
             .field("progress", &self.progress.is_some())
             .finish()
     }
 }
+
+/// The callback that receives each started step before the step runs.
+type StartSink = Box<dyn FnMut(StartedStep) + Send>;
 
 /// The callback that receives each finished step as the step finishes.
 type StepSink = Box<dyn FnMut(FinishedStep) + Send>;
@@ -1191,6 +1208,8 @@ type OutputCallback = Arc<Mutex<Option<Box<dyn FnMut(StepOutputChunk) + Send>>>>
 /// The callbacks for one job run.
 #[derive(Default)]
 struct JobSinks {
+    /// The callback for each started step.
+    on_step_start: Option<StartSink>,
     /// The callback for each finished step.
     on_step: Option<StepSink>,
     /// The callback for each measured sample.

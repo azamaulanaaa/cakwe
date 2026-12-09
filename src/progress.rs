@@ -72,6 +72,9 @@ pub(crate) struct TerminalProgress {
     state: Mutex<State>,
     /// The lock for every write to the terminal. Take it before the state lock.
     terminal_lock: Arc<Mutex<()>>,
+    /// The app lines captured in tests.
+    #[cfg(test)]
+    capture: Mutex<Vec<String>>,
 }
 
 impl TerminalProgress {
@@ -96,6 +99,8 @@ impl TerminalProgress {
             verbose,
             state: Mutex::new(State::default()),
             terminal_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            capture: Mutex::new(Vec::new()),
         }
     }
 
@@ -137,8 +142,21 @@ impl TerminalProgress {
         self.print_line_locked(&state, line);
     }
 
+    /// Return the app lines that the renderer captured in tests.
+    #[cfg(test)]
+    pub(crate) fn captured_lines(&self) -> Vec<String> {
+        match self.capture.lock() {
+            Ok(lines) => lines.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Print one finished line with the state lock held.
     fn print_line_locked(&self, state: &State, line: &str) {
+        #[cfg(test)]
+        if let Ok(mut capture) = self.capture.lock() {
+            capture.push(line.to_owned());
+        }
         let width = terminal_width();
         let mut stderr = std::io::stderr().lock();
         if self.mode == Mode::Animated

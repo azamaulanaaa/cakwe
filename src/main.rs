@@ -291,9 +291,11 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let printer = std::sync::Arc::new(std::sync::Mutex::new(output::StepPrinter::new(
         renderer.clone(),
     )));
+    let start_printer = printer.clone();
     let chunk_printer = printer.clone();
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
+    let start_error = print_error.clone();
     let callback_error = print_error.clone();
     let chunk_error = print_error.clone();
     let labels: Vec<String> = job
@@ -307,6 +309,20 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .run_with(
             &job,
             RunOptions::new()
+                .on_step_start(move |started| {
+                    let printed: Result<()> = match start_printer.lock() {
+                        Ok(mut printer) => {
+                            printer.start(started.index, &started.name);
+                            Ok(())
+                        }
+                        Err(_) => Err(Error::Io(std::io::Error::other(
+                            "the step printer lock is poisoned",
+                        ))),
+                    };
+                    if let Err(error) = printed {
+                        record_print_error(&start_error, error);
+                    }
+                })
                 .on_step(move |finished| {
                     live_index += 1;
                     let label = live_index

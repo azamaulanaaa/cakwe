@@ -185,8 +185,8 @@ pub use cakwe_image::{Platform, WorkloadError};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use job::{
-    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, Step, StepOutputChunk,
-    StepResult, VolumeMount,
+    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
+    StepOutputChunk, StepResult, VolumeMount,
 };
 pub use manager::{AsyncVmSession, Cakwe, CakweBuilder, PullOptions, RunOptions, VmSession};
 pub use monitoring::{

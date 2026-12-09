@@ -184,6 +184,7 @@ message RunJobEvent {
     MonitorSample monitor_sample = 4;
     ProgressEvent progress = 5;
     StepOutputChunk step_output_chunk = 6;
+    StepStarted step_started = 7;
   }
 }
 
@@ -246,6 +247,13 @@ message ProgressEvent {
   bool image_existed = 15;
   uint64 virtual_bytes = 16;
   uint64 stored_bytes = 17;
+}
+
+// One started step. The index is the 1-based step position.
+// An old server sends no start event.
+message StepStarted {
+  uint32 index = 1;
+  string name = 2;
 }
 
 // One finished step. The index is the 1-based step position.

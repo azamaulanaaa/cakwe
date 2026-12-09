@@ -499,6 +499,29 @@ impl FinishedStep {
     }
 }
 
+/// One started step.
+///
+/// The index is the one-based step position in the job.
+/// The name is the step label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StartedStep {
+    /// The one-based step position.
+    pub index: u32,
+    /// The step label.
+    pub name: String,
+}
+
+impl StartedStep {
+    /// Create a started step from the index and the name.
+    pub fn new(index: u32, name: impl Into<String>) -> Self {
+        Self {
+            index,
+            name: name.into(),
+        }
+    }
+}
+
 /// One guest stream that a step writes to.
 ///
 /// The enum is `#[non_exhaustive]`. The crate can add a stream later.

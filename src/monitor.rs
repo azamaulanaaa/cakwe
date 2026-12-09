@@ -80,9 +80,10 @@ pub(crate) fn format_sample(sample: &VmMonitorSample) -> String {
 
 /// Format one step report as one line.
 ///
+/// The line uses the same `step N (label)` identity as the step block.
 /// The storage field lists each mount delta in GiB.
 /// The storage field is absent without mount data.
-pub(crate) fn format_step_report(report: &StepReport) -> String {
+pub(crate) fn format_step_report(report: &StepReport, index: u32, label: &str) -> String {
     let storage = if report.mounts.is_empty() {
         String::new()
     } else {
@@ -94,8 +95,7 @@ pub(crate) fn format_step_report(report: &StepReport) -> String {
         format!(" storage: {}", parts.join(", "))
     };
     format!(
-        "[cakwe] step {} time={}s cpu={}s cpu-peak={:.1}% ram-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB{storage}",
-        report.step_name,
+        "[cakwe] step {index} ({label}): time={}s cpu={}s cpu-peak={:.1}% ram-peak={:.2}GiB net={:.2}GiB disk-io={:.2}GiB{storage}",
         seconds(report.time_taken),
         cpu_seconds(report.cpu_seconds),
         report.cpu_peak_percent,
@@ -311,8 +311,8 @@ mod tests {
     #[test]
     fn formats_a_step_report_line() {
         assert_eq!(
-            format_step_report(&step_report()),
-            "[cakwe] step build time=12.5s cpu=3.00s cpu-peak=75.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB"
+            format_step_report(&step_report(), 1, "build"),
+            "[cakwe] step 1 (build): time=12.5s cpu=3.00s cpu-peak=75.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB"
         );
     }
 
@@ -383,8 +383,8 @@ mod tests {
         }];
         let with_mount = step_report_from_proto(wire_step);
         assert_eq!(
-            format_step_report(&with_mount),
-            "[cakwe] step build time=12.5s cpu=3.00s cpu-peak=75.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB storage: /cache +0.50GiB"
+            format_step_report(&with_mount, 2, "build"),
+            "[cakwe] step 2 (build): time=12.5s cpu=3.00s cpu-peak=75.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB storage: /cache +0.50GiB"
         );
     }
 
