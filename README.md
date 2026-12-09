@@ -17,7 +17,7 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 
 ## Requirements
 
-- Your host must run Linux (x86_64 or arm64) with KVM, macOS (arm64) with HVF, or Windows (x86_64 or arm64) with the Windows Hypervisor Platform (Windows support is compile-checked; the VM layer follows smolvm's approach of AF_UNIX over WinSock). Builds embed libkrunfw by default. The build downloads the pinned library for your target. The download is SHA-256 verified. Set `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` to embed a locally built library instead. Build all variants from source with `scripts/build-libkrunfw.sh`. With either setting, cakwe embeds the library — no system libkrunfw needed at runtime.
+- Your host must run Linux (x86_64 or arm64) with KVM, or macOS (arm64) with HVF. AArch64 Linux and Windows build with a warning; their VMs do not reach the guest control server. On Windows, the ext4 formatter cannot build the root disk: it treats the root path component as a child name and stops with `the ext4 formatter stopped with an error: / not found`. The libkrun/WHP VM path also does not boot a guest: the guest never reaches the agent and the control channel is reset with `An existing connection was forcibly closed by the remote host. (os error 10054)`. The Windows libkrunfw artifacts are not published either. Builds embed libkrunfw. Set `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` to embed a given library. Otherwise the build runs `zig build -Dlibkrunfw-target=<name>` for every known target. The build cross-builds from an x86_64 Linux host; any other host needs `CAKWE_LIBKRUNFW_BIN`. With either path, cakwe embeds the library — no system libkrunfw needed at runtime.
 - You need Rust 1.89 or newer to build cakwe.
 - Add the musl target for the embedded guest agent: `rustup target add x86_64-unknown-linux-musl`.
 - Use your host architecture in the target name.
@@ -25,26 +25,113 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 
 ### The embedded libkrunfw library
 
-Every build embeds a libkrunfw library. Docs.rs builds are the only exception. Docs.rs has no network access. The build downloads the pinned library for your target by default. The build verifies the SHA-256 sum before it embeds the library. A mismatch fails the build.
+Every non-docs build embeds a libkrunfw library. Docs.rs builds are the only exception: they build documentation only and embed nothing.
 
-Pinned artifacts exist for these targets:
+The build takes the library from one of two sources:
 
-- Linux x86_64 (`libkrunfw-x86_64-linux.so.6.0.0`)
-- Linux arm64 (`libkrunfw-aarch64-linux.so.6.0.0`)
-- Windows x86_64 (`libkrunfw-x86_64-windows.dll`)
-- Windows arm64 (`libkrunfw-aarch64-windows.dll`)
-- macOS arm64 (`libkrunfw-aarch64-macos.dylib`)
+1. `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` embeds that file.
+2. Otherwise, for a known target on an x86_64 Linux host, the build runs `zig build -Dlibkrunfw-target=<name>`. It compiles the guest kernel and the libkrunfw ABI from source with Zig, then caches the result under `target/libkrunfw-zig/`.
 
-Set `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` to embed a locally built library instead. Set `CAKWE_LIBKRUNFW_URL_BASE` to download from a mirror. The mirror must serve the exact file names above.
-
-Build all variants from source with the helper script:
+To build a library yourself and pass it in:
 
 ```sh
-git clone https://github.com/containers/libkrunfw libkrunfw
-LIBKRUNFW_DIR=./libkrunfw ./scripts/build-libkrunfw.sh
+zig build --build-file tools/libkrunfw-zig/build.zig \
+  -Dlibkrunfw-target=linux-aarch64 --prefix dist/libkrunfw
+CAKWE_LIBKRUNFW_BIN=dist/libkrunfw/lib/libkrunfw-aarch64-linux.so.6.0.0 \
+  cargo build --release
 ```
 
-The script writes the artifacts to `dist/libkrunfw/`. It also writes `dist/libkrunfw/SHA256SUMS`. Publish the artifacts at the download location. Update the pinned hashes in `crates/cakwe-vm/build.rs`. The script needs a kernel build toolchain. It needs GCC for the kernel builds. It needs mingw-w64 for the Windows x86_64 link. It needs clang and lld for the arm64 and macOS links.
+The Zig driver writes the library to `<prefix>/lib/`. It needs an x86_64 Linux host, because every variant is cross-built there.
+
+### Zig source build (all targets)
+
+`tools/libkrunfw-zig/build.zig` is the default source build. Run it from the repository root with `--build-file`, or from its directory. It drives the Zig library in `tools/libkrunfw-zig`: Kbuild compiles the guest kernel, and Zig links the libkrunfw ABI. It builds x86_64 Linux and Windows, plus experimental arm64 Linux, Windows, and macOS libraries. It needs Zig 0.17.x, the kernel build tools (`make`, `gcc`, `bison`, `flex`, `bc`, `libelf-dev`, `libssl-dev`), binutils (`nm`, `objcopy`, `objdump`, `readelf`, `strip`), and `aarch64-linux-gnu` binutils for the arm64 targets. Every variant is cross-built from an x86_64 Linux host.
+
+The build runs automatically when `CAKWE_LIBKRUNFW_BIN` is unset. To build it explicitly and reuse it:
+
+```sh
+mise install
+zig build --build-file tools/libkrunfw-zig/build.zig
+CAKWE_LIBKRUNFW_BIN=zig-out/lib/libkrunfw.so.6.0.0 \
+  cargo build --release
+```
+
+The driver caches the kernel image and the library. Set `FORCE=1` to rebuild. Kbuild still uses system binutils, and Zig 0.17 cannot parse `-fpatchable-function-entry=N,M`, so call padding is disabled.
+
+Select another target with `-Dlibkrunfw-target`:
+
+```sh
+zig build --build-file tools/libkrunfw-zig/build.zig -Dlibkrunfw-target=windows
+zig build --build-file tools/libkrunfw-zig/build.zig -Dlibkrunfw-target=linux-aarch64
+zig build --build-file tools/libkrunfw-zig/build.zig -Dlibkrunfw-target=windows-aarch64
+zig build --build-file tools/libkrunfw-zig/build.zig -Dlibkrunfw-target=macos-aarch64
+zig build --build-file tools/libkrunfw-zig/build.zig -Dlibkrunfw-target=all
+```
+
+`all` builds the kernel once per target. The first build for a target takes several minutes; later builds reuse the cache. No bash script is part of the build. Kbuild still runs through `make`, whose recipes use `/bin/sh`.
+
+The arm64 targets are experimental: the libraries compile and export ABI 6, but no VM boot has been validated. AArch64 Linux, macOS, and Windows are experimental warnings; see Cross-compiling for the test results.
+
+## Cross-compiling
+
+Cross-builds use `cargo zigbuild` from an x86_64 Linux host. `mise install` provides `cargo-zigbuild` together with Rust and Zig.
+
+| Target | Build | Runtime |
+|---|---|---|
+| x86_64 Linux, glibc | Works | Tested (VM boot) |
+| Linux musl host targets | Blocked at compile time | Not applicable |
+| arm64 Linux, glibc | Experimental warning; nested linker below | Fails: control server did not answer, even with a 600s timeout |
+| arm64 macOS | Experimental warning; build on macOS | Not tested; no build or runtime success yet |
+| x86_64 Windows | Experimental warning | Fails at VM start (`os error 10054`) with WHP enabled |
+| arm64 Windows | Experimental warning | Not tested |
+
+Musl host targets are blocked in `crates/cakwe-vm/build.rs`. The default musl target is fully static, and libkrun loads libkrunfw with `dlopen`; static musl does not support dynamic loading. Alpine OCI images are unaffected: cakwe still injects a static musl agent into the guest. A dynamic musl host build was verified experimentally, but it is not a supported target.
+
+A successful build is not runtime validation. x86_64 Linux glibc boots and passes the examples. On a real aarch64 host, the glibc build starts the VM, but the guest control server never answers; a build with a 600-second control timeout failed the same way. On a real Windows host with WHP enabled, the build pulls the image, then fails at VM start with `os error 10054`; the guest console produced no output. macOS has no successful build or runtime test yet and must be built on a Mac.
+
+```sh
+cargo zigbuild --target x86_64-unknown-linux-gnu
+```
+
+The arm64 glibc cross-build also builds static arm64-musl guest helpers inside `cakwe-core` and `krun-init-blob`. Point their linker and compiler at the musl wrapper that `cargo-zigbuild` generates:
+
+```sh
+cargo zigbuild --target aarch64-unknown-linux-musl -p cakwe-agent   # generates the wrapper
+w=$(find ~/.cache/cargo-zigbuild -name 'zigcc-aarch64-unknown-linux-musl-*.sh' -print -quit)
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$w \
+  CC_aarch64_unknown_linux_musl=$w \
+  AR_aarch64_unknown_linux_musl="zig ar" \
+  cargo zigbuild --target aarch64-unknown-linux-gnu
+```
+
+The wrapper path is local to the cargo-zigbuild cache and version. Rerun the musl helper build after upgrading cargo-zigbuild.
+
+### macOS
+
+Build cakwe on an arm64 macOS host. A Linux host cannot resolve the `Hypervisor` framework that `libkrun` links. The libkrunfw dylib itself is cross-built on Linux:
+
+```sh
+zig build --build-file tools/libkrunfw-zig/build.zig \
+  -Dlibkrunfw-target=macos-aarch64 --prefix dist/libkrunfw
+```
+
+Copy `dist/libkrunfw/lib/libkrunfw-aarch64-macos.dylib` to the Mac, then build there:
+
+```sh
+CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw-aarch64-macos.dylib cargo build --release
+```
+
+The libkrunfw source build only runs on x86_64 Linux hosts. That is why the Mac build uses a prebuilt library instead of `zig build`.
+
+macOS remains an experimental warning: no macOS build or runtime has succeeded yet.
+
+### Windows
+
+Windows builds with a warning. The libkrun/WHP guest path does not boot a guest, so do not treat a Windows binary as usable.
+
+On a real Windows host, the build pulls the image, then fails at VM start with `An existing connection was forcibly closed by the remote host. (os error 10054)`. The failure is in the WHP guest path, not in packaging or permissions.
+
+The test host had Windows Hypervisor Platform enabled (`HypervisorPlatform` enabled, `HypervisorPresent` true, `hypervisorlaunchtype` Auto). The failure still occurred with WHP enabled, and the guest console produced no output. This rules out host virtualization configuration as the cause. No cakwe-side fix is applied or known; the remaining work is in the libkrun/WHP guest boot path.
 
 ## Quickstart
 
@@ -265,3 +352,5 @@ cargo deny check         # advisories, bans, licenses, and sources with all feat
 ## License
 
 This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
+
+The libkrunfw library and the Zig build driver are LGPL-2.1-only. The bundled guest kernel is GPL-2.0-only. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

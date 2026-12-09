@@ -1,0 +1,26 @@
+libkrunfw Zig build driver
+==========================
+
+This directory contains a Zig build driver for libkrunfw.
+
+License
+-------
+
+The library code and the build driver are licensed under LGPL-2.1-only.
+See LICENSE.
+
+The bundled guest kernel is GPL-2.0-only. As stated by libkrunfw, the library
+stores the kernel image but does not execute code from it, so the library is
+not a derivative work of the Linux kernel.
+
+Upstream
+--------
+
+Target matrix, kernel configuration names, kernel tarball pin, libkrunfw ref
+and commit, and the ABI contract come from libkrunfw v6.0.0:
+
+  https://github.com/containers/libkrunfw
+  commit 0197bbc420fdeed30831065ee83bc7450e23db03
+
+`bundle.zig` ports `bin2cbundle.py`. `abi.zig` ports the libkrunfw C ABI
+wrapper. Keep the upstream license and attribution when you change them.

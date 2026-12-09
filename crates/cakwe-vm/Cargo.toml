@@ -24,9 +24,3 @@ thiserror = "2"
 [target.'cfg(windows)'.dependencies]
 krun-init-common = { package = "krun-init-common", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef" }
 socket2 = "0.6"
-
-# Build-time only: download and hash-verify the pinned libkrunfw artifact
-# when CAKWE_LIBKRUNFW_DOWNLOAD is set (see build.rs).
-[build-dependencies]
-sha2 = "0.10"
-ureq = { version = "3", default-features = false, features = ["rustls"] }

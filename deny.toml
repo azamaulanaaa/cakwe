@@ -22,6 +22,10 @@ ignore = []
 [licenses]
 # Only accept licenses that are permissive or that this workspace already
 # depends on. Anything else requires an explicit exception or clarification.
+#
+# The libkrunfw Zig driver and the embedded library are LGPL-2.1-only, and the
+# guest kernel is GPL-2.0-only. They are not Cargo dependencies, so this check
+# never sees them. See THIRD_PARTY_LICENSES.md.
 allow = [
     "0BSD",
     "Apache-2.0",

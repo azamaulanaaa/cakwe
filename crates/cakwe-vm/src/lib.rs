@@ -107,17 +107,19 @@
 //!
 //! # Requirements
 //!
-//! The host needs KVM and `libkrunfw` on Linux, HVF on macOS, or the
-//! Windows Hypervisor Platform on Windows. The guest image must contain
+//! The host needs KVM and `libkrunfw` on Linux, or HVF on macOS. Windows builds
+//! with a warning: the libkrun/WHP VM path does not boot a guest, and the
+//! control channel is reset with `os error 10054`. The guest image must contain
 //! the idle command, by default `/bin/sh` and `sleep`.
 //!
-//! A build can embed libkrunfw instead of requiring it on the host.
-//! Builds download the pinned library for the target by default. The
-//! download is SHA-256 verified. Set `CAKWE_LIBKRUNFW_BIN` to embed a
-//! locally built library instead. [`Vm::start`] extracts the embedded
-//! copy to a cache directory and points the worker's loader search
-//! path at it. The resulting binary needs no system libkrunfw. Build every variant from source with
-//! `scripts/build-libkrunfw.sh`.
+//! A build embeds libkrunfw instead of requiring it on the host.
+//! Set `CAKWE_LIBKRUNFW_BIN` to embed a given library. Otherwise the
+//! build runs `zig build -Dlibkrunfw-target=<name>`, which compiles the
+//! kernel and ABI wrapper from source on an x86_64 Linux host. Other hosts
+//! need `CAKWE_LIBKRUNFW_BIN`; build every variant with
+//! `zig build -Dlibkrunfw-target=all`. [`Vm::start`] extracts the embedded
+//! copy to a cache directory and points the worker's loader search path at
+//! it. The resulting binary needs no system libkrunfw.
 //!
 //! # Terms
 //!
@@ -128,6 +130,15 @@
 //! - A *worker* is the child process that runs libkrun.
 //! - An *entrypoint* is the idle process that keeps the guest alive.
 //! - *vsock* is the virtual socket that carries guest control messages.
+
+/// The build-time libkrunfw platform status.
+///
+/// See the status table in `crates/cakwe-vm/build.rs`. The value is one of
+/// `tested`, `experimental`, `blocked`, or `unsupported`.
+pub const LIBKRUNFW_PLATFORM_STATUS: &str = match option_env!("CAKWE_LIBKRUNFW_PLATFORM_STATUS") {
+    Some(status) => status,
+    None => "unknown",
+};
 
 pub mod config;
 pub mod console;
