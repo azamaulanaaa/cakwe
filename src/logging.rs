@@ -49,6 +49,7 @@
 //!   `mount_deltas`. The `mount_deltas` text holds `path=delta`
 //!   entries. A comma joins the entries.
 //! - `job_finished`: `exit_code`, `steps`, and `duration_ms`.
+//! - `job_queued`: `reason`. An empty reason names the resources.
 //! - `job_report`: `time_taken_ms`, `cpu_seconds_ms`,
 //!   `cpu_percent_avg`, `cpu_peak_percent`, `ram_peak_bytes`,
 //!   `ram_peak_step`, `net_rx_bytes`, `net_tx_bytes`,
@@ -729,6 +730,23 @@ pub(crate) fn emit_job_finished(
         steps = steps,
         duration_ms = duration_ms,
         "job_finished"
+    );
+}
+
+/// Emit one queued job notice for admission waiting.
+///
+/// The server emits the event from the queued callback. The client
+/// emits the event from the queued wire event. The UI layer renders
+/// one wait line. An empty reason names the resources.
+pub(crate) fn emit_job_queued(parent: Option<&Span>, reason: &str) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "job_queued",
+        target: UI_TARGET,
+        parent: parent,
+        reason = %sanitize(reason),
+        "job_queued"
     );
 }
 
@@ -1649,6 +1667,15 @@ where
                 self.renderer
                     .print_line(&crate::monitor::format_job_report(&report));
             }
+            "job_queued" => {
+                let reason = fields.text("reason");
+                let line = if reason.is_empty() {
+                    "queued: waiting for resources".to_owned()
+                } else {
+                    format!("queued: waiting for {reason}")
+                };
+                self.renderer.print_line(&line);
+            }
             "job_finished" | "step_output" => {}
             "export_skipped_warning" => {
                 self.renderer.print_line(&format!(
@@ -1672,10 +1699,10 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        LogMode, UiLayer, emit_error, emit_export_skipped_warning, emit_job_report, emit_progress,
-        emit_rpc_finished, emit_server_started, emit_step_finished, emit_step_report,
-        emit_step_started, emit_step_stderr_header, emit_step_truncated, resolve_directive,
-        server_fmt_layer,
+        LogMode, UiLayer, emit_error, emit_export_skipped_warning, emit_job_queued,
+        emit_job_report, emit_progress, emit_rpc_finished, emit_server_started, emit_step_finished,
+        emit_step_report, emit_step_started, emit_step_stderr_header, emit_step_truncated,
+        resolve_directive, server_fmt_layer,
     };
     use crate::progress::{Mode, TerminalProgress};
 
@@ -1899,6 +1926,25 @@ mod tests {
                 "cakwe: cli.missing_image: the run command has no image",
                 "cakwe-vm: vm.krun: the worker stopped",
                 "warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_the_queued_wait_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_job_queued(None, "resources");
+            emit_job_queued(None, "volume cache");
+            emit_job_queued(None, "");
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "queued: waiting for resources",
+                "queued: waiting for volume cache",
+                "queued: waiting for resources",
             ]
         );
     }

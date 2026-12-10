@@ -193,6 +193,8 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 
 The address can also come from `CAKWE_ADDR`, the token from `CAKWE_TOKEN`. Set the token with the global `--token` or with `serve --token`; if both are set, the values must match. Cakwe refuses a non-loopback listen address with no token. `cakwe validate` always runs locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
 
+Admission uses the host CPU and memory budget. A job that exceeds the budget fails at once. A job that fits later waits with no timeout. A job also waits while another job holds a named volume. Use `--max-vcpus`, `--max-memory-mib`, `--max-jobs`, and `--max-queued-jobs` to set operator limits. Use `--admission-mode fail-fast` to return an error instead of a wait. Use `--admission-mode unlimited` to skip admission. The server default allows one concurrent job. Volume export still fails at once when a job holds the volume.
+
 ## Command reference
 
 Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `-q`/`--quiet`, `--verbose`.
@@ -209,7 +211,7 @@ Pull and first-run preparation print progress to standard error: each layer show
 | `volume create\|ls\|inspect\|rm\|export` | Manage durable volumes |
 | `cache ls\|rm\|prune` | List, remove, or prune the prepared base disk cache |
 | `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |
-| `serve [--listen ADDR] [--no-network] [--token TOKEN]` | Start the job server (default `127.0.0.1:50051`) |
+| `serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE]` | Start the job server (default `127.0.0.1:50051`) |
 | `completions SHELL` | Print a shell completion script for `SHELL` to standard output |
 
 Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=value` (repeatable), `--env-file FILE` (repeatable), `--env-unset NAME`, `-w`/`--workdir PATH`, `--timeout DURATION`, `-v`/`--volume NAME:/path`, `--data-dir HOSTDIR:/path` (repeatable), `--platform OS/ARCH`, `--network`/`--no-network` (network is on by default).
@@ -238,7 +240,7 @@ The `apt` package names below are Debian 13 names. Debian 13 is the reference sy
 
 ### Prerequisites: system packages for libkrunfw
 
-`cargo-zigbuild build --release` automatically compiles libkrunfw from source: `build.rs` runs `zig build -Dlibkrunfw-target=<rust-target>` with the Rust `TARGET` triple. The Zig driver compiles the guest kernel with Kbuild (`make`, with `gcc` as `HOSTCC` for host tools and a Zig `cc`/`ld`/`ar` dispatcher for the kernel), then links the libkrunfw ABI with Zig. The build scripts have no host gate; the exercised build host is the `x86_64-unknown-linux-gnu` reference host, and a build is native when `HOST` matches `TARGET`, cross otherwise. The kernel toolchain must therefore be installed **before** the first build, or the build stops with `MissingTool`. Inside `debian:13-slim` (running as root):
+`cargo-zigbuild build --release` automatically compiles libkrunfw from source: `build.rs` runs `zig build -Dlibkrunfw-target=<rust-target>` with the Rust `TARGET` triple. The Zig driver compiles the guest kernel with Kbuild (`make`, with `gcc` as `HOSTCC` for host tools and a Zig dispatcher for the kernel `cc`/`ld`/`ar` and the binutils operations), then links the libkrunfw ABI with Zig. The build scripts have no host gate; the exercised build host is the `x86_64-unknown-linux-gnu` reference host, and a build is native when `HOST` matches `TARGET`, cross otherwise. The kernel toolchain must therefore be installed **before** the first build, or the build stops with `MissingTool`. Inside `debian:13-slim` (running as root):
 
 ```sh
 apt-get update
@@ -247,7 +249,7 @@ apt-get install -y --no-install-recommends \
   libssl-dev musl-tools perl pkg-config tar xz-utils zstd
 ```
 
-On a Debian 13 host instead, run the same `apt-get` commands with `sudo`. On another distribution, install the same binaries: `make`, `gcc`, and binutils (`nm`, `objcopy`, `objdump`, `readelf`, `strip`) for Kbuild and the kernel build; `bc`, `bison`, `flex`, and `perl` for Kbuild; `curl`, `tar`, and `git` to fetch the pinned kernel tarball and libkrunfw checkout; and the libelf/OpenSSL development headers the kernel host tools compile against. Toolchain note: Zig — not gcc and not a cross binutils package — is the target compiler, linker, and archiver for the kernel build in every variant (`CC`/`LD`/`AR` are the Zig `cc`/`ld`/`ar` dispatcher; `gcc` only builds kernel host tools as `HOSTCC`). Do not install an aarch64 gcc or cross-binutils toolchain package for this build; the host `make`/`gcc`/binutils from the apt block above are the system tools the driver uses.
+On a Debian 13 host instead, run the same `apt-get` commands with `sudo`. On another distribution, install the same binaries: `make`, `gcc`, and binutils (`nm`, `objcopy`, `objdump`, `readelf`, `strip`) for Kbuild and the kernel build; `bc`, `bison`, `flex`, and `perl` for Kbuild; `curl`, `tar`, and `git` to fetch the pinned kernel tarball and libkrunfw checkout; and the libelf/OpenSSL development headers the kernel host tools compile against. Toolchain note: Zig — not gcc and not a cross binutils package — is the target compiler, linker, and archiver for the kernel build in every variant (`CC`/`LD`/`AR` are the Zig `cc`/`ld`/`ar` dispatcher; `gcc` only builds kernel host tools as `HOSTCC`). The dispatcher also provides the binutils operations Kbuild needs (`NM`/`OBJCOPY`/`OBJDUMP`/`READELF`/`STRIP`), so no cross binutils package is required for any variant, native or cross. Do not install an aarch64 gcc or cross-binutils toolchain package for this build; the host `make`/`gcc` from the apt block above are the system tools the driver uses.
 
 Then install the versioned tools. `mise install` provides them from `mise.toml`: Rust stable, Zig 0.17.1, `cargo-zigbuild`, and `cargo-deny`.
 

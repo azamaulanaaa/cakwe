@@ -291,6 +291,10 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 let label = step_label(&name, program);
                 printer.chunk(chunk.index, &label, chunk.stream, &chunk.data)?;
             }
+            Some(pb::run_job_event::Event::Queued(queued)) => {
+                let reason = wire::job_queued_from_proto(queued);
+                logging::emit_job_queued(Some(&span), &reason);
+            }
             Some(pb::run_job_event::Event::MonitorSample(_)) => {}
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
                 if let Some(report) = finished.report {

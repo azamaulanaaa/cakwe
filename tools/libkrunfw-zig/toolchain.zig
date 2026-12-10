@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 //! Kbuild toolchain dispatcher for the libkrunfw Zig build.
 //!
-//! Kbuild invokes `CC`, `LD`, and `AR` as ordinary programs. This module is
-//! compiled once and exposed under three names (`zig-cc`, `zig-ld`, `zig-ar`).
-//! It selects the role from `argv[0]` and forwards to Zig.
+//! Kbuild invokes `CC`, `LD`, `AR`, `NM`, `OBJCOPY`, `OBJDUMP`, `READELF`,
+//! and `STRIP` as ordinary programs. This module is compiled once and
+//! exposed under eight names (`zig-cc`, `zig-ld`, `zig-ar`, `zig-nm`,
+//! `zig-objcopy`, `zig-objdump`, `zig-readelf`, `zig-strip`). It selects
+//! the role from `argv[0]` and forwards to Zig, or handles the binutils
+//! roles itself: Zig has no `nm`/`readelf`/`strip` subcommands, and its
+//! `objcopy` lacks `--remove-section` and `--dump-section`, so the kernel
+//! build would otherwise still need a cross binutils package.
 //!
 //! The `cc` role carries the kernel-specific flag translation. Zig is stricter
 //! than GCC and Clang, and a few Kbuild flags also change header resolution.
@@ -11,10 +16,12 @@
 
 const std = @import("std");
 
+const binutils = @import("binutils.zig");
+
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const Role = enum { cc, ld, ar };
+const Role = enum { cc, ld, ar, nm, objcopy, objdump, readelf, strip };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -26,7 +33,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 0) return error.MissingProgramName;
 
     const role = roleOf(args[0]) orelse {
-        std.debug.print("The toolchain name does not end in cc, ld, or ar: {s}\n", .{args[0]});
+        std.debug.print("The toolchain name is not a known role: {s}\n", .{args[0]});
         return error.UnknownToolchainRole;
     };
     const zig = env.get("ZIG") orelse "zig";
@@ -35,11 +42,24 @@ pub fn main(init: std.process.Init) !void {
         .cc => try runCc(io, gpa, arena, env, zig, args[1..]),
         .ld => try replaceWith(io, arena, zig, &.{"ld.lld"}, args[1..]),
         .ar => try replaceWith(io, arena, zig, &.{"ar"}, args[1..]),
+        // The binutils roles allocate through the arena: they build many
+        // temporary strings and never free them; the arena releases all
+        // memory at process exit.
+        .nm => try binutils.runNm(io, arena, arena, args[1..]),
+        .objcopy => try binutils.runObjcopy(io, arena, arena, args[1..], false),
+        .objdump => try binutils.runObjdump(io, arena, arena, env, zig, args[1..]),
+        .readelf => try binutils.runReadelf(io, arena, args[1..]),
+        .strip => try binutils.runObjcopy(io, arena, arena, args[1..], true),
     }
 }
 
 fn roleOf(program: []const u8) ?Role {
     const name = std.fs.path.basename(program);
+    if (std.mem.endsWith(u8, name, "-nm") or std.mem.eql(u8, name, "nm")) return .nm;
+    if (std.mem.endsWith(u8, name, "objcopy")) return .objcopy;
+    if (std.mem.endsWith(u8, name, "objdump")) return .objdump;
+    if (std.mem.endsWith(u8, name, "readelf")) return .readelf;
+    if (std.mem.endsWith(u8, name, "strip")) return .strip;
     if (std.mem.endsWith(u8, name, "cc")) return .cc;
     if (std.mem.endsWith(u8, name, "ld")) return .ld;
     if (std.mem.endsWith(u8, name, "ar")) return .ar;

@@ -26,6 +26,10 @@ use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
 use object_store::local::LocalFileSystem;
 
+use crate::admission::{
+    AdmissionMode, AdmissionPermit, AdmissionPolicy, AdmissionRequest, AdmissionScheduler,
+    QueuedSink, host_pressure_low,
+};
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
@@ -93,6 +97,8 @@ pub struct Cakwe {
     /// The injected layers for foreign platforms, keyed by platform.
     injected: Arc<Mutex<HashMap<Platform, Arc<Agent>>>>,
     progress: Progress,
+    host_info: crate::host::HostInfo,
+    admission: Arc<AdmissionScheduler>,
 }
 
 impl std::fmt::Debug for Cakwe {
@@ -105,6 +111,8 @@ impl std::fmt::Debug for Cakwe {
             .field("library_dirs", &self.library_dirs)
             .field("progress", &self.progress)
             .field("agent", &self.agent.digest())
+            .field("host_info", &self.host_info)
+            .field("admission_policy", &self.admission.policy())
             .finish_non_exhaustive()
     }
 }
@@ -134,6 +142,44 @@ impl Cakwe {
     /// Return `true` when a new VM gets guest network access at boot.
     pub fn network(&self) -> bool {
         self.network
+    }
+
+    /// Return the host facts from the build time probe.
+    ///
+    /// The budgets in the facts have no operator limit.
+    /// Admission applies the operator limit from the builder.
+    /// A missing budget means the host sets no known limit.
+    pub fn host_info(&self) -> &crate::host::HostInfo {
+        &self.host_info
+    }
+
+    /// Return the admission policy of the manager.
+    pub fn admission_policy(&self) -> AdmissionPolicy {
+        self.admission.policy()
+    }
+
+    /// Return the effective vCPU budget for admission.
+    ///
+    /// The value is `None` when no known limit applies.
+    pub fn budget_vcpus(&self) -> Option<u32> {
+        known_budget(self.admission.budgets().0)
+    }
+
+    /// Return the effective memory budget for admission in MiB.
+    ///
+    /// The value is `None` when no known limit applies.
+    pub fn budget_memory_mib(&self) -> Option<u32> {
+        known_budget(self.admission.budgets().1)
+    }
+
+    /// Return the number of jobs that hold an admission permit.
+    pub fn running_jobs(&self) -> usize {
+        self.admission.counts().0
+    }
+
+    /// Return the number of jobs that wait for admission.
+    pub fn queued_jobs(&self) -> usize {
+        self.admission.counts().1
     }
 
     /// Return a manager that reports progress to `progress`.
@@ -718,6 +764,7 @@ impl Cakwe {
     /// # Errors
     ///
     /// Returns [`crate::Error`] when the id is not indexed.
+    /// Returns [`crate::Error`] when admission rejects the job.
     /// Returns [`crate::Error`] when a volume lock is held.
     /// Returns [`crate::Error`] when a spool file is missing.
     /// Returns [`crate::Error`] when a snapshot mount path is not valid.
@@ -732,7 +779,6 @@ impl Cakwe {
         snapshots: &[SnapshotMount],
     ) -> Result<VmSession> {
         let progress = self.progress.clone();
-        let prepared = self.prepare(id, &progress).await?;
         let requests = volumes
             .iter()
             .map(|name| volume::VolumeRequest {
@@ -740,8 +786,25 @@ impl Cakwe {
                 size: None,
             })
             .collect::<Vec<_>>();
+        let names = requests
+            .iter()
+            .map(|request| request.name.clone())
+            .collect();
+        let permit = self
+            .admission
+            .acquire(admission_request(Resources::default(), names), None)
+            .await?;
+        let prepared = self.prepare(id, &progress).await?;
         let first_index = prepared.warm_layers.len() + 1;
-        let (directory, attached) = self.prepare_volumes(&requests, first_index).await?;
+        let (permit, directory, attached) = self
+            .prepare_volumes_with_admission(
+                permit,
+                &requests,
+                Resources::default(),
+                first_index,
+                None,
+            )
+            .await?;
         let attached_snapshots = snapshot::attach(
             directory.path(),
             snapshots,
@@ -762,6 +825,7 @@ impl Cakwe {
                 network,
                 resources: Resources::default(),
                 env: SessionEnv::default(),
+                admission: permit,
             })
         })
         .await
@@ -788,6 +852,52 @@ impl Cakwe {
         Ok((directory, attached))
     }
 
+    /// Attach volumes under one permit, with a cross process retry.
+    ///
+    /// The scheduler cannot see a holder in another process.
+    /// The file lock stays the truth across processes.
+    /// Wait mode releases the permit on an external lock conflict.
+    /// Wait mode sleeps and runs the admission cycle again.
+    /// The retry has no timeout in Wait mode.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] when admission rejects the job.
+    /// Returns [`crate::Error`] when a volume lock is held.
+    /// Returns [`crate::Error`] when a disk operation fails.
+    async fn prepare_volumes_with_admission(
+        &self,
+        mut permit: AdmissionPermit,
+        requests: &[volume::VolumeRequest],
+        resources: Resources,
+        first_index: usize,
+        on_queued: Option<QueuedSink>,
+    ) -> Result<(
+        AdmissionPermit,
+        tempfile::TempDir,
+        Vec<volume::AttachedVolume>,
+    )> {
+        loop {
+            match self.prepare_volumes(requests, first_index).await {
+                Ok((directory, attached)) => return Ok((permit, directory, attached)),
+                Err(Error::Resource(ResourceError::VolumeBusy(_)))
+                    if self.admission.policy().mode == AdmissionMode::Wait =>
+                {
+                    drop(permit);
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    let names = requests
+                        .iter()
+                        .map(|request| request.name.clone())
+                        .collect();
+                    permit = self
+                        .admission
+                        .acquire(admission_request(resources, names), on_queued.clone())
+                        .await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Start a VM on the current thread.
     fn start_session(&self, start: SessionStart<'_>) -> Result<VmSession> {
         let SessionStart {
@@ -799,6 +909,7 @@ impl Cakwe {
             network,
             resources,
             env,
+            admission,
         } = start;
         let upper = directory.path().join("upper.qcow2");
         let root = build_root(prepared, resources.disk_mib, &upper)?;
@@ -842,6 +953,7 @@ impl Cakwe {
                 job_volumes,
                 snapshots,
                 lower_devices,
+                admission,
             },
             env,
             prepared.workload.clone(),
@@ -913,6 +1025,7 @@ impl Cakwe {
     /// Returns [`crate::Error`] when a job
     /// or step variable value contains a NUL byte.
     /// Returns [`crate::Error`] when the image stage fails.
+    /// Returns [`crate::Error`] when admission rejects the job.
     /// Returns [`crate::Error`] when a disk operation fails.
     /// Returns [`crate::Error`] when the VM stage fails.
     /// Returns [`crate::Error`] when the blocking task fails.
@@ -923,9 +1036,31 @@ impl Cakwe {
             on_step_start,
             on_sample,
             on_output,
+            on_queued,
             progress,
         } = options;
         let progress = progress.unwrap_or_else(|| self.progress.clone());
+
+        if image_id.is_none() && job.image.trim().is_empty() {
+            return Err(Error::Input(InputError::MissingImage));
+        }
+        let requests = volume::requests(&job.volumes, &job.steps)?;
+        let volume_names = requests
+            .iter()
+            .map(|request| request.name.clone())
+            .collect::<Vec<_>>();
+        let on_queued_sink: Option<QueuedSink> = on_queued.map(|callback| {
+            Arc::new(Mutex::new(Some(
+                Box::new(callback) as Box<dyn FnMut(String) + Send>
+            )))
+        });
+        let permit = self
+            .admission
+            .acquire(
+                admission_request(job.resources, volume_names),
+                on_queued_sink.clone(),
+            )
+            .await?;
 
         let record = match image_id {
             Some(id) => image::load(&self.store, &id).await?,
@@ -959,6 +1094,9 @@ impl Cakwe {
                 env,
                 network,
                 resources: job.resources,
+                permit,
+                requests,
+                on_queued: on_queued_sink,
                 sinks: JobSinks {
                     on_step,
                     on_step_start,
@@ -990,11 +1128,18 @@ impl Cakwe {
             env,
             network,
             resources,
+            permit,
+            requests,
+            on_queued,
             sinks,
         } = request;
-        let requests = volume::requests(&job_volumes, &steps)?;
         let first_index = prepared.warm_layers.len() + 1;
-        let (directory, attached) = self.prepare_volumes(&requests, first_index).await?;
+        // TODO(host-admission-volume-queue): check the upper disk size
+        // against the free space on the cache filesystem here.
+        // The check needs a safe statvfs call on each platform.
+        let (permit, directory, attached) = self
+            .prepare_volumes_with_admission(permit, &requests, resources, first_index, on_queued)
+            .await?;
         let attached_snapshots = snapshot::attach(
             directory.path(),
             &snapshots,
@@ -1015,6 +1160,7 @@ impl Cakwe {
                     network,
                     resources,
                     env,
+                    admission: permit,
                 },
                 &steps,
                 sinks,
@@ -1089,6 +1235,26 @@ impl Cakwe {
     }
 }
 
+/// Return one budget value when a known limit applies.
+///
+/// A budget of `u32::MAX` means no known limit applies.
+fn known_budget(budget: u32) -> Option<u32> {
+    if budget == u32::MAX {
+        None
+    } else {
+        Some(budget)
+    }
+}
+
+/// Build one admission request from resources and volume names.
+fn admission_request(resources: Resources, volumes: Vec<VolumeName>) -> AdmissionRequest {
+    AdmissionRequest {
+        vcpus: u32::from(resources.vcpus),
+        memory_mib: resources.memory_mib,
+        volumes,
+    }
+}
+
 /// Options for one image pull.
 ///
 /// The default pulls the guest platform. Use [`PullOptions::platform`] to
@@ -1125,6 +1291,7 @@ pub struct RunOptions {
     on_step_start: Option<StartSink>,
     on_sample: Option<Box<dyn FnMut(VmMonitorSample) + Send>>,
     on_output: Option<Box<dyn FnMut(StepOutputChunk) + Send>>,
+    on_queued: Option<Box<dyn FnMut(String) + Send>>,
     progress: Option<Progress>,
 }
 
@@ -1185,6 +1352,18 @@ impl RunOptions {
         self.progress = Some(progress);
         self
     }
+
+    /// Call `callback` one time when admission queues the job.
+    ///
+    /// The callback runs before admission waits.
+    /// The callback runs on the thread that calls the run.
+    /// It must not block for long and must not panic.
+    /// The reason names the resources or one volume.
+    /// The last callback wins.
+    pub fn on_queued(mut self, callback: impl FnMut(String) + Send + 'static) -> Self {
+        self.on_queued = Some(Box::new(callback));
+        self
+    }
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -1196,6 +1375,7 @@ impl std::fmt::Debug for RunOptions {
             .field("on_step_start", &self.on_step_start.is_some())
             .field("on_sample", &self.on_sample.is_some())
             .field("on_output", &self.on_output.is_some())
+            .field("on_queued", &self.on_queued.is_some())
             .field("progress", &self.progress.is_some())
             .finish()
     }
@@ -1367,6 +1547,9 @@ struct ExecuteRequest {
     env: SessionEnv,
     network: bool,
     resources: Resources,
+    permit: AdmissionPermit,
+    requests: Vec<volume::VolumeRequest>,
+    on_queued: Option<QueuedSink>,
     sinks: JobSinks,
 }
 
@@ -1383,6 +1566,8 @@ struct SessionStart<'a> {
     /// The VM resource limits.
     resources: Resources,
     env: SessionEnv,
+    /// The admission permit for the session.
+    admission: AdmissionPermit,
 }
 
 /// A builder for [`Cakwe`].
@@ -1398,6 +1583,7 @@ pub struct CakweBuilder {
     qemu_dir: Option<PathBuf>,
     library_dirs: Vec<PathBuf>,
     progress: Option<Progress>,
+    admission_policy: Option<AdmissionPolicy>,
 }
 
 /// Where the object store comes from.
@@ -1498,6 +1684,81 @@ impl CakweBuilder {
         self
     }
 
+    /// Set the host admission policy for the manager.
+    ///
+    /// The call replaces the policy from earlier admission calls.
+    /// The default policy waits with no operator limit.
+    /// The last call wins.
+    pub fn admission_policy(mut self, policy: AdmissionPolicy) -> Self {
+        self.admission_policy = Some(policy);
+        self
+    }
+
+    /// Set the admission mode for the manager. The last call wins.
+    ///
+    /// The call changes the mode of the current policy.
+    /// Use [`CakweBuilder::admission_policy`] to replace the whole policy.
+    pub fn admission_mode(mut self, mode: AdmissionMode) -> Self {
+        let policy = self.admission_policy.take().unwrap_or_default().mode(mode);
+        self.admission_policy = Some(policy);
+        self
+    }
+
+    /// Set the operator vCPU limit. The last call wins.
+    pub fn max_vcpus(mut self, limit: u32) -> Self {
+        let policy = self
+            .admission_policy
+            .take()
+            .unwrap_or_default()
+            .max_vcpus(limit);
+        self.admission_policy = Some(policy);
+        self
+    }
+
+    /// Set the operator memory limit in MiB. The last call wins.
+    pub fn max_memory_mib(mut self, limit: u32) -> Self {
+        let policy = self
+            .admission_policy
+            .take()
+            .unwrap_or_default()
+            .max_memory_mib(limit);
+        self.admission_policy = Some(policy);
+        self
+    }
+
+    /// Set the operator concurrent job limit. The last call wins.
+    pub fn max_concurrent_jobs(mut self, limit: usize) -> Self {
+        let policy = self
+            .admission_policy
+            .take()
+            .unwrap_or_default()
+            .max_concurrent_jobs(limit);
+        self.admission_policy = Some(policy);
+        self
+    }
+
+    /// Set the operator queued job limit. The last call wins.
+    pub fn max_queued_jobs(mut self, limit: usize) -> Self {
+        let policy = self
+            .admission_policy
+            .take()
+            .unwrap_or_default()
+            .max_queued_jobs(limit);
+        self.admission_policy = Some(policy);
+        self
+    }
+
+    /// Set the CPU overcommit factor. The last call wins.
+    pub fn cpu_overcommit(mut self, factor: f64) -> Self {
+        let policy = self
+            .admission_policy
+            .take()
+            .unwrap_or_default()
+            .cpu_overcommit(factor);
+        self.admission_policy = Some(policy);
+        self
+    }
+
     /// Build the manager.
     ///
     /// Fails when the store or the cache directory is missing. Creates the
@@ -1506,8 +1767,11 @@ impl CakweBuilder {
     ///
     /// Returns [`crate::Error`] when no store is set.
     /// Returns [`crate::Error`] when no cache directory is set.
+    /// Returns [`crate::Error`] when the admission policy is not valid.
     /// Returns [`crate::Error`] when a directory cannot be created.
     pub fn build(self) -> Result<Cakwe> {
+        let admission_policy = self.admission_policy.unwrap_or_default();
+        admission_policy.validate()?;
         let source = self.source.ok_or(Error::Host(HostError::MissingStore))?;
         let cache_dir = self
             .cache_dir
@@ -1524,6 +1788,12 @@ impl CakweBuilder {
             .idle
             .or_else(|| Some(vec![agent::PATH.to_owned(), "idle".to_owned()]));
         let network = self.network.unwrap_or(true);
+        let host_info = crate::host::HostInfo::probe();
+        let admission = Arc::new(AdmissionScheduler::new(
+            admission_policy,
+            &host_info,
+            Some(Arc::new(host_pressure_low)),
+        ));
 
         Ok(Cakwe {
             store,
@@ -1535,6 +1805,8 @@ impl CakweBuilder {
             agent,
             injected: Arc::new(Mutex::new(HashMap::new())),
             progress: self.progress.unwrap_or_default(),
+            host_info,
+            admission,
         })
     }
 }
@@ -1683,6 +1955,56 @@ mod tests {
             .build()?;
 
         assert!(manager.network());
+        Ok(())
+    }
+
+    #[test]
+    fn host_info_reports_one_cpu_at_the_minimum() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+
+        assert!(manager.host_info().logical_cpus >= 1);
+        assert_eq!(manager.running_jobs(), 0);
+        assert_eq!(manager.queued_jobs(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn build_rejects_a_zero_admission_limit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let result = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .max_vcpus(0)
+            .build();
+
+        assert!(matches!(
+            result,
+            Err(Error::Input(InputError::InvalidAdmissionPolicy(_)))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_rejects_a_job_above_the_operator_limit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .admission_policy(AdmissionPolicy::new().max_vcpus(1))
+            .build()?;
+        let job = Job::new("alpine:3.20").resources(Resources::new(2, 2048));
+
+        let result = manager.run(&job).await;
+
+        assert!(matches!(
+            result,
+            Err(Error::Resource(ResourceError::ResourcesExceedHost { .. }))
+        ));
+        assert_eq!(manager.running_jobs(), 0);
         Ok(())
     }
 

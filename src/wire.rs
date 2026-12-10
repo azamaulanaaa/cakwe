@@ -333,6 +333,18 @@ fn output_stream_from_proto(stream: i32) -> OutputStream {
     }
 }
 
+/// Convert one queued reason to the wire form.
+pub(crate) fn job_queued_to_proto(reason: &str) -> cakwe_proto::pb::JobQueued {
+    cakwe_proto::pb::JobQueued {
+        reason: reason.to_owned(),
+    }
+}
+
+/// Convert one wire queued event to the reason string.
+pub(crate) fn job_queued_from_proto(queued: cakwe_proto::pb::JobQueued) -> String {
+    queued.reason
+}
+
 /// Convert milliseconds from the wire to a duration.
 fn duration_from_millis(millis: u64) -> Duration {
     Duration::from_millis(millis)
@@ -907,11 +919,11 @@ pub(crate) fn exported_volume_to_proto(
 #[cfg(test)]
 mod tests {
     use super::{
-        config_step_names, job_from_proto, job_report_from_proto, job_report_to_proto,
-        job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto, progress_from_proto,
-        progress_to_proto, resources_from_proto, step_output_chunk_from_proto,
-        step_output_chunk_to_proto, step_report_from_proto, step_report_to_proto,
-        step_started_from_proto, step_started_to_proto,
+        config_step_names, job_from_proto, job_queued_from_proto, job_queued_to_proto,
+        job_report_from_proto, job_report_to_proto, job_to_proto, monitor_sample_from_proto,
+        monitor_sample_to_proto, progress_from_proto, progress_to_proto, resources_from_proto,
+        step_output_chunk_from_proto, step_output_chunk_to_proto, step_report_from_proto,
+        step_report_to_proto, step_started_from_proto, step_started_to_proto,
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
@@ -1302,6 +1314,13 @@ mod tests {
             finished.report
         );
         assert_eq!(finished.index, 1);
+    }
+
+    #[test]
+    fn queued_reason_round_trips_through_the_wire() {
+        let wire = job_queued_to_proto("volume cache");
+
+        assert_eq!(job_queued_from_proto(wire), "volume cache");
     }
 
     #[test]
