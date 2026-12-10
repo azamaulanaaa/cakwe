@@ -176,6 +176,7 @@
 //! disk, VM) are returned as [`Error`].
 
 mod error;
+mod host;
 mod job;
 mod manager;
 mod monitoring;
@@ -185,6 +186,7 @@ pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_image::{Platform, WorkloadError};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
+pub use host::HostInfo;
 pub use job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, StepResult, VolumeMount,

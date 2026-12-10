@@ -168,6 +168,20 @@ pub enum ResourceError {
         /// The image reference.
         reference: String,
     },
+    /// The job resources exceed the host budget.
+    #[error(
+        "the job requests {vcpus} vcpus and {memory_mib} MiB. The host budget is {budget_vcpus} vcpus and {budget_memory_mib} MiB. Reduce the job resources."
+    )]
+    ResourcesExceedHost {
+        /// The requested vCPU count.
+        vcpus: u32,
+        /// The requested memory in MiB.
+        memory_mib: u32,
+        /// The host vCPU budget.
+        budget_vcpus: u32,
+        /// The host memory budget in MiB.
+        budget_memory_mib: u32,
+    },
 }
 
 /// A failure in a host stage.
@@ -397,6 +411,7 @@ impl ResourceError {
             Self::VolumeSizeMismatch { .. } => "core.volume_size_mismatch",
             Self::BaseDiskNotFound(_) => "core.base_disk_not_found",
             Self::BaseDiskInUse { .. } => "core.base_disk_in_use",
+            Self::ResourcesExceedHost { .. } => "core.resources_exceed_host",
         }
     }
 }
@@ -608,6 +623,13 @@ mod tests {
             ResourceError::BaseDiskInUse {
                 key: "a".repeat(64),
                 reference: "docker.io/library/alpine:3.22".to_owned(),
+            }
+            .into(),
+            ResourceError::ResourcesExceedHost {
+                vcpus: 12,
+                memory_mib: 8192,
+                budget_vcpus: 4,
+                budget_memory_mib: 6144,
             }
             .into(),
             HostError::Image(image_error()?).into(),

@@ -93,6 +93,7 @@ pub struct Cakwe {
     /// The injected layers for foreign platforms, keyed by platform.
     injected: Arc<Mutex<HashMap<Platform, Arc<Agent>>>>,
     progress: Progress,
+    host_info: crate::host::HostInfo,
 }
 
 impl std::fmt::Debug for Cakwe {
@@ -105,6 +106,7 @@ impl std::fmt::Debug for Cakwe {
             .field("library_dirs", &self.library_dirs)
             .field("progress", &self.progress)
             .field("agent", &self.agent.digest())
+            .field("host_info", &self.host_info)
             .finish_non_exhaustive()
     }
 }
@@ -134,6 +136,15 @@ impl Cakwe {
     /// Return `true` when a new VM gets guest network access at boot.
     pub fn network(&self) -> bool {
         self.network
+    }
+
+    /// Return the host facts from the build time probe.
+    ///
+    /// The budgets in the facts have no operator limit.
+    /// Admission applies the operator limit from the builder.
+    /// A missing budget means the host sets no known limit.
+    pub fn host_info(&self) -> &crate::host::HostInfo {
+        &self.host_info
     }
 
     /// Return a manager that reports progress to `progress`.
@@ -1535,6 +1546,7 @@ impl CakweBuilder {
             agent,
             injected: Arc::new(Mutex::new(HashMap::new())),
             progress: self.progress.unwrap_or_default(),
+            host_info: crate::host::HostInfo::probe(),
         })
     }
 }
@@ -1683,6 +1695,18 @@ mod tests {
             .build()?;
 
         assert!(manager.network());
+        Ok(())
+    }
+
+    #[test]
+    fn host_info_reports_one_cpu_at_the_minimum() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+
+        assert!(manager.host_info().logical_cpus >= 1);
         Ok(())
     }
 
