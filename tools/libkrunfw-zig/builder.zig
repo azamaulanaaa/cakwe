@@ -5,7 +5,6 @@
 //! the configuration overrides, the bundle step, and the wrapper link.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const config = @import("config.zig");
 const exec = @import("exec.zig");
 const fsutil = @import("fsutil.zig");
@@ -98,8 +97,7 @@ pub fn build(
     if (kernel_cached) {
         exec.outPrint(io, "The build reuses the cached kernel image: {s}\n", .{kernel_artifact});
     } else {
-        const binutils_prefix = effectiveBinutilsPrefix(spec, target);
-        try requireBuildTools(io, gpa, env, binutils_prefix);
+        try requireBuildTools(io, gpa, env);
 
         const tarball = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_TARBALL });
         const kernel_url = try std.fmt.allocPrint(arena, "https://github.com/libkrun/linux/archive/{s}.tar.gz", .{target_mod.KERNEL_COMMIT});
@@ -115,8 +113,10 @@ pub fn build(
         const include_dir = try std.fs.path.join(arena, &.{ paths.driver, "include" });
         try child_env.put("ZIG_CC_INCLUDE", include_dir);
 
-        // Build the Kbuild toolchain dispatcher once, then expose it under the
-        // three names Kbuild expects. This replaces the old bash wrappers.
+        // Build the Kbuild toolchain dispatcher once, then expose it under
+        // the names Kbuild expects. This replaces the old bash wrappers and
+        // the cross binutils package: the dispatcher provides the binutils
+        // operations (nm/objcopy/objdump/readelf/strip) itself.
         const toolchain_src = try std.fs.path.join(arena, &.{ paths.driver, "toolchain.zig" });
         const toolchain_bin = try std.fs.path.join(arena, &.{ paths.out, "toolchain" });
         try exec.run(io, gpa, &.{
@@ -133,6 +133,11 @@ pub fn build(
         const zig_cc = try linkTool(io, arena, bin_dir, "zig-cc");
         const zig_ld = try linkTool(io, arena, bin_dir, "zig-ld");
         const zig_ar = try linkTool(io, arena, bin_dir, "zig-ar");
+        const zig_nm = try linkTool(io, arena, bin_dir, "zig-nm");
+        const zig_objcopy = try linkTool(io, arena, bin_dir, "zig-objcopy");
+        const zig_objdump = try linkTool(io, arena, bin_dir, "zig-objdump");
+        const zig_readelf = try linkTool(io, arena, bin_dir, "zig-readelf");
+        const zig_strip = try linkTool(io, arena, bin_dir, "zig-strip");
 
         var make_args: std.ArrayList([]const u8) = .empty;
         defer make_args.deinit(gpa);
@@ -149,11 +154,11 @@ pub fn build(
             "HOSTCC=gcc",
             try std.fmt.allocPrint(arena, "LD={s}", .{zig_ld}),
             try std.fmt.allocPrint(arena, "AR={s}", .{zig_ar}),
-            try std.fmt.allocPrint(arena, "NM={s}nm", .{binutils_prefix}),
-            try std.fmt.allocPrint(arena, "OBJCOPY={s}objcopy", .{binutils_prefix}),
-            try std.fmt.allocPrint(arena, "OBJDUMP={s}objdump", .{binutils_prefix}),
-            try std.fmt.allocPrint(arena, "READELF={s}readelf", .{binutils_prefix}),
-            try std.fmt.allocPrint(arena, "STRIP={s}strip", .{binutils_prefix}),
+            try std.fmt.allocPrint(arena, "NM={s}", .{zig_nm}),
+            try std.fmt.allocPrint(arena, "OBJCOPY={s}", .{zig_objcopy}),
+            try std.fmt.allocPrint(arena, "OBJDUMP={s}", .{zig_objdump}),
+            try std.fmt.allocPrint(arena, "READELF={s}", .{zig_readelf}),
+            try std.fmt.allocPrint(arena, "STRIP={s}", .{zig_strip}),
             try std.fmt.allocPrint(arena, "KBUILD_BUILD_TIMESTAMP={s}", .{target_mod.KBUILD_TIMESTAMP}),
             "KBUILD_BUILD_USER=root",
             "KBUILD_BUILD_HOST=libkrunfw",
@@ -342,42 +347,18 @@ fn prepareKernelTree(
     }
 }
 
-/// Return the binutils name prefix for this host and target.
-///
-/// Cross-builds use the target prefix (for example `aarch64-linux-gnu-`).
-/// A native build uses the host's unprefixed binutils, so it needs no
-/// cross binutils package.
-fn effectiveBinutilsPrefix(spec: Spec, target: Target) []const u8 {
-    if (isNativeTarget(target)) return "";
-    return spec.binutils_prefix;
-}
-
-/// Return whether this host is the native host for `target`.
-fn isNativeTarget(target: Target) bool {
-    return switch (target) {
-        .linux_amd64 => builtin.os.tag == .linux and builtin.cpu.arch == .x86_64,
-        .linux_arm64 => builtin.os.tag == .linux and builtin.cpu.arch == .aarch64,
-        .windows_amd64 => builtin.os.tag == .windows and builtin.cpu.arch == .x86_64,
-        .windows_arm64 => builtin.os.tag == .windows and builtin.cpu.arch == .aarch64,
-        .macos_arm64 => builtin.os.tag == .macos and builtin.cpu.arch == .aarch64,
-    };
-}
-
 fn requireBuildTools(
     io: Io,
     gpa: Allocator,
     env: *const std.process.Environ.Map,
-    binutils_prefix: []const u8,
 ) !void {
+    // The binutils operations Kbuild needs (nm, objcopy, objdump,
+    // readelf, strip) come from the toolchain dispatcher, so no host or
+    // cross binutils package is required. Only the host-side build tools
+    // are checked here.
     const base = [_][]const u8{ "make", "gcc", "curl", "tar", "bc", "bison", "flex", "perl" };
     for (base) |tool| {
         try requireTool(io, gpa, env, tool);
-    }
-    const suffixed = [_][]const u8{ "nm", "objcopy", "objdump", "readelf", "strip" };
-    for (suffixed) |tool| {
-        const name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ binutils_prefix, tool });
-        defer gpa.free(name);
-        try requireTool(io, gpa, env, name);
     }
 }
 
