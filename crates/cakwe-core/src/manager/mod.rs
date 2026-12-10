@@ -601,7 +601,7 @@ impl Cakwe {
     /// Load `id` and materialize its base disk.
     async fn prepare(&self, id: &ImageId, progress: &Progress) -> Result<Prepared> {
         let record = image::load(&self.store, id).await?;
-        self.prepare_record(&record, progress).await
+        self.prepare_record(&record, progress, 0).await
     }
 
     /// Return the base-disk key for a record when it is known.
@@ -612,7 +612,7 @@ impl Cakwe {
     fn record_base_key(&self, record: &ImageRecord) -> Option<String> {
         record.base_key.clone().or_else(|| {
             (record.platform.execution() == Execution::Native)
-                .then(|| cache::base_key(&record.id(), self.agent.digest()))
+                .then(|| cache::base_key(&record.id(), self.agent.digest(), 0))
         })
     }
 
@@ -666,12 +666,24 @@ impl Cakwe {
     }
 
     /// Materialize the base disk for a record that is already loaded.
-    async fn prepare_record(&self, record: &ImageRecord, progress: &Progress) -> Result<Prepared> {
+    async fn prepare_record(
+        &self,
+        record: &ImageRecord,
+        progress: &Progress,
+        disk_mib: u32,
+    ) -> Result<Prepared> {
         let bases = self.cache_dir.join("bases");
         let injection = self.injection(&record.platform).await?;
-        let base =
-            cache::base_disk(&self.store, &bases, record, &injection.agent, progress).await?;
-        let key = cache::base_key(&record.id(), injection.agent.digest());
+        let base = cache::base_disk(
+            &self.store,
+            &bases,
+            record,
+            &injection.agent,
+            progress,
+            disk_mib,
+        )
+        .await?;
+        let key = cache::base_key(&record.id(), injection.agent.digest(), disk_mib);
         if record.base_key.as_deref() != Some(key.as_str()) {
             let mut saved = record.clone();
             saved.base_key = Some(key);
@@ -919,7 +931,9 @@ impl Cakwe {
                 image::pull(&self.store, &job.image, &platform, &progress).await?
             }
         };
-        let prepared = self.prepare_record(&record, &progress).await?;
+        let prepared = self
+            .prepare_record(&record, &progress, job.resources.disk_mib)
+            .await?;
         let env = SessionEnv {
             image_env: Vec::new(),
             env: job.env.clone(),
@@ -1702,7 +1716,7 @@ mod tests {
         std::fs::create_dir_all(&bases)?;
         let base = bases.join(format!(
             "{}.qcow2",
-            cache::base_key(&id, manager.agent.digest())
+            cache::base_key(&id, manager.agent.digest(), 0)
         ));
         std::fs::write(&base, b"disk")?;
 
@@ -2034,7 +2048,7 @@ mod tests {
             env: Vec::new(),
         };
         image::save(&manager.store, &record).await?;
-        let key = cache::base_key(&record.id(), manager.agent.digest());
+        let key = cache::base_key(&record.id(), manager.agent.digest(), 0);
         let bases = manager.cache_dir().join("bases");
         std::fs::create_dir_all(&bases)?;
         std::fs::write(bases.join(format!("{key}.qcow2")), b"disk")?;

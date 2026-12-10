@@ -86,10 +86,10 @@ pub(crate) fn job_from_config(
     }
 
     Ok((
-        job.resources(cakwe_core::Resources::new(
-            resources.vcpus,
-            resources.memory_mib,
-        ))
+        job.resources(
+            cakwe_core::Resources::new(resources.vcpus, resources.memory_mib)
+                .with_disk_mib(resources.disk_mib),
+        )
         .network(network),
         spools,
     ))
@@ -616,6 +616,7 @@ image: alpine
 resources:
   vcpus: 4
   memory_mib: 4096
+  disk_mib: 8192
   network: false
 steps:
   - name: test
@@ -627,7 +628,10 @@ steps:
             &Progress::noop(),
         )?;
 
-        assert_eq!(job.resources, cakwe_core::Resources::new(4, 4096));
+        assert_eq!(
+            job.resources,
+            cakwe_core::Resources::new(4, 4096).with_disk_mib(8192)
+        );
         assert!(!job.network);
         Ok(())
     }

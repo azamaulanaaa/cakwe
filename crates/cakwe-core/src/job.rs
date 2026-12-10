@@ -28,12 +28,28 @@ pub struct Resources {
     pub vcpus: u8,
     /// The guest memory in MiB.
     pub memory_mib: u32,
+    /// The minimum base disk size in MiB.
+    ///
+    /// Zero uses the planner size (image payload plus slack). A nonzero
+    /// value rounds up to a whole 128 MiB group, and the larger of the
+    /// planner size and this minimum wins.
+    pub disk_mib: u32,
 }
 
 impl Resources {
     /// Create limits with `vcpus` virtual CPUs and `memory_mib` MiB of memory.
     pub const fn new(vcpus: u8, memory_mib: u32) -> Self {
-        Self { vcpus, memory_mib }
+        Self {
+            vcpus,
+            memory_mib,
+            disk_mib: 0,
+        }
+    }
+
+    /// Set the minimum base disk size in MiB.
+    pub const fn with_disk_mib(mut self, disk_mib: u32) -> Self {
+        self.disk_mib = disk_mib;
+        self
     }
 }
 
@@ -42,6 +58,7 @@ impl Default for Resources {
         Self {
             vcpus: 2,
             memory_mib: 2048,
+            disk_mib: 0,
         }
     }
 }

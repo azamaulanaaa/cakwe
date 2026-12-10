@@ -116,6 +116,7 @@ message NamedStep {
 message Resources {
   uint32 vcpus = 1;
   uint32 memory_mib = 2;
+  uint32 disk_mib = 3;
 }
 
 // One job: an image and the steps to run inside it.

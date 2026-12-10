@@ -313,6 +313,12 @@ pub struct Resources {
     /// network setting in `cakwe-core`. A VM gets network access only if
     /// the job setting and the manager setting are both `true`.
     pub network: bool,
+    /// The minimum base disk size, in MiB.
+    ///
+    /// Zero uses the planner size (image payload plus slack). A nonzero
+    /// value rounds up to a whole 128 MiB group, and the larger of the
+    /// planner size and this minimum wins.
+    pub disk_mib: u32,
 }
 
 impl Default for Resources {
@@ -321,6 +327,7 @@ impl Default for Resources {
             vcpus: DEFAULT_VCPUS,
             memory_mib: DEFAULT_MEMORY_MIB,
             network: true,
+            disk_mib: 0,
         }
     }
 }

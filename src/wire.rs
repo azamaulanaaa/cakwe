@@ -213,6 +213,7 @@ fn resources_to_proto(resources: &Resources) -> cakwe_proto::pb::Resources {
     cakwe_proto::pb::Resources {
         vcpus: u32::from(resources.vcpus),
         memory_mib: resources.memory_mib,
+        disk_mib: resources.disk_mib,
     }
 }
 
@@ -235,7 +236,7 @@ fn resources_from_proto(resources: cakwe_proto::pb::Resources) -> Result<Resourc
             max: u64::from(u32::MAX),
         });
     }
-    Ok(Resources::new(vcpus, resources.memory_mib))
+    Ok(Resources::new(vcpus, resources.memory_mib).with_disk_mib(resources.disk_mib))
 }
 
 /// Convert env pairs to wire entries. The order stays as in the list.
@@ -996,6 +997,7 @@ mod tests {
             resources_from_proto(cakwe_proto::pb::Resources {
                 vcpus: 0,
                 memory_mib: 2048,
+                disk_mib: 0,
             }),
             Err(crate::error::Error::InvalidResource { field: "vcpus", .. })
         ));
@@ -1003,6 +1005,7 @@ mod tests {
             resources_from_proto(cakwe_proto::pb::Resources {
                 vcpus: 256,
                 memory_mib: 2048,
+                disk_mib: 0,
             }),
             Err(crate::error::Error::InvalidResource { field: "vcpus", .. })
         ));
@@ -1010,6 +1013,7 @@ mod tests {
             resources_from_proto(cakwe_proto::pb::Resources {
                 vcpus: 2,
                 memory_mib: 0,
+                disk_mib: 0,
             }),
             Err(crate::error::Error::InvalidResource {
                 field: "memory_mib",

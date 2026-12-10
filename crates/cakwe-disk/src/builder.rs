@@ -20,6 +20,7 @@ pub struct FromLayers {
     layers: OciLayers,
     workdir: Option<PathBuf>,
     size: Option<u64>,
+    min_size: Option<u64>,
     progress: Progress,
 }
 
@@ -63,6 +64,7 @@ impl DiskBuilder<FromLayers> {
                 store,
                 workdir: None,
                 size: None,
+                min_size: None,
                 progress: Progress::noop(),
             },
         }
@@ -113,6 +115,17 @@ impl DiskBuilder<FromLayers> {
         self
     }
 
+    /// Set the minimum disk size in bytes.
+    ///
+    /// The effective size is the larger of the planned size, an explicit
+    /// [`size`](Self::size), and this minimum. Use this for a per-job
+    /// minimum (for example from a `disk_mib` resource) where the planned
+    /// size varies with the image layers.
+    pub fn min_size(mut self, bytes: u64) -> Self {
+        self.mode.min_size = Some(bytes);
+        self
+    }
+
     /// Set the progress sink. The default sink drops each event.
     pub fn progress(mut self, progress: Progress) -> Self {
         self.mode.progress = progress;
@@ -138,6 +151,7 @@ impl DiskBuilder<FromLayers> {
             layers,
             workdir,
             size,
+            min_size,
             progress,
         } = self.mode;
 
@@ -149,7 +163,7 @@ impl DiskBuilder<FromLayers> {
             }
         };
 
-        let image = build_image(layers, &directory, size, &progress).await?;
+        let image = build_image(layers, &directory, size, min_size, &progress).await?;
         StoredDisk::store_with_progress(store, &image, directory.as_path(), &progress).await
     }
 }
@@ -162,6 +176,7 @@ pub(crate) async fn build_image(
     layers: OciLayers,
     directory: &Path,
     size: Option<u64>,
+    min_size: Option<u64>,
     progress: &Progress,
 ) -> Result<QcowImage> {
     let prepared = layers
@@ -170,7 +185,7 @@ pub(crate) async fn build_image(
         .prepare()
         .await?;
     let planned = prepared.plan().planned_size();
-    let size = match size {
+    let mut size = match size {
         Some(size) => {
             if size < planned {
                 return Err(Error::SizeTooSmall {
@@ -182,6 +197,9 @@ pub(crate) async fn build_image(
         }
         None => planned,
     };
+    if let Some(minimum) = min_size {
+        size = size.max(minimum);
+    }
 
     let disk_path = directory.join("base.ext4");
     let mut disk = Ext4Disk::create(&disk_path, size, prepared.plan().seed())?;

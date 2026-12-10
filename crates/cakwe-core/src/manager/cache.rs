@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use cakwe_disk::DiskBuilder;
+use cakwe_disk::{DiskBuilder, GROUP_ALIGN};
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 
@@ -43,13 +43,14 @@ where
 /// policy invalidates every base disk. The injected-layer digest covers the
 /// agent and, for a foreign workload, the qemu-user binary. The result is 64
 /// hex characters, which keeps the existing finished-base check valid.
-pub(crate) fn base_key(image: &ImageId, agent: &Digest) -> String {
-    let mut material = Vec::with_capacity(160);
+pub(crate) fn base_key(image: &ImageId, agent: &Digest, disk_mib: u32) -> String {
+    let mut material = Vec::with_capacity(168);
     material.extend_from_slice(image.as_str().as_bytes());
     material.push(b':');
     material.extend_from_slice(agent.hex().as_bytes());
     material.push(b':');
     material.extend_from_slice(&cakwe_disk::PLAN_SLACK_MIN.to_le_bytes());
+    material.extend_from_slice(&disk_mib.to_le_bytes());
     Digest::from_bytes(material).hex().to_owned()
 }
 
@@ -65,10 +66,11 @@ pub(crate) async fn base_disk(
     image: &ImageRecord,
     agent: &Agent,
     progress: &Progress,
+    disk_mib: u32,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(bases).await?;
 
-    let key = base_key(&image.id(), agent.digest());
+    let key = base_key(&image.id(), agent.digest(), disk_mib);
     let path = bases.join(format!("{key}{SUFFIX}"));
     if tokio::fs::try_exists(&path).await? {
         progress.report(&ProgressEvent::BaseDiskCached {
@@ -87,12 +89,15 @@ pub(crate) async fn base_disk(
     let layers = image.layers.clone();
     let build_progress = progress.clone();
     let disk = build_on_blocking_thread(move || async move {
-        DiskBuilder::new(store)
+        let mut builder = DiskBuilder::new(store)
             .stored_layers(layers)
-            .layer(bytes, digest)
-            .progress(build_progress)
-            .build()
-            .await
+            .layer(bytes, digest);
+        if disk_mib > 0 {
+            let bytes = u64::from(disk_mib) * 1024 * 1024;
+            let minimum = bytes.div_ceil(GROUP_ALIGN) * GROUP_ALIGN;
+            builder = builder.min_size(minimum);
+        }
+        builder.progress(build_progress).build().await
     })
     .await?;
 
@@ -249,12 +254,13 @@ mod tests {
     fn the_base_key_follows_the_agent() -> Result<()> {
         let image: ImageId = "a".repeat(64).parse()?;
 
-        let first = base_key(&image, &Digest::from_bytes(b"one"));
-        let second = base_key(&image, &Digest::from_bytes(b"two"));
+        let first = base_key(&image, &Digest::from_bytes(b"one"), 0);
+        let second = base_key(&image, &Digest::from_bytes(b"two"), 0);
 
         assert_eq!(first.len(), 64);
         assert_ne!(first, second);
-        assert_eq!(first, base_key(&image, &Digest::from_bytes(b"one")));
+        assert_eq!(first, base_key(&image, &Digest::from_bytes(b"one"), 0));
+        assert_ne!(first, base_key(&image, &Digest::from_bytes(b"one"), 4096));
         Ok(())
     }
 }
