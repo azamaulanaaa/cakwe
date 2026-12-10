@@ -22,7 +22,7 @@ use cakwe_config::CakweConfig;
 use cakwe_core::{Cakwe, ImageId, PullOptions, RunOptions, VolumeName};
 use clap::Parser;
 
-use cli::{CacheCommand, Cli, Command, ImageCommand, RunArgs, VolumeCommand};
+use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
 use tracing::Instrument as _;
 
@@ -101,7 +101,7 @@ fn record_print_error(slot: &std::sync::Arc<std::sync::Mutex<Option<Error>>>, er
 
 /// Run one CLI command. Return the process exit code for a run command.
 ///
-/// The `serve` command starts a server. The `validate` command always
+/// The `serve` command starts a server. The `config` command always
 /// runs in this process. The `completions` command always runs in this
 /// process. Each other command runs on the server when the `--server`
 /// option has a value. Each other command runs in this process when the
@@ -109,7 +109,7 @@ fn record_print_error(slot: &std::sync::Arc<std::sync::Mutex<Option<Error>>>, er
 async fn dispatch(cli: &Cli) -> Result<i32> {
     match &cli.command {
         Command::Serve(args) => return server::serve(cli, args).await,
-        Command::Validate { .. } | Command::Completions { .. } => {}
+        Command::Config { .. } | Command::Completions { .. } => {}
         _ => {
             if cli.server.is_some() {
                 return remote::dispatch(cli).await;
@@ -169,14 +169,16 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Stats => Err(Error::StatsNeedsServer),
         Command::Volume { command } => volume(cli, command).await,
         Command::Cache { command } => cache(cli, command).await,
-        Command::Validate { file } => {
-            let _config = read_config(file).await?;
-            line(format!(
-                "{} is a valid cakwe configuration.",
-                file.display()
-            ))?;
-            Ok(0)
-        }
+        Command::Config { command } => match command {
+            ConfigCommand::Check { file } => {
+                let _config = read_config(file).await?;
+                line(format!(
+                    "{} is a valid cakwe configuration.",
+                    file.display()
+                ))?;
+                Ok(0)
+            }
+        },
         Command::Serve(args) => server::serve(cli, args).await,
         Command::Completions { shell } => {
             let mut command = <Cli as clap::CommandFactory>::command();

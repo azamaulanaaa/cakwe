@@ -98,7 +98,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Stats => stats(&mut client).await,
         Command::Volume { command } => volume(&mut client, command, cli).await,
         Command::Cache { command } => cache(&mut client, command).await,
-        Command::Serve(_) | Command::Validate { .. } | Command::Completions { .. } => {
+        Command::Serve(_) | Command::Config { .. } | Command::Completions { .. } => {
             Err(Error::ConflictingServeOptions)
         }
     }

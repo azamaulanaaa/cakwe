@@ -62,9 +62,9 @@ fn image_ls_lists_an_empty_store() -> TestResult {
 }
 
 #[test]
-fn validate_reads_a_configuration_from_stdin() -> TestResult {
+fn config_check_reads_a_configuration_from_stdin() -> TestResult {
     let yaml = "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n";
-    let output = run_cakwe(&["validate", "-"], Some(yaml))?;
+    let output = run_cakwe(&["config", "check", "-"], Some(yaml))?;
 
     assert!(output.status.success(), "stderr: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -76,13 +76,27 @@ fn validate_reads_a_configuration_from_stdin() -> TestResult {
 }
 
 #[test]
-fn validate_rejects_an_invalid_configuration() -> TestResult {
+fn config_check_rejects_an_invalid_configuration() -> TestResult {
     let yaml = "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n    timeout: \"0s\"\n";
-    let output = run_cakwe(&["validate", "-"], Some(yaml))?;
+    let output = run_cakwe(&["config", "check", "-"], Some(yaml))?;
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("config.zero_timeout"), "stderr: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn validate_fails_as_an_unknown_command() -> TestResult {
+    let yaml = "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n";
+    let output = run_cakwe(&["validate", "-"], Some(yaml))?;
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unrecognized subcommand"),
+        "stderr: {stderr}"
+    );
     Ok(())
 }
 

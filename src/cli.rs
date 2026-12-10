@@ -120,11 +120,11 @@ pub(crate) enum Command {
         command: CacheCommand,
     },
 
-    /// Read and check a configuration file. The command runs no job.
-    Validate {
-        /// The configuration file path. Use `-` to read the standard input.
-        #[arg(value_name = "FILE")]
-        file: PathBuf,
+    /// Manage configuration files.
+    Config {
+        /// The configuration command to run.
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
 
     /// Start a cakwe server on this host.
@@ -429,6 +429,17 @@ pub(crate) enum CacheCommand {
     Prune,
 }
 
+/// One configuration command.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Read and check a configuration file. The command runs no job.
+    Check {
+        /// The configuration file path. Use `-` to read the standard input.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
+}
+
 impl Cli {
     /// Return the store directory. Return the default directory when the
     /// command line and the environment set no directory.
@@ -519,7 +530,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{CacheCommand, Cli, Command, ImageCommand, parse_timeout, xdg_dir};
+    use super::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, parse_timeout, xdg_dir};
 
     #[test]
     fn parses_global_directories() -> Result<(), clap::Error> {
@@ -670,6 +681,39 @@ mod tests {
                     key: "abc".to_owned()
                 }
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_config_check_command() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe", "config", "check", "examples/zig/cakwe.yaml"])?;
+        assert_eq!(
+            cli.command,
+            Command::Config {
+                command: ConfigCommand::Check {
+                    file: std::path::PathBuf::from("examples/zig/cakwe.yaml")
+                }
+            }
+        );
+
+        let stdin = Cli::try_parse_from(["cakwe", "config", "check", "-"])?;
+        assert_eq!(
+            stdin.command,
+            Command::Config {
+                command: ConfigCommand::Check {
+                    file: std::path::PathBuf::from("-")
+                }
+            }
+        );
+
+        assert!(
+            Cli::try_parse_from(["cakwe", "config"]).is_err(),
+            "bare `config` must fail as an incomplete command"
+        );
+        assert!(
+            Cli::try_parse_from(["cakwe", "validate", "-"]).is_err(),
+            "`validate` must fail as an unknown command"
         );
         Ok(())
     }
