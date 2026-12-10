@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use cakwe_core::{Cakwe as CoreCakwe, ImageId, Progress, RunOptions, VolumeName};
+use cakwe_core::{AdmissionPolicy, Cakwe as CoreCakwe, ImageId, Progress, RunOptions, VolumeName};
 use cakwe_progress::SnapshotProgressThrottle;
 use cakwe_proto::pb;
 use cakwe_proto::{Cakwe as CakweService, CakweServer};
@@ -38,6 +38,28 @@ pub(crate) fn server_token(global: Option<&str>, serve: Option<&str>) -> Result<
     }
 }
 
+/// Build the admission policy from the serve arguments.
+///
+/// The server default allows one concurrent job.
+/// The live monitor has one slot today.
+/// Raise the concurrent limit when monitor samples carry a job id.
+pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
+    let mut policy = AdmissionPolicy::new().max_concurrent_jobs(args.max_jobs.unwrap_or(1));
+    if let Some(limit) = args.max_vcpus {
+        policy = policy.max_vcpus(limit);
+    }
+    if let Some(limit) = args.max_memory_mib {
+        policy = policy.max_memory_mib(limit);
+    }
+    if let Some(limit) = args.max_queued_jobs {
+        policy = policy.max_queued_jobs(limit);
+    }
+    if let Some(mode) = args.admission_mode {
+        policy = policy.mode(mode.core_mode());
+    }
+    policy
+}
+
 /// Start the server and serve until a shutdown signal arrives.
 ///
 /// Return an error for a remote listen address with no token. Return an
@@ -58,7 +80,8 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let mut builder = CoreCakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
-        .network(!args.no_network);
+        .network(!args.no_network)
+        .admission_policy(serve_admission_policy(args));
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
@@ -155,12 +178,22 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 }
 
 /// Convert a CLI error to a gRPC status with a stable error code.
+///
+/// A full job queue maps to `ResourceExhausted`.
+/// Every other error maps to `Unknown`.
+/// The status keeps the stable code in the `x-cakwe-code` metadata.
 fn fail(error: Error) -> Status {
     let mut metadata = MetadataMap::new();
-    if let Ok(value) = tonic::metadata::MetadataValue::try_from(error.code()) {
+    let code_text = error.code();
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(code_text.clone()) {
         metadata.insert("x-cakwe-code", value);
     }
-    Status::with_metadata(Code::Unknown, error.to_string(), metadata)
+    let code = if code_text == "core.job_queue_full" {
+        Code::ResourceExhausted
+    } else {
+        Code::Unknown
+    };
+    Status::with_metadata(code, error.to_string(), metadata)
 }
 
 /// Convert a CLI error to a wire error value.
@@ -490,6 +523,9 @@ impl CakweService for Service {
         // lives in the spawned job task. Cleanup runs on completion,
         // on error, and on drop. No snapshot bytes enter the store.
         // The server never reads a host path from the wire.
+        // Admission runs inside `run_with` after the spool.
+        // The spool therefore happens before the host queue applies.
+        // Core admission stays authoritative for the run itself.
         let spool_dir = match tempfile::Builder::new()
             .prefix("snapshot-")
             .tempdir_in(self.cakwe.cache_dir())
@@ -1164,8 +1200,8 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     use super::{
-        LiveSlotGuard, RunJobEventStream, check_snapshot_set, panic_detail, rpc_log_line,
-        run_job_disconnect_log_line, run_job_panic_log_line, server_token,
+        LiveSlotGuard, RunJobEventStream, check_snapshot_set, fail, panic_detail, rpc_log_line,
+        run_job_disconnect_log_line, run_job_panic_log_line, serve_admission_policy, server_token,
         snapshot_spool_finished_log_line, snapshot_spool_progress_log_line,
         snapshot_spool_started_log_line, spawn_job_supervisor, token_matches,
     };
@@ -1191,6 +1227,45 @@ mod tests {
             tokio::task::yield_now().await;
         }
         true
+    }
+
+    #[test]
+    fn serve_admission_policy_defaults_to_one_concurrent_job() {
+        let args = crate::cli::ServeArgs {
+            listen: std::net::SocketAddr::from(([127, 0, 0, 1], 50051)),
+            no_network: false,
+            token: None,
+            max_vcpus: Some(4),
+            max_memory_mib: Some(8192),
+            max_jobs: None,
+            max_queued_jobs: Some(8),
+            admission_mode: Some(crate::cli::AdmissionModeArg::Wait),
+        };
+
+        let policy = serve_admission_policy(&args);
+
+        assert_eq!(policy.max_concurrent_jobs, Some(1));
+        assert_eq!(policy.max_vcpus, Some(4));
+        assert_eq!(policy.max_memory_mib, Some(8192));
+        assert_eq!(policy.max_queued_jobs, Some(8));
+        assert_eq!(policy.mode, cakwe_core::AdmissionMode::Wait);
+    }
+
+    #[test]
+    fn queue_full_maps_to_resource_exhausted_with_the_code() {
+        let error = Error::Remote {
+            code: "core.job_queue_full".to_owned(),
+            message: "the job queue holds 2 waiting jobs".to_owned(),
+        };
+
+        let status = fail(error);
+
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        let code = status
+            .metadata()
+            .get("x-cakwe-code")
+            .and_then(|value| value.to_str().ok());
+        assert_eq!(code, Some("core.job_queue_full"));
     }
 
     #[test]

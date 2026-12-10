@@ -193,6 +193,8 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 
 The address can also come from `CAKWE_ADDR`, the token from `CAKWE_TOKEN`. Set the token with the global `--token` or with `serve --token`; if both are set, the values must match. Cakwe refuses a non-loopback listen address with no token. `cakwe validate` always runs locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
 
+Admission uses the host CPU and memory budget. A job that exceeds the budget fails at once. A job that fits later waits with no timeout. A job also waits while another job holds a named volume. Use `--max-vcpus`, `--max-memory-mib`, `--max-jobs`, and `--max-queued-jobs` to set operator limits. Use `--admission-mode fail-fast` to return an error instead of a wait. Use `--admission-mode unlimited` to skip admission. The server default allows one concurrent job. Volume export still fails at once when a job holds the volume.
+
 ## Command reference
 
 Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `-q`/`--quiet`, `--verbose`.
@@ -209,7 +211,7 @@ Pull and first-run preparation print progress to standard error: each layer show
 | `volume create\|ls\|inspect\|rm\|export` | Manage durable volumes |
 | `cache ls\|rm\|prune` | List, remove, or prune the prepared base disk cache |
 | `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |
-| `serve [--listen ADDR] [--no-network] [--token TOKEN]` | Start the job server (default `127.0.0.1:50051`) |
+| `serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE]` | Start the job server (default `127.0.0.1:50051`) |
 | `completions SHELL` | Print a shell completion script for `SHELL` to standard output |
 
 Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=value` (repeatable), `--env-file FILE` (repeatable), `--env-unset NAME`, `-w`/`--workdir PATH`, `--timeout DURATION`, `-v`/`--volume NAME:/path`, `--data-dir HOSTDIR:/path` (repeatable), `--platform OS/ARCH`, `--network`/`--no-network` (network is on by default).

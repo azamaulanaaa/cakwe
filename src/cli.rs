@@ -169,6 +169,66 @@ pub(crate) struct ServeArgs {
         hide_env_values = true
     )]
     pub(crate) token: Option<String>,
+
+    /// Set the operator vCPU limit for admission.
+    ///
+    /// A job that requests more vCPUs fails at once.
+    /// The host budget still applies without this option.
+    #[arg(long = "max-vcpus", value_name = "N")]
+    pub(crate) max_vcpus: Option<u32>,
+
+    /// Set the operator memory limit for admission in MiB.
+    ///
+    /// A job that requests more memory fails at once.
+    /// The host budget still applies without this option.
+    #[arg(long = "max-memory-mib", value_name = "MIB")]
+    pub(crate) max_memory_mib: Option<u32>,
+
+    /// Set the concurrent job limit for admission.
+    ///
+    /// The server default is one concurrent job.
+    /// Raise the limit only when the monitor can track each job.
+    /// The server live monitor has one slot today.
+    #[arg(long = "max-jobs", value_name = "N")]
+    pub(crate) max_jobs: Option<usize>,
+
+    /// Set the queued job limit for admission.
+    ///
+    /// A job that must wait fails when the queue is full.
+    /// No limit on the queue applies without this option.
+    #[arg(long = "max-queued-jobs", value_name = "N")]
+    pub(crate) max_queued_jobs: Option<usize>,
+
+    /// Set how admission treats a job that does not fit.
+    ///
+    /// The value `wait` waits with no timeout.
+    /// The value `fail-fast` returns an error at once.
+    /// The value `unlimited` skips admission completely.
+    #[arg(long = "admission-mode", value_name = "MODE")]
+    pub(crate) admission_mode: Option<AdmissionModeArg>,
+}
+
+/// The admission mode from the serve command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AdmissionModeArg {
+    /// Wait until the job fits.
+    Wait,
+    /// Return an error when the job does not fit.
+    #[value(name = "fail-fast")]
+    FailFast,
+    /// Run the job with no admission check.
+    Unlimited,
+}
+
+impl AdmissionModeArg {
+    /// Return the core admission mode for this value.
+    pub(crate) fn core_mode(self) -> cakwe_core::AdmissionMode {
+        match self {
+            Self::Wait => cakwe_core::AdmissionMode::Wait,
+            Self::FailFast => cakwe_core::AdmissionMode::FailFast,
+            Self::Unlimited => cakwe_core::AdmissionMode::Unlimited,
+        }
+    }
 }
 
 /// The arguments for the `run` command.
@@ -684,6 +744,44 @@ mod tests {
         assert_eq!(args.listen.to_string(), "127.0.0.1:50051");
         assert!(!args.no_network);
         assert_eq!(args.token.as_deref(), Some("secret"));
+        assert_eq!(args.max_vcpus, None);
+        assert_eq!(args.max_memory_mib, None);
+        assert_eq!(args.max_jobs, None);
+        assert_eq!(args.max_queued_jobs, None);
+        assert_eq!(args.admission_mode, None);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_serve_admission_flags() -> Result<(), clap::Error> {
+        use super::AdmissionModeArg;
+
+        let server = Cli::try_parse_from([
+            "cakwe",
+            "serve",
+            "--max-vcpus",
+            "4",
+            "--max-memory-mib",
+            "8192",
+            "--max-jobs",
+            "2",
+            "--max-queued-jobs",
+            "8",
+            "--admission-mode",
+            "fail-fast",
+        ])?;
+        let Command::Serve(args) = server.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a serve command",
+            ));
+        };
+        assert_eq!(args.max_vcpus, Some(4));
+        assert_eq!(args.max_memory_mib, Some(8192));
+        assert_eq!(args.max_jobs, Some(2));
+        assert_eq!(args.max_queued_jobs, Some(8));
+        assert_eq!(args.admission_mode, Some(AdmissionModeArg::FailFast));
+        assert!(Cli::try_parse_from(["cakwe", "serve", "--admission-mode", "later"]).is_err());
         Ok(())
     }
 
