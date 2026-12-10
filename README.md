@@ -339,7 +339,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$w \
 1. Pull the OCI image's manifest, config, and layers into the content-addressed store, skipping layers the store already has.
 2. Build a cached rootfs (base) disk in qcow2 format per image manifest and injected layer, at the planner size only — `resources.disk_mib` is not part of its key or its size. The build uses pure Rust ext4 and qcow2 code; it calls no `qemu-img` and no `mke2fs`.
 3. Spool each snapshot directory to a tar file, create a fresh blank per-job upper disk, attach the base disk read-only as the lower root disk along with the job's volumes, and build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process, with the upper disk as `vda`.
-4. Compose the guest root before the first step: the injected agent mounts the base disk read-only, mounts overlayfs with the upper disk as the writable layer, and pivots to the merged root. It then mounts the job's volumes and snapshots and acts as the idle entrypoint when the job needs one. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. For a foreign platform, the manager injects the embedded qemu binary into the injected layer and registers `binfmt_misc` after composing the root and before the first step.
+4. Compose the guest root before the first step: the injected agent mounts the base disk read-only, mounts overlayfs with the upper disk as the writable layer, and pivots to the merged root. It then mounts the job's volumes and snapshots and acts as the idle entrypoint when the job needs one. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. For a foreign platform, the injected layer also carries the embedded qemu binary; the manager registers `binfmt_misc` after composing the root and before the first step.
 5. Stop the VM, keep volume changes only after a successful job, and discard the per-job upper disk.
 
 ### Rust SDK
@@ -390,7 +390,7 @@ Run `cargo-zigbuild doc --open` for the full API.
 - `crates/cakwe-config/` — YAML job configuration types and validation
 - `crates/cakwe-proto/` — the `cakwe.v1` gRPC wire protocol
 - `crates/cakwe-vm/` — libkrun VM boot, supervised worker, and in-guest exec
-- `crates/cakwe-disk/` — builds ext4 and qcow2 disks from OCI layers in pure Rust, plus overlays, cache disks, directory snapshots, and volume export to a directory
+- `crates/cakwe-disk/` — builds ext4 and qcow2 disks from OCI layers in pure Rust, assembles the guest root from a blank upper disk over read-only lower disks, plus cache disks, directory snapshots, and volume export to a directory
 - `crates/cakwe-platform/` — OCI platforms, qemu-user targets, and binfmt entries
 - `crates/cakwe-image/` — OCI reference resolution and layer pulling
 - `crates/cakwe-progress/` — progress events for pull, rootfs build, and cache steps

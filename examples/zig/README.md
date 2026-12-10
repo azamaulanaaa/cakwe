@@ -80,9 +80,10 @@ cakwe volume export zig-cache ./zig-cache-out
 ```
 
 The guest agent writes `/etc/resolv.conf` at boot. It uses the
-host DNS servers passed by cakwe. The base disk plan also adds at
-least 512MiB of slack. Guest package installs such as Zig plus
-LLVM therefore fit.
+host DNS servers passed by cakwe. The default per-job upper disk is
+sized from the planned rootfs base disk, which adds at least 512MiB
+of slack. Guest package installs such as Zig plus LLVM therefore fit
+on the upper disk.
 
 ## Layout
 
