@@ -609,6 +609,7 @@ impl CakweService for Service {
             let start_events = step_events.clone();
             let sample_events = events.clone();
             let chunk_events = events.clone();
+            let queued_events = events.clone();
             let progress_events = events.clone();
             let progress = Progress::from_fn(move |event| {
                 let wire_event = pb::RunJobEvent {
@@ -692,6 +693,14 @@ impl CakweService for Service {
                                 )),
                             };
                             let _sent = chunk_events.try_send(Ok(event));
+                        })
+                        .on_queued(move |reason| {
+                            let event = pb::RunJobEvent {
+                                event: Some(pb::run_job_event::Event::Queued(
+                                    wire::job_queued_to_proto(&reason),
+                                )),
+                            };
+                            let _sent = queued_events.try_send(Ok(event));
                         })
                         .progress(progress),
                 )
@@ -1021,6 +1030,10 @@ impl CakweService for Service {
             base_bytes: stats.base_bytes,
             volumes: stats.volumes as u64,
             volume_bytes: stats.volume_bytes,
+            budget_vcpus: self.cakwe.budget_vcpus(),
+            budget_memory_mib: self.cakwe.budget_memory_mib(),
+            running_jobs: self.cakwe.running_jobs() as u64,
+            queued_jobs: self.cakwe.queued_jobs() as u64,
         }))
     }
 

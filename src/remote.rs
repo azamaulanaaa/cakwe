@@ -285,6 +285,10 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 let label = step_label(&name, program);
                 printer.chunk(chunk.index, &label, chunk.stream, &chunk.data)?;
             }
+            Some(pb::run_job_event::Event::Queued(queued)) => {
+                let reason = wire::job_queued_from_proto(queued);
+                renderer.print_line(&queued_line(&reason));
+            }
             Some(pb::run_job_event::Event::MonitorSample(_)) => {}
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
                 if let Some(report) = finished.report {
@@ -302,6 +306,18 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         }
     }
     Err(remote_missing("job completion"))
+}
+
+/// Return the line for one queued job.
+///
+/// An empty reason names the resources.
+/// The line states one wait and one reason.
+fn queued_line(reason: &str) -> String {
+    if reason.is_empty() {
+        "queued: waiting for resources".to_owned()
+    } else {
+        format!("queued: waiting for {reason}")
+    }
 }
 
 /// Return the lines for one finished job.
@@ -692,7 +708,9 @@ mod tests {
     use cakwe_core::JobReport;
     use cakwe_proto::pb;
 
-    use super::{endpoint_text, job_finished_lines, job_request_stream, snapshot_label};
+    use super::{
+        endpoint_text, job_finished_lines, job_request_stream, queued_line, snapshot_label,
+    };
     use crate::wire::job_report_from_proto;
 
     /// Build one job report with one step report.
@@ -741,6 +759,16 @@ mod tests {
             endpoint_text("https://cakwe.example"),
             "https://cakwe.example"
         );
+    }
+
+    #[test]
+    fn queued_line_names_the_wait_reason() {
+        assert_eq!(queued_line("resources"), "queued: waiting for resources");
+        assert_eq!(
+            queued_line("volume cache"),
+            "queued: waiting for volume cache"
+        );
+        assert_eq!(queued_line(""), "queued: waiting for resources");
     }
 
     #[test]

@@ -186,7 +186,15 @@ message RunJobEvent {
     ProgressEvent progress = 5;
     StepOutputChunk step_output_chunk = 6;
     StepStarted step_started = 7;
+    JobQueued queued = 8;
   }
+}
+
+// The job waits for admission on the host.
+// The reason names the resources or one volume.
+// An old server sends no queued event.
+message JobQueued {
+  string reason = 1;
 }
 
 // The kind of one guest stream. The client treats an unknown kind as
@@ -453,6 +461,11 @@ message StatsReply {
   uint64 base_bytes = 4;
   uint64 volumes = 5;
   uint64 volume_bytes = 6;
+  // The admission budgets. The fields are absent with no known limit.
+  optional uint32 budget_vcpus = 7;
+  optional uint32 budget_memory_mib = 8;
+  uint64 running_jobs = 9;
+  uint64 queued_jobs = 10;
 }
 
 message Volume {
