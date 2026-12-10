@@ -31,6 +31,11 @@ pub fn runCapture(io: Io, gpa: Allocator, argv: []const []const u8) ![]u8 {
     return gpa.dupe(u8, std.mem.trim(u8, result.stdout, " \t\r\n"));
 }
 
+/// Run a command, streaming its stdout and stderr both to `log_path` and
+/// live to this process's stdout/stderr. The log stays complete (a failed
+/// build prints its tail from it), while the terminal shows the command's
+/// own output as it is produced instead of staying blank for the whole
+/// build. No synthetic progress lines are added: the log is the output.
 pub fn runLogged(
     io: Io,
     gpa: Allocator,
@@ -44,11 +49,40 @@ pub fn runLogged(
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
-        .stdout = .{ .file = log_file },
-        .stderr = .{ .file = log_file },
+        .stdout = .pipe,
+        .stderr = .pipe,
         .environ_map = environ_map,
     });
     defer child.kill(io);
+
+    var log_buf: [8192]u8 = undefined;
+    var log_writer = log_file.writer(io, &log_buf);
+    var out_buf: [8192]u8 = undefined;
+    var out_writer = std.Io.File.stdout().writer(io, &out_buf);
+    var err_buf: [8192]u8 = undefined;
+    var err_writer = std.Io.File.stderr().writer(io, &err_buf);
+    var term_ok = true;
+
+    var multi_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(gpa, io, multi_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    // Drain both pipes to EOF before waiting, as `std.process.run` does.
+    // Waiting first would close the pipe ends and lose buffered output.
+    while (multi_reader.fill(8192, .none)) |_| {
+        for (0..2) |i| {
+            const reader = multi_reader.reader(i);
+            const data = reader.buffered();
+            if (data.len == 0) continue;
+            try teeWrite(data, &log_writer, if (i == 0) &out_writer else &err_writer, &term_ok);
+            try reader.discardAll(data.len);
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try multi_reader.checkAnyError();
 
     const term = try child.wait(io);
     if (!term.success()) {
@@ -56,6 +90,24 @@ pub fn runLogged(
         printTail(io, gpa, log_path, 40);
         return error.CommandFailed;
     }
+}
+
+fn teeWrite(
+    data: []const u8,
+    log_writer: *std.Io.File.Writer,
+    term_writer: *std.Io.File.Writer,
+    term_ok: *bool,
+) !void {
+    try log_writer.interface.writeAll(data);
+    try log_writer.interface.flush();
+    if (!term_ok.*) return;
+    term_writer.interface.writeAll(data) catch {
+        term_ok.* = false;
+        return;
+    };
+    term_writer.interface.flush() catch {
+        term_ok.* = false;
+    };
 }
 
 pub fn printTail(io: Io, gpa: Allocator, path: []const u8, max_lines: usize) void {
