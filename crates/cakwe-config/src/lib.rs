@@ -25,6 +25,10 @@
 //!     cmd: ["echo", "hello world"]
 //! ```
 //!
+//! Use [`format_yaml`] to format YAML text. The function keeps comments.
+//! The function keeps block scalars, quoting, and flow style. The function
+//! formats the syntax only. The function does not check the values.
+//!
 //! # Environment variables
 //!
 //! The OCI image variables form the lowest layer. The top-level `env` and
@@ -52,6 +56,8 @@
 
 pub mod error;
 
+mod format;
+
 /// The cakwe configuration model.
 pub mod cakwe;
 pub use cakwe::{
@@ -59,3 +65,4 @@ pub use cakwe::{
     validate_cwd, validate_env_name,
 };
 pub use error::{Error, Result};
+pub use format::{FormatOptions, FormatOptionsBuilder, LineBreak, format_yaml};

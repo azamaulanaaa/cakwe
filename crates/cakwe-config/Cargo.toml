@@ -3,7 +3,7 @@ name = "cakwe-config"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Provides YAML types and validation for cakwe job files: image, ordered steps, layered env, volumes, directory snapshots, and resources"
+description = "Provides YAML types, validation, and formatting for cakwe job files: image, ordered steps, layered env, volumes, directory snapshots, and resources"
 license = "MIT OR Apache-2.0"
 
 [lints]
@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 cakwe-platform = { path = "../cakwe-platform" }
+pretty_yaml = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_norway = "0.9"
 thiserror = "2"

@@ -121,6 +121,18 @@ pub enum Error {
     /// The `memory_mib` value is zero.
     #[error("the `memory_mib` value is zero. Set `memory_mib` to a value greater than zero.")]
     ZeroMemoryMib,
+    /// One mapping lists a key more than one time.
+    #[error("`{0}` is listed more than one time in one mapping. List each key one time.")]
+    DuplicateKey(String),
+    /// The YAML text has more than one document.
+    #[error("the YAML text has more than one document. Keep one document only.")]
+    MultipleDocuments,
+    /// The indent width is outside the valid range.
+    #[error("the indent width {0} is not valid. Use an indent width from 1 to 8.")]
+    InvalidIndentWidth(usize),
+    /// The print width is zero.
+    #[error("the print width {0} is not valid. Use a print width greater than zero.")]
+    InvalidPrintWidth(usize),
 }
 
 impl Error {
@@ -151,6 +163,10 @@ impl Error {
             Self::DuplicateMountPath(_) => "config.duplicate_mount_path",
             Self::ZeroVcpus => "config.zero_vcpus",
             Self::ZeroMemoryMib => "config.zero_memory_mib",
+            Self::DuplicateKey(_) => "config.duplicate_key",
+            Self::MultipleDocuments => "config.multiple_documents",
+            Self::InvalidIndentWidth(_) => "config.invalid_indent_width",
+            Self::InvalidPrintWidth(_) => "config.invalid_print_width",
         }
     }
 }
@@ -212,6 +228,10 @@ mod tests {
             Error::DuplicateMountPath("/data".to_owned()),
             Error::ZeroVcpus,
             Error::ZeroMemoryMib,
+            Error::DuplicateKey("version".to_owned()),
+            Error::MultipleDocuments,
+            Error::InvalidIndentWidth(0),
+            Error::InvalidPrintWidth(0),
         ])
     }
 
@@ -275,6 +295,15 @@ mod tests {
             }
             .code(),
             "config.zero_timeout"
+        );
+        assert_eq!(
+            Error::DuplicateKey("version".to_owned()).to_string(),
+            "`version` is listed more than one time in one mapping. \
+             List each key one time."
+        );
+        assert_eq!(
+            Error::MultipleDocuments.to_string(),
+            "the YAML text has more than one document. Keep one document only."
         );
     }
 }
