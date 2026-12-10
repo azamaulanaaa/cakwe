@@ -1,10 +1,10 @@
-//! Build and embed libkrunfw into the `cakwe` CLI binary.
+//! Build and embed the `cakwe` CLI payloads.
 //!
 //! The `cakwe-vm` and `cakwe-core` libraries do not build or embed
-//! libkrunfw. The CLI owns this third-party payload, its notices, and its
-//! source offer.
+//! libkrunfw or qemu. The CLI owns these third-party payloads, their notices,
+//! and their source offers.
 //!
-//! The source is selected in this order:
+//! The libkrunfw source is selected in this order:
 //!
 //! 1. `CAKWE_LIBKRUNFW_BIN` names a libkrunfw shared library for the target.
 //! 2. On an x86_64 Linux host, the build runs the Zig driver in
@@ -12,11 +12,38 @@
 //! 3. Docs.rs builds embed nothing. An explicit file still wins there.
 //!
 //! Other hosts must set `CAKWE_LIBKRUNFW_BIN`.
+//!
+//! The CLI also embeds the static qemu-user binary for the opposite
+//! architecture: an x86_64 build embeds `qemu-aarch64-static` and an aarch64
+//! build embeds `qemu-x86_64-static`. The source is selected in this order:
+//!
+//! 1. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
+//! 2. `qemu-<target>-static` in `CAKWE_QEMU_DIR`.
+//! 3. A cached copy under `target/qemu-cache`.
+//! 4. A verified download of the Debian `qemu-user-static` package.
+//!
+//! An x86_64 or aarch64 build fails when it cannot obtain qemu. Docs.rs builds
+//! embed none.
 
 use std::env;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "src/payload.rs"]
+mod payload;
+
+/// The Debian qemu-user-static version that the build downloads.
+///
+/// Debian 13 made `qemu-user-static` a transitional package that only holds
+/// symlinks. Debian 12 still ships the actual static binaries.
+const QEMU_VERSION: &str = "7.2+dfsg-7+deb12u18+b3";
+/// The URL prefix for the Debian qemu-user-static packages.
+const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
+/// The SHA-256 of the amd64 qemu-user-static package.
+const QEMU_AMD64_SHA256: &str = "c3e3ba2bd87f8c5b9a5da5ef21b5a3b82d7c63b89dd448d9ddaa4eabc5b6e402";
+/// The SHA-256 of the arm64 qemu-user-static package.
+const QEMU_ARM64_SHA256: &str = "e420c417c12b42ca774795b62888d5388da0e08c1ef263dea1490e5ce4e32a0b";
 
 fn main() {
     if let Err(error) = try_main() {
@@ -28,17 +55,22 @@ fn main() {
 fn try_main() -> Result<(), BuildError> {
     let target = env::var("TARGET").map_err(|_| BuildError::MissingTarget)?;
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutDir)?);
-    let data_file = out_dir.join("kernel_data.rs");
+    let manifest =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(cakwe_runtime)");
+    println!("cargo:rustc-cfg=cakwe_runtime");
     println!("cargo:rerun-if-env-changed=CAKWE_LIBKRUNFW_BIN");
+    println!("cargo:rerun-if-env-changed=CAKWE_QEMU_AARCH64_BIN");
+    println!("cargo:rerun-if-env-changed=CAKWE_QEMU_X86_64_BIN");
+    println!("cargo:rerun-if-env-changed=CAKWE_QEMU_DIR");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
 
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
-    let data = if docs_build {
-        None
-    } else {
+    let mut payloads = Vec::new();
+    if !docs_build {
         let source = Source::from_env(&target)?;
         let data = source.load(&target)?;
         if data.is_empty() {
@@ -46,28 +78,256 @@ fn try_main() -> Result<(), BuildError> {
                 origin: source.origin().to_owned(),
             });
         }
-        Some(data)
-    };
-
-    let embedded = match data {
-        Some(data) => {
-            let dest = out_dir.join("libkrunfw.bin");
-            std::fs::write(&dest, &data).map_err(|source| BuildError::CopyToOutDir { source })?;
-            Some(dest)
+        payloads.push(
+            payload::build::BuildPayloadBuilder::new(
+                "cakwe-libkrunfw",
+                libkrunfw_file_name(&target),
+            )
+            .bytes(data)
+            .build()?,
+        );
+        if let Some(payload) = qemu_payload(&target, &manifest)? {
+            payloads.push(payload);
         }
-        None => None,
-    };
+    }
 
-    let body = match embedded {
-        Some(_) => {
-            "pub(crate) static EMBEDDED_LIBKRUNFW: Option<&[u8]> = \
-                    Some(include_bytes!(\"libkrunfw.bin\"));\n"
+    write_payload_data(&out_dir, &payloads)
+}
+
+/// Return the libkrunfw file name for the target.
+fn libkrunfw_file_name(target: &str) -> &'static str {
+    if target.contains("windows") {
+        "libkrunfw.dll"
+    } else if target.contains("apple") {
+        "libkrunfw.6.dylib"
+    } else {
+        "libkrunfw.so.6"
+    }
+}
+
+/// Write the embedded payload data and the generated manifest.
+fn write_payload_data(
+    out_dir: &Path,
+    payloads: &[payload::build::BuildPayload],
+) -> Result<(), BuildError> {
+    let mut body = String::from("pub(crate) static EMBEDDED_PAYLOADS: &[EmbeddedPayload] = &[\n");
+    for (index, payload) in payloads.iter().enumerate() {
+        let file = format!("payload-{index}.bin");
+        std::fs::write(out_dir.join(&file), &payload.bytes)
+            .map_err(|source| BuildError::CopyToOutDir { source })?;
+        let _ = writeln!(
+            body,
+            "    EmbeddedPayload {{ cache: \"{}\", file_name: \"{}\", bytes: include_bytes!(\"{}\") }},",
+            payload.cache, payload.file_name, file
+        );
+    }
+    body.push_str("];\n");
+    std::fs::write(out_dir.join("payload_data.rs"), body)
+        .map_err(|source| BuildError::WriteGenerated { source })
+}
+
+/// Build the qemu payload for the opposite architecture.
+fn qemu_payload(
+    target: &str,
+    manifest: &Path,
+) -> Result<Option<payload::build::BuildPayload>, BuildError> {
+    let Some(qemu_target) = foreign_target(target) else {
+        return Ok(None);
+    };
+    let file_name = format!("qemu-{qemu_target}-static");
+    let mut builder = payload::build::BuildPayloadBuilder::new("cakwe-qemu", file_name.clone())
+        .cache_root(qemu_cache_dir(manifest));
+    builder = match explicit_qemu(qemu_target, &file_name) {
+        Some(path) => builder.file(path),
+        None => {
+            let package = qemu_package(target);
+            let deb_name = format!("qemu-user-static_{QEMU_VERSION}_{}.deb", package.arch);
+            let url = format!("{QEMU_URL_PREFIX}/{deb_name}");
+            builder.download_deb(url, package.sha256, file_name.clone())
         }
-        None => "pub(crate) static EMBEDDED_LIBKRUNFW: Option<&[u8]> = None;\n",
     };
-    std::fs::write(&data_file, body).map_err(|source| BuildError::WriteGenerated { source })?;
+    let payload = builder.build()?;
+    check_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
+    Ok(Some(payload))
+}
 
+/// Return the explicit qemu source, if the environment names one.
+fn explicit_qemu(qemu_target: &str, file_name: &str) -> Option<PathBuf> {
+    let key = format!(
+        "CAKWE_QEMU_{}_BIN",
+        qemu_target.to_ascii_uppercase().replace('-', "_")
+    );
+    if let Some(path) = env::var_os(key) {
+        return Some(PathBuf::from(path));
+    }
+    let directory = env::var_os("CAKWE_QEMU_DIR")?;
+    let candidate = PathBuf::from(directory).join(file_name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Check that one qemu binary is empty-free, static, and for the build target.
+fn check_qemu_binary(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
+    if data.is_empty() {
+        return Err(BuildError::EmptyQemu {
+            path: path.to_path_buf(),
+        });
+    }
+    check_qemu_arch(data, path, target)?;
+    if elf_has_interp(data) {
+        return Err(BuildError::QemuNotStatic {
+            path: path.to_path_buf(),
+        });
+    }
     Ok(())
+}
+
+/// The Debian package that supplies the qemu binary for one build target.
+struct QemuPackage {
+    /// The Debian package architecture.
+    arch: &'static str,
+    /// The expected SHA-256 of the package.
+    sha256: &'static str,
+}
+
+/// Return the Debian package for the build target.
+fn qemu_package(target: &str) -> QemuPackage {
+    if target.starts_with("x86_64") {
+        QemuPackage {
+            arch: "amd64",
+            sha256: QEMU_AMD64_SHA256,
+        }
+    } else {
+        QemuPackage {
+            arch: "arm64",
+            sha256: QEMU_ARM64_SHA256,
+        }
+    }
+}
+
+/// Return the build cache directory for downloaded qemu packages.
+fn qemu_cache_dir(manifest: &Path) -> PathBuf {
+    let root = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("target"));
+    root.join("qemu-cache")
+}
+
+/// Return the qemu target for the opposite architecture.
+fn foreign_target(target: &str) -> Option<&'static str> {
+    if target.starts_with("x86_64") {
+        Some("aarch64")
+    } else if target.starts_with("aarch64") {
+        Some("x86_64")
+    } else {
+        None
+    }
+}
+
+/// Check that the embedded qemu binary has the build architecture.
+///
+/// The binary runs in the guest kernel, so it must match the build target,
+/// not the emulated architecture in its file name.
+fn check_qemu_arch(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
+    let Some(expected) = expected_arch(target) else {
+        return Ok(());
+    };
+    if artifact_arch(data) == Some(expected) {
+        return Ok(());
+    }
+    Err(BuildError::QemuArtifactMismatch {
+        path: path.to_path_buf(),
+        target: target.to_owned(),
+    })
+}
+
+/// Return `true` when the ELF binary names a dynamic loader.
+fn elf_has_interp(data: &[u8]) -> bool {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
+        return false;
+    }
+    let class = data[4];
+    let little = data[5] == 1;
+    let (phoff_offset, phentsize_offset, phnum_offset) = match class {
+        1 => (28, 42, 44),
+        2 => (32, 54, 56),
+        _ => return false,
+    };
+    let program_offset = if class == 1 {
+        u64::from(read_u32(data, phoff_offset, little))
+    } else {
+        read_u64(data, phoff_offset, little)
+    };
+    let entry_size = u64::from(read_u16(data, phentsize_offset, little));
+    let entries = u64::from(read_u16(data, phnum_offset, little));
+    if entry_size < 4 {
+        return false;
+    }
+    for index in 0..entries {
+        let Some(offset) = program_offset
+            .checked_add(index.saturating_mul(entry_size))
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            continue;
+        };
+        let Some(end) = offset.checked_add(4) else {
+            continue;
+        };
+        if end > data.len() {
+            continue;
+        }
+        if read_u32(data, offset, little) == 3 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read a little-endian or big-endian 16-bit field.
+fn read_u16(data: &[u8], offset: usize, little: bool) -> u16 {
+    let value = [data[offset], data[offset + 1]];
+    if little {
+        u16::from_le_bytes(value)
+    } else {
+        u16::from_be_bytes(value)
+    }
+}
+
+/// Read a little-endian or big-endian 32-bit field.
+fn read_u32(data: &[u8], offset: usize, little: bool) -> u32 {
+    let value = [
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ];
+    if little {
+        u32::from_le_bytes(value)
+    } else {
+        u32::from_be_bytes(value)
+    }
+}
+
+/// Read a little-endian or big-endian 64-bit field.
+fn read_u64(data: &[u8], offset: usize, little: bool) -> u64 {
+    let value = [
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+        data[offset + 4],
+        data[offset + 5],
+        data[offset + 6],
+        data[offset + 7],
+    ];
+    if little {
+        u64::from_le_bytes(value)
+    } else {
+        u64::from_be_bytes(value)
+    }
 }
 
 /// Where the embedded libkrunfw bytes come from.
@@ -314,7 +574,24 @@ enum BuildError {
         /// The build target triple.
         target: String,
     },
-    /// A libkrunfw file cannot be read.
+    /// A qemu file does not match the target architecture.
+    QemuArtifactMismatch {
+        /// The file that does not match.
+        path: PathBuf,
+        /// The build target triple.
+        target: String,
+    },
+    /// The qemu file is not statically linked.
+    QemuNotStatic {
+        /// The file with the dynamic loader.
+        path: PathBuf,
+    },
+    /// The selected qemu source gave no bytes.
+    EmptyQemu {
+        /// The empty file.
+        path: PathBuf,
+    },
+    /// A build artifact cannot be read.
     ReadArtifact {
         /// The file that cannot be read.
         path: PathBuf,
@@ -326,6 +603,8 @@ enum BuildError {
         /// Where the bytes were supposed to come from.
         origin: String,
     },
+    /// A payload source or cache failed.
+    Payload(Box<payload::build::BuildError>),
     /// The Zig build cannot start.
     RunZig {
         /// The Zig executable that cannot start.
@@ -357,6 +636,12 @@ enum BuildError {
     },
 }
 
+impl From<payload::build::BuildError> for BuildError {
+    fn from(error: payload::build::BuildError) -> Self {
+        Self::Payload(Box::new(error))
+    }
+}
+
 impl fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -379,6 +664,24 @@ impl fmt::Display for BuildError {
                 formatter,
                 "`{}` is not a libkrunfw library for {target}. \
                  Set CAKWE_LIBKRUNFW_BIN to a library that matches the target.",
+                path.display()
+            ),
+            Self::QemuArtifactMismatch { path, target } => write!(
+                formatter,
+                "`{}` is not a qemu-user binary for {target}. \
+                 Set CAKWE_QEMU_<TARGET>_BIN to a binary that matches the build target.",
+                path.display()
+            ),
+            Self::QemuNotStatic { path } => write!(
+                formatter,
+                "`{}` has a dynamic loader. The embedded qemu binary must be \
+                 statically linked.",
+                path.display()
+            ),
+            Self::EmptyQemu { path } => write!(
+                formatter,
+                "`{}` gave no bytes. Point the qemu build variable at a static \
+                 qemu-user binary.",
                 path.display()
             ),
             Self::ReadArtifact { path, source } => {
@@ -410,14 +713,18 @@ impl fmt::Display for BuildError {
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
                 path.display()
             ),
+            Self::Payload(error) => write!(formatter, "{error}"),
             Self::CopyToOutDir { source } => {
                 write!(
                     formatter,
-                    "The build cannot copy libkrunfw into OUT_DIR: {source}"
+                    "The build cannot copy an embedded payload into OUT_DIR: {source}"
                 )
             }
             Self::WriteGenerated { source } => {
-                write!(formatter, "The build cannot write kernel_data.rs: {source}")
+                write!(
+                    formatter,
+                    "The build cannot write a generated data file: {source}"
+                )
             }
         }
     }
@@ -430,6 +737,7 @@ impl std::error::Error for BuildError {
             | Self::RunZig { source, .. }
             | Self::CopyToOutDir { source }
             | Self::WriteGenerated { source } => Some(source),
+            Self::Payload(error) => Some(error.as_ref()),
             _ => None,
         }
     }

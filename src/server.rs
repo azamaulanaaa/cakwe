@@ -58,7 +58,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
-    if let Some(directory) = crate::libkrunfw::directory() {
+    if let Some(directory) = crate::payload::directory("cakwe-libkrunfw") {
         builder = builder.library_dir(directory);
     }
     let cakwe = builder.build()?;

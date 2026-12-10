@@ -41,11 +41,19 @@ The pinned SHA-256 is in `tools/libkrunfw-zig/target.zig`.
 ## qemu-user
 
 qemu-user is in the **GPL-2.0 family**. The `cakwe-vm` and `cakwe-core`
-libraries do not build, embed, or bundle qemu. The application supplies the
-payload with `--qemu-dir` or `CAKWE_QEMU_DIR`, or uses a system installation.
+libraries do not build, embed, or bundle qemu. The `cakwe` CLI embeds one
+static qemu-user binary for the opposite architecture. An x86_64 build embeds
+`qemu-aarch64-static` and an aarch64 build embeds `qemu-x86_64-static`.
+
+The build uses `CAKWE_QEMU_<TARGET>_BIN` or `CAKWE_QEMU_DIR` when set.
+Otherwise it downloads the pinned Debian `qemu-user-static` package, verifies
+its SHA-256, and caches it under `target/qemu-cache`. The pinned version is
+`7.2+dfsg-7+deb12u18+b3` from Debian bookworm. The URL and hashes are in
+`build.rs`. An x86_64 or aarch64 build fails when it cannot obtain qemu.
+Docs.rs builds embed none.
 
 A release that ships qemu must include the qemu source and license for the
-exact version. The `cakwe` CLI does not bundle qemu by default.
+exact version. Record that version next to the release artifacts.
 
 ## cargo-deny scope
 

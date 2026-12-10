@@ -27,6 +27,12 @@ unimplemented = "deny"
 unreachable = "deny"
 dbg_macro = "deny"
 
+[build-dependencies]
+lzma-rs = "0.3"
+sha2 = "0.10"
+tar = "0.4"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
 [dependencies]
 clap = { version = "4", default-features = false, features = [
     "std",

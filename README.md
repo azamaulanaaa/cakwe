@@ -163,20 +163,33 @@ The same reference can stay indexed for more than one platform.
 
 cakwe looks for the qemu binary in this order:
 
-1. `--qemu-dir` or `CAKWE_QEMU_DIR`. The default is next to the executable.
-2. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
-3. `CAKWE_QEMU_BIN`.
-4. `qemu-<target>-static` in `/usr/bin`, `/usr/local/bin`, `/bin`, or `PATH`.
-5. The object store.
+1. `--qemu-dir` or `CAKWE_QEMU_DIR`.
+2. The qemu binary embedded in the CLI for the opposite architecture.
+3. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
+4. `CAKWE_QEMU_BIN`.
+5. `qemu-<target>-static` in `/usr/bin`, `/usr/local/bin`, `/bin`, or `PATH`.
+6. The object store.
 
-cakwe does not bundle qemu. The application owns that payload. A release that
-ships qemu must include its GPL notice and source offer. The
-`cakwe-vm` and `cakwe-core` libraries do not build or bundle qemu.
+The `cakwe` CLI embeds one static qemu-user binary. An x86_64 build embeds
+`qemu-aarch64-static` and an aarch64 build embeds `qemu-x86_64-static`. The
+embedded binary has the CLI architecture, because it runs in the guest kernel.
+The target name only selects the emulated architecture. An explicit
+`--qemu-dir` or `CAKWE_QEMU_DIR` wins over the embedded copy.
+
+At build time, set `CAKWE_QEMU_<TARGET>_BIN`, for example
+`CAKWE_QEMU_AARCH64_BIN`, or put `qemu-<target>-static` in `CAKWE_QEMU_DIR`.
+Without either source, the build downloads the pinned Debian
+`qemu-user-static` package, checks its SHA-256, and caches the package and the
+binary under `target/qemu-cache`. An x86_64 or aarch64 build fails when it
+cannot obtain qemu. The `cakwe-vm` and `cakwe-core` libraries never build or
+bundle qemu. A release that ships qemu must include its GPL notice and source
+offer.
 
 Every architecture with a qemu-user target is accepted. cakwe tests amd64 and
-arm64 by default. For another target, provide the interpreter with
-`--qemu-dir`, `CAKWE_QEMU_<TARGET>_BIN`, or `qemu-<target>-static`. If the
-interpreter is missing, the job fails with `core.missing_emulator`.
+arm64 by default. The embedded copy covers only the opposite architecture. For
+another target, provide the interpreter with `--qemu-dir`,
+`CAKWE_QEMU_<TARGET>_BIN`, or `qemu-<target>-static`. If the interpreter is
+missing, the job fails with `core.missing_emulator`.
 
 Use the target-specific variable when one server runs more than one foreign
 platform. The global variable applies to one target at a time.

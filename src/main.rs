@@ -2,10 +2,11 @@
 
 mod cli;
 mod convert;
+mod embedded;
 mod error;
-mod libkrunfw;
 mod monitor;
 mod output;
+mod payload;
 mod progress;
 mod remote;
 mod server;
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
-    if let Err(error) = libkrunfw::prepare() {
+    if let Err(error) = payload::prepare_all() {
         eprintln!("cakwe: {error}");
         return ExitCode::FAILURE;
     }
@@ -204,7 +205,7 @@ fn build_cakwe_with_progress(
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
-    if let Some(directory) = libkrunfw::directory() {
+    if let Some(directory) = payload::directory("cakwe-libkrunfw") {
         builder = builder.library_dir(directory);
     }
     Ok(builder.build()?)
@@ -284,7 +285,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
-    if let Some(directory) = libkrunfw::directory() {
+    if let Some(directory) = payload::directory("cakwe-libkrunfw") {
         builder = builder.library_dir(directory);
     }
     let manager = builder.build()?;

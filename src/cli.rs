@@ -28,8 +28,9 @@ pub(crate) struct Cli {
     /// The directory that holds qemu-user binaries for foreign workloads.
     ///
     /// The directory must contain `qemu-<target>-static` files. The
-    /// environment variable `CAKWE_QEMU_DIR` sets the same value. cakwe does
-    /// not bundle qemu. The default is next to the executable.
+    /// environment variable `CAKWE_QEMU_DIR` sets the same value. The default
+    /// is the qemu binary embedded in this CLI, then the directory next to the
+    /// executable.
     #[arg(long = "qemu-dir", env = "CAKWE_QEMU_DIR", value_name = "DIR")]
     pub(crate) qemu_dir: Option<PathBuf>,
 
@@ -253,9 +254,9 @@ pub(crate) struct RunArgs {
     /// Run the image of another platform, for example `linux/arm64`.
     ///
     /// The guest kernel stays native. The image content and the step programs
-    /// run under qemu-user. The host needs a static qemu-user binary for the
-    /// architecture. Set `CAKWE_QEMU_BIN`, or install
-    /// `qemu-<arch>-static`.
+    /// run under qemu-user. The CLI embeds qemu for the opposite architecture.
+    /// Set `CAKWE_QEMU_BIN`, or install `qemu-<arch>-static`, for another
+    /// architecture.
     #[arg(long = "platform", value_name = "OS/ARCH")]
     pub(crate) platform: Option<String>,
 }
@@ -381,13 +382,19 @@ impl Cli {
         self.cache_dir.clone().unwrap_or_else(default_cache_dir)
     }
 
-    /// Return the qemu directory, or the directory next to the executable.
+    /// Return the qemu directory.
+    ///
+    /// An explicit directory wins. Then the embedded qemu directory. Then the
+    /// directory next to the executable.
     pub(crate) fn qemu_dir(&self) -> Option<PathBuf> {
-        self.qemu_dir.clone().or_else(default_qemu_dir)
+        self.qemu_dir
+            .clone()
+            .or_else(|| crate::payload::directory("cakwe-qemu"))
+            .or_else(default_qemu_dir)
     }
 }
 
-/// Return the directory next to the executable for bundled qemu files.
+/// Return the directory next to the executable for external qemu files.
 ///
 /// The release can place `qemu-<target>-static` in `qemu/` or directly next
 /// to the binary. The manager checks the specific target file.
