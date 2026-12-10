@@ -11,10 +11,6 @@ pub const Diagnostic = struct {
 
 pub fn get(err: anyerror) ?Diagnostic {
     return switch (err) {
-        error.UnsupportedHost => .{
-            .code = "CAKWE-E001",
-            .message = "The source build supports only an x86_64 Linux host.",
-        },
         error.UnsupportedZigVersion => .{
             .code = "CAKWE-E002",
             .message = "The build needs Zig 0.17.x.",

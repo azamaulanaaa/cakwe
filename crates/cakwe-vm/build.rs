@@ -2,10 +2,11 @@
 //!
 //! The supported hosts are Unix: KVM on Linux and HVF on macOS. Windows builds
 //! with a warning: the current libkrun/WHP VM path does not boot a guest, and
-//! the control channel is reset with `os error 10054`. Musl hosts are blocked
-//! because the default musl target is static, and static musl cannot load
+//! the control channel is reset with `os error 10054`. Musl hosts build with
+//! a warning: the default musl target is static, and static musl cannot load
 //! libkrunfw with `dlopen`. AArch64 Linux builds with a warning: the VM starts,
-//! but the guest control server never answers.
+//! but the guest control server never answers. No platform state stops the
+//! build; every non-tested state warns and proceeds.
 //!
 //! libkrunfw itself is not built or embedded here. The `cakwe` CLI owns the
 //! libkrunfw build and embedding. This crate loads the system library by
@@ -21,7 +22,7 @@ enum PlatformState {
     Tested,
     /// A library exists, but runtime support is not validated.
     Experimental,
-    /// A known blocker stops the build.
+    /// A known runtime limitation; the build warns and proceeds.
     Blocked,
     /// No source build or runtime support is defined.
     Unsupported,
@@ -88,13 +89,6 @@ fn main() -> Result<(), BuildError> {
         );
     }
 
-    if state == PlatformState::Blocked {
-        return Err(BuildError::MuslBlocked);
-    }
-    if env::var_os("CARGO_CFG_UNIX").is_none() && env::var_os("CARGO_CFG_WINDOWS").is_none() {
-        return Err(BuildError::UnsupportedHost);
-    }
-
     println!(
         "cargo:rustc-env=CAKWE_LIBKRUNFW_PLATFORM_STATUS={}",
         state.label()
@@ -105,10 +99,6 @@ fn main() -> Result<(), BuildError> {
 /// An error from this build script.
 #[derive(Debug)]
 enum BuildError {
-    /// Musl host builds are blocked because they cannot load libkrunfw.
-    MuslBlocked,
-    /// The host is not Unix or Windows.
-    UnsupportedHost,
     /// Cargo did not set `TARGET`.
     MissingTarget,
 }
@@ -116,20 +106,6 @@ enum BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MuslBlocked => formatter.write_str(
-                "Musl host builds are blocked.\n\
-                 \n\
-                 The default musl target is fully static. libkrun loads libkrunfw\n\
-                 with dlopen, and static musl does not support dynamic loading, so\n\
-                 the VM cannot start.\n\
-                 \n\
-                 Build for a glibc Linux target instead. Alpine OCI images still run\n\
-                 as guests; this only blocks cakwe running on a musl host.",
-            ),
-            Self::UnsupportedHost => formatter.write_str(
-                "The build requires a Unix or Windows host. \
-                 Libkrun targets KVM, HVF, and WHP.",
-            ),
             Self::MissingTarget => formatter.write_str("Cargo did not set TARGET."),
         }
     }

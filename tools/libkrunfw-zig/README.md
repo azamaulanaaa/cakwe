@@ -156,5 +156,6 @@ upstream attribution and license when you change them.
 
 ## Notes
 
-- Requires Zig 0.17.x and an x86_64 Linux host.
+- Requires Zig 0.17.x. The source build has no host gate: it runs
+  natively or cross-building from any host.
 - Kbuild needs `make` and `/bin/sh`. The build driver and its helpers are Zig.

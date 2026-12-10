@@ -69,14 +69,9 @@ fn dispatch(init: std.process.Init) !void {
         return;
     }
 
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
-        std.debug.print(
-            "The libkrunfw source build cross-builds from an x86_64 Linux host. This host is {s}-{s}.\n",
-            .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) },
-        );
-        return error.UnsupportedHost;
-    }
-
+    // The status warning (experimental, blocked) prints for every build,
+    // native and cross alike. The driver has no host gate: it builds
+    // natively or cross-builds from any host.
     cli.printStatus(target, spec);
 
     const root = try std.process.currentPathAlloc(io, arena);

@@ -94,7 +94,9 @@ fn addTarget(
 /// Default to the library that the current host can run.
 fn hostTarget() []const u8 {
     if (builtin.os.tag == .macos) return "macos-aarch64";
-    if (builtin.os.tag == .windows) return "windows";
+    if (builtin.os.tag == .windows) {
+        return if (builtin.cpu.arch == .aarch64) "windows-aarch64" else "windows";
+    }
     if (builtin.cpu.arch == .aarch64) return "linux-aarch64";
     return "linux";
 }

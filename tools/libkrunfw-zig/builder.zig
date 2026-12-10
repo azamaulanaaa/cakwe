@@ -5,6 +5,7 @@
 //! the configuration overrides, the bundle step, and the wrapper link.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const config = @import("config.zig");
 const exec = @import("exec.zig");
 const fsutil = @import("fsutil.zig");
@@ -97,7 +98,8 @@ pub fn build(
     if (kernel_cached) {
         exec.outPrint(io, "The build reuses the cached kernel image: {s}\n", .{kernel_artifact});
     } else {
-        try requireBuildTools(io, gpa, env, spec);
+        const binutils_prefix = effectiveBinutilsPrefix(spec, target);
+        try requireBuildTools(io, gpa, env, binutils_prefix);
 
         const tarball = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_TARBALL });
         const kernel_url = try std.fmt.allocPrint(arena, "https://github.com/libkrun/linux/archive/{s}.tar.gz", .{target_mod.KERNEL_COMMIT});
@@ -147,11 +149,11 @@ pub fn build(
             "HOSTCC=gcc",
             try std.fmt.allocPrint(arena, "LD={s}", .{zig_ld}),
             try std.fmt.allocPrint(arena, "AR={s}", .{zig_ar}),
-            try std.fmt.allocPrint(arena, "NM={s}nm", .{spec.binutils_prefix}),
-            try std.fmt.allocPrint(arena, "OBJCOPY={s}objcopy", .{spec.binutils_prefix}),
-            try std.fmt.allocPrint(arena, "OBJDUMP={s}objdump", .{spec.binutils_prefix}),
-            try std.fmt.allocPrint(arena, "READELF={s}readelf", .{spec.binutils_prefix}),
-            try std.fmt.allocPrint(arena, "STRIP={s}strip", .{spec.binutils_prefix}),
+            try std.fmt.allocPrint(arena, "NM={s}nm", .{binutils_prefix}),
+            try std.fmt.allocPrint(arena, "OBJCOPY={s}objcopy", .{binutils_prefix}),
+            try std.fmt.allocPrint(arena, "OBJDUMP={s}objdump", .{binutils_prefix}),
+            try std.fmt.allocPrint(arena, "READELF={s}readelf", .{binutils_prefix}),
+            try std.fmt.allocPrint(arena, "STRIP={s}strip", .{binutils_prefix}),
             try std.fmt.allocPrint(arena, "KBUILD_BUILD_TIMESTAMP={s}", .{target_mod.KBUILD_TIMESTAMP}),
             "KBUILD_BUILD_USER=root",
             "KBUILD_BUILD_HOST=libkrunfw",
@@ -340,11 +342,32 @@ fn prepareKernelTree(
     }
 }
 
+/// Return the binutils name prefix for this host and target.
+///
+/// Cross-builds use the target prefix (for example `aarch64-linux-gnu-`).
+/// A native build uses the host's unprefixed binutils, so it needs no
+/// cross binutils package.
+fn effectiveBinutilsPrefix(spec: Spec, target: Target) []const u8 {
+    if (isNativeTarget(target)) return "";
+    return spec.binutils_prefix;
+}
+
+/// Return whether this host is the native host for `target`.
+fn isNativeTarget(target: Target) bool {
+    return switch (target) {
+        .linux_amd64 => builtin.os.tag == .linux and builtin.cpu.arch == .x86_64,
+        .linux_arm64 => builtin.os.tag == .linux and builtin.cpu.arch == .aarch64,
+        .windows_amd64 => builtin.os.tag == .windows and builtin.cpu.arch == .x86_64,
+        .windows_arm64 => builtin.os.tag == .windows and builtin.cpu.arch == .aarch64,
+        .macos_arm64 => builtin.os.tag == .macos and builtin.cpu.arch == .aarch64,
+    };
+}
+
 fn requireBuildTools(
     io: Io,
     gpa: Allocator,
     env: *const std.process.Environ.Map,
-    spec: Spec,
+    binutils_prefix: []const u8,
 ) !void {
     const base = [_][]const u8{ "make", "gcc", "curl", "tar", "bc", "bison", "flex", "perl" };
     for (base) |tool| {
@@ -352,7 +375,7 @@ fn requireBuildTools(
     }
     const suffixed = [_][]const u8{ "nm", "objcopy", "objdump", "readelf", "strip" };
     for (suffixed) |tool| {
-        const name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ spec.binutils_prefix, tool });
+        const name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ binutils_prefix, tool });
         defer gpa.free(name);
         try requireTool(io, gpa, env, name);
     }

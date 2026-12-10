@@ -7,11 +7,10 @@
 //! The libkrunfw source is selected in this order:
 //!
 //! 1. `CAKWE_LIBKRUNFW_BIN` names a libkrunfw shared library for the target.
-//! 2. On an x86_64 Linux host, the build runs the Zig driver in
-//!    `tools/libkrunfw-zig` for the target.
+//! 2. Otherwise the build runs the Zig driver in
+//!    `tools/libkrunfw-zig` for the target. The driver builds natively
+//!    or cross-builds, from any host; no host gate applies.
 //! 3. Docs.rs builds embed nothing. An explicit file still wins there.
-//!
-//! Other hosts must set `CAKWE_LIBKRUNFW_BIN`.
 //!
 //! The CLI also embeds the static qemu-user binary for the opposite
 //! architecture: an x86_64 build embeds `qemu-aarch64-static` and an aarch64
@@ -356,15 +355,8 @@ impl Source {
             });
         }
 
-        // The Zig source build cross-builds every target from x86_64 Linux.
-        // Other hosts must provide a library with CAKWE_LIBKRUNFW_BIN.
-        let host = env::var("HOST").unwrap_or_default();
-        if host != "x86_64-unknown-linux-gnu" {
-            return Err(BuildError::SourceHostUnsupported {
-                host,
-                target: target.to_owned(),
-            });
-        }
+        // The Zig source build runs from any host, natively or
+        // cross-building. The driver selects the toolchain per target.
 
         let workspace =
             PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
@@ -457,7 +449,9 @@ fn supported_source_target(target: &str) -> bool {
     matches!(
         target,
         "x86_64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
             | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl"
             | "aarch64-apple-darwin"
             | "x86_64-pc-windows-gnu"
             | "x86_64-pc-windows-msvc"
@@ -560,13 +554,6 @@ enum BuildError {
         /// The build target triple.
         target: String,
     },
-    /// The source build only runs on x86_64 Linux.
-    SourceHostUnsupported {
-        /// The build host triple.
-        host: String,
-        /// The build target triple.
-        target: String,
-    },
     /// A libkrunfw file does not match the target architecture.
     ArtifactMismatch {
         /// The file that does not match.
@@ -653,12 +640,6 @@ impl fmt::Display for BuildError {
                 "The build cannot compile libkrunfw from source for {target}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library for this target. \
                  Build every variant with `zig build -Dlibkrunfw-target=all`."
-            ),
-            Self::SourceHostUnsupported { host, target } => write!(
-                formatter,
-                "The libkrunfw source build for {target} requires an x86_64 Linux host. \
-                 The current host is {host}. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library for this target."
             ),
             Self::ArtifactMismatch { path, target } => write!(
                 formatter,

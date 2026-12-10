@@ -96,7 +96,7 @@ Each `data` entry sets `dir` (a host directory) and `path` (an absolute guest mo
 
 In version `1`, `data` entries set `dir` and `path` only.
 
-Do not combine `--file` mode with ad-hoc run options. In file mode, `resources.network` works, and `resources.vcpus`, `resources.memory_mib`, and `resources.disk_mib` (minimum upper disk size in MiB, `0` = rootfs base size) set the VM limits.
+Do not combine `--file` mode with ad-hoc run options. In file mode, `resources.network` works, and `resources.vcpus`, `resources.memory_mib`, and `resources.disk_mib` (minimum writable upper-disk size in MiB) set the VM limits. For `disk_mib`, `0` uses the rootfs base size; a nonzero value rounds up to a whole 128 MiB group, and the larger of the base size and that minimum wins. It never changes the cached base disk — see [Base disk cache](#base-disk-cache).
 
 ## Volumes, snapshots, and caches
 
@@ -130,7 +130,9 @@ The spool step preserves empty directories, dotfiles, file modes (masked to `0o7
 
 ### Base disk cache
 
-Cakwe builds one bootable base disk per image manifest and agent version, and every job from that image starts a private overlay over it, so later jobs do not extract the layers again.
+Cakwe builds one cached rootfs (base) disk per image manifest digest and injected-layer digest — the agent, plus the qemu-user binary for a foreign platform — under the current planner size policy. The base disk holds the extracted image layers at the planned size, so later jobs do not extract them again. Neither its key nor its size includes a job's `resources.disk_mib`: jobs from the same image share one base disk even when they ask for different writable capacities.
+
+No job boots a qcow2 overlay over the base disk. Each job gets a fresh blank upper disk carrying the injected agent layer and boots it as `vda`. The agent then mounts the base disk read-only as a lower disk, merges it under the upper disk with overlayfs, and pivots to the merged root. Reads fall through to the base disk; new files, edits (copy-up), and deletions (whiteouts) land on the upper disk and are discarded with the job. The upper disk is sized to the larger of the base size and `disk_mib` rounded up to a 128 MiB group (`0` = base size), so a larger `disk_mib` gives the job more writable room without a rootfs rebuild.
 
 ```sh
 cakwe cache ls        # KEY REFERENCE STORED_SIZE
@@ -138,7 +140,7 @@ cakwe cache rm KEY    # remove one disk
 cakwe cache prune     # remove disks that no indexed image needs
 ```
 
-`cache rm` refuses a disk that an indexed image uses — remove the image first. `cakwe prune` is the full sweep: orphaned base disks and store objects (the store sweep is skipped while a pull runs). Do not remove a base disk while a job from that image runs; the running overlay reads it.
+`cache rm` refuses a disk that an indexed image uses — remove the image first. `cakwe prune` is the full sweep: orphaned base disks and store objects (the store sweep is skipped while a pull runs). Do not remove a base disk while a job from that image runs: the VM has it attached read-only as its lower root disk.
 
 ## Foreign-architecture workloads
 
@@ -222,7 +224,7 @@ Everything below is only for building cakwe from source, embedding a libkrunfw l
 |---|---|
 | Base image | `debian:13-slim` (= `debian:trixie-slim`): Debian 13 "trixie", slim variant |
 | Not this | `debian:stable-slim`: a rolling alias whose apt suite is `stable`, not `trixie`. Use the pinned `13-slim` image above. |
-| libkrunfw source host | x86_64 Linux only; every variant is cross-built there |
+| libkrunfw source host | Any host; native or cross-built by the Zig driver, no host gate |
 
 The `apt` package names below are Debian 13 names. Debian 13 is the reference system for the instructions below.
 
@@ -236,7 +238,7 @@ The `apt` package names below are Debian 13 names. Debian 13 is the reference sy
 
 ### Prerequisites: system packages for libkrunfw
 
-On an x86_64 Linux host, `cargo-zigbuild build --release` automatically compiles libkrunfw from source: `build.rs` runs `zig build -Dlibkrunfw-target=<name>`, which compiles the guest kernel with Kbuild (`make`, with `gcc` as `HOSTCC`) and links the libkrunfw ABI with Zig. The kernel toolchain must therefore be installed **before** the first build, or the build stops with `MissingTool`. Inside `debian:13-slim` (running as root):
+`cargo-zigbuild build --release` automatically compiles libkrunfw from source: `build.rs` runs `zig build -Dlibkrunfw-target=<name>`, which compiles the guest kernel with Kbuild (`make`, with `gcc` as `HOSTCC`) and links the libkrunfw ABI with Zig. The source build has no host gate: it runs natively or cross-building from any host. The kernel toolchain must therefore be installed **before** the first build, or the build stops with `MissingTool`. Inside `debian:13-slim` (running as root):
 
 ```sh
 apt-get update
@@ -244,11 +246,11 @@ apt-get install -y --no-install-recommends \
   bc bison build-essential ca-certificates curl flex git libelf-dev \
   libssl-dev musl-tools perl pkg-config tar xz-utils zstd
 
-# arm64 libkrunfw targets only (linux-aarch64, windows-aarch64, macos-aarch64):
+# arm64 libkrunfw targets only, when cross-built from x86_64 (linux-aarch64, windows-aarch64, macos-aarch64):
 apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
 ```
 
-On a Debian 13 host instead, run the same `apt-get` commands with `sudo`. On another distribution, install the same binaries: `make`, `gcc`, and binutils (`nm`, `objcopy`, `objdump`, `readelf`, `strip`) for Kbuild and the kernel build; `bc`, `bison`, `flex`, and `perl` for Kbuild; `curl`, `tar`, and `git` to fetch the pinned kernel tarball and libkrunfw checkout; and the libelf/OpenSSL development headers the kernel host tools compile against. Arm64 targets additionally need the `aarch64-linux-gnu-` prefixed binutils.
+On a Debian 13 host instead, run the same `apt-get` commands with `sudo`. On another distribution, install the same binaries: `make`, `gcc`, and binutils (`nm`, `objcopy`, `objdump`, `readelf`, `strip`) for Kbuild and the kernel build; `bc`, `bison`, `flex`, and `perl` for Kbuild; `curl`, `tar`, and `git` to fetch the pinned kernel tarball and libkrunfw checkout; and the libelf/OpenSSL development headers the kernel host tools compile against. Arm64 targets cross-built from x86_64 additionally need the `aarch64-linux-gnu-` prefixed binutils; a native build uses the host's unprefixed binutils.
 
 Then install the versioned tools. `mise install` provides them from `mise.toml`: Rust stable, Zig 0.17.1, `cargo-zigbuild`, and `cargo-deny`.
 
@@ -273,9 +275,9 @@ The CLI embeds a libkrunfw library (and, on x86_64/arm64, the opposite architect
 For libkrunfw, the library comes from one of two sources:
 
 1. `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` embeds that file (an ABI 6 library for the target).
-2. Otherwise, on an x86_64 Linux host, the build runs `zig build -Dlibkrunfw-target=<name>`. The Zig driver runs Kbuild through `make` with `zig cc`, `zig ld.lld`, and `zig ar` as the target toolchain (`gcc` still builds the kernel host tools, and system binutils still run), links the libkrunfw ABI with `zig build-lib`, then caches the result under `target/libkrunfw-zig/`. The first build for a target takes several minutes; later builds reuse the cache. Set `FORCE=1` to rebuild.
+2. Otherwise, the build runs `zig build -Dlibkrunfw-target=<name>` — natively or cross-building, from any host; there is no host gate. The Zig driver runs Kbuild through `make` with `zig cc`, `zig ld.lld`, and `zig ar` as the target toolchain (`gcc` still builds the kernel host tools, and system binutils still run), links the libkrunfw ABI with `zig build-lib`, then caches the result under `target/libkrunfw-zig/`. The first build for a target takes several minutes; later builds reuse the cache. Set `FORCE=1` to rebuild. Experimental and blocked targets keep their status warning on native and cross builds alike; the warning prints, but nothing is blocked.
 
-Any other host — macOS, Windows, an arm64 host, or a machine without the kernel toolchain above — needs `CAKWE_LIBKRUNFW_BIN`. With either path, the CLI embeds the library, so no system libkrunfw is needed at runtime. Docs.rs builds are the only exception: they build documentation only and embed no libkrunfw (an explicit `CAKWE_LIBKRUNFW_BIN` still wins there).
+A machine without the kernel toolchain above can instead set `CAKWE_LIBKRUNFW_BIN`. With either path, the CLI embeds the library, so no system libkrunfw is needed at runtime. Docs.rs builds are the only exception: they build documentation only and embed no libkrunfw (an explicit `CAKWE_LIBKRUNFW_BIN` still wins there).
 
 To build a library yourself, run the Zig driver from the repository root (or from `tools/libkrunfw-zig/`). Without `--prefix` it installs under `zig-out/lib/`; with `--prefix` it installs to `<prefix>/lib/`:
 
@@ -290,7 +292,7 @@ Targets: `linux` (the default on x86_64 Linux), `linux-aarch64`, `windows`, `win
 
 ### Cross-compiling and platform support
 
-Cross-builds use `cargo-zigbuild build` with an explicit `--target` from an x86_64 Linux host. `mise install` provides `cargo-zigbuild` together with Rust and Zig 0.17.1, so both must be on `PATH`. `cargo-zigbuild` generates `zig cc` wrapper scripts that translate the Rust target triple to a Zig target, and uses them as the linker and as `CC`/`CXX`/`AR` for the target — including C code compiled by build scripts. That is the reason for choosing it: one Zig toolchain cross-builds every target, with no per-target gcc or sysroot to install. Add the target stdlib first:
+Cross-builds use `cargo-zigbuild build` with an explicit `--target`, from any host (the reference host is x86_64 Linux). `mise install` provides `cargo-zigbuild` together with Rust and Zig 0.17.1, so both must be on `PATH`. `cargo-zigbuild` generates `zig cc` wrapper scripts that translate the Rust target triple to a Zig target, and uses them as the linker and as `CC`/`CXX`/`AR` for the target — including C code compiled by build scripts. That is the reason for choosing it: one Zig toolchain cross-builds every target, with no per-target gcc or sysroot to install. Add the target stdlib first:
 
 ```sh
 rustup target add aarch64-unknown-linux-gnu
@@ -302,7 +304,7 @@ For a glibc target, Zig links against the glibc version bundled with that Zig re
 | Target | Build | Runtime |
 |---|---|---|
 | x86_64 Linux, glibc | Works | Tested (VM boot) |
-| Linux musl host targets | Blocked at compile time | Not applicable |
+| Linux musl host targets | Build allowed with warning | Not applicable: static musl cannot `dlopen` libkrunfw, so the VM cannot start |
 | arm64 Linux, glibc | Experimental warning; nested linker below | Fails: control server did not answer, even with a 600s timeout |
 | arm64 macOS | Experimental warning; build on macOS | Not tested; no build or runtime success yet |
 | x86_64 Windows | Experimental warning | Fails at VM start (`os error 10054`) with WHP enabled |
@@ -335,10 +337,10 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$w \
 ### How it works
 
 1. Pull the OCI image's manifest, config, and layers into the content-addressed store, skipping layers the store already has.
-2. Build a bootable base disk in qcow2 format, cached per image. The build uses pure Rust ext4 and qcow2 code; it calls no `qemu-img` and no `mke2fs`.
-3. Spool each snapshot directory to a tar file, create a per-job qcow2 overlay, attach the job's volumes, and build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process.
-4. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. The injected agent mounts the disks and acts as the idle entrypoint when the job needs one. For a foreign platform, the manager injects the embedded qemu binary and registers `binfmt_misc` before the first step.
-5. Stop the VM, keep volume changes only after a successful job, and discard the per-job overlay.
+2. Build a cached rootfs (base) disk in qcow2 format per image manifest and injected layer, at the planner size only — `resources.disk_mib` is not part of its key or its size. The build uses pure Rust ext4 and qcow2 code; it calls no `qemu-img` and no `mke2fs`.
+3. Spool each snapshot directory to a tar file, create a fresh blank per-job upper disk, attach the base disk read-only as the lower root disk along with the job's volumes, and build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process, with the upper disk as `vda`.
+4. Compose the guest root before the first step: the injected agent mounts the base disk read-only, mounts overlayfs with the upper disk as the writable layer, and pivots to the merged root. It then mounts the job's volumes and snapshots and acts as the idle entrypoint when the job needs one. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. For a foreign platform, the manager injects the embedded qemu binary into the injected layer and registers `binfmt_misc` after composing the root and before the first step.
+5. Stop the VM, keep volume changes only after a successful job, and discard the per-job upper disk.
 
 ### Rust SDK
 
