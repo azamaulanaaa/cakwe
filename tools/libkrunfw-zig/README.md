@@ -10,8 +10,8 @@ installs the result under `zig-out/lib/`.
 
 The driver is self-contained. The kernel bundler, the ABI wrapper, the kernel
 type shims, the `.config` editor, and the Kbuild toolchain dispatcher all live
-in this directory. Only Kbuild (`make`, `gcc`, `/bin/sh`), `git`, `curl`, and
-`tar` remain external.
+in this directory. Only Kbuild (`make`, `gcc`, `/bin/sh`, `bc`, `bison`,
+`flex`, `perl`), `git`, `curl`, and `tar` remain external.
 
 ## Files
 

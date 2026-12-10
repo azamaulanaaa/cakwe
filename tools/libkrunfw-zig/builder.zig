@@ -275,7 +275,7 @@ fn requireBuildTools(
     env: *const std.process.Environ.Map,
     spec: Spec,
 ) !void {
-    const base = [_][]const u8{ "make", "gcc", "curl", "tar" };
+    const base = [_][]const u8{ "make", "gcc", "curl", "tar", "bc", "bison", "flex", "perl" };
     for (base) |tool| {
         try requireTool(io, gpa, env, tool);
     }
