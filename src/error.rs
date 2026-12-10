@@ -157,6 +157,11 @@ pub(crate) enum Error {
         "the listen address `{0}` is not a loopback address. Set `--token` for a remote address. Or use a loopback address."
     )]
     InsecureServerBind(String),
+    /// The `config fmt` command mixes `-` with file paths.
+    #[error(
+        "`-` is mixed with file paths. Use `-` as the only operand. Or remove the other operands."
+    )]
+    ConflictingConfigFiles,
 }
 
 impl Error {
@@ -198,6 +203,7 @@ impl Error {
             Self::ConflictingTokens => "cli.conflicting_tokens",
             Self::InsecureServerBind(_) => "cli.insecure_server_bind",
             Self::StatsNeedsServer => "cli.stats_needs_server",
+            Self::ConflictingConfigFiles => "cli.conflicting_config_files",
         }
         .to_owned()
     }
@@ -266,6 +272,7 @@ mod tests {
             Error::ConflictingTokens,
             Error::InsecureServerBind("0.0.0.0:50051".to_owned()),
             Error::StatsNeedsServer,
+            Error::ConflictingConfigFiles,
         ]
     }
 

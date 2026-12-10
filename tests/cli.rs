@@ -101,6 +101,162 @@ fn validate_fails_as_an_unknown_command() -> TestResult {
 }
 
 #[test]
+fn config_fmt_writes_formatted_text_to_stdout() -> TestResult {
+    let mangled =
+        "version:    \"1\"\nimage:  alpine:3.20\nsteps:\n    - name: test\n      run: \"true\"\n";
+    let output = run_cakwe(&["config", "fmt", "-"], Some(mangled))?;
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout,
+        "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn config_fmt_check_fails_on_unformatted_stdin() -> TestResult {
+    let mangled =
+        "version:    \"1\"\nimage:  alpine:3.20\nsteps:\n    - name: test\n      run: \"true\"\n";
+    let output = run_cakwe(&["config", "fmt", "--check", "-"], Some(mangled))?;
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay empty: {output:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn config_fmt_check_passes_on_formatted_stdin() -> TestResult {
+    let formatted =
+        "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n";
+    let output = run_cakwe(&["config", "fmt", "--check", "-"], Some(formatted))?;
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay empty: {output:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn config_fmt_rewrites_a_file_in_place() -> TestResult {
+    let dir = test_dir("config-fmt-file")?;
+    let file = dir.join("cakwe.yaml");
+    let mangled =
+        "version:    \"1\"\nimage:  alpine:3.20\nsteps:\n    - name: test\n      run: \"true\"\n";
+    std::fs::write(&file, mangled)?;
+    let file_text = file
+        .to_str()
+        .ok_or("the file path must be valid UTF-8")?
+        .to_owned();
+
+    let output = run_cakwe(&["config", "fmt", &file_text], None)?;
+    let content = std::fs::read_to_string(&file)?;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay empty: {output:?}"
+    );
+    assert_eq!(
+        content,
+        "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn config_fmt_keeps_a_formatted_file_unchanged() -> TestResult {
+    let dir = test_dir("config-fmt-unchanged")?;
+    let file = dir.join("cakwe.yaml");
+    let formatted =
+        "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n";
+    std::fs::write(&file, formatted)?;
+    let file_text = file
+        .to_str()
+        .ok_or("the file path must be valid UTF-8")?
+        .to_owned();
+
+    let output = run_cakwe(&["config", "fmt", &file_text], None)?;
+    let content = std::fs::read_to_string(&file)?;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {output:?}");
+    assert_eq!(content, formatted);
+    Ok(())
+}
+
+#[test]
+fn config_fmt_check_lists_each_differing_file() -> TestResult {
+    let dir = test_dir("config-fmt-check-files")?;
+    let mangled =
+        "version:    \"1\"\nimage:  alpine:3.20\nsteps:\n    - name: test\n      run: \"true\"\n";
+    let formatted =
+        "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n";
+    let first = dir.join("first.yaml");
+    let second = dir.join("second.yaml");
+    let clean = dir.join("clean.yaml");
+    std::fs::write(&first, mangled)?;
+    std::fs::write(&second, mangled)?;
+    std::fs::write(&clean, formatted)?;
+    let first_text = first
+        .to_str()
+        .ok_or("the file path must be valid UTF-8")?
+        .to_owned();
+    let second_text = second
+        .to_str()
+        .ok_or("the file path must be valid UTF-8")?
+        .to_owned();
+    let clean_text = clean
+        .to_str()
+        .ok_or("the file path must be valid UTF-8")?
+        .to_owned();
+
+    let output = run_cakwe(
+        &[
+            "config",
+            "fmt",
+            "--check",
+            &first_text,
+            &clean_text,
+            &second_text,
+        ],
+        None,
+    )?;
+    let first_content = std::fs::read_to_string(&first)?;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, [first_text.as_str(), second_text.as_str()]);
+    assert_eq!(first_content, mangled);
+    Ok(())
+}
+
+#[test]
+fn config_fmt_rejects_a_dash_mixed_with_a_file() -> TestResult {
+    let output = run_cakwe(
+        &["config", "fmt", "-", "cakwe.yaml"],
+        Some("version: \"1\"\n"),
+    )?;
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cli.conflicting_config_files"),
+        "stderr: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
 fn run_rejects_a_file_mode_with_adhoc_options() -> TestResult {
     let output = run_cakwe(
         &[

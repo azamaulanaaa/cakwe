@@ -438,6 +438,20 @@ pub(crate) enum ConfigCommand {
         #[arg(value_name = "FILE")]
         file: PathBuf,
     },
+
+    /// Format configuration files in place.
+    Fmt {
+        /// Write nothing. Exit with code 1 when a file differs from the
+        /// formatted text.
+        #[arg(long = "check")]
+        check: bool,
+
+        /// The configuration file paths to format. The command rewrites
+        /// each file in place. Use `-` as the only operand to write the
+        /// formatted text to standard output.
+        #[arg(value_name = "FILE", num_args = 1.., required = true)]
+        files: Vec<PathBuf>,
+    },
 }
 
 impl Cli {
@@ -714,6 +728,62 @@ mod tests {
         assert!(
             Cli::try_parse_from(["cakwe", "validate", "-"]).is_err(),
             "`validate` must fail as an unknown command"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_config_fmt_command() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe", "config", "fmt", "cakwe.yaml"])?;
+        assert_eq!(
+            cli.command,
+            Command::Config {
+                command: ConfigCommand::Fmt {
+                    check: false,
+                    files: vec![std::path::PathBuf::from("cakwe.yaml")]
+                }
+            }
+        );
+
+        let check = Cli::try_parse_from([
+            "cakwe",
+            "config",
+            "fmt",
+            "--check",
+            "examples/zig/cakwe.yaml",
+            "other.yaml",
+        ])?;
+        assert_eq!(
+            check.command,
+            Command::Config {
+                command: ConfigCommand::Fmt {
+                    check: true,
+                    files: vec![
+                        std::path::PathBuf::from("examples/zig/cakwe.yaml"),
+                        std::path::PathBuf::from("other.yaml")
+                    ]
+                }
+            }
+        );
+
+        let stdin = Cli::try_parse_from(["cakwe", "config", "fmt", "-"])?;
+        assert_eq!(
+            stdin.command,
+            Command::Config {
+                command: ConfigCommand::Fmt {
+                    check: false,
+                    files: vec![std::path::PathBuf::from("-")]
+                }
+            }
+        );
+
+        assert!(
+            Cli::try_parse_from(["cakwe", "config", "fmt"]).is_err(),
+            "bare `config fmt` must fail as an incomplete command"
+        );
+        assert!(
+            Cli::try_parse_from(["cakwe", "config", "fmt", "--check"]).is_err(),
+            "`config fmt --check` with no file must fail as an incomplete command"
         );
         Ok(())
     }

@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use cakwe_config::CakweConfig;
+use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
 use cakwe_core::{Cakwe, ImageId, PullOptions, RunOptions, VolumeName};
 use clap::Parser;
 
@@ -178,6 +178,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
                 ))?;
                 Ok(0)
             }
+            ConfigCommand::Fmt { check, files } => config_fmt(*check, files).await,
         },
         Command::Serve(args) => server::serve(cli, args).await,
         Command::Completions { shell } => {
@@ -266,6 +267,80 @@ pub(crate) fn current_dir() -> std::path::PathBuf {
 /// Parse an image id.
 fn parse_image_id(text: &str) -> Result<ImageId> {
     Ok(text.parse()?)
+}
+
+/// Format configuration files.
+///
+/// The operand `-` reads the standard input one time. The operand must
+/// be the only operand. The command writes the formatted text to standard
+/// output for `-`. The command rewrites each real file in place. The
+/// command writes a real file only when the content differs. With
+/// `check`, the command writes nothing. The command prints each differing
+/// file path. The command returns 1 when a file differs in check mode.
+async fn config_fmt(check: bool, files: &[std::path::PathBuf]) -> Result<i32> {
+    let stdin_operand = std::path::Path::new("-");
+    let has_stdin = files.iter().any(|file| file.as_path() == stdin_operand);
+    if has_stdin && files.len() > 1 {
+        return Err(Error::ConflictingConfigFiles);
+    }
+    let options = FormatOptions::default();
+
+    if has_stdin {
+        let text = text_from_file(stdin_operand).await?;
+        let formatted = format_yaml(&text, &options)?;
+        if check {
+            return Ok(if formatted == text { 0 } else { 1 });
+        }
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(formatted.as_bytes())?;
+        return Ok(0);
+    }
+
+    let mut differing: Vec<&std::path::Path> = Vec::new();
+    for file in files {
+        let text = text_from_file(file).await?;
+        let formatted = format_yaml(&text, &options)?;
+        if check {
+            if formatted != text {
+                differing.push(file.as_path());
+            }
+        } else if formatted != text {
+            write_config_file(file, &formatted)?;
+        }
+    }
+    if check {
+        for path in &differing {
+            line(path.display())?;
+        }
+        return Ok(if differing.is_empty() { 0 } else { 1 });
+    }
+    Ok(0)
+}
+
+/// Write `text` to a config file in one rename.
+///
+/// The function writes a temp file in the same directory. The function
+/// then renames the temp file over the target file. On Unix, the function
+/// sets the temp file permissions from the target file.
+fn write_config_file(path: &Path, text: &str) -> Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".cakwe-config-")
+        .tempfile_in(directory)?;
+    temporary.write_all(text.as_bytes())?;
+    temporary.flush()?;
+    #[cfg(unix)]
+    {
+        let permissions = std::fs::metadata(path)?.permissions();
+        temporary.as_file().set_permissions(permissions)?;
+    }
+    temporary
+        .persist(path)
+        .map_err(|error| Error::Io(error.error))?;
+    Ok(())
 }
 
 /// Run one job. Print guest output chunks during each step.
