@@ -8,13 +8,13 @@ Every run starts clean. Each job gets its own microVM and guest kernel — stron
 
 ## Quickstart
 
-Tested platform: Linux x86_64 with KVM — your user needs access to `/dev/kvm`. Arm64 Linux and macOS (arm64) hosts are experimental; see [platform support](#cross-compiling-and-platform-support).
+Tested platform: `x86_64-unknown-linux-gnu` with KVM — your user needs access to `/dev/kvm`. The `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` hosts are experimental; see [platform support](#build-targets-and-platform-support).
 
 Build it (install the prerequisites in Development first, including `mise install`, which provides `cargo-zigbuild`), then run one command or a shell script in an image:
 
 ```sh
 # cargo-zigbuild: with an explicit --target, Zig (zig cc/lld) is the linker
-# and C compiler — one toolchain for every target, no per-target gcc/sysroots.
+# and C compiler for the outer Rust build — no per-target gcc/sysroot to install for it.
 cargo-zigbuild build --release   # first build also compiles the guest kernel
 
 ./target/release/cakwe run alpine:3.20 echo hello from the guest
@@ -164,14 +164,14 @@ The qemu binary is located in this order:
 
 1. `--qemu-dir` or `CAKWE_QEMU_DIR`
 2. The binary embedded in the CLI for the opposite architecture
-3. `CAKWE_QEMU_<TARGET>_BIN` (for example `CAKWE_QEMU_AARCH64_BIN`)
+3. `CAKWE_QEMU_<ARCH>_BIN`, where `<ARCH>` is the qemu architecture in uppercase (for example `CAKWE_QEMU_AARCH64_BIN`)
 4. `CAKWE_QEMU_BIN`
-5. `qemu-<target>-static` in `/usr/bin`, `/usr/local/bin`, `/bin`, or `PATH`
+5. `qemu-<arch>-static` in `/usr/bin`, `/usr/local/bin`, `/bin`, or `PATH`
 6. The object store
 
-The CLI embeds one qemu-user binary for the opposite architecture (an x86_64 build embeds `qemu-aarch64-static`; an arm64 build embeds `qemu-x86_64-static`). An explicit `--qemu-dir`/`CAKWE_QEMU_DIR` wins over the embedded copy. Use the target-specific variable when one server runs several foreign platforms; the global variable applies to one target at a time.
+The CLI embeds one qemu-user binary for the opposite architecture (an `x86_64-*` Rust build embeds `qemu-aarch64-static`; an `aarch64-*` Rust build embeds `qemu-x86_64-static`). An explicit `--qemu-dir`/`CAKWE_QEMU_DIR` wins over the embedded copy. Use the architecture-specific variable when one server runs several foreign guest architectures; the global variable applies to one qemu architecture at a time.
 
-Every architecture with a qemu-user target is accepted; amd64 and arm64 workloads are tested on x86_64 hosts. The embedded copy covers only the opposite architecture — for another target, provide the interpreter as above, or the job fails with `core.missing_emulator`. The binary must be statically linked and built for the guest architecture.
+Every guest architecture with a qemu-user binary is accepted; amd64 and arm64 workloads are tested on x86_64 hosts. The embedded copy covers only the opposite architecture — for another guest architecture, provide the interpreter as above, or the job fails with `core.missing_emulator`. The binary must be statically linked and built for the guest architecture.
 
 Limits:
 
@@ -224,42 +224,41 @@ Everything below is only for building cakwe from source, embedding a libkrunfw l
 |---|---|
 | Base image | `debian:13-slim` (= `debian:trixie-slim`): Debian 13 "trixie", slim variant |
 | Not this | `debian:stable-slim`: a rolling alias whose apt suite is `stable`, not `trixie`. Use the pinned `13-slim` image above. |
-| libkrunfw source host | Any host; native or cross-built by the Zig driver, no host gate |
+| libkrunfw source-build host | Exercised on the `x86_64-unknown-linux-gnu` reference host; the build scripts have no host gate, and a build is native or cross depending on whether `HOST` matches `--target` |
 
 The `apt` package names below are Debian 13 names. Debian 13 is the reference system for the instructions below.
 
 **Zig in the build.**
 
 - Use `cargo-zigbuild` instead of `cargo` for every compiling command you run (`build`, `test`, `clippy`, `doc`, …). No `.cargo/config` enforces this; the command choice is the policy.
-- With an explicit `--target`, it puts Zig (`zig cc` and `zig ld.lld`) in as the linker and C compiler for that target — one Zig toolchain covers every cross-build, with no per-target gcc or sysroots. That is also the only way Zig reaches `libkrun` itself, which cakwe consumes as a Rust crate whose build script only sets link arguments.
-- Without `--target`, `cargo-zigbuild` delegates to plain `cargo build` and Zig is not engaged, so native commands behave as before.
-- The guest kernel inside `libkrunfw` always builds with Zig (see below). `cargo-zigbuild` builds the Rust crates only; it does not build `libkrunfw` or its guest kernel — that remains the separate `zig build` driver. Nested musl guest builds (the agent and `krun-init`) are internal `cargo build` invocations spawned by build scripts, not commands you run.
+- With an explicit `--target <rust-triple>`, it puts Zig (`zig cc` and `zig ld.lld`) in as the linker and C compiler for the Rust crates in that outer build — one Zig toolchain covers those cross-builds, with no per-target gcc or sysroot to install for the outer build. That is also the way Zig reaches `libkrun` itself, which cakwe consumes as an external Rust crate whose build script only sets link arguments.
+- Without `--target`, `cargo-zigbuild` delegates to plain `cargo build` for the implicit host triple and Zig is not engaged for the Rust crates, so a native (host-triple) build behaves as plain `cargo`.
+- `cargo-zigbuild` builds the Rust crates only; it does not build `libkrunfw` or its guest kernel — that remains the separate `zig build` driver (see below). In that driver, Kbuild/`make` compiles the guest kernel through a Zig `cc`/`ld`/`ar` dispatcher, while `gcc` builds the kernel host tools. The guest agent and the upstream guest init are exceptions to the outer-build rule: build scripts spawn nested `cargo build` invocations for them, for the `{target-arch}-unknown-linux-musl` guest target. You normally do not run those nested builds yourself — the exception is the wrapper-generation recipe for the `aarch64-unknown-linux-gnu` cross-build below.
 - `cargo fmt` and `cargo deny` stay plain `cargo`: they do not compile or link, and `cargo-zigbuild` has no such subcommands.
 
 ### Prerequisites: system packages for libkrunfw
 
-`cargo-zigbuild build --release` automatically compiles libkrunfw from source: `build.rs` runs `zig build -Dlibkrunfw-target=<name>`, which compiles the guest kernel with Kbuild (`make`, with `gcc` as `HOSTCC`) and links the libkrunfw ABI with Zig. The source build has no host gate: it runs natively or cross-building from any host. The kernel toolchain must therefore be installed **before** the first build, or the build stops with `MissingTool`. Inside `debian:13-slim` (running as root):
+`cargo-zigbuild build --release` automatically compiles libkrunfw from source: `build.rs` runs `zig build -Dlibkrunfw-target=<rust-target>` with the Rust `TARGET` triple. The Zig driver compiles the guest kernel with Kbuild (`make`, with `gcc` as `HOSTCC` for host tools and a Zig `cc`/`ld`/`ar` dispatcher for the kernel), then links the libkrunfw ABI with Zig. The build scripts have no host gate; the exercised build host is the `x86_64-unknown-linux-gnu` reference host, and a build is native when `HOST` matches `TARGET`, cross otherwise. The kernel toolchain must therefore be installed **before** the first build, or the build stops with `MissingTool`. Inside `debian:13-slim` (running as root):
 
 ```sh
 apt-get update
 apt-get install -y --no-install-recommends \
   bc bison build-essential ca-certificates curl flex git libelf-dev \
   libssl-dev musl-tools perl pkg-config tar xz-utils zstd
-
-# arm64 libkrunfw targets only, when cross-built from x86_64 (linux-aarch64, windows-aarch64, macos-aarch64):
-apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
 ```
 
-On a Debian 13 host instead, run the same `apt-get` commands with `sudo`. On another distribution, install the same binaries: `make`, `gcc`, and binutils (`nm`, `objcopy`, `objdump`, `readelf`, `strip`) for Kbuild and the kernel build; `bc`, `bison`, `flex`, and `perl` for Kbuild; `curl`, `tar`, and `git` to fetch the pinned kernel tarball and libkrunfw checkout; and the libelf/OpenSSL development headers the kernel host tools compile against. Arm64 targets cross-built from x86_64 additionally need the `aarch64-linux-gnu-` prefixed binutils; a native build uses the host's unprefixed binutils.
+On a Debian 13 host instead, run the same `apt-get` commands with `sudo`. On another distribution, install the same binaries: `make`, `gcc`, and binutils (`nm`, `objcopy`, `objdump`, `readelf`, `strip`) for Kbuild and the kernel build; `bc`, `bison`, `flex`, and `perl` for Kbuild; `curl`, `tar`, and `git` to fetch the pinned kernel tarball and libkrunfw checkout; and the libelf/OpenSSL development headers the kernel host tools compile against. Toolchain note: Zig — not gcc and not a cross binutils package — is the target compiler, linker, and archiver for the kernel build in every variant (`CC`/`LD`/`AR` are the Zig `cc`/`ld`/`ar` dispatcher; `gcc` only builds kernel host tools as `HOSTCC`). Do not install an aarch64 gcc or cross-binutils toolchain package for this build; the host `make`/`gcc`/binutils from the apt block above are the system tools the driver uses.
 
 Then install the versioned tools. `mise install` provides them from `mise.toml`: Rust stable, Zig 0.17.1, `cargo-zigbuild`, and `cargo-deny`.
 
 ```sh
 mise install
-rustup target add x86_64-unknown-linux-musl   # musl target for the embedded guest agent; use your host architecture in the name
+rustup target add x86_64-unknown-linux-musl   # guest agent + guest init targets; replace x86_64 with the arch of your --target triple
 ```
 
-Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary to skip the nested agent build. You need Rust 1.89 or newer. No system `protoc` is needed (the build uses a vendored one), and neither is `qemu-img` or `mke2fs`.
+That install is for the nested guest builds, not for the outer host target: `crates/cakwe-core/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`, and the upstream `krun-init-blob` build script (a `crates/cakwe-vm` dependency) independently builds the guest init for the same musl target and panics if its stdlib is missing — so even a plain `x86_64-unknown-linux-gnu` build asks for the `x86_64-unknown-linux-musl` stdlib. This is the Rust stdlib install, separate from the `musl-tools` apt package above.
+
+Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary to skip the nested agent build, or `KRUN_INIT_BINARY_PATH` to a prebuilt guest-init binary to skip the nested init build. You need Rust 1.89 or newer. No system `protoc` is needed (the build uses a vendored one), and neither is `qemu-img` or `mke2fs`.
 
 Runtime requirements are the same as in the [Quickstart](#quickstart): Linux with KVM, or macOS with HVF. The `cakwe-vm` and `cakwe-core` libraries do not build or embed libkrunfw; they load the system library or a runtime directory the application sets.
 
@@ -270,12 +269,12 @@ Runtime requirements are the same as in the [Quickstart](#quickstart): Linux wit
 cargo-zigbuild build --release --target x86_64-unknown-linux-gnu
 ```
 
-The CLI embeds a libkrunfw library (and, on x86_64/arm64, the opposite architecture's qemu-user binary, as described under [Foreign-architecture workloads](#foreign-architecture-workloads)). For qemu, set `CAKWE_QEMU_<TARGET>_BIN` or put `qemu-<target>-static` in `CAKWE_QEMU_DIR`; without either, the build downloads the pinned Debian `qemu-user-static_7.2+dfsg-7+deb12u18+b3` (bookworm) package, checks its SHA-256, and caches it under `target/qemu-cache` (Debian 13's `qemu-user-static` is a transitional symlink-only package, so it is not used). An x86_64 or arm64 build fails when it cannot obtain qemu; the `cakwe-vm` and `cakwe-core` libraries never bundle qemu, and any release that ships qemu must include its GPL notice and source offer.
+The CLI embeds a libkrunfw library (and, for Rust targets starting with `x86_64-` or `aarch64-`, the opposite architecture's qemu-user binary, as described under [Foreign-architecture workloads](#foreign-architecture-workloads)). For qemu, set `CAKWE_QEMU_<TARGET>_BIN` or put `qemu-<target>-static` in `CAKWE_QEMU_DIR`; without either, the build downloads the pinned Debian `qemu-user-static_7.2+dfsg-7+deb12u18+b3` (bookworm) package, checks its SHA-256, and caches it under `target/qemu-cache` (Debian 13's `qemu-user-static` is a transitional symlink-only package, so it is not used). An `x86_64-*` or `aarch64-*` Rust build fails when it cannot obtain qemu; the `cakwe-vm` and `cakwe-core` libraries never bundle qemu, and any release that ships qemu must include its GPL notice and source offer.
 
 For libkrunfw, the library comes from one of two sources:
 
 1. `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` embeds that file (an ABI 6 library for the target).
-2. Otherwise, the build runs `zig build -Dlibkrunfw-target=<name>` — natively or cross-building, from any host; there is no host gate. The Zig driver runs Kbuild through `make` with `zig cc`, `zig ld.lld`, and `zig ar` as the target toolchain (`gcc` still builds the kernel host tools, and system binutils still run), links the libkrunfw ABI with `zig build-lib`, then caches the result under `target/libkrunfw-zig/`. The first build for a target takes several minutes; later builds reuse the cache. Set `FORCE=1` to rebuild. Experimental and blocked targets keep their status warning on native and cross builds alike; the warning prints, but nothing is blocked.
+2. Otherwise, the build runs `zig build -Dlibkrunfw-target=<rust-target>` with the Rust `TARGET` triple. The scripts have no host gate — the exercised build host is the `x86_64-unknown-linux-gnu` reference host — and the build is native when `HOST` matches `TARGET`, cross otherwise. The Zig driver runs Kbuild through `make` with `zig cc`, `zig ld.lld`, and `zig ar` as the target toolchain (`gcc` builds only the kernel host tools), links the libkrunfw ABI with `zig build-lib`, then caches the result under `target/libkrunfw-zig/`. The first build for a target takes several minutes; later builds reuse the cache. Set `FORCE=1` to rebuild. Two trackers warn here and neither warning stops its own build: `crates/cakwe-vm/build.rs` by Rust `TARGET` triple, and the Zig driver by libkrunfw variant. The CLI source build itself still rejects Rust targets outside the supported list below, and a missing kernel tool still fails the build.
 
 A machine without the kernel toolchain above can instead set `CAKWE_LIBKRUNFW_BIN`. With either path, the CLI embeds the library, so no system libkrunfw is needed at runtime. Docs.rs builds are the only exception: they build documentation only and embed no libkrunfw (an explicit `CAKWE_LIBKRUNFW_BIN` still wins there).
 
@@ -283,47 +282,54 @@ To build a library yourself, run the Zig driver from the repository root (or fro
 
 ```sh
 zig build --build-file tools/libkrunfw-zig/build.zig \
-  -Dlibkrunfw-target=linux-aarch64 --prefix dist/libkrunfw
+  -Dlibkrunfw-target=aarch64-unknown-linux-gnu --prefix dist/libkrunfw
 CAKWE_LIBKRUNFW_BIN=dist/libkrunfw/lib/libkrunfw-aarch64-linux.so.6.0.0 \
   cargo-zigbuild build --release --target aarch64-unknown-linux-gnu
 ```
 
-Targets: `linux` (the default on x86_64 Linux), `linux-aarch64`, `windows`, `windows-aarch64`, `macos-aarch64`, and `all` (builds the kernel once per target). No bash script is part of the build; Kbuild still runs through `make`, whose recipes use `/bin/sh`.
+Rust triples in root `build.rs`'s libkrunfw source-build list (an acceptance list, not a runtime-support claim) are `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-gnu`, and `aarch64-pc-windows-msvc`. The driver maps the gnu/musl (Linux) and gnu/msvc (Windows) envs onto the same five libkrunfw variants — x86_64 Linux, aarch64 Linux, x86_64 Windows, aarch64 Windows, and aarch64 macOS — and `all` builds all five variants. The short driver names (`linux`, `linux-aarch64`, `windows`, `windows-aarch64`, `macos-aarch64`) still work as aliases. No bash script is part of the build; Kbuild still runs through `make`, whose recipes use `/bin/sh`.
 
-### Cross-compiling and platform support
+### Build targets and platform support
 
-Cross-builds use `cargo-zigbuild build` with an explicit `--target`, from any host (the reference host is x86_64 Linux). `mise install` provides `cargo-zigbuild` together with Rust and Zig 0.17.1, so both must be on `PATH`. `cargo-zigbuild` generates `zig cc` wrapper scripts that translate the Rust target triple to a Zig target, and uses them as the linker and as `CC`/`CXX`/`AR` for the target — including C code compiled by build scripts. That is the reason for choosing it: one Zig toolchain cross-builds every target, with no per-target gcc or sysroot to install. Add the target stdlib first:
+Here “cross-build” means the `--target` Rust triple differs from the build machine's `HOST` triple; the same command with `--target` equal to `HOST` is a native build (it still uses the Zig wrappers). The exercised build host is the `x86_64-unknown-linux-gnu` reference host; the scripts impose no host gate. Cross-builds use `cargo-zigbuild build` with an explicit `--target` (a Rust target triple). `mise install` provides `cargo-zigbuild` together with Rust and Zig 0.17.1, so both must be on `PATH`. `cargo-zigbuild` generates `zig cc` wrapper scripts for the requested Rust target and uses them as the linker and as `CC`/`CXX`/`AR` for the target — including C code compiled by build scripts. That is the reason for choosing it: one Zig toolchain covers every outer cross-build in this section, with no per-target gcc or sysroot to install. Add the target stdlib first:
 
 ```sh
 rustup target add aarch64-unknown-linux-gnu
 cargo-zigbuild build --release --target aarch64-unknown-linux-gnu   # zig cc/lld do the linking (build only; see table below)
 ```
 
-For a glibc target, Zig links against the glibc version bundled with that Zig release, not the host's glibc. To require a specific minimum glibc version, append it to the target, for example `--target x86_64-unknown-linux-gnu.2.28`.
+For a glibc target, Zig links against the glibc version bundled with that Zig release, not the host's glibc. To require a specific minimum glibc version, append it to the cargo-zigbuild `--target` value (not to the `rustup target` name), for example `--target x86_64-unknown-linux-gnu.2.28`.
 
-| Target | Build | Runtime |
+Statuses are tracked by Rust target triple. The Build column follows `crates/cakwe-vm/build.rs`, which warns for every non-tested `TARGET` and whose status does not stop that build; the Runtime column records exercised results. (The Zig driver keeps a separate per-variant tracker — its Windows variants are the “blocked” ones there.) The CLI libkrunfw source build (root `build.rs`) accepts the triples in the rows below, and rejects any other Rust target unless `CAKWE_LIBKRUNFW_BIN` is set.
+
+| Rust target | Build | Runtime |
 |---|---|---|
-| x86_64 Linux, glibc | Works | Tested (VM boot) |
-| Linux musl host targets | Build allowed with warning | Not applicable: static musl cannot `dlopen` libkrunfw, so the VM cannot start |
-| arm64 Linux, glibc | Experimental warning; nested linker below | Fails: control server did not answer, even with a 600s timeout |
-| arm64 macOS | Experimental warning; build on macOS | Not tested; no build or runtime success yet |
-| x86_64 Windows | Experimental warning | Fails at VM start (`os error 10054`) with WHP enabled |
-| arm64 Windows | Experimental warning | Not tested |
+| `x86_64-unknown-linux-gnu` | Tested | Tested, working (VM boot) |
+| `x86_64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
+| `aarch64-unknown-linux-gnu` | Experimental warning; nested linker below | Hangs/fails from the cross-build: guest control server did not answer, even with a 600s timeout |
+| `aarch64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
+| `aarch64-apple-darwin` | Experimental warning; not yet compiled from a cross-build and never built on a Mac | Not tested; no successful build or runtime test yet |
+| `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` | Experimental warning | Fails at VM start (`os error 10054`) with WHP enabled |
+| `aarch64-pc-windows-gnu`, `aarch64-pc-windows-msvc` | Experimental warning; compiles from a cross-build | Not tested |
+| Any other Rust target | Unsupported warning; no libkrunfw source build | No source build or runtime support |
 
-A successful build is not runtime validation (see the table above). macOS to date has no successful build or runtime test: build it on an arm64 Mac (a Linux host cannot resolve the `Hypervisor` framework that libkrun links), using a dylib cross-built on Linux:
+A successful build is not runtime validation (see the table above). The `aarch64-apple-darwin` target has not been compiled from a cross-build and has never been built on a Mac, so it has no successful build or runtime test yet and stays experimental. The untried route is to build it on an `aarch64-apple-darwin` Mac (a Linux host cannot resolve the `Hypervisor` framework that libkrun links), using a dylib cross-built on Linux:
 
 ```sh
 zig build --build-file tools/libkrunfw-zig/build.zig \
-  -Dlibkrunfw-target=macos-aarch64 --prefix dist/libkrunfw
+  -Dlibkrunfw-target=aarch64-apple-darwin --prefix dist/libkrunfw
 # copy dist/libkrunfw/lib/libkrunfw-aarch64-macos.dylib to the Mac, then:
-CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw-aarch64-macos.dylib cargo-zigbuild build --release
+CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw-aarch64-macos.dylib \
+  cargo-zigbuild build --release --target aarch64-apple-darwin
 ```
 
-Musl host targets are blocked in `crates/cakwe-vm/build.rs`: the default musl target is fully static, and libkrun loads libkrunfw with `dlopen`, which static musl does not support. Alpine OCI images are unaffected — cakwe still injects a static musl agent into the guest. A dynamic musl host build was verified experimentally but is not a supported target.
+In driver terms, that Linux step is still a Linux-target kernel build: every variant compiles the kernel with an `aarch64-linux-musl` Zig `cc` target, and only the final libkrunfw wrapper links as macOS (`aarch64-macos`). Calling the whole dylib “cross-built on Linux” is correct for the driver/library, not component-by-component.
 
-Also, on Windows the ext4 formatter cannot build the root disk: it treats the root path component as a child name and stops with `the ext4 formatter stopped with an error: / not found`. The Windows libkrunfw artifacts are not published either.
+The musl host targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` are in the libkrunfw source-build list and are marked blocked by `crates/cakwe-vm/build.rs` — the build warns and proceeds. They cannot run as the default static musl build: libkrun loads libkrunfw dynamically with `dlopen`, and a fully static musl binary cannot load a shared library that way, so the VM cannot start. That block is about musl for the *host* binary only. Musl is still required for the *guest binaries*: `crates/cakwe-core/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`, and the upstream `krun-init-blob` build script (a `crates/cakwe-vm` dependency) builds the guest init for the same musl target and panics if that stdlib is missing. Both are static guest binaries that never load libkrunfw. Alpine OCI images are unaffected. A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
 
-The arm64 glibc cross-build also builds static arm64-musl guest helpers inside `cakwe-core` and `krun-init-blob`. Point their linker and compiler at the musl wrapper that `cargo-zigbuild` generates (the path is local to the cargo-zigbuild cache and version; rerun the musl helper build after upgrading cargo-zigbuild):
+Also, on the Windows targets above, the ext4 formatter cannot build the root disk: it treats the root path component as a child name and stops with `the ext4 formatter stopped with an error: / not found`. The Windows libkrunfw artifacts are not published either.
+
+The `aarch64-unknown-linux-gnu` cross-build (exercised from the `x86_64-unknown-linux-gnu` reference host) also triggers nested builds of the static `aarch64-unknown-linux-musl` guest binaries: the guest agent (`crates/cakwe-agent`, spawned by `crates/cakwe-core/build.rs`) and the guest init (the upstream `krun-init-blob` dependency of `crates/cakwe-vm`, spawned by that dependency's build script). Point those nested builds' linker and compiler at the musl wrapper that `cargo-zigbuild` generates (the path is local to the cargo-zigbuild cache and version; rerun the musl wrapper build after upgrading cargo-zigbuild):
 
 ```sh
 cargo-zigbuild build --target aarch64-unknown-linux-musl -p cakwe-agent   # generates the wrapper
@@ -406,7 +412,7 @@ cargo-zigbuild test --workspace   # a few registry tests are ignored without net
 cargo deny check                  # advisories, bans, licenses, and sources with all features
 ```
 
-The first x86_64 or aarch64 build downloads the pinned qemu package unless `CAKWE_QEMU_<TARGET>_BIN`, `CAKWE_QEMU_DIR`, or the matching `target/qemu-cache` entry is present; the build fails when it cannot obtain qemu.
+The first `x86_64-*` or `aarch64-*` Rust build downloads the pinned qemu package unless `CAKWE_QEMU_<TARGET>_BIN` (where `<TARGET>` is the qemu architecture, `X86_64` or `AARCH64`), `CAKWE_QEMU_DIR`, or the matching `target/qemu-cache` entry is present; the build fails when it cannot obtain qemu.
 
 ## License
 
