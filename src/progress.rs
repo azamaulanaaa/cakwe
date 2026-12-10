@@ -488,6 +488,16 @@ fn progress_complete(event: &ProgressEvent) -> bool {
         | ProgressEvent::ExportProgress {
             done_bytes,
             total_bytes,
+        }
+        | ProgressEvent::SnapshotSpoolProgress {
+            done_bytes,
+            total_bytes,
+            ..
+        }
+        | ProgressEvent::SnapshotUploadProgress {
+            done_bytes,
+            total_bytes,
+            ..
         } => (*done_bytes, *total_bytes),
         _ => return false,
     };
@@ -560,8 +570,59 @@ fn transient_line(
             let bar_text = bar_text(*done_bytes, *total_bytes, width, without_bar);
             Some(format!("[cakwe] converting {bar_text}{suffix}"))
         }
+        ProgressEvent::SnapshotSpoolProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => Some(snapshot_transient_line(
+            "spooling",
+            label,
+            *done_bytes,
+            *total_bytes,
+            width,
+        )),
+        ProgressEvent::SnapshotUploadProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => Some(snapshot_transient_line(
+            "uploading",
+            label,
+            *done_bytes,
+            *total_bytes,
+            width,
+        )),
         _ => None,
     }
+}
+
+/// Format one active snapshot line with a bar that fits the width.
+///
+/// `verb` is `spooling` or `uploading`. The line shows the snapshot
+/// label, the bar, the percent, and the byte counts.
+fn snapshot_transient_line(
+    verb: &str,
+    label: &str,
+    done_bytes: u64,
+    total_bytes: u64,
+    width: Option<usize>,
+) -> String {
+    let suffix = progress_value(done_bytes, total_bytes);
+    let placeholder = format!("[cakwe] {verb} snapshot {label} [] {suffix}");
+    let without_bar = line_cells(&placeholder);
+    let bar_text = bar_text(done_bytes, total_bytes, width, without_bar);
+    format!("[cakwe] {verb} snapshot {label} {bar_text}{suffix}")
+}
+
+/// Format one finished snapshot progress line for a plain log.
+///
+/// `verb` is `spooling` or `uploading`. The line shows the snapshot
+/// label, the percent, and the byte counts.
+fn snapshot_progress_line(verb: &str, label: &str, done_bytes: u64, total_bytes: u64) -> String {
+    format!(
+        "[cakwe] {verb} snapshot {label}: {}",
+        progress_value(done_bytes, total_bytes)
+    )
 }
 
 /// Format one active layer line with a bar that fits the width.
@@ -688,6 +749,58 @@ fn pinned_lines(event: &ProgressEvent, state: &mut State, verbose: bool) -> Vec<
         }
         ProgressEvent::BaseDiskReady { .. } => vec!["[cakwe] base disk ready".to_owned()],
         ProgressEvent::BaseDiskCached { .. } => vec!["[cakwe] base disk cached".to_owned()],
+        ProgressEvent::SnapshotSpoolStarted { label, total_bytes } => vec![format!(
+            "[cakwe] spooling snapshot {label}: {}",
+            human(*total_bytes)
+        )],
+        ProgressEvent::SnapshotSpoolProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            if *total_bytes > 0 && *done_bytes >= *total_bytes {
+                Vec::new()
+            } else {
+                vec![snapshot_progress_line(
+                    "spooling",
+                    label,
+                    *done_bytes,
+                    *total_bytes,
+                )]
+            }
+        }
+        ProgressEvent::SnapshotSpoolFinished {
+            label, done_bytes, ..
+        } => vec![format!(
+            "[cakwe] spooled snapshot {label}: {}",
+            human(*done_bytes)
+        )],
+        ProgressEvent::SnapshotUploadStarted { label, total_bytes } => vec![format!(
+            "[cakwe] uploading snapshot {label}: {}",
+            human(*total_bytes)
+        )],
+        ProgressEvent::SnapshotUploadProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            if *total_bytes > 0 && *done_bytes >= *total_bytes {
+                Vec::new()
+            } else {
+                vec![snapshot_progress_line(
+                    "uploading",
+                    label,
+                    *done_bytes,
+                    *total_bytes,
+                )]
+            }
+        }
+        ProgressEvent::SnapshotUploadFinished {
+            label, done_bytes, ..
+        } => vec![format!(
+            "[cakwe] uploaded snapshot {label}: {}",
+            human(*done_bytes)
+        )],
         _ => Vec::new(),
     }
 }
@@ -699,7 +812,7 @@ mod tests {
     use super::{
         Mode, State, bar_with_width, display_reference, event_lines, fit_bar_width, fit_line,
         percent, pinned_lines, progress_value, repository, select_mode, short_digest,
-        transient_line,
+        snapshot_progress_line, snapshot_transient_line, transient_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -945,6 +1058,177 @@ mod tests {
         assert_eq!(
             event_lines(Mode::Plain, &cached, &mut state, true),
             ["[cakwe] base disk cached"]
+        );
+    }
+
+    #[test]
+    fn snapshot_spool_lines_show_start_progress_and_finish() {
+        let mut state = State::default();
+        let started = ProgressEvent::SnapshotSpoolStarted {
+            label: "/data".to_owned(),
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &started, &mut state, false),
+            ["[cakwe] spooling snapshot /data: 2.00KiB"]
+        );
+
+        let progress = ProgressEvent::SnapshotSpoolProgress {
+            label: "/data".to_owned(),
+            done_bytes: 1024,
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &progress, &mut state, false),
+            ["[cakwe] spooling snapshot /data: 50% 1.00KiB/2.00KiB"]
+        );
+        assert_eq!(
+            snapshot_progress_line("spooling", "/data", 1024, 2048),
+            "[cakwe] spooling snapshot /data: 50% 1.00KiB/2.00KiB"
+        );
+
+        let finished = ProgressEvent::SnapshotSpoolFinished {
+            label: "/data".to_owned(),
+            done_bytes: 2048,
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &finished, &mut state, false),
+            ["[cakwe] spooled snapshot /data: 2.00KiB"]
+        );
+    }
+
+    #[test]
+    fn snapshot_upload_lines_show_start_progress_and_finish() {
+        let mut state = State::default();
+        let started = ProgressEvent::SnapshotUploadStarted {
+            label: "/data".to_owned(),
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &started, &mut state, false),
+            ["[cakwe] uploading snapshot /data: 2.00KiB"]
+        );
+
+        let progress = ProgressEvent::SnapshotUploadProgress {
+            label: "/data".to_owned(),
+            done_bytes: 1024,
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &progress, &mut state, false),
+            ["[cakwe] uploading snapshot /data: 50% 1.00KiB/2.00KiB"]
+        );
+
+        let finished = ProgressEvent::SnapshotUploadFinished {
+            label: "/data".to_owned(),
+            done_bytes: 2048,
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &finished, &mut state, false),
+            ["[cakwe] uploaded snapshot /data: 2.00KiB"]
+        );
+    }
+
+    #[test]
+    fn snapshot_progress_at_the_total_pins_no_extra_line() {
+        let mut state = State::default();
+        let events = [
+            ProgressEvent::SnapshotSpoolProgress {
+                label: "/data".to_owned(),
+                done_bytes: 2048,
+                total_bytes: 2048,
+            },
+            ProgressEvent::SnapshotUploadProgress {
+                label: "/data".to_owned(),
+                done_bytes: 2048,
+                total_bytes: 2048,
+            },
+        ];
+        for event in &events {
+            let lines = event_lines(Mode::Plain, event, &mut state, false);
+            assert!(lines.is_empty(), "the finish line must follow: {event:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_transient_lines_name_the_phase_and_the_label() {
+        let spool = snapshot_transient_line("spooling", "/data", 1024, 2048, None);
+        assert!(
+            spool.starts_with("[cakwe] spooling snapshot /data "),
+            "spool line: {spool}"
+        );
+        assert!(
+            spool.ends_with("50% 1.00KiB/2.00KiB"),
+            "spool line: {spool}"
+        );
+
+        let upload = snapshot_transient_line("uploading", "/data", 1024, 2048, None);
+        assert!(
+            upload.starts_with("[cakwe] uploading snapshot /data "),
+            "upload line: {upload}"
+        );
+        assert!(
+            upload.ends_with("50% 1.00KiB/2.00KiB"),
+            "upload line: {upload}"
+        );
+    }
+
+    #[test]
+    fn quiet_mode_reports_no_snapshot_lines() {
+        let mut state = State::default();
+        let events = [
+            ProgressEvent::SnapshotSpoolStarted {
+                label: "/data".to_owned(),
+                total_bytes: 2048,
+            },
+            ProgressEvent::SnapshotSpoolProgress {
+                label: "/data".to_owned(),
+                done_bytes: 1024,
+                total_bytes: 2048,
+            },
+            ProgressEvent::SnapshotSpoolFinished {
+                label: "/data".to_owned(),
+                done_bytes: 2048,
+                total_bytes: 2048,
+            },
+            ProgressEvent::SnapshotUploadStarted {
+                label: "/data".to_owned(),
+                total_bytes: 2048,
+            },
+            ProgressEvent::SnapshotUploadProgress {
+                label: "/data".to_owned(),
+                done_bytes: 1024,
+                total_bytes: 2048,
+            },
+            ProgressEvent::SnapshotUploadFinished {
+                label: "/data".to_owned(),
+                done_bytes: 2048,
+                total_bytes: 2048,
+            },
+        ];
+        for event in &events {
+            let lines = event_lines(Mode::Quiet, event, &mut state, false);
+            assert!(lines.is_empty(), "quiet mode must stay silent: {event:?}");
+            let verbose_lines = event_lines(Mode::Quiet, event, &mut state, true);
+            assert!(
+                verbose_lines.is_empty(),
+                "quiet mode must stay silent with verbose: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verbose_mode_keeps_the_snapshot_lines() {
+        let mut state = State::default();
+        let started = ProgressEvent::SnapshotUploadStarted {
+            label: "/data".to_owned(),
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(Mode::Plain, &started, &mut state, true),
+            ["[cakwe] uploading snapshot /data: 2.00KiB"]
         );
     }
 

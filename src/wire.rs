@@ -665,6 +665,15 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
             wire.kind = ProgressKind::BaseDiskCached as i32;
             wire.manifest_digest = manifest_digest.clone();
         }
+        // Snapshot spool and upload progress stays on the client.
+        // The wire format does not carry the snapshot events. The
+        // server reports its own receive progress in the server log.
+        ProgressEvent::SnapshotSpoolStarted { .. }
+        | ProgressEvent::SnapshotSpoolProgress { .. }
+        | ProgressEvent::SnapshotSpoolFinished { .. }
+        | ProgressEvent::SnapshotUploadStarted { .. }
+        | ProgressEvent::SnapshotUploadProgress { .. }
+        | ProgressEvent::SnapshotUploadFinished { .. } => {}
         _ => {}
     }
     wire

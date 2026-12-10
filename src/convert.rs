@@ -11,11 +11,15 @@ use std::time::Duration;
 
 use cakwe_config::{CakweConfig, CakweConfigStep};
 use cakwe_core::{Job, Platform, SnapshotMount, Step, VolumeMount, VolumeName};
+use cakwe_progress::Progress;
 
 use crate::cli::RunArgs;
 use crate::error::{Error, Result};
 
 /// Convert a parsed configuration to a job and spool each snapshot.
+///
+/// The function reports snapshot spool progress to `progress`. The
+/// label of each snapshot is the guest path of the snapshot.
 ///
 /// The network setting applies to the manager and to the job. A config
 /// that sets a `vcpus` or `memory_mib` value other than the default
@@ -35,6 +39,7 @@ use crate::error::{Error, Result};
 pub(crate) fn job_from_config(
     config: CakweConfig,
     config_dir: &Path,
+    progress: &Progress,
 ) -> Result<(Job, tempfile::TempDir)> {
     let CakweConfig::V1 {
         image,
@@ -72,7 +77,7 @@ pub(crate) fn job_from_config(
         let resolved = resolve_snapshot_dir(&disk.dir, config_dir)?;
         spool_requests.push((resolved, disk.path));
     }
-    let (snapshots, spools) = spool_snapshots(spool_requests)?;
+    let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
     for mount in snapshots {
         job = job.snapshot(mount);
     }
@@ -151,6 +156,9 @@ fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> 
 
 /// Convert the ad-hoc run arguments to a job and spool each snapshot.
 ///
+/// The function reports snapshot spool progress to `progress`. The
+/// label of each snapshot is the guest path of the snapshot.
+///
 /// The ad-hoc options apply to the one step. The exception is
 /// `--data-dir` and `--no-network`. Those options apply to the whole
 /// job.
@@ -164,6 +172,7 @@ fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> 
 pub(crate) fn job_from_run_args(
     args: &RunArgs,
     current_dir: &Path,
+    progress: &Progress,
 ) -> Result<(Job, tempfile::TempDir)> {
     if args.file.is_some() && args.has_adhoc_options() {
         return Err(Error::ConflictingRunMode);
@@ -217,7 +226,7 @@ pub(crate) fn job_from_run_args(
         let resolved = resolve_snapshot_path(&host_dir, current_dir)?;
         spool_requests.push((resolved, path));
     }
-    let (snapshots, spools) = spool_snapshots(spool_requests)?;
+    let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
     for mount in snapshots {
         job = job.snapshot(mount);
     }
@@ -356,9 +365,12 @@ fn resolve_snapshot_path(dir: &Path, base: &Path) -> Result<PathBuf> {
 /// The same canonical directory at two guest paths shares one spool
 /// file. A guest path must not repeat in the list. Return the mounts
 /// and the tempdir that owns the spool files. The caller must keep the
-/// tempdir until the job run returns.
+/// tempdir until the job run returns. The function reports spool
+/// progress for each unique spool. The guest path of the first mount
+/// for the spool is the label of the snapshot.
 fn spool_snapshots(
     requests: Vec<(PathBuf, String)>,
+    progress: &Progress,
 ) -> Result<(Vec<SnapshotMount>, tempfile::TempDir)> {
     let spools = tempfile::tempdir()?;
     let mut by_dir: HashMap<PathBuf, PathBuf> = HashMap::new();
@@ -373,7 +385,7 @@ fn spool_snapshots(
             Some(spool) => spool.clone(),
             None => {
                 let spool = spools.path().join(format!("snapshot-{}.tar", by_dir.len()));
-                cakwe_disk::spool_dir(&dir, &spool)?;
+                cakwe_disk::spool_dir_with_progress(&dir, &spool, &path, progress)?;
                 by_dir.insert(dir, spool.clone());
                 spool
             }
@@ -432,6 +444,7 @@ mod tests {
     };
     use crate::cli::{Cli, Command, RunArgs};
     use crate::error::Error;
+    use cakwe_progress::{Progress, ProgressEvent};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -469,8 +482,11 @@ steps:
   - name: lint
     cmd: ["cargo", "clippy"]
 "#;
-        let (job, _spools) =
-            super::job_from_config(CakweConfig::from_yaml(yaml)?, std::path::Path::new("."))?;
+        let (job, _spools) = super::job_from_config(
+            CakweConfig::from_yaml(yaml)?,
+            std::path::Path::new("."),
+            &Progress::noop(),
+        )?;
 
         assert!(!job.network);
         assert_eq!(job.env, [("CI".to_owned(), "true".to_owned())]);
@@ -486,6 +502,54 @@ steps:
         );
         assert_eq!(job.steps[0].env_unset, ["CI"]);
         assert!(job.steps[1].env.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn config_spool_reports_start_and_finish_with_the_guest_label() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+data:
+  - dir: fixtures
+    path: /data
+steps:
+  - name: one
+    cmd: ["true"]
+"#;
+        let base = tempfile::tempdir()?;
+        std::fs::create_dir(base.path().join("fixtures"))?;
+        std::fs::write(base.path().join("fixtures/hello.txt"), "hello")?;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_fn(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+
+        let (_job, _spools) =
+            super::job_from_config(CakweConfig::from_yaml(yaml)?, base.path(), &progress)?;
+
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err("the test lock must stay valid".into()),
+        };
+        assert_eq!(
+            events.len(),
+            2,
+            "a small snapshot reports two events: {events:?}"
+        );
+        assert!(matches!(
+            events.first(),
+            Some(ProgressEvent::SnapshotSpoolStarted { label, total_bytes })
+                if label == "/data" && *total_bytes == 5
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(ProgressEvent::SnapshotSpoolFinished { label, done_bytes, total_bytes })
+                if label == "/data" && *done_bytes == 5 && *total_bytes == 5
+        ));
         Ok(())
     }
 
@@ -518,7 +582,11 @@ steps:
         let base = tempfile::tempdir()?;
         std::fs::create_dir(base.path().join("fixtures"))?;
         std::fs::write(base.path().join("fixtures/hello.txt"), "hello")?;
-        let (job, _spools) = super::job_from_config(CakweConfig::from_yaml(yaml)?, base.path())?;
+        let (job, _spools) = super::job_from_config(
+            CakweConfig::from_yaml(yaml)?,
+            base.path(),
+            &Progress::noop(),
+        )?;
 
         assert_eq!(job.steps[0].cwd.as_deref(), Some("/work"));
         assert_eq!(job.steps[0].timeout, Some(Duration::from_secs(600)));
@@ -553,8 +621,11 @@ steps:
   - name: test
     cmd: ["true"]
 "#;
-        let (job, _spools) =
-            super::job_from_config(CakweConfig::from_yaml(yaml)?, std::path::Path::new("."))?;
+        let (job, _spools) = super::job_from_config(
+            CakweConfig::from_yaml(yaml)?,
+            std::path::Path::new("."),
+            &Progress::noop(),
+        )?;
 
         assert_eq!(job.resources, cakwe_core::Resources::new(4, 4096));
         assert!(!job.network);
@@ -585,7 +656,8 @@ steps:
             "-n",
             "hello",
         ])?;
-        let (job, _spools) = super::job_from_run_args(&args, std::path::Path::new("."))?;
+        let (job, _spools) =
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
 
         assert!(!job.network);
         assert_eq!(job.image, "alpine:3.20");
@@ -627,7 +699,8 @@ steps:
             "alpine:3.20",
             "true",
         ])?;
-        let (job, _spools) = super::job_from_run_args(&args, std::path::Path::new("."))?;
+        let (job, _spools) =
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
         let env: std::collections::BTreeMap<_, _> = job.steps[0].env.iter().cloned().collect();
 
         assert_eq!(env.get("A").map(String::as_str), Some("one"));
@@ -704,7 +777,7 @@ steps:
         let base = tempfile::tempdir()?;
         let config = CakweConfig::from_yaml(yaml)?;
 
-        let result = super::job_from_config(config, base.path());
+        let result = super::job_from_config(config, base.path(), &Progress::noop());
 
         assert!(
             matches!(&result, Err(Error::SnapshotDirNotFound(path)) if path.ends_with("missing-dir")),
@@ -729,7 +802,7 @@ steps:
         std::fs::write(base.path().join("not-a-dir"), "a file")?;
         let config = CakweConfig::from_yaml(yaml)?;
 
-        let result = super::job_from_config(config, base.path());
+        let result = super::job_from_config(config, base.path(), &Progress::noop());
 
         assert!(
             matches!(result, Err(Error::SnapshotDirNotDirectory(_))),
@@ -757,7 +830,7 @@ steps:
         std::fs::write(base.path().join("fixtures/hello.txt"), "hello")?;
         let config = CakweConfig::from_yaml(yaml)?;
 
-        let (job, spools) = super::job_from_config(config, base.path())?;
+        let (job, spools) = super::job_from_config(config, base.path(), &Progress::noop())?;
 
         assert_eq!(job.snapshots.len(), 2);
         assert_eq!(job.snapshots[0].spool, job.snapshots[1].spool);
@@ -780,7 +853,7 @@ steps:
             "true",
         ])?;
 
-        let result = super::job_from_run_args(&args, std::path::Path::new("."));
+        let result = super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop());
 
         assert!(
             matches!(result, Err(Error::DuplicateMountPath(_))),
@@ -792,7 +865,8 @@ steps:
     #[test]
     fn adhoc_run_accepts_a_workload_platform() -> TestResult {
         let args = run_args(&["--platform", "linux/arm64", "alpine:3.20", "uname", "-m"])?;
-        let (job, _spools) = super::job_from_run_args(&args, std::path::Path::new("."))?;
+        let (job, _spools) =
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
         assert_eq!(
             job.platform.as_ref().map(ToString::to_string).as_deref(),
             Some("linux/arm64")
@@ -804,7 +878,7 @@ steps:
     fn adhoc_run_rejects_a_bad_workload_platform() -> TestResult {
         let args = run_args(&["--platform", "windows/amd64", "alpine:3.20", "true"])?;
         assert!(matches!(
-            super::job_from_run_args(&args, std::path::Path::new(".")),
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
             Err(Error::Platform(
                 cakwe_core::WorkloadError::UnsupportedPlatform { .. }
             ))
@@ -816,7 +890,7 @@ steps:
     fn adhoc_run_rejects_conflicting_modes() -> TestResult {
         let args = run_args(&["--file", "cakwe.yaml", "alpine", "true"])?;
         assert!(matches!(
-            super::job_from_run_args(&args, std::path::Path::new(".")),
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
             Err(Error::ConflictingRunMode)
         ));
         Ok(())

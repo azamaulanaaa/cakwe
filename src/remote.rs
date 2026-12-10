@@ -7,6 +7,7 @@
 
 use std::io::Write;
 
+use cakwe_progress::{Progress, ProgressEvent, SnapshotProgressThrottle};
 use cakwe_proto::CakweClient;
 use cakwe_proto::pb;
 use tokio_stream::StreamExt;
@@ -212,10 +213,13 @@ fn remote_missing(what: &str) -> Error {
 /// Run one job on the server. Print each step event as the event arrives.
 ///
 /// The client spools each snapshot directory to a local tar file. The
-/// client sends the job first. The client then sends each unique spool
-/// in 64 KiB chunks keyed by snapshot id. The spool tempdir stays alive
-/// until the run call returns.
+/// client reports spool progress and upload progress for each spool.
+/// The client sends the job first. The client then sends each unique
+/// spool in 64 KiB chunks keyed by snapshot id. The spool tempdir
+/// stays alive until the run call returns.
 async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
+    let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
+    let progress_sink = renderer.sink();
     let (job, names, spools) = if let Some(file) = &args.file {
         if args.has_adhoc_options() {
             return Err(Error::ConflictingRunMode);
@@ -223,23 +227,21 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         let config = crate::read_config(file).await?;
         let names = wire::config_step_names(&config);
         let base = crate::config_base_dir(file);
-        let (job, spools) = convert::job_from_config(config, &base)?;
+        let (job, spools) = convert::job_from_config(config, &base, &progress_sink)?;
         (job, names, spools)
     } else {
-        let (job, spools) = convert::job_from_run_args(args, &crate::current_dir())?;
+        let (job, spools) =
+            convert::job_from_run_args(args, &crate::current_dir(), &progress_sink)?;
         (job, Vec::new(), spools)
     };
     let _spools = &spools;
 
-    let request_stream = job_request_stream(&job, &names);
+    let request_stream = job_request_stream(&job, &names, &progress_sink);
     let mut stream = client
         .run_job(Request::new(request_stream))
         .await
         .map_err(remote_error)?
         .into_inner();
-
-    let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
-    let progress_sink = renderer.sink();
     let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
     let mut printer = crate::output::StepPrinter::new(renderer.clone());
     let mut seen_step_report = false;
@@ -342,19 +344,46 @@ fn step_label(name: &str, program: &str) -> String {
     }
 }
 
+/// Return the label for one snapshot spool.
+///
+/// The label is the guest path of the first mount with the spool
+/// path. The label is the snapshot id when no mount has a guest path.
+fn snapshot_label(
+    job: &cakwe_core::Job,
+    snapshot_id: &str,
+    spool_path: &std::path::Path,
+) -> String {
+    job.snapshots
+        .iter()
+        .find(|mount| mount.spool == spool_path && !mount.path.is_empty())
+        .map(|mount| mount.path.clone())
+        .unwrap_or_else(|| snapshot_id.to_owned())
+}
+
 /// Build the client stream for one remote job.
 ///
 /// The first message carries the job. Each next message carries one
 /// chunk of at most 64 KiB from one unique snapshot spool. A spawned
-/// task feeds the stream. The task reads each spool file once.
+/// task feeds the stream. The task reads each spool file once. The
+/// task reports one upload start event, periodic upload progress
+/// events, and one upload finish event for each spool. The task
+/// counts a chunk only after the stream accepts the chunk.
 fn job_request_stream(
     job: &cakwe_core::Job,
     names: &[String],
+    progress: &Progress,
 ) -> tokio_stream::wrappers::ReceiverStream<pb::RunJobMessage> {
     use tokio::io::AsyncReadExt as _;
 
     let wire_job = wire::job_to_proto(job, names);
-    let spools = wire::unique_spools(job);
+    let spools: Vec<(String, std::path::PathBuf, String)> = wire::unique_spools(job)
+        .into_iter()
+        .map(|(snapshot_id, spool_path)| {
+            let label = snapshot_label(job, &snapshot_id, &spool_path);
+            (snapshot_id, spool_path, label)
+        })
+        .collect();
+    let progress = progress.clone();
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     tokio::spawn(async move {
         let first = pb::RunJobMessage {
@@ -363,11 +392,21 @@ fn job_request_stream(
         if sender.send(first).await.is_err() {
             return;
         }
-        for (snapshot_id, spool_path) in spools {
+        for (snapshot_id, spool_path, label) in spools {
             let mut file = match tokio::fs::File::open(&spool_path).await {
                 Ok(file) => file,
                 Err(_) => return,
             };
+            let total_bytes = match file.metadata().await {
+                Ok(metadata) => metadata.len(),
+                Err(_) => 0,
+            };
+            progress.report(&ProgressEvent::SnapshotUploadStarted {
+                label: label.clone(),
+                total_bytes,
+            });
+            let mut done_bytes = 0_u64;
+            let mut throttle = SnapshotProgressThrottle::new();
             let mut buffer = vec![0_u8; 64 * 1024];
             loop {
                 match file.read(&mut buffer).await {
@@ -384,10 +423,24 @@ fn job_request_stream(
                         if sender.send(message).await.is_err() {
                             return;
                         }
+                        done_bytes =
+                            done_bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+                        if done_bytes < total_bytes && throttle.should_report(done_bytes) {
+                            progress.report(&ProgressEvent::SnapshotUploadProgress {
+                                label: label.clone(),
+                                done_bytes,
+                                total_bytes,
+                            });
+                        }
                     }
                     Err(_) => return,
                 }
             }
+            progress.report(&ProgressEvent::SnapshotUploadFinished {
+                label,
+                done_bytes,
+                total_bytes,
+            });
         }
     });
     tokio_stream::wrappers::ReceiverStream::new(receiver)
@@ -639,7 +692,7 @@ mod tests {
     use cakwe_core::JobReport;
     use cakwe_proto::pb;
 
-    use super::{endpoint_text, job_finished_lines};
+    use super::{endpoint_text, job_finished_lines, job_request_stream, snapshot_label};
     use crate::wire::job_report_from_proto;
 
     /// Build one job report with one step report.
@@ -717,5 +770,104 @@ mod tests {
             "only line: {}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn snapshot_label_uses_the_first_guest_path_for_the_spool() {
+        let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
+        let job = cakwe_core::Job::new("alpine:3.20")
+            .snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/data"))
+            .snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/input"))
+            .step(cakwe_core::Step::sh("true"));
+
+        assert_eq!(snapshot_label(&job, "snapshot-0", &spool), "/data");
+    }
+
+    #[test]
+    fn snapshot_label_falls_back_to_the_snapshot_id() {
+        let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
+        let job = cakwe_core::Job::new("alpine:3.20").step(cakwe_core::Step::sh("true"));
+
+        assert_eq!(snapshot_label(&job, "snapshot-0", &spool), "snapshot-0");
+    }
+
+    #[test]
+    fn upload_reports_start_progress_and_finish_for_a_large_spool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio_stream::StreamExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let directory = tempfile::tempdir()?;
+        let spool = directory.path().join("snapshot-0.tar");
+        let total = 20 * 1024 * 1024_u64;
+        std::fs::write(
+            &spool,
+            vec![b'x'; usize::try_from(total).unwrap_or(usize::MAX)],
+        )?;
+        let job = cakwe_core::Job::new("alpine:3.20")
+            .snapshot(cakwe_core::SnapshotMount::new(spool, "/data"))
+            .step(cakwe_core::Step::sh("true"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let progress = cakwe_progress::Progress::from_fn(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+
+        let (chunk_count, chunk_bytes) = runtime.block_on(async {
+            let mut stream = job_request_stream(&job, &[], &progress);
+            let mut chunks = 0_u64;
+            let mut bytes = 0_u64;
+            while let Some(message) = stream.next().await {
+                if let Some(pb::run_job_message::Message::Snapshot(chunk)) = message.message {
+                    chunks += 1;
+                    bytes =
+                        bytes.saturating_add(u64::try_from(chunk.data.len()).unwrap_or(u64::MAX));
+                }
+            }
+            (chunks, bytes)
+        });
+
+        assert_eq!(chunk_bytes, total, "the stream must send all spool bytes");
+        assert_eq!(
+            chunk_count,
+            total / (64 * 1024),
+            "the stream must keep the 64 KiB chunk form"
+        );
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err("the test lock must stay valid".into()),
+        };
+        assert!(
+            matches!(
+                events.first(),
+                Some(cakwe_progress::ProgressEvent::SnapshotUploadStarted { label, total_bytes })
+                    if label == "/data" && *total_bytes == total
+            ),
+            "the first event must start the upload: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                cakwe_progress::ProgressEvent::SnapshotUploadProgress {
+                    label, done_bytes, total_bytes
+                } if label == "/data" && *done_bytes > 0 && *done_bytes < *total_bytes
+            )),
+            "one progress event must report partial bytes: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(cakwe_progress::ProgressEvent::SnapshotUploadFinished {
+                    label, done_bytes, total_bytes
+                }) if label == "/data" && *done_bytes == total && *total_bytes == total
+            ),
+            "the last event must finish the upload: {events:?}"
+        );
+        drop(directory);
+        Ok(())
     }
 }

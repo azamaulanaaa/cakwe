@@ -263,6 +263,7 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
 /// at the finish of each step. The job report prints last.
 /// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
+    let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
     // The spool tempdir owns the snapshot tar files. Keep the guard
     // until the run call returns. The manager builds each snapshot
     // disk from its spool file during the run call.
@@ -271,12 +272,10 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             return Err(Error::ConflictingRunMode);
         }
         let base = config_base_dir(file);
-        convert::job_from_config(read_config(file).await?, &base)?
+        convert::job_from_config(read_config(file).await?, &base, &renderer.sink())?
     } else {
-        convert::job_from_run_args(args, &current_dir())?
+        convert::job_from_run_args(args, &current_dir(), &renderer.sink())?
     };
-
-    let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
     let mut builder = Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())

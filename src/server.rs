@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use cakwe_core::{Cakwe as CoreCakwe, ImageId, Progress, RunOptions, VolumeName};
+use cakwe_progress::SnapshotProgressThrottle;
 use cakwe_proto::pb;
 use cakwe_proto::{Cakwe as CakweService, CakweServer};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
@@ -68,6 +69,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let service = Service {
         cakwe,
         live: Arc::new(Mutex::new(None)),
+        quiet: cli.quiet,
     };
 
     crate::line(format!("listening on {}", args.listen))?;
@@ -180,6 +182,44 @@ fn rpc_log_line(method: &str, target: Option<&str>) -> String {
         Some(target) => format!("[cakwe] rpc {method} target={target}"),
         None => format!("[cakwe] rpc {method}"),
     }
+}
+
+/// Build the log line for the start of one snapshot spool receive.
+///
+/// The line records the snapshot id and the guest path.
+#[must_use]
+fn snapshot_spool_started_log_line(snapshot_id: &str, target: &str) -> String {
+    format!("[cakwe] rpc run_job spooling snapshot {snapshot_id} target={target}")
+}
+
+/// Build the log line for one snapshot spool receive progress report.
+///
+/// The line records the snapshot id, the guest path, and the byte
+/// count that the server received for the snapshot so far.
+#[must_use]
+fn snapshot_spool_progress_log_line(
+    snapshot_id: &str,
+    target: &str,
+    received_bytes: u64,
+) -> String {
+    format!(
+        "[cakwe] rpc run_job spooling snapshot {snapshot_id} target={target} received_bytes={received_bytes}"
+    )
+}
+
+/// Build the log line for the finish of one snapshot spool receive.
+///
+/// The line records the snapshot id, the guest path, and the final
+/// byte count that the server received for the snapshot.
+#[must_use]
+fn snapshot_spool_finished_log_line(
+    snapshot_id: &str,
+    target: &str,
+    received_bytes: u64,
+) -> String {
+    format!(
+        "[cakwe] rpc run_job spooled snapshot {snapshot_id} target={target} received_bytes={received_bytes}"
+    )
 }
 
 /// Build the log line for a client disconnect during a run job.
@@ -384,6 +424,8 @@ struct Service {
     cakwe: CoreCakwe,
     /// The active job sample sender. The value is `None` without a job.
     live: Arc<Mutex<Option<LiveSender>>>,
+    /// Suppress the snapshot spool log lines.
+    quiet: bool,
 }
 
 #[tonic::async_trait]
@@ -455,8 +497,15 @@ impl CakweService for Service {
             Ok(directory) => directory,
             Err(error) => return Err(fail(Error::Io(error))),
         };
+        let snapshot_targets: HashMap<String, String> = wire_job
+            .snapshots
+            .iter()
+            .map(|mount| (mount.snapshot_id.clone(), mount.path.clone()))
+            .collect();
         let mut files: HashMap<String, tokio::fs::File> = HashMap::new();
         let mut spools: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+        let mut received_bytes: HashMap<String, u64> = HashMap::new();
+        let mut spool_throttles: HashMap<String, SnapshotProgressThrottle> = HashMap::new();
         while let Some(item) = stream.next().await {
             let message = item?;
             match message.message {
@@ -472,6 +521,10 @@ impl CakweService for Service {
                         return Err(fail(Error::UnknownSnapshotId(chunk.snapshot_id)));
                     }
                     use tokio::io::AsyncWriteExt as _;
+                    let target = snapshot_targets
+                        .get(&chunk.snapshot_id)
+                        .map(String::as_str)
+                        .unwrap_or(chunk.snapshot_id.as_str());
                     if !files.contains_key(&chunk.snapshot_id) {
                         let path = spool_dir
                             .path()
@@ -481,6 +534,15 @@ impl CakweService for Service {
                             .map_err(|error| fail(Error::Io(error)))?;
                         spools.insert(chunk.snapshot_id.clone(), path);
                         files.insert(chunk.snapshot_id.clone(), file);
+                        received_bytes.insert(chunk.snapshot_id.clone(), 0);
+                        spool_throttles
+                            .insert(chunk.snapshot_id.clone(), SnapshotProgressThrottle::new());
+                        if !self.quiet {
+                            eprintln!(
+                                "{}",
+                                snapshot_spool_started_log_line(&chunk.snapshot_id, target)
+                            );
+                        }
                     }
                     let file = files
                         .get_mut(&chunk.snapshot_id)
@@ -488,11 +550,40 @@ impl CakweService for Service {
                     file.write_all(&chunk.data)
                         .await
                         .map_err(|error| fail(Error::Io(error)))?;
+                    let chunk_bytes = u64::try_from(chunk.data.len()).unwrap_or(u64::MAX);
+                    let received = {
+                        let received = received_bytes.entry(chunk.snapshot_id.clone()).or_insert(0);
+                        *received = received.saturating_add(chunk_bytes);
+                        *received
+                    };
+                    let report_due = spool_throttles
+                        .get_mut(&chunk.snapshot_id)
+                        .is_some_and(|throttle| throttle.should_report(received));
+                    if report_due && !self.quiet {
+                        eprintln!(
+                            "{}",
+                            snapshot_spool_progress_log_line(&chunk.snapshot_id, target, received,)
+                        );
+                    }
                 }
                 None => {}
             }
         }
         drop(files);
+        if !self.quiet {
+            for snapshot_id in spools.keys() {
+                if let Some(received) = received_bytes.get(snapshot_id) {
+                    let target = snapshot_targets
+                        .get(snapshot_id)
+                        .map(String::as_str)
+                        .unwrap_or(snapshot_id.as_str());
+                    eprintln!(
+                        "{}",
+                        snapshot_spool_finished_log_line(snapshot_id, target, *received)
+                    );
+                }
+            }
+        }
         let received: BTreeSet<String> = spools.keys().cloned().collect();
         check_snapshot_set(&expected, &received).map_err(fail)?;
         let (job, names) = wire::job_from_proto(wire_job, &spools).map_err(fail)?;
@@ -1061,8 +1152,9 @@ mod tests {
 
     use super::{
         LiveSlotGuard, RunJobEventStream, check_snapshot_set, panic_detail, rpc_log_line,
-        run_job_disconnect_log_line, run_job_panic_log_line, server_token, spawn_job_supervisor,
-        token_matches,
+        run_job_disconnect_log_line, run_job_panic_log_line, server_token,
+        snapshot_spool_finished_log_line, snapshot_spool_progress_log_line,
+        snapshot_spool_started_log_line, spawn_job_supervisor, token_matches,
     };
     use crate::error::Error;
 
@@ -1112,6 +1204,22 @@ mod tests {
     #[test]
     fn rpc_log_line_has_the_method_without_a_target() {
         assert_eq!(rpc_log_line("list_images", None), "[cakwe] rpc list_images");
+    }
+
+    #[test]
+    fn snapshot_spool_log_lines_name_the_snapshot_and_the_phase() {
+        assert_eq!(
+            snapshot_spool_started_log_line("snapshot-0", "/data"),
+            "[cakwe] rpc run_job spooling snapshot snapshot-0 target=/data"
+        );
+        assert_eq!(
+            snapshot_spool_progress_log_line("snapshot-0", "/data", 16_777_216),
+            "[cakwe] rpc run_job spooling snapshot snapshot-0 target=/data received_bytes=16777216"
+        );
+        assert_eq!(
+            snapshot_spool_finished_log_line("snapshot-0", "/data", 33_554_432),
+            "[cakwe] rpc run_job spooled snapshot snapshot-0 target=/data received_bytes=33554432"
+        );
     }
 
     #[test]

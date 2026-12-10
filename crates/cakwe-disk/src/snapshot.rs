@@ -41,9 +41,10 @@
 //! never sees the file.
 
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use cakwe_progress::Progress;
+use cakwe_progress::{Progress, ProgressEvent, SnapshotProgressThrottle};
 use cakwe_store::Digest;
 use tar::{Builder, EntryType, Header};
 
@@ -62,6 +63,23 @@ const SNAPSHOT_MIN_FREE: u64 = 1024 * 1024 * 1024;
 
 /// Spool the directory at `source` to one plain tar file at `tar_path`.
 ///
+/// The function reports no progress. Use [`spool_dir_with_progress`] to
+/// report spool progress.
+///
+/// # Errors
+///
+/// Returns the same errors as [`spool_dir_with_progress`].
+pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
+    spool_dir_with_progress(
+        source,
+        tar_path,
+        &source.to_string_lossy(),
+        &Progress::noop(),
+    )
+}
+
+/// Spool the directory at `source` to one plain tar file at `tar_path`.
+///
 /// The function walks the tree in sorted order. The function includes
 /// dotfiles. The function preserves empty directories. The function
 /// masks each mode to `0o777`. The function preserves each modification
@@ -76,6 +94,14 @@ const SNAPSHOT_MIN_FREE: u64 = 1024 * 1024 * 1024;
 /// The parent directory of `tar_path` must exist. The function creates
 /// `tar_path` and replaces the file at `tar_path` when the file exists.
 ///
+/// The function counts the regular file bytes in the tree first. The
+/// count obeys the same ignore rules as the spool walk. The function
+/// reports one start event with the count. The function reports
+/// periodic progress events while the function copies file data. The
+/// function reports one finish event after the tar file is complete.
+/// `label` names the snapshot in each event. The caller should pass
+/// one stable name for the snapshot.
+///
 /// # Errors
 ///
 /// Returns [`Error::InvalidSnapshotDir`] when `source` does not exist or
@@ -86,7 +112,12 @@ const SNAPSHOT_MIN_FREE: u64 = 1024 * 1024 * 1024;
 /// Returns [`Error::InvalidPath`] when a path in the tree is not valid
 /// UTF-8.
 /// Returns [`Error::Io`] when a file operation fails.
-pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
+pub fn spool_dir_with_progress(
+    source: &Path,
+    tar_path: &Path,
+    label: &str,
+    progress: &Progress,
+) -> Result<()> {
     let root = std::fs::canonicalize(source)
         .map_err(|_| Error::InvalidSnapshotDir(source.to_path_buf()))?;
     if !root.is_dir() {
@@ -94,10 +125,27 @@ pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
     }
 
     let rules = read_ignore_rules(&root.join(".cakweignore"))?;
+    let total_bytes = snapshot_total_bytes(&root, "", &rules)?;
+    progress.report(&ProgressEvent::SnapshotSpoolStarted {
+        label: label.to_owned(),
+        total_bytes,
+    });
     let file = File::create(tar_path)?;
     let mut builder = Builder::new(file);
-    walk(&root, "", &rules, &mut builder)?;
+    let mut state = SpoolState {
+        label: label.to_owned(),
+        total_bytes,
+        done_bytes: 0,
+        progress: progress.clone(),
+        throttle: SnapshotProgressThrottle::new(),
+    };
+    walk(&root, "", &rules, &mut builder, &mut state)?;
     builder.finish()?;
+    progress.report(&ProgressEvent::SnapshotSpoolFinished {
+        label: label.to_owned(),
+        done_bytes: state.done_bytes,
+        total_bytes,
+    });
     Ok(())
 }
 
@@ -393,6 +441,105 @@ fn class_match(pattern: &[char], character: char) -> Option<(bool, &[char])> {
     Some((matched != negated, &pattern[index + 1..]))
 }
 
+/// The state of one snapshot spool with progress reports.
+struct SpoolState {
+    /// The name of the snapshot.
+    label: String,
+    /// The total regular file bytes in the snapshot directory.
+    total_bytes: u64,
+    /// The regular file bytes copied so far.
+    done_bytes: u64,
+    /// The sink for spool progress events.
+    progress: Progress,
+    /// The gate for periodic progress events.
+    throttle: SnapshotProgressThrottle,
+}
+
+/// A file reader that counts the bytes that the tar writer reads.
+///
+/// The reader reports progress when the throttle gate is due. The
+/// reader reports no progress at the total. The finish event follows
+/// the spool walk and reports the final count.
+struct CountingReader<'a> {
+    /// The snapshot file.
+    inner: File,
+    /// The spool state.
+    state: &'a mut SpoolState,
+}
+
+impl Read for CountingReader<'_> {
+    /// Read file data and count the bytes that the read returns.
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        if count > 0 {
+            self.state.done_bytes = self
+                .state
+                .done_bytes
+                .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+            let done_bytes = self.state.done_bytes;
+            let total_bytes = self.state.total_bytes;
+            if done_bytes < total_bytes && self.state.throttle.should_report(done_bytes) {
+                let label = self.state.label.clone();
+                self.state
+                    .progress
+                    .report(&ProgressEvent::SnapshotSpoolProgress {
+                        label,
+                        done_bytes,
+                        total_bytes,
+                    });
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Return the total regular file bytes below `directory`.
+///
+/// The count obeys the same ignore rules as the spool walk. The count
+/// skips the root `.cakweignore` entry. A symbolic link counts zero
+/// bytes. The function does not descend into a symbolic link.
+fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &[IgnoreRule]) -> Result<u64> {
+    let mut total = 0_u64;
+    let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        entries.push(entry?);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .to_str()
+            .ok_or_else(|| Error::InvalidPath(entry.path()))?
+            .to_owned();
+        let relative = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if relative == ".cakweignore" {
+            continue;
+        }
+
+        let metadata = entry.metadata()?;
+        let file_type = metadata.file_type();
+        let is_dir = file_type.is_dir();
+        if is_ignored(rules, &relative, is_dir) {
+            continue;
+        }
+
+        if is_dir {
+            total = total.saturating_add(snapshot_total_bytes(&entry.path(), &relative, rules)?);
+        } else if file_type.is_symlink() {
+            continue;
+        } else if file_type.is_file() {
+            total = total.saturating_add(metadata.len());
+        } else {
+            return Err(Error::SnapshotSpecialFile(PathBuf::from(&relative)));
+        }
+    }
+    Ok(total)
+}
+
 /// Walk one directory and append each included entry to the tar writer.
 ///
 /// The `prefix` value is the snapshot-relative path of `directory`, or an
@@ -402,6 +549,7 @@ fn walk<W: std::io::Write>(
     prefix: &str,
     rules: &[IgnoreRule],
     builder: &mut Builder<W>,
+    state: &mut SpoolState,
 ) -> Result<()> {
     let mut entries: Vec<std::fs::DirEntry> = Vec::new();
     for entry in std::fs::read_dir(directory)? {
@@ -433,7 +581,7 @@ fn walk<W: std::io::Write>(
 
         if is_dir {
             append_header(builder, &relative, &metadata, EntryType::Directory, 0)?;
-            walk(&entry.path(), &relative, rules, builder)?;
+            walk(&entry.path(), &relative, rules, builder, state)?;
         } else if file_type.is_symlink() {
             let target = std::fs::read_link(entry.path())?;
             let target_text = target
@@ -444,7 +592,8 @@ fn walk<W: std::io::Write>(
         } else if file_type.is_file() {
             let mut header = header(&metadata, EntryType::Regular, metadata.len());
             let file = File::open(entry.path())?;
-            builder.append_data(&mut header, &relative, file)?;
+            let reader = CountingReader { inner: file, state };
+            builder.append_data(&mut header, &relative, reader)?;
         } else {
             return Err(Error::SnapshotSpecialFile(PathBuf::from(&relative)));
         }
@@ -513,11 +662,11 @@ mod tests {
 
     use super::{
         IgnoreRule, build_snapshot_qcow2, is_ignored, parse_ignore_rules, plan_snapshot_size,
-        spool_dir,
+        spool_dir, spool_dir_with_progress,
     };
     use crate::error::{Error, Result};
     use crate::export::export_to_dir;
-    use cakwe_progress::Progress;
+    use cakwe_progress::{Progress, ProgressEvent};
 
     /// Create one source directory with the given relative files.
     fn source_with(files: &[(&str, &str)]) -> Result<(tempfile::TempDir, PathBuf)> {
@@ -568,6 +717,28 @@ mod tests {
         )))
     }
 
+    /// Spool `source` with progress capture. Return the captured events.
+    fn spool_with_progress_capture(source: &Path, directory: &Path) -> Result<Vec<ProgressEvent>> {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_fn(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        let tar_path = directory.join("snapshot.tar");
+        spool_dir_with_progress(source, &tar_path, "/data", &progress)?;
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(Error::Io(std::io::Error::other(
+                    "the test lock is poisoned",
+                )));
+            }
+        };
+        Ok(events)
+    }
+
     /// Return the sorted entry paths of one spool tar file.
     fn tar_paths(source: &Path, directory: &Path) -> Result<Vec<String>> {
         let tar_path = spool(source, directory)?;
@@ -601,6 +772,103 @@ mod tests {
 
         assert_eq!(paths, ["a.txt", "b.txt", "mid", "mid/c.txt"]);
         drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_progress_reports_start_progress_and_finish_for_a_large_snapshot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        std::fs::create_dir(&source)?;
+        let total = 20 * 1024 * 1024_u64;
+        std::fs::write(
+            source.join("data.bin"),
+            vec![b'x'; usize::try_from(total).unwrap_or(usize::MAX)],
+        )?;
+        let out = tempfile::tempdir()?;
+
+        let events = spool_with_progress_capture(&source, out.path())?;
+
+        assert!(
+            matches!(
+                events.first(),
+                Some(ProgressEvent::SnapshotSpoolStarted { label, total_bytes })
+                    if label == "/data" && *total_bytes == total
+            ),
+            "the first event must start the spool: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ProgressEvent::SnapshotSpoolProgress { label, done_bytes, total_bytes }
+                    if label == "/data"
+                        && *done_bytes > 0
+                        && *done_bytes < *total_bytes
+            )),
+            "one progress event must report partial bytes: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(ProgressEvent::SnapshotSpoolFinished { label, done_bytes, total_bytes })
+                    if label == "/data" && *done_bytes == total && *total_bytes == total
+            ),
+            "the last event must finish the spool: {events:?}"
+        );
+        drop(directory);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_progress_reports_only_start_and_finish_for_a_small_snapshot() -> Result<()> {
+        let (source_dir, source) = source_with(&[("hello.txt", "hello")])?;
+        let out = tempfile::tempdir()?;
+
+        let events = spool_with_progress_capture(&source, out.path())?;
+
+        assert_eq!(
+            events.len(),
+            2,
+            "a small snapshot must report no periodic progress: {events:?}"
+        );
+        assert!(matches!(
+            events.first(),
+            Some(ProgressEvent::SnapshotSpoolStarted { total_bytes: 5, .. })
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(ProgressEvent::SnapshotSpoolFinished {
+                done_bytes: 5,
+                total_bytes: 5,
+                ..
+            })
+        ));
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_progress_total_obeys_the_ignore_rules() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        std::fs::create_dir(&source)?;
+        std::fs::write(source.join(".cakweignore"), "*.log\n")?;
+        std::fs::write(source.join("keep.txt"), "keep")?;
+        std::fs::write(source.join("drop.log"), vec![b'x'; 20 * 1024 * 1024])?;
+        let out = tempfile::tempdir()?;
+
+        let events = spool_with_progress_capture(&source, out.path())?;
+
+        assert_eq!(
+            events.len(),
+            2,
+            "the ignored file must not count: {events:?}"
+        );
+        assert!(matches!(
+            events.first(),
+            Some(ProgressEvent::SnapshotSpoolStarted { total_bytes: 4, .. })
+        ));
+        drop(directory);
         Ok(())
     }
 

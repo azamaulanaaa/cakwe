@@ -75,15 +75,25 @@ fn free_port() -> Result<u16, Box<dyn std::error::Error>> {
     Ok(listener.local_addr()?.port())
 }
 
+/// Return the count of one text in `haystack`.
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
 /// Start a server for one test. Wait until the server answers a client
 /// `images` command, or fail after five seconds.
+///
+/// The server writes standard error to `server.log` in the test
+/// directory. The caller reads the log after the caller drops the
+/// server guard.
 fn start_server(
     name: &str,
     token: Option<&str>,
-) -> Result<(Server, PathBuf, String), Box<dyn std::error::Error>> {
+) -> Result<(Server, PathBuf, String, PathBuf), Box<dyn std::error::Error>> {
     let dir = test_dir(name)?;
     let store = dir.join("store");
     let cache = dir.join("cache");
+    let server_log = dir.join("server.log");
     let port = free_port()?;
     let url = format!("http://127.0.0.1:{port}");
 
@@ -106,7 +116,7 @@ fn start_server(
         .env_remove("CAKWE_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(std::fs::File::create(&server_log)?))
         .spawn()?;
     let server = Server { child };
 
@@ -120,7 +130,7 @@ fn start_server(
         args.push("ls");
         let output = run_cakwe(&args, None)?;
         if output.status.success() {
-            return Ok((server, dir, url));
+            return Ok((server, dir, url, server_log));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -129,7 +139,7 @@ fn start_server(
 
 #[test]
 fn remote_images_volume_and_stats() -> TestResult {
-    let (_server, dir, url) = start_server("ops", None)?;
+    let (_server, dir, url, _server_log) = start_server("ops", None)?;
 
     let images = run_cakwe(&["--server", &url, "image", "ls"], None)?;
     assert!(images.status.success(), "stderr: {images:?}");
@@ -192,7 +202,7 @@ fn remote_images_volume_and_stats() -> TestResult {
 
 #[test]
 fn remote_volume_export_writes_a_directory() -> TestResult {
-    let (_server, dir, url) = start_server("export", None)?;
+    let (_server, dir, url, _server_log) = start_server("export", None)?;
     let target = dir.join("cache-out");
     let target_text = target.to_string_lossy().into_owned();
 
@@ -256,7 +266,7 @@ fn remote_volume_export_writes_a_directory() -> TestResult {
 
 #[test]
 fn addr_and_token_env_select_the_server() -> TestResult {
-    let (_server, dir, url) = start_server("env", Some("secret"))?;
+    let (_server, dir, url, _server_log) = start_server("env", Some("secret"))?;
     let addr = url.strip_prefix("http://").unwrap_or(&url);
 
     let output = run_cakwe_with_env(
@@ -276,7 +286,7 @@ fn addr_and_token_env_select_the_server() -> TestResult {
 
 #[test]
 fn remote_requires_the_token() -> TestResult {
-    let (_server, dir, url) = start_server("token", Some("secret"))?;
+    let (_server, dir, url, _server_log) = start_server("token", Some("secret"))?;
 
     let denied = run_cakwe(&["--server", &url, "image", "ls"], None)?;
     assert!(!denied.status.success());
@@ -288,6 +298,82 @@ fn remote_requires_the_token() -> TestResult {
         None,
     )?;
     assert!(allowed.status.success(), "stderr: {allowed:?}");
+
+    let _removed = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
+    let (server, dir, url, server_log) = start_server("snapshot-progress", None)?;
+    std::fs::create_dir(dir.join("data"))?;
+    std::fs::write(dir.join("data/data.bin"), vec![b'x'; 20 * 1024 * 1024])?;
+    let config_path = dir.join("cakwe.yaml");
+    let config_path_text = config_path.to_string_lossy().into_owned();
+    std::fs::write(
+        &config_path,
+        "version: \"1\"\nimage: \"alpine@sha256:zz\"\ndata:\n  - dir: data\n    path: /data\nsteps:\n  - name: one\n    cmd: [\"echo\", \"hello\"]\n",
+    )?;
+
+    let run = run_cakwe(&["--server", &url, "run", "-f", &config_path_text], None)?;
+    assert!(
+        !run.status.success(),
+        "an invalid image must fail the run: {run:?}"
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        count_occurrences(&stderr, "[cakwe] spooling snapshot /data:") >= 2,
+        "stderr must show spool start and progress: {stderr}"
+    );
+    assert!(
+        stderr.contains("[cakwe] spooled snapshot /data:"),
+        "stderr must show the spool finish: {stderr}"
+    );
+    assert!(
+        count_occurrences(&stderr, "[cakwe] uploading snapshot /data:") >= 2,
+        "stderr must show upload start and progress: {stderr}"
+    );
+    assert!(
+        stderr.contains("[cakwe] uploaded snapshot /data:"),
+        "stderr must show the upload finish: {stderr}"
+    );
+
+    let quiet_run = run_cakwe(
+        &["--quiet", "--server", &url, "run", "-f", &config_path_text],
+        None,
+    )?;
+    assert!(
+        !quiet_run.status.success(),
+        "an invalid image must fail the quiet run: {quiet_run:?}"
+    );
+    let quiet_stderr = String::from_utf8_lossy(&quiet_run.stderr);
+    assert!(
+        !quiet_stderr.contains("spooling snapshot"),
+        "quiet mode must suppress spool lines: {quiet_stderr}"
+    );
+    assert!(
+        !quiet_stderr.contains("uploading snapshot"),
+        "quiet mode must suppress upload lines: {quiet_stderr}"
+    );
+    drop(server);
+    let log = std::fs::read_to_string(&server_log)?;
+    assert!(
+        log.contains("[cakwe] rpc run_job spooling snapshot snapshot-0 target=/data"),
+        "the server log must show the spool start: {log}"
+    );
+    assert!(
+        count_occurrences(
+            &log,
+            "[cakwe] rpc run_job spooling snapshot snapshot-0 target=/data received_bytes="
+        ) >= 2,
+        "the server log must show spool progress: {log}"
+    );
+    assert!(
+        log.contains(
+            "[cakwe] rpc run_job spooled snapshot snapshot-0 target=/data received_bytes="
+        ),
+        "the server log must show the spool finish: {log}"
+    );
 
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())

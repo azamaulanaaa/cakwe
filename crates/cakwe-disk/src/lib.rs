@@ -139,5 +139,5 @@ pub use job::{FromBase, JobDisk, create_job};
 pub use oci::{LayerFile, LayerPlan, OciLayers, PreparedLayers, file_layer, files_layer};
 pub use qcow2::{QcowImage, convert, convert_with_progress};
 pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, plan_size};
-pub use snapshot::{build_snapshot_qcow2, spool_dir};
+pub use snapshot::{build_snapshot_qcow2, spool_dir, spool_dir_with_progress};
 pub use store::StoredDisk;

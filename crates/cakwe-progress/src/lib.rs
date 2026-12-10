@@ -28,7 +28,7 @@
 //! ```
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A receiver for progress events.
 ///
@@ -99,6 +99,83 @@ struct NoopSink;
 
 impl ProgressSink for NoopSink {
     fn progress(&self, _event: &ProgressEvent) {}
+}
+
+/// The byte step for periodic snapshot progress reports.
+///
+/// A report is due after this many new bytes. The value is 16 MiB.
+pub const SNAPSHOT_PROGRESS_STEP_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The time step for periodic snapshot progress reports.
+///
+/// A report is due after this time interval. The value is one second.
+pub const SNAPSHOT_PROGRESS_STEP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The gate for periodic snapshot progress reports.
+///
+/// The gate reports progress after a byte step or a time step.
+/// The byte step bounds the line count for a fast transfer.
+/// The time step bounds the silence for a slow transfer.
+/// A small snapshot reports no periodic progress. The start report
+/// and the finish report still show.
+/// The gate does not detect the finish. The caller suppresses a
+/// progress report at the total. The finish report follows.
+#[derive(Debug)]
+pub struct SnapshotProgressThrottle {
+    /// The byte step for one report.
+    step_bytes: u64,
+    /// The time step for one report.
+    step_interval: Duration,
+    /// The byte count at the last report.
+    last_done_bytes: u64,
+    /// The time of the last report.
+    last_reported_at: Instant,
+}
+
+impl SnapshotProgressThrottle {
+    /// Create a gate with the default steps.
+    pub fn new() -> Self {
+        Self::with_steps(
+            SNAPSHOT_PROGRESS_STEP_BYTES,
+            SNAPSHOT_PROGRESS_STEP_INTERVAL,
+        )
+    }
+
+    /// Create a gate with one byte step and one time step.
+    pub(crate) fn with_steps(step_bytes: u64, step_interval: Duration) -> Self {
+        Self {
+            step_bytes,
+            step_interval,
+            last_done_bytes: 0,
+            last_reported_at: Instant::now(),
+        }
+    }
+
+    /// Return `true` when a report is due for `done_bytes`.
+    ///
+    /// The gate records a report when the gate returns `true`.
+    /// The gate returns `false` when `done_bytes` does not grow.
+    pub fn should_report(&mut self, done_bytes: u64) -> bool {
+        if done_bytes <= self.last_done_bytes {
+            return false;
+        }
+        let bytes_due = done_bytes - self.last_done_bytes >= self.step_bytes;
+        let time_due = self.last_reported_at.elapsed() >= self.step_interval;
+        if bytes_due || time_due {
+            self.last_done_bytes = done_bytes;
+            self.last_reported_at = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for SnapshotProgressThrottle {
+    /// Create a gate with the default steps.
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A sink that calls one closure.
@@ -263,6 +340,67 @@ pub enum ProgressEvent {
         total_bytes: u64,
     },
 
+    /// The spool of one snapshot to a local tar file starts.
+    ///
+    /// `label` names the snapshot. `total_bytes` is the sum of the
+    /// regular file sizes in the snapshot directory.
+    SnapshotSpoolStarted {
+        /// The name of the snapshot.
+        label: String,
+        /// The total regular file bytes in the snapshot directory.
+        total_bytes: u64,
+    },
+
+    /// The spool of one snapshot made progress.
+    SnapshotSpoolProgress {
+        /// The name of the snapshot.
+        label: String,
+        /// The regular file bytes spooled so far.
+        done_bytes: u64,
+        /// The total regular file bytes in the snapshot directory.
+        total_bytes: u64,
+    },
+
+    /// The spool of one snapshot finished.
+    SnapshotSpoolFinished {
+        /// The name of the snapshot.
+        label: String,
+        /// The regular file bytes spooled.
+        done_bytes: u64,
+        /// The total regular file bytes in the snapshot directory.
+        total_bytes: u64,
+    },
+
+    /// The upload of one snapshot spool starts.
+    ///
+    /// `label` names the snapshot. `total_bytes` is the spool size.
+    SnapshotUploadStarted {
+        /// The name of the snapshot.
+        label: String,
+        /// The spool size in bytes.
+        total_bytes: u64,
+    },
+
+    /// The upload of one snapshot spool made progress.
+    SnapshotUploadProgress {
+        /// The name of the snapshot.
+        label: String,
+        /// The spool bytes sent so far.
+        done_bytes: u64,
+        /// The spool size in bytes.
+        total_bytes: u64,
+    },
+
+    /// The upload of one snapshot spool finished.
+    SnapshotUploadFinished {
+        /// The name of the snapshot.
+        label: String,
+        /// The spool bytes sent.
+        done_bytes: u64,
+        /// The spool size in bytes.
+        total_bytes: u64,
+    },
+
     /// The compressed disk artifact is in the store.
     DiskStored {
         /// The virtual disk size in bytes.
@@ -291,8 +429,9 @@ pub enum ProgressEvent {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use super::{Progress, ProgressEvent};
+    use super::{Progress, ProgressEvent, SnapshotProgressThrottle};
 
     #[test]
     fn a_closure_receives_each_event() -> Result<(), Box<dyn std::error::Error>> {
@@ -325,6 +464,25 @@ mod tests {
         progress.report(&ProgressEvent::PullStarted {
             reference: "alpine:3.20".to_owned(),
         });
+    }
+
+    #[test]
+    fn throttle_reports_after_the_byte_step() {
+        let mut throttle = SnapshotProgressThrottle::with_steps(1024, Duration::from_secs(3600));
+
+        assert!(!throttle.should_report(512), "512 bytes must not report");
+        assert!(throttle.should_report(1024), "1024 bytes must report");
+        assert!(!throttle.should_report(1025), "one byte must not report");
+        assert!(throttle.should_report(2048), "2048 bytes must report");
+    }
+
+    #[test]
+    fn throttle_reports_after_the_time_step() {
+        let mut throttle = SnapshotProgressThrottle::with_steps(u64::MAX, Duration::ZERO);
+
+        assert!(throttle.should_report(1), "one byte must report");
+        assert!(!throttle.should_report(1), "no growth must not report");
+        assert!(throttle.should_report(2), "new growth must report");
     }
 
     #[test]
