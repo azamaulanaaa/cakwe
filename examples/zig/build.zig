@@ -38,11 +38,17 @@ pub fn build(b: *std.Build) void {
     const fmt_step = b.step("fmt", "Check formatting");
     fmt_step.dependOn(&fmt_check.step);
 
-    const install_docs = b.addInstallDirectory(.{
-        .source_dir = exe.getEmittedDocs(),
-        .install_dir = .prefix,
-        .install_subdir = "docs",
-    });
-    const docs_step = b.step("docs", "Generate documentation into zig-out/docs");
-    docs_step.dependOn(&install_docs.step);
+    // Emit docs only when the caller asks. `getEmittedDocs` puts
+    // `-femit-docs` on every executable compile, and the docs copy in
+    // Zig 0.14.1 races the builtin.zig write. See README.md.
+    const docs = b.option(bool, "docs", "Emit executable documentation") orelse false;
+    const docs_step = b.step("docs", "Generate documentation into zig-out/docs (-Ddocs)");
+    if (docs) {
+        const install_docs = b.addInstallDirectory(.{
+            .source_dir = exe.getEmittedDocs(),
+            .install_dir = .prefix,
+            .install_subdir = "docs",
+        });
+        docs_step.dependOn(&install_docs.step);
+    }
 }

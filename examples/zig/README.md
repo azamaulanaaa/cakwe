@@ -58,6 +58,19 @@ cakwe run --file examples/zig/cakwe.yaml
 The job installs Zig with `apk`. It then runs format, test, build,
 docs, and the program.
 
+The docs step passes `-Ddocs`. The executable emits documentation only
+when the option is set. Zig 0.14.1 can fail a build that emits docs:
+
+```text
+error: unable to open directory '/zig-cache/b/<hash>': FileNotFound
+```
+
+The docs copy runs in parallel with the `builtin.zig` write and can open
+the global cache directory before the write creates it. Without `-Ddocs`,
+no docs copy runs. This is a Zig race, not a cakwe error. The failure
+depends on timing, so a retry can pass. See
+<https://github.com/ziglang/zig/issues/21881>.
+
 To bring build output back to the host, write it to a volume in a
 step. Export the volume after the job. The export writes a
 directory. It does not write a tar archive:
@@ -76,6 +89,6 @@ LLVM therefore fit.
 - `src/root.zig` holds the greeting helpers. Unit tests live there.
 - `src/main.zig` holds the executable entry point.
 - `build.zig` builds the executable, the tests, the format check,
-  and the documentation.
+  and the documentation (with `-Ddocs`).
 - `cakwe.yaml` holds the in-guest build job.
 - `.cakweignore` excludes local build output from the snapshot.

@@ -39,8 +39,11 @@ steps:
     volumes:
       - name: zig-cache
         path: /zig-cache
+  # Emit docs only in this step. Zig 0.14.1 can fail a build that
+  # emits docs with a FileNotFound on the global cache `b/<hash>`
+  # directory: the docs copy races the builtin.zig write. See README.md.
   - name: docs
-    run: zig build docs && test -f zig-out/docs/index.html && ls zig-out/docs
+    run: zig build -Ddocs docs && test -f zig-out/docs/index.html && ls zig-out/docs
     volumes:
       - name: zig-cache
         path: /zig-cache
