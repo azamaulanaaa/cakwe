@@ -4,6 +4,7 @@ mod cli;
 mod convert;
 mod embedded;
 mod error;
+mod logging;
 mod monitor;
 mod output;
 mod payload;
@@ -23,19 +24,32 @@ use clap::Parser;
 
 use cli::{CacheCommand, Cli, Command, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
+use tracing::Instrument as _;
 
 fn main() -> ExitCode {
     if cakwe_vm::is_worker() {
+        logging::init(logging::Logging::builder().mode(logging::LogMode::Client));
         if let Err(error) = cakwe_vm::worker_main() {
-            eprintln!("cakwe-vm: {}: {error}", error.code());
+            logging::emit_error("cakwe-vm", error.code(), &error.to_string());
             return exit_code(error.exit_code());
         }
         return ExitCode::SUCCESS;
     }
 
     let cli = Cli::parse();
+    let mode = if matches!(cli.command, Command::Serve(_)) {
+        logging::LogMode::Server
+    } else {
+        logging::LogMode::Client
+    };
+    logging::init(
+        logging::Logging::builder()
+            .mode(mode)
+            .quiet(cli.quiet)
+            .verbose(cli.verbose),
+    );
     if let Err(error) = payload::prepare_all() {
-        eprintln!("cakwe: {error}");
+        logging::emit_error("cakwe", error.code(), &error.to_string());
         return ExitCode::FAILURE;
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -45,7 +59,8 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => {
             let error = Error::Io(error);
-            eprintln!("cakwe: {}: {error}", error.code());
+            let code = error.code();
+            logging::emit_error("cakwe", code.as_str(), &error.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -53,7 +68,8 @@ fn main() -> ExitCode {
     match runtime.block_on(dispatch(&cli)) {
         Ok(code) => exit_code(code),
         Err(error) => {
-            eprintln!("cakwe: {}: {error}", error.code());
+            let code = error.code();
+            logging::emit_error("cakwe", code.as_str(), &error.to_string());
             ExitCode::FAILURE
         }
     }
@@ -184,11 +200,7 @@ fn cakwe(cli: &Cli) -> Result<Cakwe> {
 
 /// Build a manager with one guest network setting.
 fn build_cakwe(cli: &Cli, network: bool) -> Result<Cakwe> {
-    build_cakwe_with_progress(
-        cli,
-        network,
-        progress::TerminalProgress::from_env(cli.quiet, cli.verbose).sink(),
-    )
+    build_cakwe_with_progress(cli, network, logging::progress_sink(None))
 }
 
 /// Build a manager with one guest network setting and one progress sink.
@@ -263,7 +275,7 @@ fn parse_image_id(text: &str) -> Result<ImageId> {
 /// at the finish of each step. The job report prints last.
 /// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
-    let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
+    let renderer = logging::renderer_or_new(cli.quiet, cli.verbose);
     // The spool tempdir owns the snapshot tar files. Keep the guard
     // until the run call returns. The manager builds each snapshot
     // disk from its spool file during the run call.
@@ -272,15 +284,22 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             return Err(Error::ConflictingRunMode);
         }
         let base = config_base_dir(file);
-        convert::job_from_config(read_config(file).await?, &base, &renderer.sink())?
+        let sink = logging::progress_sink(None);
+        convert::job_from_config(read_config(file).await?, &base, &sink)?
     } else {
-        convert::job_from_run_args(args, &current_dir(), &renderer.sink())?
+        let sink = logging::progress_sink(None);
+        convert::job_from_run_args(args, &current_dir(), &sink)?
     };
+    let span = logging::run_span(
+        0,
+        &job.image,
+        u64::try_from(job.steps.len()).unwrap_or(u64::MAX),
+    );
     let mut builder = Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
         .network(job.network)
-        .progress(renderer.sink());
+        .progress(logging::progress_sink(Some(span.clone())));
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
@@ -288,9 +307,9 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         builder = builder.library_dir(directory);
     }
     let manager = builder.build()?;
-    let printer = std::sync::Arc::new(std::sync::Mutex::new(output::StepPrinter::new(
-        renderer.clone(),
-    )));
+    let printer = std::sync::Arc::new(std::sync::Mutex::new(
+        output::StepPrinter::new(renderer).parent_span(span.clone()),
+    ));
     let start_printer = printer.clone();
     let chunk_printer = printer.clone();
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
@@ -369,17 +388,28 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                         record_print_error(&chunk_error, error);
                     }
                 })
-                .progress(renderer.sink()),
+                .progress(logging::progress_sink(Some(span.clone()))),
         )
+        .instrument(span.clone())
         .await?;
     if let Some(error) = print_error.lock().ok().and_then(|mut slot| slot.take()) {
         return Err(error);
     }
+    let exit_code = wire::job_exit_code(&outcome);
+    let duration_ms = outcome.job_report.as_ref().map_or(0, |report| {
+        u64::try_from(report.time_taken.as_millis()).unwrap_or(u64::MAX)
+    });
+    logging::emit_job_finished(
+        Some(&span),
+        i64::from(exit_code),
+        u64::try_from(outcome.steps.len()).unwrap_or(u64::MAX),
+        duration_ms,
+    );
     if let Some(report) = &outcome.job_report {
-        renderer.print_line(&monitor::format_job_report(report));
+        logging::emit_job_report(Some(&span), report);
     }
 
-    Ok(wire::job_exit_code(&outcome))
+    Ok(exit_code)
 }
 
 /// List images in the local store.
@@ -434,10 +464,9 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
         }
         VolumeCommand::Export { name, dir } => {
             let name: VolumeName = name.parse()?;
-            let renderer = progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
-            let manager = build_cakwe_with_progress(cli, true, renderer.sink())?;
+            let manager = build_cakwe_with_progress(cli, true, logging::progress_sink(None))?;
             let exported = manager.export_volume(&name, dir).await?;
-            renderer.finish();
+            logging::emit_progress_finish(None);
             line(format!(
                 "exported volume {name} to {} ({} entries, {} bytes)",
                 dir.display(),
@@ -445,13 +474,7 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
                 exported.bytes
             ))?;
             if exported.skipped > 0 {
-                let mut stderr = std::io::stderr().lock();
-                writeln!(
-                    stderr,
-                    "warning: skipped {} special files in the volume. \
-                     The directory export does not recreate special files.",
-                    exported.skipped
-                )?;
+                logging::emit_export_skipped_warning(None, exported.skipped);
             }
             Ok(0)
         }

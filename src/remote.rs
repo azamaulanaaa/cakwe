@@ -7,15 +7,18 @@
 
 use std::io::Write;
 
-use cakwe_progress::{Progress, ProgressEvent, SnapshotProgressThrottle};
+use cakwe_progress::{ProgressEvent, SnapshotProgressThrottle};
 use cakwe_proto::CakweClient;
 use cakwe_proto::pb;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
+use tracing::{Instrument as _, Span};
+
 use crate::cli::{CacheCommand, Cli, Command, ImageCommand, RunArgs, VolumeCommand};
 use crate::convert;
 use crate::error::{Error, Result};
+use crate::logging;
 use crate::wire;
 
 /// Run one command against the server at the `--server` address.
@@ -27,8 +30,6 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
             if let Some(platform) = platform {
                 crate::convert::parse_platform(platform)?;
             }
-            let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
-            let progress_sink = renderer.sink();
             let mut stream = client
                 .pull_image(Request::new(pb::PullImageRequest {
                     image: image.clone(),
@@ -42,7 +43,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                 match event.event {
                     Some(pb::pull_image_event::Event::Progress(wire_event)) => {
                         if let Some(progress_event) = wire::progress_from_proto(wire_event) {
-                            progress_sink.report(&progress_event);
+                            logging::emit_progress(&progress_event, None);
                         }
                     }
                     Some(pb::pull_image_event::Event::Completed(reply)) => {
@@ -218,8 +219,6 @@ fn remote_missing(what: &str) -> Error {
 /// spool in 64 KiB chunks keyed by snapshot id. The spool tempdir
 /// stays alive until the run call returns.
 async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
-    let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
-    let progress_sink = renderer.sink();
     let (job, names, spools) = if let Some(file) = &args.file {
         if args.has_adhoc_options() {
             return Err(Error::ConflictingRunMode);
@@ -227,30 +226,37 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         let config = crate::read_config(file).await?;
         let names = wire::config_step_names(&config);
         let base = crate::config_base_dir(file);
-        let (job, spools) = convert::job_from_config(config, &base, &progress_sink)?;
+        let sink = logging::progress_sink(None);
+        let (job, spools) = convert::job_from_config(config, &base, &sink)?;
         (job, names, spools)
     } else {
-        let (job, spools) =
-            convert::job_from_run_args(args, &crate::current_dir(), &progress_sink)?;
+        let sink = logging::progress_sink(None);
+        let (job, spools) = convert::job_from_run_args(args, &crate::current_dir(), &sink)?;
         (job, Vec::new(), spools)
     };
     let _spools = &spools;
+    let span = logging::run_span(
+        0,
+        &job.image,
+        u64::try_from(job.steps.len()).unwrap_or(u64::MAX),
+    );
 
-    let request_stream = job_request_stream(&job, &names, &progress_sink);
+    let request_stream = job_request_stream(&job, &names, Some(span.clone()));
     let mut stream = client
         .run_job(Request::new(request_stream))
         .await
         .map_err(remote_error)?
         .into_inner();
     let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
-    let mut printer = crate::output::StepPrinter::new(renderer.clone());
+    let renderer = logging::renderer_or_new(cli.quiet, cli.verbose);
+    let mut printer = crate::output::StepPrinter::new(renderer).parent_span(span.clone());
     let mut seen_step_report = false;
     while let Some(item) = stream.next().await {
         let event = item.map_err(remote_error)?;
         match event.event {
             Some(pb::run_job_event::Event::Progress(wire_event)) => {
                 if let Some(progress_event) = wire::progress_from_proto(wire_event) {
-                    progress_sink.report(&progress_event);
+                    logging::emit_progress(&progress_event, Some(&span));
                 }
             }
             Some(pb::run_job_event::Event::StepStarted(started)) => {
@@ -289,9 +295,24 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
                 if let Some(report) = finished.report {
                     let report = wire::job_report_from_proto(report);
-                    for line in job_finished_lines(&report, seen_step_report) {
-                        renderer.print_line(&line);
+                    if !seen_step_report {
+                        for (position, step) in report.steps.iter().enumerate() {
+                            let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
+                            logging::emit_step_report(
+                                Some(&span),
+                                index,
+                                &step.step_name.clone(),
+                                step,
+                            );
+                        }
                     }
+                    logging::emit_job_finished(
+                        Some(&span),
+                        i64::from(finished.exit_code),
+                        u64::try_from(report.steps.len()).unwrap_or(u64::MAX),
+                        u64::try_from(report.time_taken.as_millis()).unwrap_or(u64::MAX),
+                    );
+                    logging::emit_job_report(Some(&span), &report);
                 }
                 return Ok(finished.exit_code);
             }
@@ -302,26 +323,6 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         }
     }
     Err(remote_missing("job completion"))
-}
-
-/// Return the lines for one finished job.
-///
-/// The function prints the stored step reports only when no step event
-/// carried a report. The function prints the job report line last.
-fn job_finished_lines(report: &cakwe_core::JobReport, seen_step_report: bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    if !seen_step_report {
-        for (position, step) in report.steps.iter().enumerate() {
-            let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
-            lines.push(crate::monitor::format_step_report(
-                step,
-                index,
-                &step.step_name,
-            ));
-        }
-    }
-    lines.push(crate::monitor::format_job_report(report));
-    lines
 }
 
 /// Return the step program for the one-based `index`, or an empty string.
@@ -371,7 +372,7 @@ fn snapshot_label(
 fn job_request_stream(
     job: &cakwe_core::Job,
     names: &[String],
-    progress: &Progress,
+    parent: Option<Span>,
 ) -> tokio_stream::wrappers::ReceiverStream<pb::RunJobMessage> {
     use tokio::io::AsyncReadExt as _;
 
@@ -383,66 +384,79 @@ fn job_request_stream(
             (snapshot_id, spool_path, label)
         })
         .collect();
-    let progress = progress.clone();
+    let event_parent = parent.clone();
+    let instrument_span = parent.unwrap_or_else(Span::none);
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
-    tokio::spawn(async move {
-        let first = pb::RunJobMessage {
-            message: Some(pb::run_job_message::Message::Job(wire_job)),
-        };
-        if sender.send(first).await.is_err() {
-            return;
-        }
-        for (snapshot_id, spool_path, label) in spools {
-            let mut file = match tokio::fs::File::open(&spool_path).await {
-                Ok(file) => file,
-                Err(_) => return,
+    tokio::spawn(
+        async move {
+            let first = pb::RunJobMessage {
+                message: Some(pb::run_job_message::Message::Job(wire_job)),
             };
-            let total_bytes = match file.metadata().await {
-                Ok(metadata) => metadata.len(),
-                Err(_) => 0,
-            };
-            progress.report(&ProgressEvent::SnapshotUploadStarted {
-                label: label.clone(),
-                total_bytes,
-            });
-            let mut done_bytes = 0_u64;
-            let mut throttle = SnapshotProgressThrottle::new();
-            let mut buffer = vec![0_u8; 64 * 1024];
-            loop {
-                match file.read(&mut buffer).await {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        let message = pb::RunJobMessage {
-                            message: Some(pb::run_job_message::Message::Snapshot(
-                                pb::SnapshotChunk {
-                                    snapshot_id: snapshot_id.clone(),
-                                    data: buffer[..read].to_vec(),
-                                },
-                            )),
-                        };
-                        if sender.send(message).await.is_err() {
-                            return;
-                        }
-                        done_bytes =
-                            done_bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-                        if done_bytes < total_bytes && throttle.should_report(done_bytes) {
-                            progress.report(&ProgressEvent::SnapshotUploadProgress {
-                                label: label.clone(),
-                                done_bytes,
-                                total_bytes,
-                            });
-                        }
-                    }
-                    Err(_) => return,
-                }
+            if sender.send(first).await.is_err() {
+                return;
             }
-            progress.report(&ProgressEvent::SnapshotUploadFinished {
-                label,
-                done_bytes,
-                total_bytes,
-            });
+            for (snapshot_id, spool_path, label) in spools {
+                let mut file = match tokio::fs::File::open(&spool_path).await {
+                    Ok(file) => file,
+                    Err(_) => return,
+                };
+                let total_bytes = match file.metadata().await {
+                    Ok(metadata) => metadata.len(),
+                    Err(_) => 0,
+                };
+                logging::emit_progress(
+                    &ProgressEvent::SnapshotUploadStarted {
+                        label: label.clone(),
+                        total_bytes,
+                    },
+                    event_parent.as_ref(),
+                );
+                let mut done_bytes = 0_u64;
+                let mut throttle = SnapshotProgressThrottle::new();
+                let mut buffer = vec![0_u8; 64 * 1024];
+                loop {
+                    match file.read(&mut buffer).await {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            let message = pb::RunJobMessage {
+                                message: Some(pb::run_job_message::Message::Snapshot(
+                                    pb::SnapshotChunk {
+                                        snapshot_id: snapshot_id.clone(),
+                                        data: buffer[..read].to_vec(),
+                                    },
+                                )),
+                            };
+                            if sender.send(message).await.is_err() {
+                                return;
+                            }
+                            done_bytes =
+                                done_bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+                            if done_bytes < total_bytes && throttle.should_report(done_bytes) {
+                                logging::emit_progress(
+                                    &ProgressEvent::SnapshotUploadProgress {
+                                        label: label.clone(),
+                                        done_bytes,
+                                        total_bytes,
+                                    },
+                                    event_parent.as_ref(),
+                                );
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                logging::emit_progress(
+                    &ProgressEvent::SnapshotUploadFinished {
+                        label,
+                        done_bytes,
+                        total_bytes,
+                    },
+                    event_parent.as_ref(),
+                );
+            }
         }
-    });
+        .instrument(instrument_span),
+    );
     tokio_stream::wrappers::ReceiverStream::new(receiver)
 }
 
@@ -501,7 +515,7 @@ fn print_image(image: Option<pb::Image>) -> Result<()> {
 }
 
 /// Run one volume command on the server.
-async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Result<i32> {
+async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Result<i32> {
     match command {
         VolumeCommand::Create { name, size } => {
             let size = match size {
@@ -559,8 +573,6 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
                 .prefix(".cakwe-export-")
                 .suffix(".tar")
                 .tempfile_in(parent)?;
-            let renderer = crate::progress::TerminalProgress::from_env(cli.quiet, cli.verbose);
-            let progress_sink = renderer.sink();
             let mut stream = client
                 .export_volume(Request::new(pb::ExportVolumeRequest { name: name.clone() }))
                 .await
@@ -571,7 +583,7 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
                 match event.event {
                     Some(pb::export_volume_event::Event::Progress(wire_event)) => {
                         if let Some(progress_event) = wire::progress_from_proto(wire_event) {
-                            progress_sink.report(&progress_event);
+                            logging::emit_progress(&progress_event, None);
                         }
                     }
                     Some(pb::export_volume_event::Event::Chunk(chunk)) => {
@@ -582,7 +594,7 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
                         let tar_path = temporary.path().to_path_buf();
                         let extracted =
                             cakwe_disk::extract_tar_to_dir(std::fs::File::open(&tar_path)?, dir)?;
-                        renderer.finish();
+                        logging::emit_progress_finish(None);
                         crate::line(format!(
                             "exported volume {name} to {} ({} entries, {} bytes)",
                             dir.display(),
@@ -590,18 +602,12 @@ async fn volume(client: &mut Client, command: &VolumeCommand, cli: &Cli) -> Resu
                             extracted.bytes()
                         ))?;
                         if done.skipped > 0 {
-                            let mut stderr = std::io::stderr().lock();
-                            writeln!(
-                                stderr,
-                                "warning: skipped {} special files in the volume. \
-                                 The directory export does not recreate special files.",
-                                done.skipped
-                            )?;
+                            logging::emit_export_skipped_warning(None, done.skipped);
                         }
                         return Ok(0);
                     }
                     Some(pb::export_volume_event::Event::Error(info)) => {
-                        renderer.finish();
+                        logging::emit_progress_finish(None);
                         return Err(remote_info(info));
                     }
                     None => {}
@@ -689,46 +695,14 @@ async fn list_volumes(client: &mut Client) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    use cakwe_core::JobReport;
+    use std::sync::Arc;
+
     use cakwe_proto::pb;
+    use tracing_subscriber::prelude::*;
 
-    use super::{endpoint_text, job_finished_lines, job_request_stream, snapshot_label};
-    use crate::wire::job_report_from_proto;
-
-    /// Build one job report with one step report.
-    fn job_report() -> JobReport {
-        job_report_from_proto(pb::JobReport {
-            time_taken_millis: 30000,
-            steps: vec![pb::StepReport {
-                step_name: "build".to_owned(),
-                time_taken_millis: 12500,
-                cpu_seconds_millis: 3000,
-                cpu_percent_avg: 24.0,
-                ram_peak_bytes: 1024,
-                net_rx_bytes: 0,
-                net_tx_bytes: 0,
-                disk_read_bytes: 0,
-                disk_written_bytes: 0,
-                mounts: Vec::new(),
-                cpu_peak_percent: 75.0,
-            }],
-            cpu_seconds_millis: 6000,
-            cpu_percent_avg: 20.0,
-            ram_peak_bytes: 2048,
-            ram_peak_step: Some("build".to_owned()),
-            net_rx_bytes: 0,
-            net_tx_bytes: 0,
-            net_total_bytes: 0,
-            disk_read_bytes: 0,
-            disk_written_bytes: 0,
-            disk_total_bytes: 0,
-            mounts: Vec::new(),
-            host_disks: Vec::new(),
-            host_total_bytes: 0,
-            host_delta_bytes: None,
-            cpu_peak_percent: 90.0,
-        })
-    }
+    use super::{endpoint_text, job_request_stream, snapshot_label};
+    use crate::logging::UiLayer;
+    use crate::progress::{Mode, TerminalProgress};
 
     #[test]
     fn endpoint_text_adds_a_missing_scheme() {
@@ -740,35 +714,6 @@ mod tests {
         assert_eq!(
             endpoint_text("https://cakwe.example"),
             "https://cakwe.example"
-        );
-    }
-
-    #[test]
-    fn job_finished_lines_print_steps_without_a_live_report() {
-        let lines = job_finished_lines(&job_report(), false);
-
-        assert_eq!(lines.len(), 2, "lines: {lines:?}");
-        assert!(
-            lines[0].starts_with("[cakwe] step 1 (build): "),
-            "first line: {}",
-            lines[0]
-        );
-        assert!(
-            lines[1].starts_with("[cakwe] vm job "),
-            "second line: {}",
-            lines[1]
-        );
-    }
-
-    #[test]
-    fn job_finished_lines_skip_steps_after_a_live_report() {
-        let lines = job_finished_lines(&job_report(), true);
-
-        assert_eq!(lines.len(), 1, "lines: {lines:?}");
-        assert!(
-            lines[0].starts_with("[cakwe] vm job "),
-            "only line: {}",
-            lines[0]
         );
     }
 
@@ -809,26 +754,24 @@ mod tests {
         let job = cakwe_core::Job::new("alpine:3.20")
             .snapshot(cakwe_core::SnapshotMount::new(spool, "/data"))
             .step(cakwe_core::Step::sh("true"));
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = seen.clone();
-        let progress = cakwe_progress::Progress::from_fn(move |event| {
-            if let Ok(mut events) = recorded.lock() {
-                events.push(event.clone());
-            }
-        });
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));
 
-        let (chunk_count, chunk_bytes) = runtime.block_on(async {
-            let mut stream = job_request_stream(&job, &[], &progress);
-            let mut chunks = 0_u64;
-            let mut bytes = 0_u64;
-            while let Some(message) = stream.next().await {
-                if let Some(pb::run_job_message::Message::Snapshot(chunk)) = message.message {
-                    chunks += 1;
-                    bytes =
-                        bytes.saturating_add(u64::try_from(chunk.data.len()).unwrap_or(u64::MAX));
+        let (chunk_count, chunk_bytes) = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                let mut stream = job_request_stream(&job, &[], None);
+                let mut chunks = 0_u64;
+                let mut bytes = 0_u64;
+                while let Some(message) = stream.next().await {
+                    if let Some(pb::run_job_message::Message::Snapshot(chunk)) = message.message {
+                        chunks += 1;
+                        bytes = bytes
+                            .saturating_add(u64::try_from(chunk.data.len()).unwrap_or(u64::MAX));
+                    }
                 }
-            }
-            (chunks, bytes)
+                (chunks, bytes)
+            })
         });
 
         assert_eq!(chunk_bytes, total, "the stream must send all spool bytes");
@@ -837,35 +780,24 @@ mod tests {
             total / (64 * 1024),
             "the stream must keep the 64 KiB chunk form"
         );
-        let events = match seen.lock() {
-            Ok(events) => events.clone(),
-            Err(_) => return Err("the test lock must stay valid".into()),
-        };
-        assert!(
-            matches!(
-                events.first(),
-                Some(cakwe_progress::ProgressEvent::SnapshotUploadStarted { label, total_bytes })
-                    if label == "/data" && *total_bytes == total
-            ),
-            "the first event must start the upload: {events:?}"
+        let lines = captured_renderer.captured_lines();
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("[cakwe] uploading snapshot /data: 20.00MiB"),
+            "the first line must start the upload: {lines:?}"
         );
         assert!(
-            events.iter().any(|event| matches!(
-                event,
-                cakwe_progress::ProgressEvent::SnapshotUploadProgress {
-                    label, done_bytes, total_bytes
-                } if label == "/data" && *done_bytes > 0 && *done_bytes < *total_bytes
-            )),
-            "one progress event must report partial bytes: {events:?}"
+            lines.iter().any(|line| {
+                line.starts_with("[cakwe] uploading snapshot /data: ")
+                    && line.contains("80%")
+                    && line.contains("16.00MiB/20.00MiB")
+            }),
+            "one line must report partial bytes: {lines:?}"
         );
-        assert!(
-            matches!(
-                events.last(),
-                Some(cakwe_progress::ProgressEvent::SnapshotUploadFinished {
-                    label, done_bytes, total_bytes
-                }) if label == "/data" && *done_bytes == total && *total_bytes == total
-            ),
-            "the last event must finish the upload: {events:?}"
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("[cakwe] uploaded snapshot /data: 20.00MiB"),
+            "the last line must finish the upload: {lines:?}"
         );
         drop(directory);
         Ok(())

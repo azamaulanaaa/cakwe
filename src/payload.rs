@@ -603,13 +603,15 @@ mod runtime {
     #[derive(Debug, thiserror::Error)]
     pub(crate) enum Error {
         /// The builder has no cache directory name.
-        #[error("the payload cache name is not set")]
+        #[error("the payload cache name is not set. Set the cache name before the build.")]
         MissingCache,
         /// The builder has no file name.
-        #[error("the payload file name is not set")]
+        #[error("the payload file name is not set. Set the file name before the build.")]
         MissingFileName,
         /// The cache directory cannot be created or written.
-        #[error("the {cache} payload cache could not be used: {source}")]
+        #[error(
+            "the {cache} payload cache could not be used: {source}. Check the temp directory permissions."
+        )]
         Io {
             /// The cache directory name.
             cache: &'static str,
@@ -617,6 +619,17 @@ mod runtime {
             #[source]
             source: std::io::Error,
         },
+    }
+
+    impl Error {
+        /// Return a stable code for this error.
+        pub(crate) fn code(&self) -> &str {
+            match self {
+                Self::MissingCache => "cli.missing_payload_cache",
+                Self::MissingFileName => "cli.missing_payload_file_name",
+                Self::Io { .. } => "cli.io",
+            }
+        }
     }
 
     /// Extract `bytes` as `file_name` under the temporary `root` directory.

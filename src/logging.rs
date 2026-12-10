@@ -1,0 +1,1947 @@
+//! Shared tracing setup, emit helpers, and the client UI layer.
+//!
+//! One subscriber installation serves each process. The server mode
+//! installs a format layer. The format layer writes to standard error.
+//! The layer uses the full format. The layer writes one line per event.
+//! Key and value parsers can read each field from that line.
+//! The client mode installs the UI layer. The UI layer renders the
+//! current client lines from tracing events. No format layer exists
+//! on the client. Result lines stay direct standard output writes.
+//!
+//! The filter source is `RUST_LOG` first. The quiet and verbose flags
+//! set the preset filter second. The mode sets the default filter
+//! last. The server default is `info`. The client default is `warn`
+//! for diagnostics. The client always accepts UI target events.
+//! An invalid `RUST_LOG` value falls back to the preset filter.
+//!
+//! Event names and fields follow. A field holds a raw typed value.
+//! No event holds guest output content. No event holds a token value.
+//! No event writes to standard output.
+//!
+//! - `server_started`: `listen`, `store_dir`, `cache_dir`, `network`, `auth`.
+//! - `server_shutdown`: `listen`, `duration_ms`, `outcome`, `error_code`.
+//! - `server_auth_disabled`: `listen`. The event is a warning.
+//! - `auth_rejected`: `reason`. The event is a warning.
+//! - `rpc_started`: `rpc`, `target`.
+//! - `rpc_finished`: `rpc`, `target`, `duration_ms`, `outcome`,
+//!   `error_code`, `detail`.
+//! - `run` span and `run_job` span: `job_id`, `target`, `steps`.
+//!   The client `run` span uses job identifier `0`. The client
+//!   mints no job identifiers. The server `run_job` span uses a
+//!   counter value. The server counter starts at `1`.
+//! - `progress`: `progress_kind` plus the fields of one core event.
+//!   Field names are `reference`, `digest`, `index`, `total`,
+//!   `size_bytes`, `done_bytes`, `total_bytes`, `elapsed_ms`,
+//!   `layers`, `total_layer_bytes`, `manifest_digest`, `platform`,
+//!   `downloaded`, `cached`, `image_existed`, `label`,
+//!   `virtual_bytes`, and `stored_bytes`.
+//! - `progress_finish`: `cleared`. The event clears active bars.
+//! - `step_started`: `index`, `label`.
+//! - `step_stderr_header`: `index`, `label`.
+//! - `step_finished`: `index`, `label`, `timed_out`, `exit_code`,
+//!   `truncated`, `stdout_bytes`, and `stderr_bytes`.
+//! - `step_output`: `index`, `stream`, and `bytes`. The level is debug.
+//! - `step_truncated`: `index`, `label`.
+//! - `step_report`: `index`, `label`, `step_name`, `time_taken_ms`,
+//!   `cpu_seconds_ms`, `cpu_percent_avg`, `cpu_peak_percent`,
+//!   `ram_peak_bytes`, `net_rx_bytes`, `net_tx_bytes`,
+//!   `disk_read_bytes`, `disk_written_bytes`, `mount_count`, and
+//!   `mount_deltas`. The `mount_deltas` text holds `path=delta`
+//!   entries. A comma joins the entries.
+//! - `job_finished`: `exit_code`, `steps`, and `duration_ms`.
+//! - `job_report`: `time_taken_ms`, `cpu_seconds_ms`,
+//!   `cpu_percent_avg`, `cpu_peak_percent`, `ram_peak_bytes`,
+//!   `ram_peak_step`, `net_rx_bytes`, `net_tx_bytes`,
+//!   `net_total_bytes`, `disk_read_bytes`, `disk_written_bytes`,
+//!   `disk_total_bytes`, `host_disk_count`, `host_total_bytes`,
+//!   `host_delta_present`, and `host_delta_bytes`.
+//! - `export_skipped_warning`: `skipped`.
+//! - `error`: `error_code`, `message`, and `source`. The client
+//!   renders the text `source: error_code: message` to standard error.
+//!   The source is `cakwe` or `cakwe-vm`.
+//!
+//! UI events use the target `cakwe::ui`. Server events use the target
+//! `cakwe::server`. Progress boundaries log at info level. Periodic
+//! byte progress logs at debug level. The server span does not cross
+//! a task spawn or a callback thread. Emitters pass the span parent
+//! to each event in those places. Spawned work uses span
+//! instrumentation on the future.
+
+use std::collections::HashMap;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use cakwe_core::{HostDiskUsage, JobReport, MountStepReport, StepReport};
+use cakwe_progress::{Progress, ProgressEvent, SnapshotProgressThrottle};
+use tracing::{Level, Span};
+use tracing_subscriber::filter::Filtered;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::{EnvFilter, Registry};
+
+use crate::progress::{TerminalProgress, UiProgress};
+
+/// The tracing target for events that the client renders as UI lines.
+pub(crate) const UI_TARGET: &str = "cakwe::ui";
+/// The tracing target for server diagnostic events.
+pub(crate) const SERVER_TARGET: &str = "cakwe::server";
+
+/// The process mode for logging setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogMode {
+    /// Install the server format layer.
+    Server,
+    /// Install the client UI layer.
+    Client,
+}
+
+/// The resolved logging configuration.
+#[derive(Debug)]
+pub(crate) struct Logging {
+    /// The process mode.
+    mode: LogMode,
+    /// The quiet flag from the command line.
+    quiet: bool,
+    /// The verbose flag from the command line.
+    verbose: bool,
+    /// The `RUST_LOG` value. The value is `None` without an env value.
+    rust_log: Option<String>,
+}
+
+impl Logging {
+    /// Create a logging builder with the client defaults.
+    pub(crate) fn builder() -> LoggingBuilder {
+        LoggingBuilder::new()
+    }
+
+    /// Return the filter directive for this configuration.
+    fn directive(&self) -> String {
+        resolve_directive(
+            self.mode,
+            self.quiet,
+            self.verbose,
+            self.rust_log.as_deref(),
+        )
+    }
+}
+
+/// A builder for the logging configuration.
+///
+/// Set each field with one call. Call [`Self::build`] for the config.
+/// The `build` call reads the `RUST_LOG` variable.
+#[derive(Debug)]
+pub(crate) struct LoggingBuilder {
+    /// The process mode.
+    mode: LogMode,
+    /// The quiet flag from the command line.
+    quiet: bool,
+    /// The verbose flag from the command line.
+    verbose: bool,
+}
+
+impl LoggingBuilder {
+    /// Create a builder with the client defaults.
+    pub(crate) fn new() -> Self {
+        Self {
+            mode: LogMode::Client,
+            quiet: false,
+            verbose: false,
+        }
+    }
+
+    /// Set the process mode.
+    pub(crate) fn mode(mut self, mode: LogMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set the quiet flag.
+    pub(crate) fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    /// Set the verbose flag.
+    pub(crate) fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    /// Resolve the environment value and return the configuration.
+    pub(crate) fn build(self) -> Logging {
+        let rust_log = std::env::var("RUST_LOG")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        Logging {
+            mode: self.mode,
+            quiet: self.quiet,
+            verbose: self.verbose,
+            rust_log,
+        }
+    }
+}
+
+/// Resolve the filter directive from the mode, flags, and env value.
+///
+/// A non-empty env value wins over each flag. The quiet flag wins
+/// over the verbose flag. The command line rejects that pair first.
+/// A blank env value counts as no env value.
+fn resolve_directive(mode: LogMode, quiet: bool, verbose: bool, rust_log: Option<&str>) -> String {
+    if let Some(value) = rust_log.map(str::trim).filter(|value| !value.is_empty()) {
+        return value.to_owned();
+    }
+    match mode {
+        LogMode::Server => {
+            if quiet {
+                "warn".to_owned()
+            } else if verbose {
+                "debug".to_owned()
+            } else {
+                "info".to_owned()
+            }
+        }
+        LogMode::Client => {
+            if quiet {
+                "error,cakwe::ui=trace".to_owned()
+            } else if verbose {
+                "info,cakwe::ui=trace".to_owned()
+            } else {
+                "warn,cakwe::ui=trace".to_owned()
+            }
+        }
+    }
+}
+
+/// Return the fallback directive for one mode.
+fn fallback_directive(mode: LogMode) -> &'static str {
+    match mode {
+        LogMode::Server => "info",
+        LogMode::Client => "warn,cakwe::ui=trace",
+    }
+}
+
+/// The client renderer from the global install. The value is `None`
+/// in server mode and before the install call.
+static UI_RENDERER: OnceLock<Arc<TerminalProgress>> = OnceLock::new();
+
+/// Return the installed client renderer, if one exists.
+pub(crate) fn ui_renderer() -> Option<Arc<TerminalProgress>> {
+    UI_RENDERER.get().cloned()
+}
+
+/// Return the installed client renderer or a new renderer.
+///
+/// Call sites that run without the install call use the new value.
+/// The production `main` path installs the renderer at start.
+pub(crate) fn renderer_or_new(quiet: bool, verbose: bool) -> Arc<TerminalProgress> {
+    ui_renderer().unwrap_or_else(|| TerminalProgress::from_env(quiet, verbose))
+}
+
+/// The server format layer type for one writer type.
+type ServerLayer<W> = Filtered<
+    tracing_subscriber::fmt::Layer<
+        Registry,
+        tracing_subscriber::fmt::format::DefaultFields,
+        tracing_subscriber::fmt::format::Format<
+            tracing_subscriber::fmt::format::Full,
+            tracing_subscriber::fmt::time::SystemTime,
+        >,
+        W,
+    >,
+    EnvFilter,
+    Registry,
+>;
+
+/// Build the server format layer for one writer and one ANSI setting.
+///
+/// The writer is standard error in production. Tests pass a captured
+/// writer. The format is the full format. Span close events stay off.
+fn server_fmt_layer<W>(writer: W, ansi: bool, filter: EnvFilter) -> ServerLayer<W>
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_ansi(ansi)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NONE)
+        .with_filter(filter)
+}
+
+/// Install the global subscriber from one builder. The call is once-only.
+///
+/// A second call keeps the first subscriber. The call never panics.
+/// The client mode records the renderer for later call sites.
+pub(crate) fn init(builder: LoggingBuilder) {
+    let logging = builder.build();
+    let filter = EnvFilter::try_new(logging.directive())
+        .unwrap_or_else(|_| EnvFilter::new(fallback_directive(logging.mode)));
+    match logging.mode {
+        LogMode::Server => {
+            let ansi = std::io::stderr().is_terminal();
+            let layer = server_fmt_layer(std::io::stderr, ansi, filter);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            let _installed = tracing::subscriber::set_global_default(subscriber);
+        }
+        LogMode::Client => {
+            let renderer = TerminalProgress::from_env(logging.quiet, logging.verbose);
+            let _recorded = UI_RENDERER.set(renderer.clone());
+            let layer = UiLayer::new(renderer).with_filter(filter);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            let _installed = tracing::subscriber::set_global_default(subscriber);
+        }
+    }
+}
+
+/// Return a copy of `text` with line breaks as spaces.
+///
+/// A line break in a field must not forge a second log line. The
+/// server format layer writes one line per event. Text fields that
+/// come from the wire pass this filter first.
+fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character == '\n' || character == '\r' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+/// Return a duration in milliseconds. Cap the value at `u64` range.
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Return the elapsed milliseconds since `started`.
+fn duration_ms_since(started: Instant) -> u64 {
+    duration_ms(started.elapsed())
+}
+
+/// Create the span for one local or remote client run.
+pub(crate) fn run_span(job_id: u64, target: &str, steps: u64) -> Span {
+    tracing::info_span!(
+        "run",
+        job_id = job_id,
+        target = %sanitize(target),
+        steps = steps
+    )
+}
+
+/// Create the span for one server `run_job` call.
+pub(crate) fn run_job_span(job_id: u64, target: &str, steps: u64) -> Span {
+    tracing::info_span!(
+        "run_job",
+        job_id = job_id,
+        target = %sanitize(target),
+        steps = steps
+    )
+}
+
+/// Create the span for one RPC call.
+pub(crate) fn rpc_span(method: &str, target: &str) -> Span {
+    tracing::info_span!(
+        "rpc",
+        rpc = %sanitize(method),
+        target = %sanitize(target)
+    )
+}
+
+/// Return a stable error code for one gRPC status.
+///
+/// The server sets the `x-cakwe-code` metadata value. That value
+/// wins when the status holds one. Each gRPC code maps to one
+/// `cli` code. The mapping matches the client error conversion.
+pub(crate) fn status_error_code(status: &tonic::Status) -> String {
+    if let Some(code) = status
+        .metadata()
+        .get("x-cakwe-code")
+        .and_then(|value| value.to_str().ok())
+    {
+        return code.to_owned();
+    }
+    use tonic::Code;
+    let code = match status.code() {
+        Code::Unavailable => "cli.remote_unavailable",
+        Code::Unauthenticated => "cli.unauthenticated",
+        Code::PermissionDenied => "cli.permission_denied",
+        Code::DeadlineExceeded => "cli.deadline_exceeded",
+        Code::InvalidArgument => "cli.invalid_argument",
+        _ => "cli.remote_error",
+    };
+    code.to_owned()
+}
+
+/// Emit one server start event.
+pub(crate) fn emit_server_started(
+    listen: &std::net::SocketAddr,
+    store_dir: &Path,
+    cache_dir: &Path,
+    network: bool,
+    auth: bool,
+) {
+    tracing::info!(
+        name: "server_started",
+        target: SERVER_TARGET,
+        listen = %listen,
+        store_dir = %sanitize(&store_dir.display().to_string()),
+        cache_dir = %sanitize(&cache_dir.display().to_string()),
+        network = network,
+        auth = auth,
+        "server_started"
+    );
+}
+
+/// Emit one server start warning for a missing token.
+pub(crate) fn emit_server_auth_disabled(listen: &std::net::SocketAddr) {
+    tracing::warn!(
+        name: "server_auth_disabled",
+        target: SERVER_TARGET,
+        listen = %listen,
+        "server_auth_disabled"
+    );
+}
+
+/// Emit one server shutdown event.
+pub(crate) fn emit_server_shutdown(
+    listen: &std::net::SocketAddr,
+    started: Instant,
+    outcome: &str,
+    error_code: &str,
+) {
+    tracing::info!(
+        name: "server_shutdown",
+        target: SERVER_TARGET,
+        listen = %listen,
+        duration_ms = duration_ms_since(started),
+        outcome = %sanitize(outcome),
+        error_code = %sanitize(error_code),
+        "server_shutdown"
+    );
+}
+
+/// Emit one auth rejection warning. The event holds no token value.
+pub(crate) fn emit_auth_rejected() {
+    tracing::warn!(
+        name: "auth_rejected",
+        target: SERVER_TARGET,
+        reason = "invalid_token",
+        "auth_rejected"
+    );
+}
+
+/// Emit the start of one RPC call at debug level.
+pub(crate) fn emit_rpc_started(method: &str, target: Option<&str>, parent: Option<&Span>) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::debug!(
+        name: "rpc_started",
+        target: SERVER_TARGET,
+        parent: parent,
+        rpc = %sanitize(method),
+        target = %sanitize(target.unwrap_or_default()),
+        "rpc_started"
+    );
+}
+
+/// Emit the finish of one RPC call.
+///
+/// The outcome `ok` logs at info level. The outcome `panicked` logs
+/// at error level. Each other outcome logs at warning level. The
+/// `error_code` text is empty for a successful call. The `detail`
+/// text holds a sanitized panic detail or empty text.
+pub(crate) fn emit_rpc_finished(
+    method: &str,
+    target: Option<&str>,
+    parent: Option<&Span>,
+    started: Instant,
+    outcome: &str,
+    error_code: &str,
+    detail: &str,
+) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    let duration_ms = duration_ms_since(started);
+    let target = sanitize(target.unwrap_or_default());
+    let method = sanitize(method);
+    let outcome_text = sanitize(outcome);
+    let error_code = sanitize(error_code);
+    let detail = sanitize(detail);
+    match outcome {
+        "ok" => tracing::info!(
+            name: "rpc_finished",
+            target: SERVER_TARGET,
+            parent: parent,
+            rpc = %method,
+            target = %target,
+            duration_ms = duration_ms,
+            outcome = %outcome_text,
+            error_code = %error_code,
+            detail = %detail,
+            "rpc_finished"
+        ),
+        "panicked" => tracing::error!(
+            name: "rpc_finished",
+            target: SERVER_TARGET,
+            parent: parent,
+            rpc = %method,
+            target = %target,
+            duration_ms = duration_ms,
+            outcome = %outcome_text,
+            error_code = %error_code,
+            detail = %detail,
+            "rpc_finished"
+        ),
+        _ => tracing::warn!(
+            name: "rpc_finished",
+            target: SERVER_TARGET,
+            parent: parent,
+            rpc = %method,
+            target = %target,
+            duration_ms = duration_ms,
+            outcome = %outcome_text,
+            error_code = %error_code,
+            detail = %detail,
+            "rpc_finished"
+        ),
+    }
+}
+
+/// Emit one error boundary event for the client.
+///
+/// The UI layer renders `source: error_code: message` to standard
+/// error. The server format layer logs the fields on one line.
+pub(crate) fn emit_error(source: &str, error_code: &str, message: &str) {
+    tracing::error!(
+        name: "error",
+        target: UI_TARGET,
+        error_code = %sanitize(error_code),
+        message = %sanitize(message),
+        source = %sanitize(source)
+    );
+}
+
+/// Emit the export warning for skipped special files.
+pub(crate) fn emit_export_skipped_warning(parent: Option<&Span>, skipped: u64) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::warn!(
+        name: "export_skipped_warning",
+        target: UI_TARGET,
+        parent: parent,
+        skipped = skipped,
+        "export_skipped_warning"
+    );
+}
+
+/// Emit a request to clear each active client bar.
+pub(crate) fn emit_progress_finish(parent: Option<&Span>) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "progress_finish",
+        target: UI_TARGET,
+        parent: parent,
+        cleared = true,
+        "progress_finish"
+    );
+}
+
+/// Emit the start of one step.
+pub(crate) fn emit_step_started(parent: Option<&Span>, index: u32, label: &str) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "step_started",
+        target: UI_TARGET,
+        parent: parent,
+        index = index,
+        label = %sanitize(label),
+        "step_started"
+    );
+}
+
+/// Emit the stderr marker line of one step.
+pub(crate) fn emit_step_stderr_header(parent: Option<&Span>, index: u32, label: &str) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "step_stderr_header",
+        target: UI_TARGET,
+        parent: parent,
+        index = index,
+        label = %sanitize(label),
+        "step_stderr_header"
+    );
+}
+
+/// Emit the finish of one step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_step_finished(
+    parent: Option<&Span>,
+    index: u32,
+    label: &str,
+    timed_out: bool,
+    exit_code: i32,
+    truncated: bool,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "step_finished",
+        target: UI_TARGET,
+        parent: parent,
+        index = index,
+        label = %sanitize(label),
+        timed_out = timed_out,
+        exit_code = exit_code,
+        truncated = truncated,
+        stdout_bytes = stdout_bytes,
+        stderr_bytes = stderr_bytes,
+        "step_finished"
+    );
+}
+
+/// Emit one guest output chunk report. The event holds byte counts only.
+///
+/// The server emits this event from the output callback. The level
+/// is debug. The event holds no guest bytes.
+pub(crate) fn emit_step_output(parent: Option<&Span>, index: u32, stream: &str, bytes: u64) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::debug!(
+        name: "step_output",
+        target: SERVER_TARGET,
+        parent: parent,
+        index = index,
+        stream = %sanitize(stream),
+        bytes = bytes,
+        "step_output"
+    );
+}
+
+/// Emit the truncation line of one step.
+pub(crate) fn emit_step_truncated(parent: Option<&Span>, index: u32, label: &str) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "step_truncated",
+        target: UI_TARGET,
+        parent: parent,
+        index = index,
+        label = %sanitize(label),
+        "step_truncated"
+    );
+}
+
+/// Encode the mount deltas of one step report as one text field.
+///
+/// Each entry is `path=delta`. A comma joins the entries. Guest
+/// mount paths hold no comma or equals sign. The UI layer parses
+/// the text back to mount values.
+fn encode_mount_deltas(report: &StepReport) -> String {
+    report
+        .mounts
+        .iter()
+        .map(|mount| format!("{}={}", sanitize(&mount.path), mount.delta_used_bytes))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Emit the measured report of one step.
+pub(crate) fn emit_step_report(
+    parent: Option<&Span>,
+    index: u32,
+    label: &str,
+    report: &StepReport,
+) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "step_report",
+        target: UI_TARGET,
+        parent: parent,
+        index = index,
+        label = %sanitize(label),
+        step_name = %sanitize(&report.step_name),
+        time_taken_ms = duration_ms(report.time_taken),
+        cpu_seconds_ms = duration_ms(report.cpu_seconds),
+        cpu_percent_avg = report.cpu_percent_avg,
+        cpu_peak_percent = report.cpu_peak_percent,
+        ram_peak_bytes = report.ram_peak_bytes,
+        net_rx_bytes = report.net_rx_bytes,
+        net_tx_bytes = report.net_tx_bytes,
+        disk_read_bytes = report.disk_read_bytes,
+        disk_written_bytes = report.disk_written_bytes,
+        mount_count = u64::try_from(report.mounts.len()).unwrap_or(u64::MAX),
+        mount_deltas = %encode_mount_deltas(report),
+        "step_report"
+    );
+}
+
+/// Emit the measured report of one job.
+pub(crate) fn emit_job_report(parent: Option<&Span>, report: &JobReport) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "job_report",
+        target: UI_TARGET,
+        parent: parent,
+        time_taken_ms = duration_ms(report.time_taken),
+        cpu_seconds_ms = duration_ms(report.cpu_seconds_total),
+        cpu_percent_avg = report.cpu_percent_avg,
+        cpu_peak_percent = report.cpu_peak_percent,
+        ram_peak_bytes = report.ram_peak_bytes,
+        ram_peak_step = %sanitize(report.ram_peak_step.as_deref().unwrap_or_default()),
+        net_rx_bytes = report.net_rx_bytes,
+        net_tx_bytes = report.net_tx_bytes,
+        net_total_bytes = report.net_total_bytes,
+        disk_read_bytes = report.disk_read_bytes,
+        disk_written_bytes = report.disk_written_bytes,
+        disk_total_bytes = report.disk_total_bytes,
+        host_disk_count = u64::try_from(report.host_disks.len()).unwrap_or(u64::MAX),
+        host_total_bytes = report.host_total_bytes,
+        host_delta_present = report.host_delta_bytes.is_some(),
+        host_delta_bytes = report.host_delta_bytes.unwrap_or(0),
+        "job_report"
+    );
+}
+
+/// Emit the finish of one job.
+pub(crate) fn emit_job_finished(
+    parent: Option<&Span>,
+    exit_code: i64,
+    steps: u64,
+    duration_ms: u64,
+) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "job_finished",
+        target: UI_TARGET,
+        parent: parent,
+        exit_code = exit_code,
+        steps = steps,
+        duration_ms = duration_ms,
+        "job_finished"
+    );
+}
+
+/// Emit the start of one snapshot spool receive on the server.
+pub(crate) fn emit_snapshot_spool_started(parent: Option<&Span>, snapshot_id: &str, target: &str) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "snapshot_spool_started",
+        target: SERVER_TARGET,
+        parent: parent,
+        snapshot_id = %sanitize(snapshot_id),
+        target = %sanitize(target),
+        "snapshot_spool_started"
+    );
+}
+
+/// Emit one snapshot spool receive progress report at debug level.
+pub(crate) fn emit_snapshot_spool_progress(
+    parent: Option<&Span>,
+    snapshot_id: &str,
+    target: &str,
+    received_bytes: u64,
+) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::debug!(
+        name: "snapshot_spool_progress",
+        target: SERVER_TARGET,
+        parent: parent,
+        snapshot_id = %sanitize(snapshot_id),
+        target = %sanitize(target),
+        received_bytes = received_bytes,
+        "snapshot_spool_progress"
+    );
+}
+
+/// Emit the finish of one snapshot spool receive on the server.
+pub(crate) fn emit_snapshot_spool_finished(
+    parent: Option<&Span>,
+    snapshot_id: &str,
+    target: &str,
+    received_bytes: u64,
+) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "snapshot_spool_finished",
+        target: SERVER_TARGET,
+        parent: parent,
+        snapshot_id = %sanitize(snapshot_id),
+        target = %sanitize(target),
+        received_bytes = received_bytes,
+        "snapshot_spool_finished"
+    );
+}
+
+/// Emit one core progress event as a `progress` tracing event.
+///
+/// Stage boundaries log at info level. Byte progress logs at debug
+/// level. The client UI layer accepts each level. The server format
+/// layer drops debug events at the default level.
+pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    match event {
+        ProgressEvent::PullStarted { reference } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "pull_started",
+            reference = %sanitize(reference),
+            "progress"
+        ),
+        ProgressEvent::ManifestResolved {
+            manifest_digest,
+            platform,
+            layers,
+            total_layer_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "manifest_resolved",
+            manifest_digest = %sanitize(manifest_digest),
+            platform = %sanitize(platform),
+            layers = u64::try_from(*layers).unwrap_or(u64::MAX),
+            total_layer_bytes = total_layer_bytes,
+            "progress"
+        ),
+        ProgressEvent::LayerDownloadStarted {
+            index,
+            total,
+            digest,
+            size,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "layer_download_started",
+            index = u64::try_from(*index).unwrap_or(u64::MAX),
+            total = u64::try_from(*total).unwrap_or(u64::MAX),
+            digest = %sanitize(digest),
+            size_bytes = size,
+            "progress"
+        ),
+        ProgressEvent::LayerDownloadProgress {
+            index,
+            total,
+            digest,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "layer_download_progress",
+            index = u64::try_from(*index).unwrap_or(u64::MAX),
+            total = u64::try_from(*total).unwrap_or(u64::MAX),
+            digest = %sanitize(digest),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::LayerDownloaded {
+            index,
+            total,
+            digest,
+            size,
+            elapsed,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "layer_downloaded",
+            index = u64::try_from(*index).unwrap_or(u64::MAX),
+            total = u64::try_from(*total).unwrap_or(u64::MAX),
+            digest = %sanitize(digest),
+            size_bytes = size,
+            elapsed_ms = duration_ms(*elapsed),
+            "progress"
+        ),
+        ProgressEvent::LayerCached {
+            index,
+            total,
+            digest,
+            size,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "layer_cached",
+            index = u64::try_from(*index).unwrap_or(u64::MAX),
+            total = u64::try_from(*total).unwrap_or(u64::MAX),
+            digest = %sanitize(digest),
+            size_bytes = size,
+            "progress"
+        ),
+        ProgressEvent::PullFinished {
+            reference,
+            manifest_digest,
+            downloaded,
+            cached,
+            image_existed,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "pull_finished",
+            reference = %sanitize(reference),
+            manifest_digest = %sanitize(manifest_digest),
+            downloaded = u64::try_from(*downloaded).unwrap_or(u64::MAX),
+            cached = u64::try_from(*cached).unwrap_or(u64::MAX),
+            image_existed = image_existed,
+            "progress"
+        ),
+        ProgressEvent::BaseDiskBuildStarted {
+            reference,
+            manifest_digest,
+            layers,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "base_disk_build_started",
+            reference = %sanitize(reference),
+            manifest_digest = %sanitize(manifest_digest),
+            layers = u64::try_from(*layers).unwrap_or(u64::MAX),
+            "progress"
+        ),
+        ProgressEvent::LayerExtractStarted {
+            index,
+            total,
+            digest,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "layer_extract_started",
+            index = u64::try_from(*index).unwrap_or(u64::MAX),
+            total = u64::try_from(*total).unwrap_or(u64::MAX),
+            digest = %sanitize(digest),
+            "progress"
+        ),
+        ProgressEvent::LayerExtractProgress {
+            index,
+            total,
+            digest,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "layer_extract_progress",
+            index = u64::try_from(*index).unwrap_or(u64::MAX),
+            total = u64::try_from(*total).unwrap_or(u64::MAX),
+            digest = %sanitize(digest),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::LayerExtracted {
+            index,
+            total,
+            digest,
+            elapsed,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "layer_extracted",
+            index = u64::try_from(*index).unwrap_or(u64::MAX),
+            total = u64::try_from(*total).unwrap_or(u64::MAX),
+            digest = %sanitize(digest),
+            elapsed_ms = duration_ms(*elapsed),
+            "progress"
+        ),
+        ProgressEvent::DiskConvertProgress {
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "disk_convert_progress",
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::ExportProgress {
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "export_progress",
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::SnapshotSpoolStarted { label, total_bytes } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_spool_started",
+            label = %sanitize(label),
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::SnapshotSpoolProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_spool_progress",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::SnapshotSpoolFinished {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_spool_finished",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::SnapshotUploadStarted { label, total_bytes } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_upload_started",
+            label = %sanitize(label),
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::SnapshotUploadProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_upload_progress",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::SnapshotUploadFinished {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_upload_finished",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::DiskStored {
+            virtual_bytes,
+            stored_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "disk_stored",
+            virtual_bytes = virtual_bytes,
+            stored_bytes = stored_bytes,
+            "progress"
+        ),
+        ProgressEvent::BaseDiskReady {
+            manifest_digest,
+            virtual_bytes,
+            stored_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "base_disk_ready",
+            manifest_digest = %sanitize(manifest_digest),
+            virtual_bytes = virtual_bytes,
+            stored_bytes = stored_bytes,
+            "progress"
+        ),
+        ProgressEvent::BaseDiskCached { manifest_digest } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "base_disk_cached",
+            manifest_digest = %sanitize(manifest_digest),
+            "progress"
+        ),
+        _ => {}
+    }
+}
+
+/// Return a progress sink that emits each event as a tracing event.
+///
+/// The caller passes the run span for events in callback closures.
+/// The sink passes the span as the parent of each event.
+pub(crate) fn progress_sink(parent: Option<Span>) -> Progress {
+    Progress::from_fn(move |event| emit_progress(event, parent.as_ref()))
+}
+
+/// The gate state for periodic server progress logs.
+#[derive(Debug)]
+pub(crate) struct ProgressLogState {
+    /// The stage key of the last byte progress event.
+    stage: String,
+    /// The byte and time gate for periodic reports.
+    throttle: SnapshotProgressThrottle,
+}
+
+impl ProgressLogState {
+    /// Create a gate state with no stage and a fresh throttle.
+    pub(crate) fn new() -> Self {
+        Self {
+            stage: String::new(),
+            throttle: SnapshotProgressThrottle::new(),
+        }
+    }
+}
+
+/// Return `true` when the event marks a stage boundary.
+fn progress_is_boundary(event: &ProgressEvent) -> bool {
+    !matches!(
+        event,
+        ProgressEvent::LayerDownloadProgress { .. }
+            | ProgressEvent::LayerExtractProgress { .. }
+            | ProgressEvent::DiskConvertProgress { .. }
+            | ProgressEvent::ExportProgress { .. }
+            | ProgressEvent::SnapshotSpoolProgress { .. }
+            | ProgressEvent::SnapshotUploadProgress { .. }
+    )
+}
+
+/// Return the stage key of one byte progress event.
+fn progress_stage_key(event: &ProgressEvent) -> String {
+    match event {
+        ProgressEvent::LayerDownloadProgress { digest, .. } => format!("download:{digest}"),
+        ProgressEvent::LayerExtractProgress { digest, .. } => format!("extract:{digest}"),
+        ProgressEvent::DiskConvertProgress { .. } => "disk-convert".to_owned(),
+        ProgressEvent::ExportProgress { .. } => "export".to_owned(),
+        ProgressEvent::SnapshotSpoolProgress { label, .. } => format!("spool:{label}"),
+        ProgressEvent::SnapshotUploadProgress { label, .. } => format!("upload:{label}"),
+        _ => String::new(),
+    }
+}
+
+/// Emit one server progress event with stage boundary and periodic rules.
+///
+/// Boundary events emit at once. Byte events emit when the shared
+/// throttle reports the event. A new stage starts a fresh throttle.
+pub(crate) fn emit_server_progress(
+    state: &Arc<Mutex<ProgressLogState>>,
+    event: &ProgressEvent,
+    parent: Option<&Span>,
+) {
+    let Ok(mut state) = state.lock() else {
+        return;
+    };
+    if progress_is_boundary(event) {
+        state.stage = String::new();
+        state.throttle = SnapshotProgressThrottle::new();
+        emit_progress(event, parent);
+        return;
+    }
+    let Some(ui) = UiProgress::from_event(event) else {
+        return;
+    };
+    let Some((done, _total)) = ui.byte_counts() else {
+        return;
+    };
+    let key = progress_stage_key(event);
+    if state.stage != key {
+        state.stage = key;
+        state.throttle = SnapshotProgressThrottle::new();
+    }
+    if state.throttle.should_report(done) {
+        emit_progress(event, parent);
+    }
+}
+
+/// One field value from a tracing event.
+#[derive(Clone, Debug, PartialEq)]
+enum FieldValue {
+    /// A text value.
+    Text(String),
+    /// An unsigned integer value.
+    Unsigned(u64),
+    /// A signed integer value.
+    Signed(i64),
+    /// A decimal value.
+    Decimal(f64),
+    /// A boolean value.
+    Truth(bool),
+}
+
+impl FieldValue {
+    /// Return the value as text.
+    fn as_text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Unsigned(value) => value.to_string(),
+            Self::Signed(value) => value.to_string(),
+            Self::Decimal(value) => value.to_string(),
+            Self::Truth(value) => value.to_string(),
+        }
+    }
+}
+
+/// The collected fields of one tracing event.
+#[derive(Default, Debug)]
+struct Fields {
+    /// The field values by field name.
+    values: HashMap<String, FieldValue>,
+}
+
+impl Fields {
+    /// Return one text field. Return empty text for a missing field.
+    fn text(&self, name: &str) -> String {
+        match self.values.get(name) {
+            Some(value) => value.as_text(),
+            None => String::new(),
+        }
+    }
+
+    /// Return `true` when the event holds the field.
+    fn has(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+    }
+
+    /// Return one unsigned field. Return zero for a missing field.
+    fn unsigned(&self, name: &str) -> u64 {
+        match self.values.get(name) {
+            Some(FieldValue::Unsigned(value)) => *value,
+            Some(FieldValue::Signed(value)) => u64::try_from(*value).unwrap_or(0),
+            Some(FieldValue::Text(text)) => text.parse().unwrap_or(0),
+            Some(FieldValue::Decimal(value)) => {
+                if value.is_finite() && *value >= 0.0 {
+                    *value as u64
+                } else {
+                    0
+                }
+            }
+            Some(FieldValue::Truth(value)) => u64::from(*value),
+            None => 0,
+        }
+    }
+
+    /// Return one signed field. Return zero for a missing field.
+    fn signed(&self, name: &str) -> i64 {
+        match self.values.get(name) {
+            Some(FieldValue::Signed(value)) => *value,
+            Some(FieldValue::Unsigned(value)) => i64::try_from(*value).unwrap_or(i64::MAX),
+            Some(FieldValue::Text(text)) => text.parse().unwrap_or(0),
+            Some(FieldValue::Decimal(value)) => {
+                if value.is_finite() {
+                    *value as i64
+                } else {
+                    0
+                }
+            }
+            Some(FieldValue::Truth(value)) => i64::from(*value),
+            None => 0,
+        }
+    }
+
+    /// Return one decimal field. Return zero for a missing field.
+    fn decimal(&self, name: &str) -> f64 {
+        match self.values.get(name) {
+            Some(FieldValue::Decimal(value)) => *value,
+            Some(FieldValue::Unsigned(value)) => *value as f64,
+            Some(FieldValue::Signed(value)) => *value as f64,
+            Some(FieldValue::Text(text)) => text.parse().unwrap_or(0.0),
+            Some(FieldValue::Truth(value)) => f64::from(u8::from(*value)),
+            None => 0.0,
+        }
+    }
+
+    /// Return one boolean field. Return `false` for a missing field.
+    fn truth(&self, name: &str) -> bool {
+        match self.values.get(name) {
+            Some(FieldValue::Truth(value)) => *value,
+            Some(FieldValue::Text(text)) => text == "true",
+            Some(FieldValue::Unsigned(value)) => *value != 0,
+            Some(FieldValue::Signed(value)) => *value != 0,
+            Some(FieldValue::Decimal(value)) => *value != 0.0,
+            None => false,
+        }
+    }
+}
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.values.insert(
+            field.name().to_owned(),
+            FieldValue::Text(format!("{value:?}")),
+        );
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.values
+            .insert(field.name().to_owned(), FieldValue::Signed(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.values
+            .insert(field.name().to_owned(), FieldValue::Unsigned(value));
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.values
+            .insert(field.name().to_owned(), FieldValue::Decimal(value));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.values
+            .insert(field.name().to_owned(), FieldValue::Truth(value));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.values
+            .insert(field.name().to_owned(), FieldValue::Text(value.to_owned()));
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &(dyn std::error::Error + 'static),
+    ) {
+        self.values
+            .insert(field.name().to_owned(), FieldValue::Text(value.to_string()));
+    }
+}
+
+/// Return one unsigned field as `usize`. Cap the value at `usize` range.
+fn field_usize(fields: &Fields, name: &str) -> usize {
+    usize::try_from(fields.unsigned(name)).unwrap_or(usize::MAX)
+}
+
+/// Build one client progress value from collected fields.
+fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
+    let kind = fields.text("progress_kind");
+    let digest = || fields.text("digest");
+    let label = || fields.text("label");
+    let index = || field_usize(fields, "index");
+    let total = || field_usize(fields, "total");
+    let done = || fields.unsigned("done_bytes");
+    let total_bytes = || fields.unsigned("total_bytes");
+    Some(match kind.as_str() {
+        "pull_started" => UiProgress::PullStarted {
+            reference: fields.text("reference"),
+        },
+        "manifest_resolved" => UiProgress::ManifestResolved {
+            manifest_digest: fields.text("manifest_digest"),
+            platform: fields.text("platform"),
+            layers: field_usize(fields, "layers"),
+            total_layer_bytes: fields.unsigned("total_layer_bytes"),
+        },
+        "layer_download_started" => UiProgress::LayerDownloadStarted {
+            index: index(),
+            total: total(),
+            digest: digest(),
+            size_bytes: fields.unsigned("size_bytes"),
+        },
+        "layer_download_progress" => UiProgress::LayerDownloadProgress {
+            index: index(),
+            total: total(),
+            digest: digest(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "layer_downloaded" => UiProgress::LayerDownloaded {
+            index: index(),
+            total: total(),
+            digest: digest(),
+            size_bytes: fields.unsigned("size_bytes"),
+            elapsed_ms: fields.unsigned("elapsed_ms"),
+        },
+        "layer_cached" => UiProgress::LayerCached {
+            index: index(),
+            total: total(),
+            digest: digest(),
+            size_bytes: fields.unsigned("size_bytes"),
+        },
+        "pull_finished" => UiProgress::PullFinished {
+            reference: fields.text("reference"),
+            manifest_digest: fields.text("manifest_digest"),
+            downloaded: field_usize(fields, "downloaded"),
+            cached: field_usize(fields, "cached"),
+            image_existed: fields.truth("image_existed"),
+        },
+        "base_disk_build_started" => UiProgress::BaseDiskBuildStarted {
+            reference: fields.text("reference"),
+            manifest_digest: fields.text("manifest_digest"),
+            layers: field_usize(fields, "layers"),
+        },
+        "layer_extract_started" => UiProgress::LayerExtractStarted {
+            index: index(),
+            total: total(),
+            digest: digest(),
+        },
+        "layer_extract_progress" => UiProgress::LayerExtractProgress {
+            index: index(),
+            total: total(),
+            digest: digest(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "layer_extracted" => UiProgress::LayerExtracted {
+            index: index(),
+            total: total(),
+            digest: digest(),
+            elapsed_ms: fields.unsigned("elapsed_ms"),
+        },
+        "disk_convert_progress" => UiProgress::DiskConvertProgress {
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "export_progress" => UiProgress::ExportProgress {
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "snapshot_spool_started" => UiProgress::SnapshotSpoolStarted {
+            label: label(),
+            total_bytes: total_bytes(),
+        },
+        "snapshot_spool_progress" => UiProgress::SnapshotSpoolProgress {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "snapshot_spool_finished" => UiProgress::SnapshotSpoolFinished {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "snapshot_upload_started" => UiProgress::SnapshotUploadStarted {
+            label: label(),
+            total_bytes: total_bytes(),
+        },
+        "snapshot_upload_progress" => UiProgress::SnapshotUploadProgress {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "snapshot_upload_finished" => UiProgress::SnapshotUploadFinished {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "disk_stored" => UiProgress::DiskStored {
+            virtual_bytes: fields.unsigned("virtual_bytes"),
+            stored_bytes: fields.unsigned("stored_bytes"),
+        },
+        "base_disk_ready" => UiProgress::BaseDiskReady {
+            manifest_digest: fields.text("manifest_digest"),
+            virtual_bytes: fields.unsigned("virtual_bytes"),
+            stored_bytes: fields.unsigned("stored_bytes"),
+        },
+        "base_disk_cached" => UiProgress::BaseDiskCached {
+            manifest_digest: fields.text("manifest_digest"),
+        },
+        _ => return None,
+    })
+}
+
+/// Build one step report from collected fields.
+fn step_report_from_fields(fields: &Fields) -> StepReport {
+    let mut report = StepReport::default();
+    report.step_name = fields.text("step_name");
+    report.time_taken = Duration::from_millis(fields.unsigned("time_taken_ms"));
+    report.cpu_seconds = Duration::from_millis(fields.unsigned("cpu_seconds_ms"));
+    report.cpu_percent_avg = fields.decimal("cpu_percent_avg");
+    report.cpu_peak_percent = fields.decimal("cpu_peak_percent");
+    report.ram_peak_bytes = fields.unsigned("ram_peak_bytes");
+    report.net_rx_bytes = fields.unsigned("net_rx_bytes");
+    report.net_tx_bytes = fields.unsigned("net_tx_bytes");
+    report.disk_read_bytes = fields.unsigned("disk_read_bytes");
+    report.disk_written_bytes = fields.unsigned("disk_written_bytes");
+    let encoded = fields.text("mount_deltas");
+    if !encoded.is_empty() {
+        for entry in encoded.split(',') {
+            let Some((path, delta)) = entry.split_once('=') else {
+                continue;
+            };
+            let Ok(delta) = delta.parse() else {
+                continue;
+            };
+            let mut mount = MountStepReport::default();
+            mount.path = path.to_owned();
+            mount.delta_used_bytes = delta;
+            report.mounts.push(mount);
+        }
+    }
+    report
+}
+
+/// Build one job report from collected fields.
+fn job_report_from_fields(fields: &Fields) -> JobReport {
+    let mut report = JobReport::default();
+    report.time_taken = Duration::from_millis(fields.unsigned("time_taken_ms"));
+    report.cpu_seconds_total = Duration::from_millis(fields.unsigned("cpu_seconds_ms"));
+    report.cpu_percent_avg = fields.decimal("cpu_percent_avg");
+    report.cpu_peak_percent = fields.decimal("cpu_peak_percent");
+    report.ram_peak_bytes = fields.unsigned("ram_peak_bytes");
+    let peak_step = fields.text("ram_peak_step");
+    report.ram_peak_step = if peak_step.is_empty() {
+        None
+    } else {
+        Some(peak_step)
+    };
+    report.net_rx_bytes = fields.unsigned("net_rx_bytes");
+    report.net_tx_bytes = fields.unsigned("net_tx_bytes");
+    report.net_total_bytes = fields.unsigned("net_total_bytes");
+    report.disk_read_bytes = fields.unsigned("disk_read_bytes");
+    report.disk_written_bytes = fields.unsigned("disk_written_bytes");
+    report.disk_total_bytes = fields.unsigned("disk_total_bytes");
+    report.host_total_bytes = fields.unsigned("host_total_bytes");
+    report.host_delta_bytes = if fields.truth("host_delta_present") {
+        Some(fields.signed("host_delta_bytes"))
+    } else {
+        None
+    };
+    if fields.unsigned("host_disk_count") > 0 {
+        report.host_disks.push(HostDiskUsage::default());
+    }
+    report
+}
+
+/// Format the app header line for one step.
+fn header_line(index: u32, label: &str) -> String {
+    format!("[cakwe] step {index} ({label})")
+}
+
+/// Format the app stderr marker line for one step.
+fn stderr_line(index: u32, label: &str) -> String {
+    format!("[cakwe] step {index} ({label}) stderr:")
+}
+
+/// Format the app status line for a finished step.
+fn status_line(index: u32, label: &str, timed_out: bool, code: i32) -> String {
+    if timed_out {
+        format!("[cakwe] step {index} ({label}): timed out (exit code {code})")
+    } else {
+        format!("[cakwe] step {index} ({label}): exit code {code}")
+    }
+}
+
+/// The client layer. The layer renders each UI event as a client line.
+///
+/// The layer rebuilds the rendering inputs from event fields. The
+/// layer writes each line through the shared renderer. The write
+/// takes the shared terminal lock. Guest bytes keep the same lock.
+pub(crate) struct UiLayer {
+    /// The renderer for client lines on standard error.
+    renderer: Arc<TerminalProgress>,
+}
+
+impl UiLayer {
+    /// Create a layer for one renderer.
+    pub(crate) fn new(renderer: Arc<TerminalProgress>) -> Self {
+        Self { renderer }
+    }
+
+    /// Render one event with no known UI form as one fallback line.
+    ///
+    /// The line holds the level, the target, and the fields. The
+    /// client filter gates each non-UI event. A quiet client shows
+    /// the fallback line for errors only.
+    fn render_fallback(&self, metadata: &tracing::Metadata<'_>, fields: &Fields) {
+        if self.renderer.quiet() && metadata.level() != &Level::ERROR {
+            return;
+        }
+        let message = fields.text("message");
+        let message = if message.is_empty() {
+            metadata.name().to_owned()
+        } else {
+            message
+        };
+        let mut keys: Vec<&String> = fields.values.keys().collect();
+        keys.sort();
+        let mut line = format!(
+            "{} {}: {}",
+            metadata.level(),
+            sanitize(metadata.target()),
+            sanitize(&message)
+        );
+        for key in keys {
+            if key == "message" {
+                continue;
+            }
+            if let Some(value) = fields.values.get(key) {
+                line.push_str(&format!(
+                    " {}={}",
+                    sanitize(key),
+                    sanitize(&value.as_text())
+                ));
+            }
+        }
+        self.renderer.print_line(&line);
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for UiLayer
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let metadata = event.metadata();
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if metadata.target() != UI_TARGET {
+            self.render_fallback(metadata, &fields);
+            return;
+        }
+        if fields.has("error_code") && fields.has("source") {
+            let source = fields.text("source");
+            let prefix = if source.is_empty() {
+                "cakwe".to_owned()
+            } else {
+                source
+            };
+            self.renderer.print_line(&format!(
+                "{}: {}: {}",
+                prefix,
+                fields.text("error_code"),
+                fields.text("message")
+            ));
+            return;
+        }
+        match metadata.name() {
+            "progress" => {
+                if let Some(progress) = progress_from_fields(&fields) {
+                    self.renderer.report_progress(&progress);
+                }
+            }
+            "progress_finish" => self.renderer.finish(),
+            "step_started" => {
+                let index = u32::try_from(fields.unsigned("index")).unwrap_or(u32::MAX);
+                self.renderer
+                    .print_line(&header_line(index, &fields.text("label")));
+            }
+            "step_stderr_header" => {
+                let index = u32::try_from(fields.unsigned("index")).unwrap_or(u32::MAX);
+                self.renderer
+                    .print_line(&stderr_line(index, &fields.text("label")));
+            }
+            "step_finished" => {
+                let index = u32::try_from(fields.unsigned("index")).unwrap_or(u32::MAX);
+                let code = i32::try_from(fields.signed("exit_code")).unwrap_or(-1);
+                self.renderer.print_line(&status_line(
+                    index,
+                    &fields.text("label"),
+                    fields.truth("timed_out"),
+                    code,
+                ));
+            }
+            "step_truncated" => {
+                let index = u32::try_from(fields.unsigned("index")).unwrap_or(u32::MAX);
+                self.renderer.print_line(&format!(
+                    "[cakwe] step {} ({}): output was truncated",
+                    index,
+                    fields.text("label")
+                ));
+            }
+            "step_report" => {
+                let index = u32::try_from(fields.unsigned("index")).unwrap_or(u32::MAX);
+                let report = step_report_from_fields(&fields);
+                self.renderer
+                    .print_line(&crate::monitor::format_step_report(
+                        &report,
+                        index,
+                        &fields.text("label"),
+                    ));
+            }
+            "job_report" => {
+                let report = job_report_from_fields(&fields);
+                self.renderer
+                    .print_line(&crate::monitor::format_job_report(&report));
+            }
+            "job_finished" | "step_output" => {}
+            "export_skipped_warning" => {
+                self.renderer.print_line(&format!(
+                    "warning: skipped {} special files in the volume. \
+                     The directory export does not recreate special files.",
+                    fields.unsigned("skipped")
+                ));
+            }
+            _ => self.render_fallback(metadata, &fields),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use cakwe_progress::ProgressEvent;
+    use tracing_subscriber::prelude::*;
+
+    use super::{
+        LogMode, UiLayer, emit_error, emit_export_skipped_warning, emit_job_report, emit_progress,
+        emit_rpc_finished, emit_server_started, emit_step_finished, emit_step_report,
+        emit_step_started, emit_step_stderr_header, emit_step_truncated, resolve_directive,
+        server_fmt_layer,
+    };
+    use crate::progress::{Mode, TerminalProgress};
+
+    /// A writer that collects bytes for the format layer test.
+    #[derive(Clone)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.0.lock() {
+                Ok(mut bytes) => {
+                    bytes.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                Err(_) => Err(std::io::Error::other("the test writer lock is poisoned")),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `action` with one UI layer for a plain test renderer.
+    fn with_ui<F>(renderer: Arc<TerminalProgress>, action: F)
+    where
+        F: FnOnce(),
+    {
+        let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));
+        tracing::subscriber::with_default(subscriber, action);
+    }
+
+    /// Build one step report for the layer tests.
+    fn step_report() -> cakwe_core::StepReport {
+        let mut report = cakwe_core::StepReport::default();
+        report.step_name = "build".to_owned();
+        report.time_taken = Duration::from_millis(12500);
+        report.cpu_seconds = Duration::from_millis(3000);
+        report.cpu_percent_avg = 25.0;
+        report.cpu_peak_percent = 75.0;
+        report.ram_peak_bytes = 1024 * 1024 * 1024;
+        report.net_rx_bytes = 1000;
+        report.net_tx_bytes = 2000;
+        report.disk_read_bytes = 512;
+        report.disk_written_bytes = 1024;
+        report
+    }
+
+    #[test]
+    fn directive_prefers_rust_log_then_flags_then_mode() {
+        assert_eq!(
+            resolve_directive(LogMode::Server, true, false, Some("debug")),
+            "debug"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, true, false, Some("info")),
+            "info"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Server, true, false, None),
+            "warn"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Server, false, true, None),
+            "debug"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Server, false, false, None),
+            "info"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, true, false, None),
+            "error,cakwe::ui=trace"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, false, true, None),
+            "info,cakwe::ui=trace"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, false, false, None),
+            "warn,cakwe::ui=trace"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, false, false, Some("  ")),
+            "warn,cakwe::ui=trace"
+        );
+    }
+
+    #[test]
+    fn server_format_writes_one_line_with_no_ansi() -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_fmt_layer(writer, false, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let listen: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
+        let forged = "alpine\nforged=1";
+        tracing::subscriber::with_default(subscriber, || {
+            emit_rpc_finished("run_job", Some(forged), None, Instant::now(), "ok", "", "");
+            emit_server_started(
+                &listen,
+                std::path::Path::new("/tmp/store"),
+                std::path::Path::new("/tmp/cache"),
+                true,
+                false,
+            );
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "one event must write one line: {text:?}");
+        assert!(
+            !text.contains('\u{1b}'),
+            "a non-tty writer gets no ANSI: {text:?}"
+        );
+        assert!(
+            !text.contains("\nforged"),
+            "a newline must not forge a line: {text:?}"
+        );
+        assert!(
+            text.contains("store_dir="),
+            "the event must hold key and value fields: {text:?}"
+        );
+        assert!(
+            text.contains("auth=false"),
+            "the event must not hold a token value: {text:?}"
+        );
+        assert!(
+            text.contains("rpc_finished"),
+            "the line must name the event: {text:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ui_layer_renders_step_block_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_step_started(None, 1, "build");
+            emit_step_stderr_header(None, 1, "build");
+            emit_step_finished(None, 1, "build", true, 124, true, 4, 4);
+            emit_step_truncated(None, 1, "build");
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] step 1 (build)",
+                "[cakwe] step 1 (build) stderr:",
+                "[cakwe] step 1 (build): timed out (exit code 124)",
+                "[cakwe] step 1 (build): output was truncated",
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_a_step_report_line() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let mut report = step_report();
+        let mut mount = cakwe_core::MountStepReport::default();
+        mount.path = "/cache".to_owned();
+        mount.delta_used_bytes = 536_870_912;
+        report.mounts.push(mount);
+        with_ui(renderer, || {
+            emit_step_report(None, 2, "build", &report);
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] step 2 (build): time=12.5s cpu=3.00s cpu-peak=75.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB storage: /cache +0.50GiB"
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_a_job_report_line() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let mut report = cakwe_core::JobReport::default();
+        report.time_taken = Duration::from_millis(30000);
+        report.cpu_seconds_total = Duration::from_millis(60000);
+        report.cpu_percent_avg = 50.0;
+        report.cpu_peak_percent = 90.0;
+        report.ram_peak_bytes = 1024 * 1024 * 1024;
+        report.net_rx_bytes = 1000;
+        report.net_tx_bytes = 2000;
+        report.net_total_bytes = 3000;
+        report.disk_read_bytes = 512;
+        report.disk_written_bytes = 1024;
+        report.disk_total_bytes = 1536;
+        report.host_disks.push(cakwe_core::HostDiskUsage::default());
+        report.host_total_bytes = 1_610_612_736;
+        report.host_delta_bytes = Some(536_870_912);
+        with_ui(renderer, || {
+            emit_job_report(None, &report);
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] vm job time=30.0s cpu=60.00s (50.0%) cpu-peak=90.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_error_and_warning_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_error("cakwe", "cli.missing_image", "the run command has no image");
+            emit_error("cakwe-vm", "vm.krun", "the worker stopped");
+            emit_export_skipped_warning(None, 3);
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "cakwe: cli.missing_image: the run command has no image",
+                "cakwe-vm: vm.krun: the worker stopped",
+                "warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_progress_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_progress(
+                &ProgressEvent::PullStarted {
+                    reference: "docker.io/library/alpine:3.20".to_owned(),
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::LayerDownloaded {
+                    index: 0,
+                    total: 1,
+                    digest:
+                        "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            .to_owned(),
+                    size: 10,
+                    elapsed: Duration::ZERO,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::SnapshotSpoolProgress {
+                    label: "/data".to_owned(),
+                    done_bytes: 1024,
+                    total_bytes: 2048,
+                },
+                None,
+            );
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] pull alpine:3.20: pulling from library/alpine",
+                "[cakwe] pull 59e85b249bc5: download complete",
+                "[cakwe] spooling snapshot /data: 50% 1.00KiB/2.00KiB",
+            ]
+        );
+    }
+}

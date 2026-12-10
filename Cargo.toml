@@ -50,9 +50,11 @@ cakwe-progress = { path = "crates/cakwe-progress" }
 cakwe-platform = { path = "crates/cakwe-platform" }
 cakwe-proto = { path = "crates/cakwe-proto" }
 cakwe-vm = { path = "crates/cakwe-vm" }
-terminal_size = "0.4"
+indicatif = "0.18"
 tempfile = "3"
 thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["fs", "io-std", "rt-multi-thread", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "server"] }
