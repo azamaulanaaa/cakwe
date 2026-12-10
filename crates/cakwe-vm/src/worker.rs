@@ -154,6 +154,13 @@ fn run(config: VmConfig) -> Result<()> {
     let idle: Vec<&str> = config.idle.iter().map(String::as_str).collect();
 
     let mut payload = Payload::load_krunfw()?;
+    // On aarch64 Linux the guest boots fast and quietly: the default
+    // cmdline carries `quiet`, and early output goes nowhere (the virtio
+    // console registers late), so a boot hang or panic leaves an empty
+    // console tail. Raise the log level for every boot, and register the
+    // PL011 serial console below for pre-console output.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    payload.append_cmdline("loglevel=8");
     let mut vsock = VsockDevice::new(
         VSOCK_CID,
         if config.network {
@@ -224,12 +231,19 @@ fn run(config: VmConfig) -> Result<()> {
     devices.add(console);
     devices.add(vsock);
 
-    let vmm = VmmBuilder::new()
+    let vmm_builder = VmmBuilder::new()
         .vcpus(config.vcpus)?
         .ram_mib(config.memory_mib)?
         .payload(payload)
-        .devices(devices)
-        .build()?;
+        .devices(devices);
+    // Register the aarch64 PL011 serial console fed by the same stdout
+    // as the virtio console. libkrun adds `earlycon=pl011,mmio32,<addr>`
+    // to the cmdline, so guest output from the first instructions lands
+    // in the console stream instead of vanishing before hvc0 registers.
+    // The primary console stays hvc0; step output is unchanged.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    let vmm_builder = vmm_builder.add_serial_console(None, Some(stdout.as_fd()))?;
+    let vmm = vmm_builder.build()?;
 
     let handle = vmm.handle()?;
     report("ready");
