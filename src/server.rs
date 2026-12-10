@@ -7,11 +7,14 @@
 //! stream starts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use cakwe_core::{Cakwe as CoreCakwe, ImageId, Progress, RunOptions, VolumeName};
 use cakwe_proto::pb;
 use cakwe_proto::{Cakwe as CakweService, CakweServer};
+use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataMap;
@@ -179,6 +182,177 @@ fn rpc_log_line(method: &str, target: Option<&str>) -> String {
     }
 }
 
+/// Build the log line for a client disconnect during a run job.
+///
+/// The line records the image, the step count, and the cancelled outcome.
+#[must_use]
+fn run_job_disconnect_log_line(image: &str, step_count: usize) -> String {
+    format!(
+        "[cakwe] rpc run_job client disconnected target={image} steps={step_count} outcome=cancelled"
+    )
+}
+
+/// Build the log line for a panic in one run job task.
+///
+/// The line records the image, the step count, and the panic text.
+#[must_use]
+fn run_job_panic_log_line(image: &str, step_count: usize, detail: &str) -> String {
+    format!(
+        "[cakwe] rpc run_job job task panicked target={image} steps={step_count} outcome=panicked detail={detail}"
+    )
+}
+
+/// Return the panic text from one join error.
+///
+/// The function replaces semicolons and new lines with safe text.
+/// The function limits the text to 200 characters.
+#[must_use]
+fn panic_detail(error: JoinError) -> String {
+    let payload = error.into_panic();
+    let text = if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_owned()
+    };
+    let safe: String = text
+        .chars()
+        .map(|character| {
+            if character == ';' || character == '\n' || character == '\r' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(200)
+        .collect();
+    let trimmed = safe.trim();
+    if trimmed.is_empty() {
+        "unknown panic".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Observe one job task and report a panic to the client.
+///
+/// The function sends one coded error event after a panic.
+/// The function writes one panic log line after a panic.
+/// A cancelled task returns at once. The stream drop handler
+/// already wrote the disconnect log line for a cancelled task.
+fn spawn_job_supervisor(
+    job: JoinHandle<()>,
+    events: tokio::sync::mpsc::Sender<std::result::Result<pb::RunJobEvent, Status>>,
+    image: String,
+    step_count: usize,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let panic = match job.await {
+            Ok(()) => return,
+            Err(error) if error.is_cancelled() => return,
+            Err(error) => error,
+        };
+        let detail = panic_detail(panic);
+        eprintln!("{}", run_job_panic_log_line(&image, step_count, &detail));
+        let event = pb::RunJobEvent {
+            event: Some(pb::run_job_event::Event::Error(error_info(
+                &Error::JobTaskPanicked,
+            ))),
+        };
+        let sent = events.send(Ok(event)).await;
+        let _sent = sent;
+    })
+}
+
+/// Clear the live monitor slot on drop.
+///
+/// The guard clears the slot only while the guard is armed.
+/// A normal job clears the slot and then disarms the guard.
+/// An abort or a panic drops the guard while the guard is armed.
+struct LiveSlotGuard {
+    /// The live monitor slot of the server service.
+    live: Arc<Mutex<Option<LiveSender>>>,
+    /// The guard clears the slot on drop only while this value is `true`.
+    armed: bool,
+}
+
+impl LiveSlotGuard {
+    /// Create one armed guard for the live monitor slot.
+    fn new(live: Arc<Mutex<Option<LiveSender>>>) -> Self {
+        Self { live, armed: true }
+    }
+
+    /// Disarm the guard. Drop then keeps the slot value.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LiveSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut slot) = self.live.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// The response stream for one run job.
+///
+/// Drop aborts the job task when the client disconnects before a
+/// terminal event. The drop handler writes one disconnect log line.
+struct RunJobEventStream {
+    /// The inner event stream from the job task channel.
+    inner: ReceiverStream<std::result::Result<pb::RunJobEvent, Status>>,
+    /// The abort handle of the job task.
+    job_abort: AbortHandle,
+    /// The job image reference for the disconnect log line.
+    image: String,
+    /// The job step count for the disconnect log line.
+    step_count: usize,
+    /// The stream delivered one terminal event or ended.
+    finished: bool,
+}
+
+impl tokio_stream::Stream for RunJobEventStream {
+    type Item = std::result::Result<pb::RunJobEvent, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = Pin::new(&mut self.inner).poll_next(context);
+        if let Poll::Ready(item) = &polled {
+            let terminal = matches!(
+                item,
+                Some(Ok(event))
+                    if matches!(
+                        event.event,
+                        Some(pb::run_job_event::Event::JobFinished(_))
+                            | Some(pb::run_job_event::Event::Error(_))
+                    )
+            );
+            if item.is_none() || matches!(item, Some(Err(_))) || terminal {
+                self.finished = true;
+            }
+        }
+        polled
+    }
+}
+
+impl Drop for RunJobEventStream {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.job_abort.abort();
+        eprintln!(
+            "{}",
+            run_job_disconnect_log_line(&self.image, self.step_count)
+        );
+    }
+}
+
 /// Check that a received snapshot id set matches the job exactly.
 ///
 /// An id in `received` without a mount in `expected` is an unknown id
@@ -214,7 +388,7 @@ struct Service {
 
 #[tonic::async_trait]
 impl CakweService for Service {
-    type RunJobStream = ReceiverStream<std::result::Result<pb::RunJobEvent, Status>>;
+    type RunJobStream = RunJobEventStream;
     type PullImageStream = ReceiverStream<std::result::Result<pb::PullImageEvent, Status>>;
     type ExportVolumeStream = ReceiverStream<std::result::Result<pb::ExportVolumeEvent, Status>>;
     type WatchMonitorStream = ReceiverStream<std::result::Result<pb::MonitorSample, Status>>;
@@ -259,6 +433,7 @@ impl CakweService for Service {
             }
         };
         eprintln!("{}", rpc_log_line("run_job", Some(wire_job.image.as_str())));
+        let job_image = wire_job.image.clone();
 
         let expected: BTreeSet<String> = wire_job
             .snapshots
@@ -321,17 +496,20 @@ impl CakweService for Service {
         let received: BTreeSet<String> = spools.keys().cloned().collect();
         check_snapshot_set(&expected, &received).map_err(fail)?;
         let (job, names) = wire::job_from_proto(wire_job, &spools).map_err(fail)?;
+        let step_count = names.len();
 
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(64);
         let cakwe = self.cakwe.clone();
         let live = self.live.clone();
-        tokio::spawn(async move {
+        let supervisor_events = events.clone();
+        let job_task = tokio::spawn(async move {
             let _spool_dir = spool_dir;
             let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<pb::MonitorSample>(256);
             if let Ok(mut slot) = live.lock() {
                 *slot = Some(live_tx);
             }
+            let mut live_guard = LiveSlotGuard::new(live.clone());
             let mut index = 0_u32;
             let event_names = Arc::new(names);
             let start_names = event_names.clone();
@@ -367,8 +545,9 @@ impl CakweService for Service {
                             let event = pb::RunJobEvent {
                                 event: Some(pb::run_job_event::Event::StepStarted(wire_started)),
                             };
-                            let sent = start_events.blocking_send(Ok(event));
-                            let _ = sent;
+                            // try_send never blocks the session thread.
+                            // A full or closed channel drops the event.
+                            let _sent = start_events.try_send(Ok(event));
                         })
                         .on_step(move |finished_step| {
                             index += 1;
@@ -391,8 +570,7 @@ impl CakweService for Service {
                                     },
                                 )),
                             };
-                            let sent = step_events.blocking_send(Ok(event));
-                            let _ = sent;
+                            let _sent = step_events.try_send(Ok(event));
                         })
                         .on_sample(move |sample| {
                             let proto_sample = wire::monitor_sample_to_proto(&sample);
@@ -406,8 +584,7 @@ impl CakweService for Service {
                             let event = pb::RunJobEvent {
                                 event: Some(pb::run_job_event::Event::MonitorSample(proto_sample)),
                             };
-                            let sent = sample_events.blocking_send(Ok(event));
-                            let _ = sent;
+                            let _sent = sample_events.try_send(Ok(event));
                         })
                         .on_output(move |chunk| {
                             let name = chunk
@@ -423,8 +600,7 @@ impl CakweService for Service {
                                     wire::step_output_chunk_to_proto(&chunk, &name),
                                 )),
                             };
-                            let sent = chunk_events.blocking_send(Ok(event));
-                            let _ = sent;
+                            let _sent = chunk_events.try_send(Ok(event));
                         })
                         .progress(progress),
                 )
@@ -432,6 +608,7 @@ impl CakweService for Service {
             if let Ok(mut slot) = live.lock() {
                 *slot = None;
             }
+            live_guard.disarm();
             let event = match result {
                 Ok(outcome) => pb::RunJobEvent {
                     event: Some(pb::run_job_event::Event::JobFinished(pb::JobFinished {
@@ -450,7 +627,21 @@ impl CakweService for Service {
             let _ = sent;
         });
 
-        Ok(Response::new(ReceiverStream::new(receiver)))
+        // The supervisor observes the job task handle. The supervisor
+        // logs a panic and sends one coded error event to the client.
+        // The stream drop handler aborts the job task and logs a
+        // client disconnect before one terminal event.
+        let job_abort = job_task.abort_handle();
+        let _supervisor =
+            spawn_job_supervisor(job_task, supervisor_events, job_image.clone(), step_count);
+
+        Ok(Response::new(RunJobEventStream {
+            inner: ReceiverStream::new(receiver),
+            job_abort,
+            image: job_image,
+            step_count,
+            finished: false,
+        }))
     }
 
     async fn watch_monitor(
@@ -863,8 +1054,39 @@ impl CakweService for Service {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_snapshot_set, rpc_log_line, server_token, token_matches};
+    use std::sync::{Arc, Mutex};
+
+    use cakwe_proto::pb;
+    use tokio_stream::StreamExt as _;
+
+    use super::{
+        LiveSlotGuard, RunJobEventStream, check_snapshot_set, panic_detail, rpc_log_line,
+        run_job_disconnect_log_line, run_job_panic_log_line, server_token, spawn_job_supervisor,
+        token_matches,
+    };
     use crate::error::Error;
+
+    /// Build one current thread runtime for one async test.
+    fn test_runtime() -> Option<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+    }
+
+    /// Wait until one task finishes or five seconds pass.
+    ///
+    /// The function returns `true` when the task finishes in time.
+    async fn wait_until_finished(handle: &tokio::task::JoinHandle<()>) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !handle.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+        true
+    }
 
     #[test]
     fn server_token_resolves_the_global_and_serve_values() {
@@ -952,5 +1174,169 @@ mod tests {
         assert!(!token_matches("Bearer secre", "Bearer secret"));
         assert!(!token_matches("", "Bearer secret"));
         assert!(!token_matches("Bearer secret", ""));
+    }
+
+    #[test]
+    fn run_job_disconnect_log_line_records_the_client_and_the_outcome() {
+        assert_eq!(
+            run_job_disconnect_log_line("alpine", 2),
+            "[cakwe] rpc run_job client disconnected target=alpine steps=2 outcome=cancelled"
+        );
+    }
+
+    #[test]
+    fn run_job_panic_log_line_records_the_job_and_the_detail() {
+        assert_eq!(
+            run_job_panic_log_line("alpine", 2, "boom"),
+            "[cakwe] rpc run_job job task panicked target=alpine steps=2 outcome=panicked detail=boom"
+        );
+    }
+
+    #[test]
+    fn panic_detail_removes_semicolons_and_new_lines() {
+        let runtime = test_runtime();
+        assert!(runtime.is_some(), "the test runtime must build");
+        let Some(runtime) = runtime else { return };
+        runtime.block_on(async {
+            let ready = std::hint::black_box(false);
+            let job = tokio::spawn(async move {
+                assert!(ready, "one;two\nthree");
+            });
+            let joined = job.await;
+            assert!(joined.is_err(), "the task must panic: {joined:?}");
+            if let Err(error) = joined {
+                assert_eq!(panic_detail(error), "one two three");
+            }
+        });
+    }
+
+    #[test]
+    fn stream_drop_aborts_the_job_task_before_a_terminal_event() {
+        let runtime = test_runtime();
+        assert!(runtime.is_some(), "the test runtime must build");
+        let Some(runtime) = runtime else { return };
+        runtime.block_on(async {
+            let (sender, receiver) = tokio::sync::mpsc::channel::<
+                std::result::Result<pb::RunJobEvent, tonic::Status>,
+            >(64);
+            let job = tokio::spawn(async {
+                std::future::pending::<()>().await;
+            });
+            let stream = RunJobEventStream {
+                inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
+                job_abort: job.abort_handle(),
+                image: "alpine".to_owned(),
+                step_count: 1,
+                finished: false,
+            };
+            drop(stream);
+            assert!(
+                wait_until_finished(&job).await,
+                "the job task must finish after the stream drops"
+            );
+            assert!(
+                matches!(job.await, Err(error) if error.is_cancelled()),
+                "the job task must be cancelled"
+            );
+            drop(sender);
+        });
+    }
+
+    #[test]
+    fn stream_drop_after_a_terminal_event_keeps_the_job_task() {
+        let runtime = test_runtime();
+        assert!(runtime.is_some(), "the test runtime must build");
+        let Some(runtime) = runtime else { return };
+        runtime.block_on(async {
+            let (sender, receiver) = tokio::sync::mpsc::channel::<
+                std::result::Result<pb::RunJobEvent, tonic::Status>,
+            >(64);
+            let job = tokio::spawn(async {
+                std::future::pending::<()>().await;
+            });
+            let mut stream = RunJobEventStream {
+                inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
+                job_abort: job.abort_handle(),
+                image: "alpine".to_owned(),
+                step_count: 1,
+                finished: false,
+            };
+            let event = pb::RunJobEvent {
+                event: Some(pb::run_job_event::Event::JobFinished(pb::JobFinished {
+                    image_id: "image-1".to_owned(),
+                    exit_code: 0,
+                    report: None,
+                })),
+            };
+            let sent = sender.send(Ok(event)).await;
+            assert!(sent.is_ok(), "the test event must send");
+            let item = stream.next().await;
+            assert!(item.is_some(), "the stream must deliver the event");
+            drop(stream);
+            for _index in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !job.is_finished(),
+                "the job task must keep the run after a terminal event"
+            );
+            job.abort();
+            let _joined = job.await;
+            drop(sender);
+        });
+    }
+
+    #[test]
+    fn supervisor_sends_a_coded_error_when_the_job_task_panics() {
+        let runtime = test_runtime();
+        assert!(runtime.is_some(), "the test runtime must build");
+        let Some(runtime) = runtime else { return };
+        runtime.block_on(async {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel::<
+                std::result::Result<pb::RunJobEvent, tonic::Status>,
+            >(64);
+            let ready = std::hint::black_box(false);
+            let job = tokio::spawn(async move {
+                assert!(ready, "test panic detail");
+            });
+            let supervisor = spawn_job_supervisor(job, sender, "alpine".to_owned(), 1);
+            assert!(
+                wait_until_finished(&supervisor).await,
+                "the supervisor must finish after the panic"
+            );
+            let received = receiver.recv().await;
+            let coded = matches!(
+                received,
+                Some(Ok(pb::RunJobEvent {
+                    event: Some(pb::run_job_event::Event::Error(ref info))
+                })) if info.code == "cli.job_task_panicked"
+            );
+            assert!(
+                coded,
+                "the client must get the coded panic error: {received:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn live_slot_guard_clears_the_slot_on_drop() {
+        let (sender, _receiver) = tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
+        let live = Arc::new(Mutex::new(Some(sender)));
+        {
+            let _guard = LiveSlotGuard::new(live.clone());
+        }
+        let cleared = matches!(live.lock(), Ok(slot) if slot.is_none());
+        assert!(cleared, "the guard must clear the slot");
+    }
+
+    #[test]
+    fn live_slot_guard_keeps_the_slot_when_disarmed() {
+        let (sender, _receiver) = tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
+        let live = Arc::new(Mutex::new(Some(sender)));
+        let mut guard = LiveSlotGuard::new(live.clone());
+        guard.disarm();
+        drop(guard);
+        let kept = matches!(live.lock(), Ok(slot) if slot.is_some());
+        assert!(kept, "a disarmed guard must keep the slot");
     }
 }

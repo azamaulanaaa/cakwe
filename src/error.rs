@@ -134,6 +134,11 @@ pub(crate) enum Error {
     /// The server transport stopped with an error.
     #[error("the server transport stopped with an error: {0}")]
     Transport(String),
+    /// The job task panicked on the server.
+    #[error(
+        "the job task panicked. The server stopped the job. Check the server log for the job image name."
+    )]
+    JobTaskPanicked,
     /// The serve command conflicts with the client `--server` option.
     #[error(
         "the serve command conflicts with the `--server` option. Remove `--server` to start a server."
@@ -188,6 +193,7 @@ impl Error {
             Self::RemoteUnavailable(_) => "cli.remote_unavailable",
             Self::Remote { code, .. } => code.as_str(),
             Self::Transport(_) => "cli.transport",
+            Self::JobTaskPanicked => "cli.job_task_panicked",
             Self::ConflictingServeOptions => "cli.conflicting_serve_options",
             Self::ConflictingTokens => "cli.conflicting_tokens",
             Self::InsecureServerBind(_) => "cli.insecure_server_bind",
@@ -255,6 +261,7 @@ mod tests {
                 message: "the job image reference is empty".to_owned(),
             },
             Error::Transport("transport closed".to_owned()),
+            Error::JobTaskPanicked,
             Error::ConflictingServeOptions,
             Error::ConflictingTokens,
             Error::InsecureServerBind("0.0.0.0:50051".to_owned()),
