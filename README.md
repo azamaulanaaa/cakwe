@@ -13,6 +13,7 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 - **Layered environments.** Env layers apply in this order: image, job, then step. A higher layer replaces the value below it. `env_unset` removes a name at the job or step layer. Step variables apply to one step only.
 - **Step timeouts and network control.** Step timeouts use values such as `300s`, `5m`, and `1h`. You can disable guest networking per job or for the whole server with `--no-network`.
 - **Distroless-friendly.** Cakwe injects a statically linked agent into every base image. The agent mounts volumes and keeps the VM alive. Guest images need no shell and no mount tools. A shell-script step is the exception. That step needs `/bin/sh` in the image.
+- **Foreign-architecture workloads.** An x86_64 host can run a `linux/arm64` image, and an arm64 host can run `linux/amd64`. The CLI embeds the static qemu-user binary for the opposite architecture. The manager injects it and registers `binfmt_misc` before the first step.
 - **Local or remote.** By default, cakwe runs jobs in its own process against local directories. With `--server`, cakwe sends the same commands to a `cakwe serve` server over gRPC. You can protect the server with a bearer token.
 
 ## Requirements
@@ -23,9 +24,16 @@ Each job boots one virtual machine (libkrun/KVM) from an OCI image. The steps ru
 - Use your host architecture in the target name.
 - Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary. That setting skips the nested agent build.
 
+The CLI also embeds a static qemu-user binary for the opposite architecture. The
+first x86_64 or aarch64 build downloads and verifies the pinned Debian
+`qemu-user-static` package under the Cargo target directory
+(`target/qemu-cache` by default). Set `CAKWE_QEMU_<TARGET>_BIN` or
+`CAKWE_QEMU_DIR` to use a local binary instead. See
+[Foreign-architecture workloads](#foreign-architecture-workloads).
+
 ### The embedded libkrunfw library
 
-The `cakwe` CLI embeds a libkrunfw library. The `cakwe-vm` and `cakwe-core` libraries do not. They load the system libkrunfw or a directory that the application sets. Docs.rs builds are the only CLI exception: they build documentation only and embed nothing.
+The `cakwe` CLI embeds a libkrunfw library. The `cakwe-vm` and `cakwe-core` libraries do not. They load the system libkrunfw or a directory that the application sets. Docs.rs builds are the only CLI exception: they build documentation only and embed no libkrunfw.
 
 The CLI build takes the library from one of two sources:
 
@@ -180,10 +188,15 @@ At build time, set `CAKWE_QEMU_<TARGET>_BIN`, for example
 `CAKWE_QEMU_AARCH64_BIN`, or put `qemu-<target>-static` in `CAKWE_QEMU_DIR`.
 Without either source, the build downloads the pinned Debian
 `qemu-user-static` package, checks its SHA-256, and caches the package and the
-binary under `target/qemu-cache`. An x86_64 or aarch64 build fails when it
-cannot obtain qemu. The `cakwe-vm` and `cakwe-core` libraries never build or
-bundle qemu. A release that ships qemu must include its GPL notice and source
-offer.
+binary under the Cargo target directory (`target/qemu-cache` by default). The
+pinned package is
+`qemu-user-static_7.2+dfsg-7+deb12u18+b3` from Debian bookworm. Debian 13 made
+`qemu-user-static` a transitional package with only symlinks, so the build does
+not use it.
+
+An x86_64 or aarch64 build fails when it cannot obtain qemu. The `cakwe-vm` and
+`cakwe-core` libraries never build or bundle qemu. A release that ships qemu
+must include its GPL notice and source offer.
 
 Every architecture with a qemu-user target is accepted. cakwe tests amd64 and
 arm64 by default. The embedded copy covers only the opposite architecture. For
@@ -334,14 +347,14 @@ The address can also come from the `CAKWE_ADDR` environment variable. The token 
 
 ## Command reference
 
-Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `-q`/`--quiet`, `--verbose`.
+Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `-q`/`--quiet`, `--verbose`.
 
 Pull and first-run preparation print progress lines to standard error. Each layer shows one status line with its state, percent, and sizes. A terminal updates the active layer line in place. A pipe or CI log shows finished lines only. Standard output keeps the result lines. Use `-q` to hide progress. Use `--verbose` to show cached layers and disk details.
 
 | Command | Purpose |
 |---|---|
 | `run [-f FILE \| IMAGE [COMMAND...]]` | Run a config file, a `--run` script, or one command in an image |
-| `pull IMAGE` | Pull an OCI image into the store |
+| `pull [--platform OS/ARCH] IMAGE` | Pull an OCI image into the store |
 | `image ls\|inspect\|rm` | List, inspect (by manifest-digest ID), or remove images |
 | `prune` | Remove base disks and store objects that no image needs |
 | `stats` | Stream realtime stats from the active server job (needs a server) |
@@ -351,14 +364,14 @@ Pull and first-run preparation print progress lines to standard error. Each laye
 | `serve [--listen ADDR] [--no-network] [--token TOKEN]` | Start the gRPC server (default `127.0.0.1:50051`) |
 | `completions SHELL` | Print a shell completion script for `SHELL` to standard output |
 
-Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=value` (repeatable), `--env-file FILE` (repeatable), `--env-unset NAME`, `-w`/`--workdir PATH`, `--timeout DURATION`, `-v`/`--volume NAME:/path`, `--data-dir HOSTDIR:/path` (repeatable), `--network`/`--no-network` (network is on by default).
+Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=value` (repeatable), `--env-file FILE` (repeatable), `--env-unset NAME`, `-w`/`--workdir PATH`, `--timeout DURATION`, `-v`/`--volume NAME:/path`, `--data-dir HOSTDIR:/path` (repeatable), `--platform OS/ARCH`, `--network`/`--no-network` (network is on by default).
 
 ## How it works
 
 1. Pull the OCI image's manifest, config, and layers into the content-addressed store. Skip layers that the store already has.
 2. Build a base disk in qcow2 format that the guest can boot. Cache the base disk per image. The build uses pure Rust ext4 and qcow2 code. It calls no `qemu-img` and no `mke2fs`.
 3. Spool each snapshot directory to a tar file. Create a per-job qcow2 overlay. Attach the volumes for the job. Build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process.
-4. Run the steps in order over the guest control channel. Capture stdout, stderr, and each exit code. The injected agent mounts the disks. The agent also acts as the idle entrypoint when the job needs one.
+4. Run the steps in order over the guest control channel. Capture stdout, stderr, and each exit code. The injected agent mounts the disks. The agent also acts as the idle entrypoint when the job needs one. For a foreign platform, the manager injects the embedded qemu binary and registers `binfmt_misc` before the first step.
 5. Stop the VM. Keep volume changes only after a successful job. Discard the per-job overlay.
 
 ## Rust SDK
@@ -395,7 +408,7 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- `RunOptions` has `image_id` to run an indexed image, plus `on_step`, `on_sample`, `on_output`, and `progress`. A new option is one method.
+- `RunOptions` has `image_id` to run an indexed image, plus `on_step_start`, `on_step`, `on_sample`, `on_output`, and `progress`. A new option is one method.
 - `Cakwe::with_progress` returns a manager with another progress sink.
 - `Outcome.steps` holds one `FinishedStep` per step, with the result and the measured report.
 - `Cakwe::boot` returns a blocking `VmSession` for manual control. Run its methods on a blocking thread. `VmSession::into_async` wraps it in an `AsyncVmSession`, whose `exec`, `stop`, and `delete` methods run each call on a blocking thread. `AsyncVmSession::call` runs any other session method.
@@ -404,7 +417,7 @@ Run `cargo doc --open` for the full API.
 
 ## Workspace layout
 
-- `src/` — the `cakwe` binary: CLI, config conversion, and the local/remote gRPC modes
+- `src/` — the `cakwe` binary: CLI, config conversion, embedded payloads, and the local/remote gRPC modes
 - `crates/cakwe-core/` — job orchestration: images → disks → booted VMs, plus the resource lifecycle
 - `crates/cakwe-config/` — YAML job configuration types and validation
 - `crates/cakwe-proto/` — the `cakwe.v1` gRPC wire protocol
@@ -425,8 +438,13 @@ cargo test --workspace   # a few registry tests are ignored without network acce
 cargo deny check         # advisories, bans, licenses, and sources with all features
 ```
 
+The first x86_64 or aarch64 build downloads the pinned qemu package unless
+`CAKWE_QEMU_<TARGET>_BIN`, `CAKWE_QEMU_DIR`, or the matching
+`target/qemu-cache` entry is present. The build fails when it cannot obtain
+qemu.
+
 ## License
 
 This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
 
-The libkrunfw library and the Zig build driver are LGPL-2.1-only. The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only. The `cakwe-vm` and `cakwe-core` libraries do not embed either. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+The libkrunfw library and the Zig build driver are LGPL-2.1-only. The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only. qemu-user is in the GPL-2.0 family. The `cakwe` CLI embeds one qemu-user binary for the opposite architecture; a release that ships it must include the qemu source and license for the exact version. The `cakwe-vm` and `cakwe-core` libraries do not embed libkrunfw, the guest kernel, or qemu. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
