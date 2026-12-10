@@ -113,6 +113,7 @@ pub struct VmSession {
     output_sink: Option<OutputSink>,
     last_emitted_key: Option<SampleLineKey>,
     _directory: tempfile::TempDir,
+    _admission: crate::admission::AdmissionPermit,
 }
 
 /// The disks attached to one session.
@@ -128,6 +129,8 @@ pub(crate) struct SessionDisks {
     /// The first device is the rootfs disk. The last device is the
     /// newest warm layer.
     pub(crate) lower_devices: Vec<String>,
+    /// The admission permit for the session.
+    pub(crate) admission: crate::admission::AdmissionPermit,
 }
 
 impl VmSession {
@@ -151,6 +154,7 @@ impl VmSession {
             job_volumes,
             snapshots,
             lower_devices,
+            admission,
         } = disks;
         // Check the image and session layers here. A job with no steps
         // then still reports an invalid name or value instead of a silent
@@ -197,6 +201,7 @@ impl VmSession {
             output_sink: None,
             last_emitted_key: None,
             _directory: directory,
+            _admission: admission,
         };
         session.monitor.set_host_disks(host_starts);
         // Compose the root first. The guest boots the blank upper disk.

@@ -91,6 +91,15 @@
 //! access for one job.
 //! A VM has network access only if the manager and the job both enable it.
 //!
+//! # Admission
+//!
+//! Admission checks the host CPU and memory budget first.
+//! A job that exceeds the budget fails at once.
+//! Wait mode is the default mode.
+//! Wait mode waits with no timeout for a later fit.
+//! A job also waits while another job holds a named volume.
+//! See [`AdmissionPolicy`] and [`Cakwe::host_info`].
+//!
 //! # Workload platforms
 //!
 //! [`Job::platform`] selects the image platform. The guest kernel always uses
@@ -175,6 +184,7 @@
 //! Step failures are part of the [`Outcome`]. Only setup failures (image,
 //! disk, VM) are returned as [`Error`].
 
+mod admission;
 mod error;
 mod host;
 mod job;
@@ -182,6 +192,7 @@ mod manager;
 mod monitoring;
 mod resource;
 
+pub use admission::{AdmissionMode, AdmissionPolicy};
 pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_image::{Platform, WorkloadError};
 pub use cakwe_progress::{Progress, ProgressEvent};

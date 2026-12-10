@@ -107,6 +107,9 @@ pub enum InputError {
         /// The qemu target name.
         target: String,
     },
+    /// The admission policy has an invalid value.
+    #[error("the admission policy is not valid. {0}")]
+    InvalidAdmissionPolicy(String),
     /// The qemu-user binary is not usable.
     #[error("the qemu-user binary `{path}` is not valid: {reason}")]
     InvalidEmulator {
@@ -181,6 +184,36 @@ pub enum ResourceError {
         budget_vcpus: u32,
         /// The host memory budget in MiB.
         budget_memory_mib: u32,
+    },
+    /// The available resources do not fit the job now.
+    #[error(
+        "the job requests {vcpus} vcpus and {memory_mib} MiB. The available budget is {available_vcpus} vcpus and {available_memory_mib} MiB. Wait for a running job to finish. Reduce the job resources."
+    )]
+    InsufficientResources {
+        /// The requested vCPU count.
+        vcpus: u32,
+        /// The requested memory in MiB.
+        memory_mib: u32,
+        /// The available vCPU count.
+        available_vcpus: u32,
+        /// The available memory in MiB.
+        available_memory_mib: u32,
+    },
+    /// The concurrent job limit stops the job now.
+    #[error(
+        "the host runs {max_concurrent_jobs} jobs. The concurrent job limit is {max_concurrent_jobs}. Wait for a running job to finish."
+    )]
+    TooManyRunningJobs {
+        /// The concurrent job limit.
+        max_concurrent_jobs: usize,
+    },
+    /// The job queue is full.
+    #[error(
+        "the job queue holds {max_queued_jobs} waiting jobs. The queue limit is {max_queued_jobs}. Wait for a running job to finish. Raise the queue limit."
+    )]
+    JobQueueFull {
+        /// The queue limit.
+        max_queued_jobs: usize,
     },
 }
 
@@ -394,6 +427,7 @@ impl InputError {
             Self::InvalidBaseDiskKey(_) => "core.invalid_base_disk_key",
             Self::Platform(error) => error.code(),
             Self::MissingEmulator { .. } => "core.missing_emulator",
+            Self::InvalidAdmissionPolicy(_) => "core.invalid_admission_policy",
             Self::InvalidEmulator { .. } => "core.invalid_emulator",
         }
     }
@@ -412,6 +446,9 @@ impl ResourceError {
             Self::BaseDiskNotFound(_) => "core.base_disk_not_found",
             Self::BaseDiskInUse { .. } => "core.base_disk_in_use",
             Self::ResourcesExceedHost { .. } => "core.resources_exceed_host",
+            Self::InsufficientResources { .. } => "core.insufficient_resources",
+            Self::TooManyRunningJobs { .. } => "core.too_many_running_jobs",
+            Self::JobQueueFull { .. } => "core.job_queue_full",
         }
     }
 }
@@ -603,6 +640,10 @@ mod tests {
                 reason: "the file is not an ELF binary".to_owned(),
             }
             .into(),
+            InputError::InvalidAdmissionPolicy(
+                "Set `max_vcpus` to a value greater than zero.".to_owned(),
+            )
+            .into(),
             ResourceError::ImageNotFound(ImageId::new("0".repeat(64))).into(),
             ResourceError::VolumeNotFound(volume.clone()).into(),
             ResourceError::VolumeExists(volume.clone()).into(),
@@ -632,6 +673,18 @@ mod tests {
                 budget_memory_mib: 6144,
             }
             .into(),
+            ResourceError::InsufficientResources {
+                vcpus: 4,
+                memory_mib: 4096,
+                available_vcpus: 2,
+                available_memory_mib: 2048,
+            }
+            .into(),
+            ResourceError::TooManyRunningJobs {
+                max_concurrent_jobs: 1,
+            }
+            .into(),
+            ResourceError::JobQueueFull { max_queued_jobs: 2 }.into(),
             HostError::Image(image_error()?).into(),
             HostError::Disk(disk_error()?).into(),
             HostError::Vm(vm_error()?).into(),
