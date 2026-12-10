@@ -6,10 +6,12 @@ const config = @import("config.zig");
 
 pub const LIBKRUNFW_REF = "v6.0.0";
 pub const LIBKRUNFW_COMMIT = "0197bbc420fdeed30831065ee83bc7450e23db03";
-pub const KERNEL_DIR = "linux-libkrunfw-linux-7.3.x";
-pub const KERNEL_TARBALL = "tarballs/libkrunfw-linux-7.3.x.tar.gz";
-pub const KERNEL_URL = "https://github.com/libkrun/linux/archive/refs/heads/libkrunfw-linux-7.3.x.tar.gz";
-pub const KERNEL_SHA256 = "48c99c7297aedd18e1c5014a1a056b810c7d477acd3894cd8312dd0a6d7ac7f1";
+// Only KERNEL_COMMIT and KERNEL_SHA256 change on a kernel bump. The
+// directory and tarball names below are stable local staging paths.
+pub const KERNEL_COMMIT = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea";
+pub const KERNEL_DIR = "linux-kernel";
+pub const KERNEL_TARBALL = "tarballs/kernel.tar.gz";
+pub const KERNEL_SHA256 = "3d87857ee9cb95bd621ee4a9f67486ecbf9eb13531cbf3ce1666bc56b420e74a";
 pub const KBUILD_TIMESTAMP = "Wed Nov 25 03:57:23 PM CET 2026";
 
 pub const Status = enum { tested, experimental, blocked, unsupported };

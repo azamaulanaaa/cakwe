@@ -79,7 +79,8 @@ pub fn build(
     try checkZigVersion(io, gpa, paths.zig);
 
     const tarball = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_TARBALL });
-    try ensureKernelTarball(io, gpa, arena, tarball, target_mod.KERNEL_URL, target_mod.KERNEL_SHA256);
+    const kernel_url = try std.fmt.allocPrint(arena, "https://github.com/libkrun/linux/archive/{s}.tar.gz", .{target_mod.KERNEL_COMMIT});
+    try ensureKernelTarball(io, gpa, arena, tarball, kernel_url, target_mod.KERNEL_SHA256);
 
     const kernel_dir = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_DIR });
     try prepareKernelTree(io, gpa, arena, spec, paths, kernel_dir, tarball);
@@ -247,6 +248,11 @@ fn prepareKernelTree(
     try cwd.deleteTree(io, kernel_dir);
     try cwd.createDirPath(io, paths.src);
     try exec.run(io, gpa, &.{ "tar", "--no-same-owner", "-xf", tarball, "-C", paths.src });
+    const archive_name = try std.fmt.allocPrint(arena, "linux-{s}", .{target_mod.KERNEL_COMMIT});
+    const archive_dir = try std.fs.path.join(arena, &.{ paths.src, archive_name });
+    if (!std.mem.eql(u8, archive_dir, kernel_dir)) {
+        try cwd.rename(archive_dir, cwd, kernel_dir, io);
+    }
 
     const config_path = try std.fs.path.join(arena, &.{ paths.src, spec.kernel_config });
     const config_data = try cwd.readFileAlloc(io, config_path, gpa, .limited(1 << 20));
