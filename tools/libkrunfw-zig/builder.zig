@@ -47,150 +47,221 @@ pub fn build(
     defer lock_file.close(io);
 
     try requireTool(io, gpa, env, "git");
-    const source = try ensureLibkrunfwSource(io, gpa, arena, env, paths);
+    // Pins the checkout to LIBKRUNFW_COMMIT. The stamp identity that matters
+    // is the config file content hashed below, not the checkout's path or
+    // whether unrelated files in it are dirty.
+    try ensureLibkrunfwSource(io, gpa, arena, env, paths);
 
     const config_path = try std.fs.path.join(arena, &.{ paths.src, spec.kernel_config });
     const config_hash = try fsutil.sha256FileHex(io, gpa, arena, config_path);
 
     try cwd.createDirPath(io, paths.out);
 
-    const stamp = try fsutil.computeStamp(
-        io,
-        gpa,
-        arena,
-        paths.driver,
-        target,
-        spec,
-        target_mod.KERNEL_SHA256,
-        config_hash,
-        source.id,
-    );
-    const stamp_path = try std.fs.path.join(arena, &.{ paths.out, ".stamp" });
-    const lib_path = try std.fs.path.join(arena, &.{ paths.out, spec.lib_name });
+    // Zig is the C compiler driver, so its exact version is a kernel input.
+    // This used to be checked only on a full rebuild; now it is part of the
+    // kernel stamp, which means a cache hit also requires Zig 0.17.x.
+    try requireTool(io, gpa, env, paths.zig);
+    const zig_version = try checkZigVersion(io, gpa, paths.zig);
+    defer gpa.free(zig_version);
 
-    if (!paths.force and try fsutil.stampMatches(io, gpa, stamp_path, stamp) and fsutil.pathExists(io, lib_path)) {
+    const lib_path = try std.fs.path.join(arena, &.{ paths.out, spec.lib_name });
+    const kernel_stamp_path = try std.fs.path.join(arena, &.{ paths.out, ".kernel-stamp" });
+    // The built kernel image, preserved outside the shared kernel tree. The
+    // tree is deleted on every kernel rebuild, so without this copy a later
+    // bundle-only or library-only change could not reuse the kernel.
+    const kernel_artifact = try std.fs.path.join(arena, &.{ paths.out, "kernel-image" });
+
+    const kernel_stamp = try fsutil.stageStamp(io, gpa, arena, paths.driver, .kernel, &.{
+        config_hash,
+        target_mod.KERNEL_SHA256,
+        target_mod.KERNEL_COMMIT,
+        target_mod.LIBKRUNFW_COMMIT,
+        @tagName(target),
+        spec.kernel_arch orelse "",
+        spec.zig_cc_target,
+        spec.bundle_input,
+        zig_version,
+    });
+
+    var artifact_sha: []const u8 = "";
+    const kernel_cached = blk: {
+        if (paths.force) break :blk false;
+        if (!try fsutil.stampFirstLineMatches(io, gpa, kernel_stamp_path, kernel_stamp)) break :blk false;
+        if (!fsutil.pathExists(io, kernel_artifact)) break :blk false;
+        const actual = fsutil.sha256FileHex(io, gpa, arena, kernel_artifact) catch break :blk false;
+        if (!try fsutil.stampSecondLineMatches(io, gpa, kernel_stamp_path, actual)) break :blk false;
+        artifact_sha = actual;
+        break :blk true;
+    };
+
+    if (kernel_cached) {
+        exec.outPrint(io, "The build reuses the cached kernel image: {s}\n", .{kernel_artifact});
+    } else {
+        try requireBuildTools(io, gpa, env, spec);
+
+        const tarball = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_TARBALL });
+        const kernel_url = try std.fmt.allocPrint(arena, "https://github.com/libkrun/linux/archive/{s}.tar.gz", .{target_mod.KERNEL_COMMIT});
+        try ensureKernelTarball(io, gpa, arena, tarball, kernel_url, target_mod.KERNEL_SHA256);
+
+        const kernel_dir = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_DIR });
+        try prepareKernelTree(io, gpa, arena, spec, paths, kernel_dir, tarball);
+
+        var child_env = try env.clone(gpa);
+        defer child_env.deinit();
+        try child_env.put("ZIG_CC_TARGET", spec.zig_cc_target);
+        try child_env.put("ZIG", paths.zig);
+        const include_dir = try std.fs.path.join(arena, &.{ paths.driver, "include" });
+        try child_env.put("ZIG_CC_INCLUDE", include_dir);
+
+        // Build the Kbuild toolchain dispatcher once, then expose it under the
+        // three names Kbuild expects. This replaces the old bash wrappers.
+        const toolchain_src = try std.fs.path.join(arena, &.{ paths.driver, "toolchain.zig" });
+        const toolchain_bin = try std.fs.path.join(arena, &.{ paths.out, "toolchain" });
+        try exec.run(io, gpa, &.{
+            paths.zig,
+            "build-exe",
+            toolchain_src,
+            "-O",
+            "ReleaseSafe",
+            try std.fmt.allocPrint(arena, "-femit-bin={s}", .{toolchain_bin}),
+        });
+
+        const bin_dir = try std.fs.path.join(arena, &.{ paths.out, "bin" });
+        try cwd.createDirPath(io, bin_dir);
+        const zig_cc = try linkTool(io, arena, bin_dir, "zig-cc");
+        const zig_ld = try linkTool(io, arena, bin_dir, "zig-ld");
+        const zig_ar = try linkTool(io, arena, bin_dir, "zig-ar");
+
+        var make_args: std.ArrayList([]const u8) = .empty;
+        defer make_args.deinit(gpa);
+        try make_args.appendSlice(gpa, &.{ "make", "-C", kernel_dir });
+        if (spec.kernel_arch) |arch| {
+            try make_args.appendSlice(gpa, &.{
+                try std.fmt.allocPrint(arena, "ARCH={s}", .{arch}),
+                "CROSS_COMPILE=",
+            });
+        }
+        try make_args.appendSlice(gpa, &.{
+            try std.fmt.allocPrint(arena, "-j{d}", .{paths.jobs}),
+            try std.fmt.allocPrint(arena, "CC={s}", .{zig_cc}),
+            "HOSTCC=gcc",
+            try std.fmt.allocPrint(arena, "LD={s}", .{zig_ld}),
+            try std.fmt.allocPrint(arena, "AR={s}", .{zig_ar}),
+            try std.fmt.allocPrint(arena, "NM={s}nm", .{spec.binutils_prefix}),
+            try std.fmt.allocPrint(arena, "OBJCOPY={s}objcopy", .{spec.binutils_prefix}),
+            try std.fmt.allocPrint(arena, "OBJDUMP={s}objdump", .{spec.binutils_prefix}),
+            try std.fmt.allocPrint(arena, "READELF={s}readelf", .{spec.binutils_prefix}),
+            try std.fmt.allocPrint(arena, "STRIP={s}strip", .{spec.binutils_prefix}),
+            try std.fmt.allocPrint(arena, "KBUILD_BUILD_TIMESTAMP={s}", .{target_mod.KBUILD_TIMESTAMP}),
+            "KBUILD_BUILD_USER=root",
+            "KBUILD_BUILD_HOST=libkrunfw",
+        });
+
+        const olddef_log = try std.fs.path.join(arena, &.{ paths.out, "olddefconfig.log" });
+        try make_args.append(gpa, "olddefconfig");
+        try exec.runLogged(io, gpa, make_args.items, olddef_log, &child_env);
+        _ = make_args.pop();
+
+        // olddefconfig can reselect symbols that a quirk disabled (KVM, for
+        // example), so apply every quirk again after configuration.
+        const dot_config = try std.fs.path.join(arena, &.{ kernel_dir, ".config" });
+        for (spec.quirks) |q| {
+            try config.apply(io, gpa, dot_config, q.changes());
+        }
+
+        const build_log = try std.fs.path.join(arena, &.{ paths.out, "kernel-build.log" });
+        try exec.runLogged(io, gpa, make_args.items, build_log, &child_env);
+
+        // syncconfig can drop symbols that do not exist or lack dependencies.
+        // Verify the final auto.conf before bundling a wrong kernel.
+        var verify_changes: std.ArrayList(config.Change) = .empty;
+        defer verify_changes.deinit(gpa);
+        try verify_changes.append(gpa, .{ .enable = false, .symbol = "HEADERS_INSTALL" });
+        for (spec.quirks) |q| {
+            try verify_changes.appendSlice(gpa, q.changes());
+        }
+        const auto_conf = try std.fs.path.join(arena, &.{ kernel_dir, "include/config/auto.conf" });
+        if (!fsutil.pathExists(io, auto_conf)) {
+            std.debug.print("Kbuild did not write {s}.\n", .{auto_conf});
+            return error.ConfigVerificationFailed;
+        }
+        try config.verify(io, gpa, auto_conf, verify_changes.items);
+
+        // Preserve the kernel image before the shared tree is deleted by the
+        // next kernel rebuild. Later stages read only this copy.
+        const built_kernel = try std.fs.path.join(arena, &.{ kernel_dir, spec.bundle_input });
+        try cwd.copyFile(built_kernel, cwd, kernel_artifact, io, .{});
+        artifact_sha = try fsutil.sha256FileHex(io, gpa, arena, kernel_artifact);
+        try writeStampAtomic(io, arena, kernel_stamp_path, try std.fmt.allocPrint(arena, "{s}\n{s}\n", .{ kernel_stamp, artifact_sha }));
+    }
+
+    const blob = try std.fs.path.join(arena, &.{ paths.out, "blob.bin" });
+    const meta = try std.fs.path.join(arena, &.{ paths.out, "meta.zig" });
+    const page_size = try std.fmt.allocPrint(arena, "{d}", .{spec.page_size});
+    const bundle_stamp_path = try std.fs.path.join(arena, &.{ paths.out, ".bundle-stamp" });
+    const bundle_stamp = try fsutil.stageStamp(io, gpa, arena, paths.driver, .bundle, &.{
+        artifact_sha,
+        @tagName(target),
+        @tagName(spec.bundle_format),
+        page_size,
+    });
+
+    const bundle_cached = blk: {
+        if (paths.force) break :blk false;
+        if (!try fsutil.stampFirstLineMatches(io, gpa, bundle_stamp_path, bundle_stamp)) break :blk false;
+        if (!fsutil.pathExists(io, blob) or !fsutil.pathExists(io, meta)) break :blk false;
+        const actual_blob_sha = fsutil.sha256FileHex(io, gpa, arena, blob) catch break :blk false;
+        if (!try fsutil.stampSecondLineMatches(io, gpa, bundle_stamp_path, actual_blob_sha)) break :blk false;
+        break :blk true;
+    };
+
+    if (bundle_cached) {
+        exec.outPrint(io, "The build reuses the cached bundle: {s}\n", .{blob});
+    } else {
+        const bin2cbundle_src = try std.fs.path.join(arena, &.{ paths.driver, "bundle.zig" });
+        const bin2cbundle = try std.fs.path.join(arena, &.{ paths.out, "bin2cbundle" });
+        try exec.run(io, gpa, &.{
+            paths.zig,
+            "build-exe",
+            bin2cbundle_src,
+            "-O",
+            "ReleaseSafe",
+            try std.fmt.allocPrint(arena, "-femit-bin={s}", .{bin2cbundle}),
+        });
+
+        const bundle_output = try exec.runCapture(io, gpa, &.{
+            bin2cbundle,
+            kernel_artifact,
+            blob,
+            meta,
+            page_size,
+            @tagName(spec.bundle_format),
+        });
+        defer gpa.free(bundle_output);
+        exec.outPrint(io, "bundled {s}\n", .{bundle_output});
+
+        const blob_sha = try fsutil.sha256FileHex(io, gpa, arena, blob);
+        try writeStampAtomic(io, arena, bundle_stamp_path, try std.fmt.allocPrint(arena, "{s}\n{s}\n", .{ bundle_stamp, blob_sha }));
+    }
+
+    const stamp_path = try std.fs.path.join(arena, &.{ paths.out, ".stamp" });
+    var lib_stamp_parts: std.ArrayList([]const u8) = .empty;
+    defer lib_stamp_parts.deinit(arena);
+    try lib_stamp_parts.appendSlice(arena, &.{
+        kernel_stamp,
+        bundle_stamp,
+        artifact_sha,
+        spec.zig_target,
+        spec.lib_name,
+    });
+    try lib_stamp_parts.appendSlice(arena, spec.link_args);
+    const lib_stamp = try fsutil.stageStamp(io, gpa, arena, paths.driver, .lib, lib_stamp_parts.items);
+
+    if (!paths.force and try fsutil.stampMatches(io, gpa, stamp_path, lib_stamp) and fsutil.pathExists(io, lib_path)) {
         exec.outPrint(io, "The build reuses the cached library: {s}\n", .{lib_path});
         exec.outPrint(io, "Set CAKWE_LIBKRUNFW_BIN={s} to embed it.\n", .{lib_path});
         return;
     }
-
-    try requireBuildTools(io, gpa, env, spec);
-    try requireTool(io, gpa, env, paths.zig);
-    try checkZigVersion(io, gpa, paths.zig);
-
-    const tarball = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_TARBALL });
-    const kernel_url = try std.fmt.allocPrint(arena, "https://github.com/libkrun/linux/archive/{s}.tar.gz", .{target_mod.KERNEL_COMMIT});
-    try ensureKernelTarball(io, gpa, arena, tarball, kernel_url, target_mod.KERNEL_SHA256);
-
-    const kernel_dir = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_DIR });
-    try prepareKernelTree(io, gpa, arena, spec, paths, kernel_dir, tarball);
-
-    var child_env = try env.clone(gpa);
-    defer child_env.deinit();
-    try child_env.put("ZIG_CC_TARGET", spec.zig_cc_target);
-    try child_env.put("ZIG", paths.zig);
-    const include_dir = try std.fs.path.join(arena, &.{ paths.driver, "include" });
-    try child_env.put("ZIG_CC_INCLUDE", include_dir);
-
-    // Build the Kbuild toolchain dispatcher once, then expose it under the
-    // three names Kbuild expects. This replaces the old bash wrappers.
-    const toolchain_src = try std.fs.path.join(arena, &.{ paths.driver, "toolchain.zig" });
-    const toolchain_bin = try std.fs.path.join(arena, &.{ paths.out, "toolchain" });
-    try exec.run(io, gpa, &.{
-        paths.zig,
-        "build-exe",
-        toolchain_src,
-        "-O",
-        "ReleaseSafe",
-        try std.fmt.allocPrint(arena, "-femit-bin={s}", .{toolchain_bin}),
-    });
-
-    const bin_dir = try std.fs.path.join(arena, &.{ paths.out, "bin" });
-    try cwd.createDirPath(io, bin_dir);
-    const zig_cc = try linkTool(io, arena, bin_dir, "zig-cc");
-    const zig_ld = try linkTool(io, arena, bin_dir, "zig-ld");
-    const zig_ar = try linkTool(io, arena, bin_dir, "zig-ar");
-
-    var make_args: std.ArrayList([]const u8) = .empty;
-    defer make_args.deinit(gpa);
-    try make_args.appendSlice(gpa, &.{ "make", "-C", kernel_dir });
-    if (spec.kernel_arch) |arch| {
-        try make_args.appendSlice(gpa, &.{
-            try std.fmt.allocPrint(arena, "ARCH={s}", .{arch}),
-            "CROSS_COMPILE=",
-        });
-    }
-    try make_args.appendSlice(gpa, &.{
-        try std.fmt.allocPrint(arena, "-j{d}", .{paths.jobs}),
-        try std.fmt.allocPrint(arena, "CC={s}", .{zig_cc}),
-        "HOSTCC=gcc",
-        try std.fmt.allocPrint(arena, "LD={s}", .{zig_ld}),
-        try std.fmt.allocPrint(arena, "AR={s}", .{zig_ar}),
-        try std.fmt.allocPrint(arena, "NM={s}nm", .{spec.binutils_prefix}),
-        try std.fmt.allocPrint(arena, "OBJCOPY={s}objcopy", .{spec.binutils_prefix}),
-        try std.fmt.allocPrint(arena, "OBJDUMP={s}objdump", .{spec.binutils_prefix}),
-        try std.fmt.allocPrint(arena, "READELF={s}readelf", .{spec.binutils_prefix}),
-        try std.fmt.allocPrint(arena, "STRIP={s}strip", .{spec.binutils_prefix}),
-        try std.fmt.allocPrint(arena, "KBUILD_BUILD_TIMESTAMP={s}", .{target_mod.KBUILD_TIMESTAMP}),
-        "KBUILD_BUILD_USER=root",
-        "KBUILD_BUILD_HOST=libkrunfw",
-    });
-
-    const olddef_log = try std.fs.path.join(arena, &.{ paths.out, "olddefconfig.log" });
-    try make_args.append(gpa, "olddefconfig");
-    try exec.runLogged(io, gpa, make_args.items, olddef_log, &child_env);
-    _ = make_args.pop();
-
-    // olddefconfig can reselect symbols that a quirk disabled (KVM, for
-    // example), so apply every quirk again after configuration.
-    const dot_config = try std.fs.path.join(arena, &.{ kernel_dir, ".config" });
-    for (spec.quirks) |q| {
-        try config.apply(io, gpa, dot_config, q.changes());
-    }
-
-    const build_log = try std.fs.path.join(arena, &.{ paths.out, "kernel-build.log" });
-    try exec.runLogged(io, gpa, make_args.items, build_log, &child_env);
-
-    // syncconfig can drop symbols that do not exist or lack dependencies.
-    // Verify the final auto.conf before bundling a wrong kernel.
-    var verify_changes: std.ArrayList(config.Change) = .empty;
-    defer verify_changes.deinit(gpa);
-    try verify_changes.append(gpa, .{ .enable = false, .symbol = "HEADERS_INSTALL" });
-    for (spec.quirks) |q| {
-        try verify_changes.appendSlice(gpa, q.changes());
-    }
-    const auto_conf = try std.fs.path.join(arena, &.{ kernel_dir, "include/config/auto.conf" });
-    if (!fsutil.pathExists(io, auto_conf)) {
-        std.debug.print("Kbuild did not write {s}.\n", .{auto_conf});
-        return error.ConfigVerificationFailed;
-    }
-    try config.verify(io, gpa, auto_conf, verify_changes.items);
-
-    const bin2cbundle_src = try std.fs.path.join(arena, &.{ paths.driver, "bundle.zig" });
-    const bin2cbundle = try std.fs.path.join(arena, &.{ paths.out, "bin2cbundle" });
-    try exec.run(io, gpa, &.{
-        paths.zig,
-        "build-exe",
-        bin2cbundle_src,
-        "-O",
-        "ReleaseSafe",
-        try std.fmt.allocPrint(arena, "-femit-bin={s}", .{bin2cbundle}),
-    });
-
-    const bundle_input = try std.fs.path.join(arena, &.{ kernel_dir, spec.bundle_input });
-    const blob = try std.fs.path.join(arena, &.{ paths.out, "blob.bin" });
-    const meta = try std.fs.path.join(arena, &.{ paths.out, "meta.zig" });
-    const page_size = try std.fmt.allocPrint(arena, "{d}", .{spec.page_size});
-    const bundle_output = try exec.runCapture(io, gpa, &.{
-        bin2cbundle,
-        bundle_input,
-        blob,
-        meta,
-        page_size,
-        @tagName(spec.bundle_format),
-    });
-    defer gpa.free(bundle_output);
-    exec.outPrint(io, "bundled {s}\n", .{bundle_output});
 
     const lib_zig_src = try std.fs.path.join(arena, &.{ paths.driver, "abi.zig" });
     const lib_zig = try std.fs.path.join(arena, &.{ paths.out, "lib.zig" });
@@ -216,7 +287,7 @@ pub fn build(
     });
     try exec.run(io, gpa, link_args.items);
 
-    try writeStampAtomic(io, arena, stamp_path, stamp);
+    try writeStampAtomic(io, arena, stamp_path, lib_stamp);
     exec.outPrint(io, "The build made the library: {s}\n", .{lib_path});
     exec.outPrint(io, "Set CAKWE_LIBKRUNFW_BIN={s} to embed it.\n", .{lib_path});
 }
@@ -308,19 +379,17 @@ fn requireTool(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, tool
     return error.MissingTool;
 }
 
-fn checkZigVersion(io: Io, gpa: Allocator, zig: []const u8) !void {
+/// Returns the installed Zig version (caller owns it). The version is a
+/// kernel-stamp input, so the caller must not free it before stamping.
+fn checkZigVersion(io: Io, gpa: Allocator, zig: []const u8) ![]u8 {
     const version = try exec.runCapture(io, gpa, &.{ zig, "version" });
-    defer gpa.free(version);
     if (!std.mem.startsWith(u8, version, "0.17.")) {
         std.debug.print("The build needs Zig 0.17.x. The installed version is {s}.\n", .{version});
+        gpa.free(version);
         return error.UnsupportedZigVersion;
     }
+    return version;
 }
-
-const SourceInfo = struct {
-    /// Stable identity used in the cache stamp.
-    id: []const u8,
-};
 
 fn ensureLibkrunfwSource(
     io: Io,
@@ -328,7 +397,7 @@ fn ensureLibkrunfwSource(
     arena: Allocator,
     env: *const std.process.Environ.Map,
     paths: Paths,
-) !SourceInfo {
+) !void {
     const cwd = std.Io.Dir.cwd();
     const explicit = env.get("LIBKRUNFW_DIR") != null;
 
@@ -373,28 +442,15 @@ fn ensureLibkrunfwSource(
         }
     }
 
-    const dirty = try gitDirty(io, gpa, arena, paths.src);
-    const id = try std.fmt.allocPrint(arena, "{s}@{s}{s}", .{
-        paths.src,
-        commit,
-        if (dirty) " dirty" else "",
-    });
+    // The commit is pinned above. Nothing else about this checkout (its
+    // path, unrelated dirty files) enters the stamp: the one file the build
+    // consumes from it, the kernel config, is hashed by content.
     gpa.free(commit);
-    return .{ .id = id };
 }
 
 fn gitRevParse(io: Io, gpa: Allocator, arena: Allocator, src: []const u8) ![]u8 {
     const safe_dir = try std.fmt.allocPrint(arena, "safe.directory={s}", .{src});
     return exec.runCapture(io, gpa, &.{ "git", "-c", safe_dir, "-C", src, "rev-parse", "HEAD" });
-}
-
-fn gitDirty(io: Io, gpa: Allocator, arena: Allocator, src: []const u8) !bool {
-    const safe_dir = try std.fmt.allocPrint(arena, "safe.directory={s}", .{src});
-    const status = try exec.runCapture(io, gpa, &.{
-        "git", "-c", safe_dir, "-C", src, "status", "--porcelain",
-    });
-    defer gpa.free(status);
-    return status.len != 0;
 }
 
 fn gitFetchCheckout(

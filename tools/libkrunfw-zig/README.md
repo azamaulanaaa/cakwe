@@ -98,13 +98,30 @@ needs:
 
 ## Caching
 
-The stamp hashes the driver build inputs: every file except Markdown, LICENSE,
-NOTICE, and the generated `.zig-cache`, `zig-out`, and `target` directories. It
-then hashes the selected kernel config, the libkrunfw commit and dirty state,
-the target, page size, bundle format, and the pinned kernel tarball hash. The
-driver directory is explicit, so the stamp cannot accidentally walk the
-repository. Documentation, license, and local build-cache changes do not
-rebuild the kernel.
+There is one stamp per stage: kernel, bundle, and library. Each stage stamp
+hashes only the driver files that stage consumes (`builder.zig`, `config.zig`,
+`target.zig`, `toolchain.zig`, and `include/` for the kernel; `bundle.zig` for
+the bundle; `abi.zig` for the library), plus the inputs that stage cannot see
+in its own files: the kernel config content, the pinned versions, the target
+dimensions, the exact Zig version, and the previous stage's stamp and output
+hash. Later stamps include earlier stamps, so a kernel change still cascades
+to a new bundle and library, but a bundler- or wrapper-only change does not
+recompile the kernel. Changes to orchestration-only files (`cli.zig`,
+`errors.zig`, logging, this documentation) rebuild nothing.
+
+The built kernel image is preserved as `kernel-image` in the output
+directory, outside the shared kernel tree that is deleted on every kernel
+rebuild. The kernel and bundle stamp files also record the SHA-256 of that
+image and of `blob.bin`, so a damaged cached artifact is detected and rebuilt
+instead of silently reused. The libkrunfw checkout contributes only its
+kernel config content to the stamps; its path, commit, and dirty state do not
+invalidate anything (the checkout is still pinned to `LIBKRUNFW_COMMIT`).
+
+The driver directory is explicit in every stamp, so it cannot accidentally
+walk the repository.
+
+An upgrade from the old single-stamp cache misses once: the new stage stamps
+do not exist yet, so the first build after this change is a full rebuild.
 
 The driver takes an exclusive lock on `target/libkrunfw-zig/.lock` around the
 whole build. Two targets cannot delete each other's kernel tree. The kernel

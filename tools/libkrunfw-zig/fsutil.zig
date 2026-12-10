@@ -2,12 +2,9 @@
 //! File system and cache stamp helpers for the libkrunfw Zig driver.
 
 const std = @import("std");
-const target_mod = @import("target.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Target = target_mod.Target;
-const Spec = target_mod.Spec;
 
 pub fn pathExists(io: Io, path: []const u8) bool {
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;
@@ -20,6 +17,35 @@ pub fn stampMatches(io: Io, gpa: Allocator, path: []const u8, expected: []const 
     return std.mem.eql(u8, std.mem.trim(u8, data, " \t\r\n"), expected);
 }
 
+/// Stage stamp files hold two lines: the stage stamp, then the SHA-256 of
+/// the stage's main output file. Checking the output hash catches a damaged
+/// or truncated cached artifact whose stamp line still matches.
+pub fn stampFirstLineMatches(io: Io, gpa: Allocator, path: []const u8, expected: []const u8) !bool {
+    const line = (try stampLine(io, gpa, path, 0)) orelse return false;
+    defer gpa.free(line);
+    return std.mem.eql(u8, line, expected);
+}
+
+pub fn stampSecondLineMatches(io: Io, gpa: Allocator, path: []const u8, expected: []const u8) !bool {
+    const line = (try stampLine(io, gpa, path, 1)) orelse return false;
+    defer gpa.free(line);
+    return std.mem.eql(u8, line, expected);
+}
+
+fn stampLine(io: Io, gpa: Allocator, path: []const u8, index: usize) !?[]u8 {
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096)) catch return null;
+    defer gpa.free(data);
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, data, " \t\r\n"), '\n');
+    var i: usize = 0;
+    while (lines.next()) |line| : (i += 1) {
+        if (i == index) {
+            const duped = try gpa.dupe(u8, std.mem.trim(u8, line, " \t\r"));
+            return duped;
+        }
+    }
+    return null;
+}
+
 pub fn sha256FileHex(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) ![]const u8 {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 30));
     defer gpa.free(data);
@@ -29,62 +55,82 @@ pub fn sha256FileHex(io: Io, gpa: Allocator, arena: Allocator, path: []const u8)
     return arena.dupe(u8, hex[0..]);
 }
 
-pub fn computeStamp(
+/// One stamp per build stage, so a change in a late stage (the bundler, the
+/// ABI wrapper) does not force the kernel to be recompiled, and a change in
+/// orchestration-only files (`cli.zig`, `errors.zig`, logging in `exec.zig`)
+/// forces nothing at all.
+///
+/// The driver directory is explicit: deriving it from @src().file can be a
+/// bare filename, which would hash the whole repository instead.
+pub const Stage = enum { kernel, bundle, lib };
+
+fn stageInputs(stage: Stage) []const []const u8 {
+    return switch (stage) {
+        // Everything that can change the compiled kernel image. `builder.zig`
+        // and `target.zig` stay here whole: the make arguments and the spec
+        // table live in them, and splitting them further was not worth the
+        // risk of missing an input.
+        .kernel => &.{ "builder.zig", "config.zig", "target.zig", "toolchain.zig", "include" },
+        .bundle => &.{"bundle.zig"},
+        .lib => &.{"abi.zig"},
+    };
+}
+
+/// Hash the stage's driver inputs plus caller-supplied extra parts (config
+/// and artifact hashes, target dimensions, pinned versions). Callers pass
+/// stamps of earlier stages as extra parts, so a kernel change cascades
+/// into the bundle and library stamps without hashing their files again.
+pub fn stageStamp(
     io: Io,
     gpa: Allocator,
     arena: Allocator,
     driver: []const u8,
-    target: Target,
-    spec: Spec,
-    kernel_sha: []const u8,
-    config_hash: []const u8,
-    source_id: []const u8,
+    stage: Stage,
+    extra_parts: []const []const u8,
 ) ![]const u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
 
-    // Hash every build input of the driver. The driver directory is explicit:
-    // deriving it from @src().file can be a bare filename, which would hash the
-    // whole repository instead.
-    try hashTree(io, gpa, &hasher, driver);
-
-    // A changed kernel config or libkrunfw checkout must invalidate the cache.
-    hasher.update(config_hash);
+    hasher.update(@tagName(stage));
     hasher.update("\x00");
-    hasher.update(source_id);
-    hasher.update("\x00");
-
-    hasher.update(@tagName(target));
-    hasher.update("\x00");
-    hasher.update(@tagName(spec.bundle_format));
-    hasher.update("\x00");
-    hasher.update(try std.fmt.allocPrint(arena, "{d}", .{spec.page_size}));
-    hasher.update("\x00");
-    hasher.update(target_mod.LIBKRUNFW_REF);
-    hasher.update("\x00");
-    hasher.update(target_mod.LIBKRUNFW_COMMIT);
-    hasher.update("\x00");
-    hasher.update(kernel_sha);
+    for (stageInputs(stage)) |rel| {
+        const full = try std.fs.path.join(gpa, &.{ driver, rel });
+        defer gpa.free(full);
+        try hashInput(io, gpa, &hasher, rel, full);
+    }
+    for (extra_parts) |part| {
+        hasher.update(part);
+        hasher.update("\x00");
+    }
 
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
-    return std.fmt.allocPrint(arena, "{s}-{s}-{d}-{s}-{s}-{s}", .{
-        hex[0..],
-        @tagName(target),
-        spec.page_size,
-        @tagName(spec.bundle_format),
-        target_mod.LIBKRUNFW_REF,
-        kernel_sha,
-    });
+    return arena.dupe(u8, hex[0..]);
 }
 
-const HashItem = struct {
-    path: []const u8,
-    sym_link: bool,
-};
+fn hashInput(io: Io, gpa: Allocator, hasher: *std.crypto.hash.sha2.Sha256, rel: []const u8, full: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const stat = cwd.statFile(io, full, .{}) catch {
+        // A broken symlink still has a target worth hashing.
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = cwd.readLink(io, full, &buffer) catch return error.FileNotFound;
+        hasher.update(rel);
+        hasher.update("\x00symlink\x00");
+        hasher.update(buffer[0..len]);
+        hasher.update("\x00");
+        return;
+    };
+    if (stat.kind == .directory) {
+        try hashDir(io, gpa, hasher, rel, full);
+        return;
+    }
+    hasher.update(rel);
+    hasher.update("\x00");
+    try hashFile(io, hasher, full);
+}
 
-fn hashTree(io: Io, gpa: Allocator, hasher: *std.crypto.hash.sha2.Sha256, base: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true });
+fn hashDir(io: Io, gpa: Allocator, hasher: *std.crypto.hash.sha2.Sha256, display_prefix: []const u8, dir_path: []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
 
     var walker = try dir.walk(gpa);
@@ -107,21 +153,29 @@ fn hashTree(io: Io, gpa: Allocator, hasher: *std.crypto.hash.sha2.Sha256, base: 
     std.sort.heap(HashItem, items.items, {}, lessThanItem);
 
     for (items.items) |item| {
-        hasher.update(item.path);
+        const display = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ display_prefix, item.path });
+        defer gpa.free(display);
+        hasher.update(display);
         hasher.update("\x00");
-        const full = try std.fs.path.join(gpa, &.{ base, item.path });
+        const full = try std.fs.path.join(gpa, &.{ dir_path, item.path });
         defer gpa.free(full);
         if (item.sym_link) {
             // A symlinked input must change the stamp when its target changes.
-            var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const len = try std.Io.Dir.cwd().readLink(io, full, &buffer);
             hasher.update("symlink\x00");
             hasher.update(buffer[0..len]);
+            hasher.update("\x00");
         } else {
             try hashFile(io, hasher, full);
         }
     }
 }
+
+const HashItem = struct {
+    path: []const u8,
+    sym_link: bool,
+};
 
 fn hashFile(io: Io, hasher: *std.crypto.hash.sha2.Sha256, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
