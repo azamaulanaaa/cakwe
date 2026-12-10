@@ -84,8 +84,9 @@ steps:
 ```
 
 ```sh
-cakwe validate examples/zig/cakwe.yaml        # check a file without running it ('-' reads stdin)
-cakwe run --file examples/zig/cakwe.yaml      # run it
+cakwe config check examples/zig/cakwe.yaml   # check a file without running it ('-' reads stdin)
+cakwe config fmt examples/zig/cakwe.yaml     # format a file in place
+cakwe run --file examples/zig/cakwe.yaml     # run it
 ```
 
 Run these from the repository root. The job's `data: .` entry snapshots the directory containing the YAML file (`examples/zig/`), so copy that whole directory — not just the YAML — when adapting the example. The docs step's “See README.md” comment refers to `examples/zig/README.md`.
@@ -191,7 +192,7 @@ cakwe serve --listen 127.0.0.1:50051 --token secret
 cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cakwe.yaml
 ```
 
-The address can also come from `CAKWE_ADDR`, the token from `CAKWE_TOKEN`. Set the token with the global `--token` or with `serve --token`; if both are set, the values must match. Cakwe refuses a non-loopback listen address with no token. `cakwe validate` always runs locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
+The address can also come from `CAKWE_ADDR`, the token from `CAKWE_TOKEN`. Set the token with the global `--token` or with `serve --token`; if both are set, the values must match. Cakwe refuses a non-loopback listen address with no token. `cakwe config check` and `cakwe config fmt` always run locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
 
 Admission uses the host CPU and memory budget. A job that exceeds the budget fails at once. A job that fits later waits with no timeout. A job also waits while another job holds a named volume. Use `--max-vcpus`, `--max-memory-mib`, `--max-jobs`, and `--max-queued-jobs` to set operator limits. Use `--admission-mode fail-fast` to return an error instead of a wait. Use `--admission-mode unlimited` to skip admission. The server default allows one concurrent job. Volume export still fails at once when a job holds the volume.
 
@@ -210,7 +211,8 @@ Pull and first-run preparation print progress to standard error: each layer show
 | `stats` | Stream realtime stats from the active server job (needs a server) |
 | `volume create\|ls\|inspect\|rm\|export` | Manage durable volumes |
 | `cache ls\|rm\|prune` | List, remove, or prune the prepared base disk cache |
-| `validate FILE` | Check a configuration file and run no job (`-` reads stdin) |
+| `config check FILE` | Check a configuration file and run no job (`-` reads stdin) |
+| `config fmt [--check] FILE...` | Format configuration files in place (`-` writes formatted text to standard output) |
 | `serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE]` | Start the job server (default `127.0.0.1:50051`) |
 | `completions SHELL` | Print a shell completion script for `SHELL` to standard output |
 
