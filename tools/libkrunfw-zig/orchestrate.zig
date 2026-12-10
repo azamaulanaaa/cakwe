@@ -20,7 +20,9 @@
 //!   target.zig     target matrix, quirks, pinned versions
 //!   cli.zig        options and output
 //!   builder.zig    build steps
-//!   toolchain.zig  Kbuild cc/ld/ar dispatcher
+//!   toolchain.zig  Kbuild dispatcher (cc flag translation, ld/ar roles)
+//!   binutils.zig   nm/objcopy/objdump/readelf/strip roles
+//!   elf.zig        ELF64 reader shared by the binutils roles
 //!   config.zig     kernel .config editor
 //!   bundle.zig     kernel bundler
 //!   abi.zig        libkrunfw ABI wrapper
