@@ -17,6 +17,6 @@ clap = { version = "4", default-features = false, features = [
     "usage",
     "error-context",
 ] }
-rustix = { version = "1", features = ["mount", "system", "fs", "param"] }
+rustix = { version = "1", features = ["mount", "process", "system", "fs", "param"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

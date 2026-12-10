@@ -123,6 +123,11 @@ pub(crate) struct SessionDisks {
     pub(crate) job_volumes: Vec<VolumeMount>,
     /// The attached snapshots.
     pub(crate) snapshots: Vec<AttachedSnapshot>,
+    /// The guest devices of the lower root disks, in build order.
+    ///
+    /// The first device is the rootfs disk. The last device is the
+    /// newest warm layer.
+    pub(crate) lower_devices: Vec<String>,
 }
 
 impl VmSession {
@@ -145,6 +150,7 @@ impl VmSession {
             volumes,
             job_volumes,
             snapshots,
+            lower_devices,
         } = disks;
         // Check the image and session layers here. A job with no steps
         // then still reports an invalid name or value instead of a silent
@@ -160,7 +166,7 @@ impl VmSession {
         let mut host_starts = vec![HostDiskStart::capture(
             "root",
             "root",
-            &directory.path().join("job.qcow2"),
+            &directory.path().join("upper.qcow2"),
         )];
         for volume in &volumes {
             host_starts.push(HostDiskStart::capture(
@@ -193,6 +199,12 @@ impl VmSession {
             _directory: directory,
         };
         session.monitor.set_host_disks(host_starts);
+        // Compose the root first. The guest boots the blank upper disk.
+        // The lower disks are not visible until the agent pivots to the
+        // merged root. Every later agent command runs in the merge.
+        if let Some(vm) = session.vm.as_ref() {
+            compose_root(vm, &lower_devices)?;
+        }
         if let (Workload::Emulated(registration), Some(vm)) = (&workload, session.vm.as_ref()) {
             register_binfmt(vm, registration)?;
         }
@@ -910,6 +922,30 @@ fn vm_error_source(error: Error) -> cakwe_vm::Error {
     }
 }
 
+/// Merge the lower root disks under the upper disk in the guest.
+///
+/// The agent mounts each lower device read-only. Then the agent
+/// mounts overlayfs with the boot root as the upper filesystem. Then
+/// the agent pivots to the merged root. The call runs before every
+/// other agent command of the session.
+fn compose_root(vm: &Vm, lower_devices: &[String]) -> Result<()> {
+    let mut step = Step::new(agent::PATH).arg("compose-root");
+    for device in lower_devices {
+        step = step.arg("--lower").arg(device);
+    }
+    let step = step.timeout(volume::TOOL_TIMEOUT);
+
+    let result = agent_step(vm, &step, "root")?;
+    if result.code == 0 {
+        Ok(())
+    } else {
+        Err(Error::Guest(GuestError::RootCompose {
+            code: result.code,
+            detail: detail(&result.stderr),
+        }))
+    }
+}
+
 /// Build the error for a failed mount.
 fn mount_error(mount: &VolumeMount, result: &StepResult) -> Error {
     Error::Guest(GuestError::VolumeMount {
@@ -1298,9 +1334,12 @@ fn request(command: &Command) -> ExecRequest {
     for var in &command.env {
         request = request.env_var(var);
     }
-    if let Some(cwd) = &command.cwd {
-        request = request.cwd(cwd);
-    }
+    // A step with no cwd runs in `/`. The guest init process keeps the
+    // old blank root as its cwd after the agent pivots to the merged
+    // root. An inherited cwd would resolve relative paths in the old
+    // root. An explicit `/` resolves in the merged root.
+    let cwd = command.cwd.as_deref().unwrap_or("/");
+    request = request.cwd(cwd);
 
     request
 }

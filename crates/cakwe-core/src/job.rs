@@ -28,11 +28,13 @@ pub struct Resources {
     pub vcpus: u8,
     /// The guest memory in MiB.
     pub memory_mib: u32,
-    /// The minimum base disk size in MiB.
+    /// The minimum upper disk size in MiB.
     ///
-    /// Zero uses the planner size (image payload plus slack). A nonzero
-    /// value rounds up to a whole 128 MiB group, and the larger of the
-    /// planner size and this minimum wins.
+    /// The upper disk is the writable root disk of the job. Zero uses
+    /// the rootfs base size (image payload plus slack). A nonzero value
+    /// rounds up to a whole 128 MiB group. The larger of the base size
+    /// and this minimum wins. The value never changes the cached
+    /// rootfs disk.
     pub disk_mib: u32,
 }
 
@@ -46,7 +48,7 @@ impl Resources {
         }
     }
 
-    /// Set the minimum base disk size in MiB.
+    /// Set the minimum upper disk size in MiB.
     pub const fn with_disk_mib(mut self, disk_mib: u32) -> Self {
         self.disk_mib = disk_mib;
         self

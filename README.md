@@ -96,7 +96,7 @@ Each `data` entry sets `dir` (a host directory) and `path` (an absolute guest mo
 
 In version `1`, `data` entries set `dir` and `path` only.
 
-Do not combine `--file` mode with ad-hoc run options. In file mode, `resources.network` works, and `resources.vcpus`, `resources.memory_mib`, and `resources.disk_mib` (minimum base disk size in MiB, `0` = planner size) set the VM limits.
+Do not combine `--file` mode with ad-hoc run options. In file mode, `resources.network` works, and `resources.vcpus`, `resources.memory_mib`, and `resources.disk_mib` (minimum upper disk size in MiB, `0` = rootfs base size) set the VM limits.
 
 ## Volumes, snapshots, and caches
 

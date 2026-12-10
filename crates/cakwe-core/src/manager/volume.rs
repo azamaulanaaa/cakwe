@@ -95,6 +95,9 @@ pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Ve
 
 /// Attach `requests` under `directory`, locked for one writer.
 ///
+/// Device ids start at `first_index`. The index counts the disks
+/// before the volumes, for example the lower root disks.
+///
 /// A volume that is not in the store is created there. A request with no size
 /// creates a new volume with [`DEFAULT_VOLUME_SIZE`]. A request with a size
 /// creates a new volume with that size. A request with a size that differs
@@ -104,8 +107,9 @@ pub(crate) async fn attach(
     cache_dir: &Path,
     directory: &Path,
     requests: &[VolumeRequest],
+    first_index: usize,
 ) -> Result<Vec<AttachedVolume>> {
-    if requests.len() > MAX_VOLUMES {
+    if requests.len().saturating_add(first_index) > MAX_VOLUMES {
         return Err(Error::Input(InputError::TooManyVolumes(requests.len())));
     }
 
@@ -118,7 +122,7 @@ pub(crate) async fn attach(
         let cache = DiskCache::new(store.clone(), name.as_str())
             .size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
-        let (id, path) = slot(directory, "volume", index)?;
+        let (id, path) = slot(directory, "volume", first_index + index)?;
         let disk = cache.materialize(&path).await?;
         if let Some(wanted) = request.size
             && disk.size() != wanted

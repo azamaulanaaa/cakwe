@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use cakwe_disk::RootDisks;
 use cakwe_vm::{Console, ConsoleOutput, Control, DiskAttachment, Vm, VmBuilder};
 
 use crate::error::{Error, HostError};
@@ -20,17 +21,20 @@ const CONSOLE_TAIL_MAX_BYTES: usize = 4096;
 /// The reader then keeps the correct end of the log.
 const CONSOLE_TAIL_READ_BYTES: u64 = 64 * 1024;
 
-/// Start a VM over `overlay` and probe the guest entrypoint.
+/// Start a VM over `root` and probe the guest entrypoint.
 ///
-/// `disks` are attached after the root disk, as `vdb`, `vdc`, and so on. The
-/// caller owns the per-job directory that holds the overlay, the volume images,
-/// the control socket, and the console log. `network` sets guest network
-/// access at VM boot. `resources` sets the vCPU count and the guest memory.
+/// The guest boots the upper disk of `root` as `vda`. `disks` are
+/// attached after the root disk, as `vdb`, `vdc`, and so on. The first
+/// entries in `disks` are the lower disks of `root`, in order. The
+/// caller owns the per-job directory that holds the upper disk, the
+/// lower disks, the volume images, the control socket, and the console
+/// log. `network` sets guest network access at VM boot. `resources`
+/// sets the vCPU count and the guest memory.
 ///
 /// The caller maps a failure with [`start_error`] before the directory drops.
 pub(crate) struct VmStart<'a> {
-    /// The writable root disk.
-    pub(crate) overlay: &'a Path,
+    /// The disks that form the guest root filesystem.
+    pub(crate) root: &'a RootDisks,
     /// The host control socket.
     pub(crate) socket: &'a Path,
     /// The guest console log.
@@ -49,7 +53,7 @@ pub(crate) struct VmStart<'a> {
 
 pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Error> {
     let VmStart {
-        overlay,
+        root,
         socket,
         console,
         idle,
@@ -58,7 +62,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Err
         resources,
         disks,
     } = start;
-    let mut builder = VmBuilder::new(overlay.to_path_buf())
+    let mut builder = VmBuilder::new(root.upper().to_path_buf())
         .control(Control::unix_socket(socket.to_path_buf()))
         .network(network)
         .vcpus(resources.vcpus)

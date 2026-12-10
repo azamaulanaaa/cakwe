@@ -95,6 +95,33 @@ pub enum Error {
         detail: String,
     },
 
+    /// A root disk file does not exist.
+    #[error(
+        "the root disk `{0}` does not exist. \
+         Build the disk first. Then add the disk to the root."
+    )]
+    RootDiskMissing(PathBuf),
+
+    /// The same disk path appears twice in one root.
+    #[error(
+        "the disk path `{0}` appears twice in one root. \
+         Use each disk path once."
+    )]
+    DuplicateRootDisk(PathBuf),
+
+    /// The root has too many lower disks.
+    #[error(
+        "the root has `{count}` lower disks. \
+         The maximum is {limit} lower disks. \
+         Remove the oldest warm layers."
+    )]
+    TooManyLowers {
+        /// The number of lower disks in the root.
+        count: usize,
+        /// The maximum number of lower disks in one root.
+        limit: usize,
+    },
+
     /// One tar entry name is not a safe relative path.
     #[error(
         "the export entry `{0}` is not a safe relative path. \
@@ -123,6 +150,9 @@ impl Error {
             Self::Read(_) => "disk.read",
             Self::InvalidExportTarget { .. } => "disk.invalid_export_target",
             Self::InvalidExportEntry(_) => "disk.invalid_export_entry",
+            Self::RootDiskMissing(_) => "disk.root_disk_missing",
+            Self::DuplicateRootDisk(_) => "disk.duplicate_root_disk",
+            Self::TooManyLowers { .. } => "disk.too_many_lowers",
         }
     }
 }
@@ -171,6 +201,12 @@ mod tests {
                 detail: "The target directory is not empty.".to_owned(),
             },
             Error::InvalidExportEntry("../evil".to_owned()),
+            Error::RootDiskMissing(std::path::PathBuf::from("missing.qcow2")),
+            Error::DuplicateRootDisk(std::path::PathBuf::from("upper.qcow2")),
+            Error::TooManyLowers {
+                count: 17,
+                limit: 16,
+            },
         ];
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());

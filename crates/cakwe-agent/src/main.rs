@@ -9,6 +9,8 @@
 //!
 //! - `mount <device> <path>` creates `path` and mounts `device` on it
 //! - `umount <path>` unmounts `path`
+//! - `compose-root --lower <device>…` merges the lower disks under the
+//!   current root with overlayfs and pivots to the merged root
 //! - `idle` keeps the process alive until the VM stops
 //! - `stats [paths...]` prints one JSON monitor snapshot
 //! - `reset-peaks` writes zero to the cgroup peak files
@@ -22,7 +24,9 @@ use std::net::IpAddr;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+use rustix::mount::{
+    MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, mount_move, unmount,
+};
 use serde::Serialize;
 
 /// Mount volumes and keep a VM alive without guest tools.
@@ -51,6 +55,21 @@ enum Command {
     Umount {
         /// The mount point inside the guest.
         path: String,
+    },
+    /// Merge the lower disks under the current root with overlayfs.
+    ///
+    /// The current root is the blank upper disk. The command mounts
+    /// each lower disk read-only. Then the command mounts overlayfs
+    /// over the lowers with the current root as the upper filesystem.
+    /// Then the command pivots to the merged root. The command moves
+    /// the proc, sys, dev, and tmp mounts to the merged root.
+    ComposeRoot {
+        /// One lower block device, for example `/dev/vdb`.
+        ///
+        /// Give the devices in build order. The first device is the
+        /// rootfs disk. The last device is the newest warm layer.
+        #[arg(long = "lower", value_name = "DEVICE")]
+        lowers: Vec<String>,
     },
     /// Keep the process alive until the VM stops.
     Idle,
@@ -98,6 +117,7 @@ fn main() -> ExitCode {
             read_only,
         } => mount_volume(&device, &path, read_only),
         Command::Umount { path } => unmount_volume(&path),
+        Command::ComposeRoot { lowers } => compose_root(&lowers),
         Command::Idle => return idle(),
         Command::Stats { paths } => print_stats(&paths),
         Command::ResetPeaks => reset_peaks(),
@@ -144,6 +164,245 @@ fn mount_volume(device: &str, path: &str, read_only: bool) -> std::io::Result<()
 fn unmount_volume(path: &str) -> std::io::Result<()> {
     let path = cstring(path)?;
     unmount(&path, UnmountFlags::empty()).map_err(std::io::Error::from)
+}
+
+/// The directory that holds the lower mount points.
+const LOWER_DIR: &str = "/run/cakwe/lowers";
+/// The mount point of the merged overlay filesystem.
+const MERGED_DIR: &str = "/run/cakwe/merged";
+/// The overlayfs upper directory on the boot filesystem.
+///
+/// The upper directory is a child directory of the boot root. The boot
+/// root itself cannot be the upper directory. The merged mount point
+/// sits outside the upper directory.
+const UPPER_DIR: &str = "/upper-root";
+/// The overlayfs work directory on the boot filesystem.
+///
+/// The work directory is a sibling of [`UPPER_DIR`]. The kernel
+/// rejects a work directory inside the upper directory. The two
+/// directories must be separate subtrees on the same filesystem.
+const WORK_DIR: &str = "/upper-work";
+/// The old root path after the pivot. The path lives in the merged root.
+const OLD_DIR: &str = "/.cakwe-oldroot";
+
+/// Merge the lower disks under the current root and pivot to the merge.
+///
+/// The current root is the blank upper filesystem. Each lower disk
+/// mounts read-only. The overlayfs upper filesystem is the
+/// [`UPPER_DIR`] directory in the boot filesystem. Guest writes land
+/// on the upper disk. Reads
+/// fall through to the newest warm layer, then to older layers, then
+/// to the rootfs disk.
+///
+/// The function calls `pivot_root` in the shared mount namespace.
+/// PID 1 and later steps see the merged root after the call.
+fn compose_root(lowers: &[String]) -> std::io::Result<()> {
+    if lowers.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "compose-root needs at least one --lower device",
+        ));
+    }
+
+    // Make every mount private first. pivot_root rejects shared mounts
+    // in this setup. The guest init marks the root mount shared.
+    step(
+        "make the root mounts private",
+        mount_change(
+            "/",
+            MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+        )
+        .map_err(std::io::Error::from),
+    )?;
+
+    let mut mount_points = Vec::with_capacity(lowers.len());
+    for (index, device) in lowers.iter().enumerate() {
+        let mount_point = format!("{LOWER_DIR}/{index}");
+        std::fs::create_dir_all(&mount_point)?;
+        let device = cstring(device)?;
+        let target = cstring(&mount_point)?;
+        step(
+            "mount a lower disk",
+            mount(&device, &target, c"ext4", MountFlags::RDONLY, c"").map_err(std::io::Error::from),
+        )?;
+        mount_points.push(mount_point);
+    }
+
+    // Copy the agent into the upper directory. The merged root shows
+    // the upper directory content. Later agent calls run this copy.
+    // Also copy the two files that init and idle wrote on this root.
+    std::fs::create_dir_all(format!("{UPPER_DIR}/.cakwe"))?;
+    let agent_copy = format!("{UPPER_DIR}/.cakwe/agent");
+    std::fs::copy(std::env::current_exe()?, &agent_copy)?;
+    std::fs::set_permissions(
+        &agent_copy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    for name in ["resolv.conf", "hostname"] {
+        let source = format!("/etc/{name}");
+        if std::path::Path::new(&source).exists() {
+            std::fs::create_dir_all(format!("{UPPER_DIR}/etc"))?;
+            let _ = std::fs::copy(&source, format!("{UPPER_DIR}/etc/{name}"));
+        }
+    }
+
+    std::fs::create_dir_all(MERGED_DIR)?;
+    std::fs::create_dir_all(WORK_DIR)?;
+
+    // overlayfs reads lowers in order. The first name is the top layer.
+    // The caller gives the rootfs first. So reverse the list here.
+    let mut lowerdir = String::new();
+    for mount_point in mount_points.iter().rev() {
+        if !lowerdir.is_empty() {
+            lowerdir.push(':');
+        }
+        lowerdir.push_str(mount_point);
+    }
+    let base_data = format!("lowerdir={lowerdir},upperdir={UPPER_DIR},workdir={WORK_DIR}");
+
+    // Try the mount twice. The second try uses user xattrs instead of
+    // trusted xattrs for overlay private data. Some kernels reject
+    // trusted xattrs on the upper filesystem and fail with EINVAL.
+    let mut attempts: Vec<String> = Vec::new();
+    let mounted = try_overlay_mount("ext4", MERGED_DIR, &base_data, &mut attempts)
+        || try_overlay_mount(
+            "userxattr",
+            MERGED_DIR,
+            &format!("{base_data},userxattr"),
+            &mut attempts,
+        );
+    if !mounted {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "mount overlayfs failed. Kernel log: {}. Attempts: {}",
+                kernel_overlay_log(),
+                attempts.join("; ")
+            ),
+        ));
+    }
+    let merged_dir = MERGED_DIR.to_owned();
+
+    let old_root = format!("{merged_dir}{OLD_DIR}");
+    std::fs::create_dir_all(&old_root)?;
+    std::env::set_current_dir(&merged_dir)?;
+    step(
+        "pivot to the merged root",
+        rustix::process::pivot_root(&merged_dir, &old_root).map_err(std::io::Error::from),
+    )?;
+    std::env::set_current_dir("/")?;
+
+    // Keep the runtime mounts from the old root. Move each mount to
+    // the same path in the merged root. Remount fresh on failure.
+    for name in ["proc", "sys", "dev", "tmp"] {
+        move_mount(name);
+    }
+
+    step(
+        "detach the old root",
+        unmount(OLD_DIR, UnmountFlags::DETACH).map_err(std::io::Error::from),
+    )?;
+    let _ = std::fs::remove_dir(OLD_DIR);
+    Ok(())
+}
+
+/// Try one overlayfs mount. Record the label and the result.
+fn try_overlay_mount(
+    label: &str,
+    mount_point: &str,
+    data_text: &str,
+    attempts: &mut Vec<String>,
+) -> bool {
+    let result = (|| -> std::io::Result<()> {
+        let data = cstring(data_text)?;
+        let target = cstring(mount_point)?;
+        mount(
+            &cstring("overlay")?,
+            &target,
+            c"overlay",
+            MountFlags::empty(),
+            data.as_c_str(),
+        )
+        .map_err(std::io::Error::from)
+    })();
+    match result {
+        Ok(()) => {
+            attempts.push(format!("{label}=ok"));
+            true
+        }
+        Err(error) => {
+            attempts.push(format!("{label}={error}"));
+            false
+        }
+    }
+}
+
+/// Read the newest overlayfs lines from the kernel ring buffer.
+///
+/// The kernel logs the reason for a failed overlay mount there.
+/// Return the last matching lines joined in one line. Return empty
+/// text when the log cannot be read.
+fn kernel_overlay_log() -> String {
+    use std::io::Read as _;
+
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK;
+    let Ok(fd) = rustix::fs::open("/dev/kmsg", flags, rustix::fs::Mode::empty()) else {
+        return "unavailable".to_owned();
+    };
+    let mut file = std::fs::File::from(fd);
+    let mut text = String::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => text.push_str(&String::from_utf8_lossy(&buffer[..count])),
+            Err(_) => break,
+        }
+    }
+    if text.is_empty() {
+        return "unavailable".to_owned();
+    }
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.to_lowercase().contains("overlay"))
+        .collect();
+    if lines.len() > 12 {
+        lines.drain(..lines.len() - 12);
+    }
+    if lines.is_empty() {
+        "no overlay lines".to_owned()
+    } else {
+        lines.join(" | ")
+    }
+}
+
+/// Add the step name to one compose failure.
+fn step(name: &str, result: std::io::Result<()>) -> std::io::Result<()> {
+    result.map_err(|error| std::io::Error::new(error.kind(), format!("{name} failed: {error}")))
+}
+
+/// Move one runtime mount from the old root to the merged root.
+///
+/// A failed move remounts a fresh filesystem for proc, sys, and dev.
+/// A failed move for tmp leaves the plain directory in place.
+fn move_mount(name: &str) {
+    let source = format!("{OLD_DIR}/{name}");
+    let target = format!("/{name}");
+    if std::fs::create_dir_all(&target).is_ok() && mount_move(&source, &target).is_ok() {
+        return;
+    }
+    match name {
+        "proc" => {
+            let _ = mount(c"proc", c"/proc", c"proc", MountFlags::empty(), c"");
+        }
+        "sys" => {
+            let _ = mount(c"sysfs", c"/sys", c"sysfs", MountFlags::empty(), c"");
+        }
+        "dev" => {
+            let _ = mount(c"devtmpfs", c"/dev", c"devtmpfs", MountFlags::empty(), c"");
+        }
+        _ => {}
+    }
 }
 
 /// Reset the guest cgroup peaks in the default cgroup directory.
@@ -726,6 +985,11 @@ fn write_resolv_conf_at(path: &std::path::Path, servers: &[IpAddr]) -> std::io::
     if !existing.trim().is_empty() {
         return Ok(false);
     }
+    // The guest boots a blank upper disk. The parent directory may
+    // not exist yet. Create the parent before the write.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(path, resolv_conf_content(servers))?;
     Ok(true)
 }
@@ -780,6 +1044,25 @@ mod tests {
             cli.command,
             Command::Umount {
                 path: "/cache".to_owned(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_compose_root() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "cakwe-agent",
+            "compose-root",
+            "--lower",
+            "/dev/vdb",
+            "--lower",
+            "/dev/vdc",
+        ])?;
+        assert_eq!(
+            cli.command,
+            Command::ComposeRoot {
+                lowers: vec!["/dev/vdb".to_owned(), "/dev/vdc".to_owned()],
             }
         );
         Ok(())
@@ -1010,6 +1293,16 @@ mod tests {
             "no servers must write nothing"
         );
         assert!(!none.exists(), "no file must appear without servers");
+
+        let nested = directory.join("etc/resolv.conf");
+        assert!(
+            write_resolv_conf_at(&nested, &servers)?,
+            "a missing parent directory must be created"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&nested)?,
+            "nameserver 100.96.0.1\nnameserver 8.8.8.8\n"
+        );
 
         std::fs::remove_dir_all(&directory)?;
         Ok(())

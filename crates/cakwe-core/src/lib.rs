@@ -8,8 +8,9 @@
 //!
 //! 1. pull the OCI image into the [`cakwe_store::Store`] and index it
 //! 2. build the base qcow2 once per image manifest and agent version
-//! 3. create a per-job qcow2 overlay over that base
-//! 4. boot one VM with [`cakwe_vm`] and probe the guest control channel
+//! 3. create a fresh blank upper disk for the job, with the agent inside
+//! 4. boot one VM with [`cakwe_vm`], compose the root in the guest, and
+//!    probe the guest control channel
 //! 5. run the steps in order, capturing stdout, stderr, and the exit code
 //! 6. stop the VM and remove the per-job directory
 //!

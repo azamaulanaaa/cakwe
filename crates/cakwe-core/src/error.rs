@@ -321,6 +321,17 @@ pub enum GuestError {
         /// The captured standard error, trimmed.
         detail: String,
     },
+    /// The guest could not compose the root filesystem.
+    #[error(
+        "the guest could not compose the root filesystem (exit code {code}): {detail}. \
+         Start the job again. Report the error if it occurs again."
+    )]
+    RootCompose {
+        /// The guest exit code.
+        code: i32,
+        /// The captured standard error, trimmed.
+        detail: String,
+    },
     /// The guest agent returned output that is not valid JSON.
     #[error(
         "the guest monitor snapshot is not valid. The agent must print one JSON object to standard output: {0}"
@@ -424,6 +435,7 @@ impl GuestError {
             Self::SnapshotMount { .. } => "core.snapshot_mount",
             Self::SnapshotUnmount { .. } => "core.snapshot_unmount",
             Self::BinfmtRegister { .. } => "core.binfmt_register",
+            Self::RootCompose { .. } => "core.root_compose",
             Self::MonitorSnapshot(_) => "core.monitor_snapshot",
             Self::MonitorSnapshotExit { .. } => "core.monitor_snapshot_exit",
         }
@@ -660,6 +672,11 @@ mod tests {
             .into(),
             GuestError::BinfmtRegister {
                 target: "aarch64".to_owned(),
+                code: 1,
+                detail: "test failure".to_owned(),
+            }
+            .into(),
+            GuestError::RootCompose {
                 code: 1,
                 detail: "test failure".to_owned(),
             }

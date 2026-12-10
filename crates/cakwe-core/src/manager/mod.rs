@@ -16,11 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cakwe_disk::{CACHE_PREFIX, DiskCache, create_job};
+use cakwe_disk::{
+    CACHE_PREFIX, DiskCache, GROUP_ALIGN, RootBuilder, RootDisks, create_blank_upper,
+};
 use cakwe_image::Platform;
 use cakwe_platform::{Error as WorkloadError, Execution};
 use cakwe_progress::Progress;
 use cakwe_store::Store;
+use cakwe_vm::DiskAttachment;
 use object_store::local::LocalFileSystem;
 
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
@@ -601,7 +604,7 @@ impl Cakwe {
     /// Load `id` and materialize its base disk.
     async fn prepare(&self, id: &ImageId, progress: &Progress) -> Result<Prepared> {
         let record = image::load(&self.store, id).await?;
-        self.prepare_record(&record, progress, 0).await
+        self.prepare_record(&record, progress).await
     }
 
     /// Return the base-disk key for a record when it is known.
@@ -612,7 +615,7 @@ impl Cakwe {
     fn record_base_key(&self, record: &ImageRecord) -> Option<String> {
         record.base_key.clone().or_else(|| {
             (record.platform.execution() == Execution::Native)
-                .then(|| cache::base_key(&record.id(), self.agent.digest(), 0))
+                .then(|| cache::base_key(&record.id(), self.agent.digest()))
         })
     }
 
@@ -666,24 +669,12 @@ impl Cakwe {
     }
 
     /// Materialize the base disk for a record that is already loaded.
-    async fn prepare_record(
-        &self,
-        record: &ImageRecord,
-        progress: &Progress,
-        disk_mib: u32,
-    ) -> Result<Prepared> {
+    async fn prepare_record(&self, record: &ImageRecord, progress: &Progress) -> Result<Prepared> {
         let bases = self.cache_dir.join("bases");
         let injection = self.injection(&record.platform).await?;
-        let base = cache::base_disk(
-            &self.store,
-            &bases,
-            record,
-            &injection.agent,
-            progress,
-            disk_mib,
-        )
-        .await?;
-        let key = cache::base_key(&record.id(), injection.agent.digest(), disk_mib);
+        let base =
+            cache::base_disk(&self.store, &bases, record, &injection.agent, progress).await?;
+        let key = cache::base_key(&record.id(), injection.agent.digest());
         if record.base_key.as_deref() != Some(key.as_str()) {
             let mut saved = record.clone();
             saved.base_key = Some(key);
@@ -694,6 +685,8 @@ impl Cakwe {
             base,
             env: image::image_env(&record.env),
             workload: injection.workload,
+            agent: injection.agent.clone(),
+            warm_layers: Vec::new(),
         })
     }
 
@@ -747,9 +740,15 @@ impl Cakwe {
                 size: None,
             })
             .collect::<Vec<_>>();
-        let (directory, attached) = self.prepare_volumes(&requests).await?;
-        let attached_snapshots =
-            snapshot::attach(directory.path(), snapshots, attached.len(), &progress).await?;
+        let first_index = prepared.warm_layers.len() + 1;
+        let (directory, attached) = self.prepare_volumes(&requests, first_index).await?;
+        let attached_snapshots = snapshot::attach(
+            directory.path(),
+            snapshots,
+            first_index + attached.len(),
+            &progress,
+        )
+        .await?;
         let network = self.network;
         let manager = self.clone();
 
@@ -773,12 +772,19 @@ impl Cakwe {
     async fn prepare_volumes(
         &self,
         requests: &[volume::VolumeRequest],
+        first_index: usize,
     ) -> Result<(tempfile::TempDir, Vec<volume::AttachedVolume>)> {
         let directory = tempfile::Builder::new()
             .prefix("vm-")
             .tempdir_in(&self.cache_dir)?;
-        let attached =
-            volume::attach(&self.store, &self.cache_dir, directory.path(), requests).await?;
+        let attached = volume::attach(
+            &self.store,
+            &self.cache_dir,
+            directory.path(),
+            requests,
+            first_index,
+        )
+        .await?;
         Ok((directory, attached))
     }
 
@@ -794,17 +800,17 @@ impl Cakwe {
             resources,
             env,
         } = start;
-        let overlay = directory.path().join("job.qcow2");
-        create_job(&prepared.base, &overlay)?;
+        let upper = directory.path().join("upper.qcow2");
+        let root = build_root(prepared, resources.disk_mib, &upper)?;
+        let lower_devices = lower_devices(&root)?;
+        let mut disks = lower_disks(&root)?;
+        disks.extend(volume::disks(&volumes));
+        disks.extend(snapshot::disks(&snapshots));
 
         let socket = directory.path().join("control.sock");
         let console = directory.path().join("console.log");
-        let disks = volume::disks(&volumes)
-            .into_iter()
-            .chain(snapshot::disks(&snapshots))
-            .collect();
         let vm = match vm::start(vm::VmStart {
-            overlay: &overlay,
+            root: &root,
             socket: &socket,
             console: &console,
             idle: self.idle.as_deref(),
@@ -835,6 +841,7 @@ impl Cakwe {
                 volumes,
                 job_volumes,
                 snapshots,
+                lower_devices,
             },
             env,
             prepared.workload.clone(),
@@ -931,9 +938,7 @@ impl Cakwe {
                 image::pull(&self.store, &job.image, &platform, &progress).await?
             }
         };
-        let prepared = self
-            .prepare_record(&record, &progress, job.resources.disk_mib)
-            .await?;
+        let prepared = self.prepare_record(&record, &progress).await?;
         let env = SessionEnv {
             image_env: Vec::new(),
             env: job.env.clone(),
@@ -988,11 +993,12 @@ impl Cakwe {
             sinks,
         } = request;
         let requests = volume::requests(&job_volumes, &steps)?;
-        let (directory, attached) = self.prepare_volumes(&requests).await?;
+        let first_index = prepared.warm_layers.len() + 1;
+        let (directory, attached) = self.prepare_volumes(&requests, first_index).await?;
         let attached_snapshots = snapshot::attach(
             directory.path(),
             &snapshots,
-            attached.len(),
+            first_index + attached.len(),
             &sinks.progress,
         )
         .await?;
@@ -1256,6 +1262,65 @@ fn monitor_sample_sink(
     })
 }
 
+/// Return the upper disk size for one job.
+///
+/// The size is the larger value. One value is the rootfs base size.
+/// One value is the requested size from `disk_mib`. A zero request
+/// gives the base size. The request rounds up to one ext4 block group.
+fn upper_size(base_size: u64, disk_mib: u32) -> u64 {
+    let wanted = u64::from(disk_mib) * 1024 * 1024;
+    let wanted = wanted.div_ceil(GROUP_ALIGN) * GROUP_ALIGN;
+    base_size.max(wanted)
+}
+
+/// Build the guest root disks for one job.
+///
+/// The function creates a fresh blank upper disk at `upper`. The size
+/// comes from [`upper_size`]. The function injects the agent layer
+/// into the upper disk. The guest boots the upper disk first. The
+/// guest needs the agent before the root composition runs.
+///
+/// The lower disks are the rootfs base disk and the warm layers. The
+/// warm layers keep promotion order. The oldest layer is first.
+fn build_root(prepared: &Prepared, disk_mib: u32, upper: &Path) -> Result<RootDisks> {
+    let base_size = cakwe_disk::qcow2::size(&prepared.base)?;
+    let size = upper_size(base_size, disk_mib);
+    let (cursor, digest) = prepared.agent.layer();
+    let agent_tar = cursor.into_inner();
+    create_blank_upper(upper, size, &agent_tar, &digest)?;
+
+    let mut builder = RootBuilder::new(upper).lower(&prepared.base);
+    for layer in &prepared.warm_layers {
+        builder = builder.warm_layer(layer);
+    }
+    Ok(builder.build()?)
+}
+
+/// Return the read-only block devices for the lower disks of `root`.
+///
+/// The first lower disk gets device `vdb`. Each next lower disk gets
+/// the next device id.
+fn lower_disks(root: &RootDisks) -> Result<Vec<DiskAttachment>> {
+    let mut disks = Vec::with_capacity(root.lowers().len());
+    for (index, lower) in root.lowers().iter().enumerate() {
+        let id = volume::device_id(index)?;
+        disks.push(DiskAttachment::new(id, lower.clone()).read_only());
+    }
+    Ok(disks)
+}
+
+/// Return the guest device paths for the lower disks of `root`.
+///
+/// The call order matches [`lower_disks`]. The first path is the
+/// rootfs disk. The last path is the newest warm layer.
+fn lower_devices(root: &RootDisks) -> Result<Vec<String>> {
+    let mut devices = Vec::with_capacity(root.lowers().len());
+    for index in 0..root.lowers().len() {
+        devices.push(format!("/dev/{}", volume::device_id(index)?));
+    }
+    Ok(devices)
+}
+
 /// An image whose base disk is ready to boot.
 #[derive(Clone)]
 struct Prepared {
@@ -1265,6 +1330,17 @@ struct Prepared {
     env: Vec<(String, String)>,
     /// How the workload runs in the guest.
     workload: Workload,
+    /// The injected agent layer for the workload platform.
+    ///
+    /// The upper disk carries the same layer. The guest boots the
+    /// upper disk first. The guest needs the agent before the agent
+    /// composes the root filesystem.
+    agent: Arc<Agent>,
+    /// The warm layer disks, in promotion order.
+    ///
+    /// The oldest layer is first. The newest layer is last. An empty
+    /// list means the job boots with the rootfs disk only.
+    warm_layers: Vec<PathBuf>,
 }
 
 /// The injected agent layer and the workload mode that it supports.
@@ -1508,6 +1584,14 @@ mod tests {
     }
 
     #[test]
+    fn upper_size_keeps_the_base_size_for_a_small_request() {
+        assert_eq!(upper_size(GROUP_ALIGN, 0), GROUP_ALIGN);
+        assert_eq!(upper_size(GROUP_ALIGN, 1), GROUP_ALIGN);
+        assert_eq!(upper_size(GROUP_ALIGN, 129), GROUP_ALIGN * 2);
+        assert_eq!(upper_size(GROUP_ALIGN * 4, 129), GROUP_ALIGN * 4);
+    }
+
+    #[test]
     fn step_report_for_returns_the_new_report() {
         let reports = [report("one"), report("two")];
 
@@ -1716,7 +1800,7 @@ mod tests {
         std::fs::create_dir_all(&bases)?;
         let base = bases.join(format!(
             "{}.qcow2",
-            cache::base_key(&id, manager.agent.digest(), 0)
+            cache::base_key(&id, manager.agent.digest())
         ));
         std::fs::write(&base, b"disk")?;
 
@@ -1806,6 +1890,7 @@ mod tests {
             manager.cache_dir(),
             directory.path(),
             std::slice::from_ref(&request),
+            0,
         )
         .await?;
         assert_eq!(attached.len(), 1);
@@ -1824,7 +1909,8 @@ mod tests {
                 &manager.store,
                 manager.cache_dir(),
                 directory.path(),
-                &[larger]
+                &[larger],
+                0
             )
             .await,
             Err(Error::Resource(ResourceError::VolumeSizeMismatch { .. }))
@@ -1851,6 +1937,7 @@ mod tests {
             manager.cache_dir(),
             directory.path(),
             &[request],
+            0,
         )
         .await?;
         drop(attached);
@@ -2048,7 +2135,7 @@ mod tests {
             env: Vec::new(),
         };
         image::save(&manager.store, &record).await?;
-        let key = cache::base_key(&record.id(), manager.agent.digest(), 0);
+        let key = cache::base_key(&record.id(), manager.agent.digest());
         let bases = manager.cache_dir().join("bases");
         std::fs::create_dir_all(&bases)?;
         std::fs::write(bases.join(format!("{key}.qcow2")), b"disk")?;

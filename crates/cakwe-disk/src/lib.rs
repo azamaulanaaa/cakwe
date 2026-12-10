@@ -7,6 +7,8 @@
 //! - [`oci`] resolves OCI layers, verifies their digests, and injects them into
 //!   an [`Ext4Disk`].
 //! - [`job`] creates a writable qcow2 overlay over a qcow2 base.
+//! - [`root`] assembles the guest root disks: one overlay, or one blank
+//!   upper disk over read-only lower disks.
 //! - [`DiskBuilder`] composes them and stores the artifact.
 //!
 //! The crate is pure Rust. It does not call `mke2fs`, `qemu-img`, or any other
@@ -89,27 +91,34 @@
 //!
 //! # Boot contract
 //!
-//! The stored artifact is a qcow2 image. Boot a job overlay as a qcow2 block
-//! device; its backing file is the base qcow2.
+//! The guest boots the upper disk from [`RootDisks`] as `vda`. The guest
+//! mounts the upper disk read-write. The guest mounts each lower disk
+//! read-only. The guest merges the upper disk over the lower disks with
+//! overlayfs. The merged filesystem is `/`.
 //!
 //! ```text
-//! BlockDevice::new("vda", job_path, DiskFormat::Qcow2)
-//! set_root_disk_remount("/dev/vda", Some("ext4"), None)
+//! BlockDevice::new("vda", upper_path, DiskFormat::Qcow2)    // read-write
+//! BlockDevice::new("vdb", rootfs_path, DiskFormat::Qcow2)   // read-only
+//! // guest init: mount overlayfs at the new root, with the upper disk
+//! // as the upper filesystem and the lower disks in reverse order.
 //! ```
 //!
 //! # Size
 //!
-//! The base image size must be a multiple of one ext4 block group, which is
+//! Every disk size must be a multiple of one ext4 block group, which is
 //! 128 MiB with 4096-byte blocks. [`plan_size`] applies that rule.
 //!
-//! The base size is also the job's hard disk limit, because a qcow2 overlay
-//! cannot be larger than its backing file. Set it deliberately with
-//! [`DiskBuilder::size`]:
+//! The rootfs base disk size depends only on the image layers. Build the
+//! base disk once at the planned size. Cache the base disk per image.
 //!
-//! - the value must be a multiple of 128 MiB and at least the planned size
-//! - the guest cannot write more than the value
-//! - the overlay starts empty and grows as the guest writes, up to that value
-//! - the stored artifact stays small, because unwritten blocks compress
+//! The upper disk size depends only on the job. Create the upper disk
+//! fresh for each job with [`create_blank_upper`]:
+//!
+//! - the value must be a multiple of 128 MiB
+//! - the guest cannot write more than the value to the upper disk
+//! - reads from the lower disks do not consume the upper disk
+//! - the first write to a lower file copies the file to the upper disk
+//! - the stored rootfs stays small, because unwritten blocks compress
 //!
 //! The limit is per job. Concurrent jobs can each use up to the limit, so plan
 //! the host for `concurrency × limit`, and keep the workspace and build caches
@@ -124,6 +133,7 @@ pub mod job;
 mod named;
 pub mod oci;
 pub mod qcow2;
+pub mod root;
 pub mod size;
 pub mod snapshot;
 pub mod store;
@@ -138,6 +148,9 @@ pub use ext4::{Ext4Disk, Ext4Image};
 pub use job::{FromBase, JobDisk, create_job};
 pub use oci::{LayerFile, LayerPlan, OciLayers, PreparedLayers, file_layer, files_layer};
 pub use qcow2::{QcowImage, convert, convert_with_progress};
+pub use root::{
+    FromLowers, FromUpper, MAX_LOWERS, RootBuilder, RootDisks, UpperDisk, create_blank_upper,
+};
 pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, plan_size};
 pub use snapshot::{build_snapshot_qcow2, spool_dir, spool_dir_with_progress};
 pub use store::StoredDisk;
