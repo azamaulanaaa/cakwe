@@ -21,9 +21,8 @@ const DEFAULT_IDLE: &[&str] = &["/bin/sh", "-c", "exec sleep 3600"];
 /// Guest network access at VM boot.
 ///
 /// The default is [`Network::Enabled`]. A VM reads the value at boot.
-/// Code cannot change the value for a running VM. On Unix hosts an
-/// enabled VM gets a virtio-net device through the guest network proxy.
-/// On Windows an enabled VM keeps libkrun TSI networking.
+/// Code cannot change the value for a running VM. An enabled VM gets
+/// a virtio-net device through the guest network proxy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Network {
@@ -53,6 +52,13 @@ impl Network {
     }
 }
 
+/// The largest socket path length in bytes for the host socket address.
+///
+/// The host AF_UNIX address holds at most 107 path bytes plus the
+/// terminating null byte on Unix hosts and on Windows. Both socket
+/// path checks in this crate share the limit so the two cannot drift.
+pub(crate) const MAX_SOCKET_PATH_BYTES: usize = 107;
+
 /// Configuration for one job VM.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -74,7 +80,7 @@ pub struct VmConfig {
     /// only when guest network access is enabled.
     #[serde(default)]
     pub(crate) network_proxy: Option<PathBuf>,
-    /// The network proxy vfkit socket for the worker.
+    /// The network proxy socket for the worker.
     ///
     /// The supervisor sets the value after it spawns the proxy. The
     /// worker attaches a virtio-net device backed by the socket.
@@ -119,7 +125,9 @@ impl VmConfig {
         // Windows paths instead of failing, so reject them here where
         // the caller can still pick a shorter socket path.
         if let Control::UnixSocket(path) = &self.control
-            && path.to_str().is_some_and(|path| path.len() > 107)
+            && path
+                .to_str()
+                .is_some_and(|path| path.len() > MAX_SOCKET_PATH_BYTES)
         {
             return Err(Error::InvalidControlPath(path.clone()));
         }
@@ -270,10 +278,11 @@ impl VmBuilder {
 
     /// Set guest network access at VM boot.
     ///
-    /// On Unix hosts the supervisor spawns the network proxy from
+    /// The supervisor spawns the network proxy from
     /// [`Self::network_proxy`] and the worker attaches a virtio-net device.
-    /// On Windows the worker enables libkrun TSI. The worker reads this
-    /// value at VM boot. Code cannot change this value for a running VM.
+    /// The default is [`Network::Enabled`]. The last call wins.
+    /// The worker reads this value at VM boot. Code cannot change this
+    /// value for a running VM.
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self
@@ -291,10 +300,11 @@ impl VmBuilder {
 
     /// Set the guest network proxy binary for the supervisor.
     ///
-    /// On Unix hosts the supervisor spawns the binary for each VM with
-    /// guest network access enabled. The worker attaches a virtio-net
+    /// The supervisor spawns the binary for each VM with guest
+    /// network access enabled. The worker attaches a virtio-net
     /// device backed by the proxy. Without a value the supervisor reads
     /// `CAKWE_GVPROXY_BIN`, then a `gvproxy` binary on `PATH`.
+    /// The binary is `gvproxy.exe` on Windows.
     /// The default is no value. The last call wins.
     pub fn network_proxy(mut self, binary: impl Into<PathBuf>) -> Self {
         self.network_proxy = Some(binary.into());

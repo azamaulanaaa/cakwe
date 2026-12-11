@@ -16,11 +16,9 @@ use std::os::windows::io::AsHandle;
 use std::path::Path;
 
 use krun::{
-    BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, Payload,
-    TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
+    BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, NetDevice,
+    NetFlags, Payload, TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
 };
-#[cfg(not(windows))]
-use krun::{NetDevice, NetFlags};
 #[cfg(unix)]
 use krun_init_blob::Config as InitConfig;
 
@@ -177,18 +175,11 @@ fn run(config: VmConfig) -> Result<()> {
     // PL011 serial console below for pre-console output.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     payload.append_cmdline("loglevel=8");
-    // A supervisor-spawned network proxy socket selects virtio-net.
-    // TSI stays off then. Without a socket the enabled network keeps
-    // TSI, which is the Windows path.
+    // The vsock device carries the guest control channel only. Guest
+    // networking goes through the virtio-net device below, backed by
+    // the supervisor-spawned network proxy.
     let network_socket = config.network_socket.as_deref();
-    let mut vsock = VsockDevice::new(
-        VSOCK_CID,
-        if config.network.is_enabled() && network_socket.is_none() {
-            TsiFlags::HIJACK_INET
-        } else {
-            TsiFlags::empty()
-        },
-    )?;
+    let mut vsock = VsockDevice::new(VSOCK_CID, TsiFlags::empty())?;
 
     #[cfg(unix)]
     let mut init_builder = InitConfig::builder()
@@ -212,7 +203,7 @@ fn run(config: VmConfig) -> Result<()> {
     #[cfg(unix)]
     let init = init_builder.build();
     #[cfg(windows)]
-    let guest_config = guest_config_json(&idle, &config.dns_servers)?;
+    let guest_config = guest_config_json(&idle, &config.dns_servers, network_socket.is_some())?;
 
     let mut overlay = FsOverlay::new();
     add_mount_points(&mut overlay)?;
@@ -255,7 +246,6 @@ fn run(config: VmConfig) -> Result<()> {
     devices.add(console);
     devices.add(vsock);
 
-    #[cfg(not(windows))]
     if let Some(net_path) = network_socket {
         let mac = guest_mac(
             std::process::id(),
@@ -263,6 +253,15 @@ fn run(config: VmConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos() as u64),
         );
+        #[cfg(windows)]
+        let net = NetDevice::new_unixstream_path(
+            "net0",
+            path_str(net_path)?,
+            &mac,
+            0,
+            NetFlags::empty(),
+        )?;
+        #[cfg(not(windows))]
         let net =
             NetDevice::new_unixgram_path("net0", path_str(net_path)?, &mac, 0, NetFlags::VFKIT)?;
         devices.add(net);
@@ -385,9 +384,14 @@ fn apply_init_windows<'a>(
 ///
 /// Mirrors what upstream's builder serializes on Unix: the idle workload
 /// as the process args, the root-disk remount env for `/dev/vda` (ext4),
-/// and the control server on the default vsock port.
+/// and the control server on the default vsock port. When `dhcp` is
+/// true, the JSON sets `dhcp` to `true`.
 #[cfg(windows)]
-fn guest_config_json(idle: &[&str], dns_servers: &[std::net::IpAddr]) -> Result<Vec<u8>> {
+fn guest_config_json(
+    idle: &[&str],
+    dns_servers: &[std::net::IpAddr],
+    dhcp: bool,
+) -> Result<Vec<u8>> {
     let mut env = vec![
         format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
         "KRUN_BLOCK_ROOT_FSTYPE=ext4".to_owned(),
@@ -400,7 +404,7 @@ fn guest_config_json(idle: &[&str], dns_servers: &[std::net::IpAddr]) -> Result<
             .join(",");
         env.push(format!("CAKWE_DNS_SERVERS={joined}"));
     }
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "process": {
             "args": idle,
             "env": env,
@@ -409,6 +413,9 @@ fn guest_config_json(idle: &[&str], dns_servers: &[std::net::IpAddr]) -> Result<
             "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,
         },
     });
+    if dhcp {
+        json["dhcp"] = serde_json::json!(true);
+    }
     Ok(serde_json::to_vec(&json)?)
 }
 
@@ -481,15 +488,11 @@ fn path_str(path: &std::path::Path) -> Result<&str> {
 
 /// Build the guest network address from a process id and a nonce.
 ///
-/// The function is Unix-only because only Unix workers attach the
-/// virtio-net device that takes the address.
-///
 /// The first three bytes stay fixed. The local bit in the first byte is
 /// set. The address is locally administered unicast. The last three
 /// bytes mix the process id and the nonce. Two VMs then do not share an
 /// address in the common case. The proxy keys its address lease by
 /// this value.
-#[cfg(not(windows))]
 fn guest_mac(pid: u32, nonce: u64) -> [u8; 6] {
     let mixed = nonce ^ u64::from(pid).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mixed = mixed ^ (mixed >> 32);
@@ -523,7 +526,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn guest_mac_prefix_is_local_unicast() {
         let mac = guest_mac(1234, 987_654_321);
@@ -531,7 +533,6 @@ mod tests {
         assert_eq!(mac[0] & 0x03, 0x02, "the local unicast bits must be set");
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn guest_mac_varies_with_process_and_nonce() {
         assert_ne!(
@@ -586,7 +587,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_guest_config_carries_idle_root_and_control() -> Result<()> {
-        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"], &[])?;
+        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"], &[], true)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             value["process"]["args"][0], "/bin/sh",
@@ -610,6 +611,7 @@ mod tests {
             krun_init_common::control::DEFAULT_VSOCK_PORT,
             "control server listens on the default vsock port"
         );
+        assert_eq!(value["dhcp"], true, "the virtio-net interface uses DHCP");
         Ok(())
     }
 

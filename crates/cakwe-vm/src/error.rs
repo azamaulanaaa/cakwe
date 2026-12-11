@@ -135,6 +135,9 @@ pub enum Error {
     /// The guest network proxy did not become ready in time.
     #[error("the guest network proxy did not become ready within {} ms", .0.as_millis())]
     NetworkProxyStartupTimeout(Duration),
+    /// The network socket path is too long for the host socket address.
+    #[error("the network socket path `{0}` exceeds the host address limit")]
+    InvalidNetworkSocketPath(PathBuf),
 }
 
 impl Error {
@@ -175,6 +178,7 @@ impl Error {
             Self::NetworkProxySpawn(_) => "vm.network_proxy_spawn",
             Self::NetworkProxyExited(_) => "vm.network_proxy_exited",
             Self::NetworkProxyStartupTimeout(_) => "vm.network_proxy_startup_timeout",
+            Self::InvalidNetworkSocketPath(_) => "vm.invalid_network_socket_path",
         }
     }
 
@@ -195,6 +199,7 @@ impl Error {
             | Self::MissingDisk { .. }
             | Self::InvalidTimeout(_)
             | Self::InvalidControlPath(_)
+            | Self::InvalidNetworkSocketPath(_)
             | Self::MissingNetworkProxy
             | Self::Config(_) => 2,
             _ => 1,
@@ -356,6 +361,7 @@ mod tests {
             Error::NetworkProxySpawn(std::io::Error::other("test failure")),
             Error::NetworkProxyExited(exited_status()?),
             Error::NetworkProxyStartupTimeout(Duration::from_secs(1)),
+            Error::InvalidNetworkSocketPath(std::path::PathBuf::from("net.sock")),
         ];
         #[cfg(unix)]
         errors.push(Error::Apply(apply_error()?));
@@ -423,6 +429,16 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "the VM worker did not report that it was ready within 30 ms"
+        );
+    }
+
+    #[test]
+    fn invalid_network_socket_path_states_the_limit() {
+        let error =
+            Error::InvalidNetworkSocketPath(std::path::PathBuf::from("/very/long/net.sock"));
+        assert_eq!(
+            error.to_string(),
+            "the network socket path `/very/long/net.sock` exceeds the host address limit"
         );
     }
 

@@ -277,7 +277,7 @@ cargo-zigbuild build --release --target x86_64-unknown-linux-gnu
 
 The CLI embeds a libkrunfw library (and, for Rust targets starting with `x86_64-` or `aarch64-`, the opposite architecture's qemu-user binary, as described under [Foreign-architecture workloads](#foreign-architecture-workloads)). For qemu, set `CAKWE_QEMU_<TARGET>_BIN` or put `qemu-<target>-static` in `CAKWE_QEMU_DIR`; without either, the build downloads the pinned Debian `qemu-user-static_7.2+dfsg-7+deb12u18+b3` (bookworm) package, checks its SHA-256, and caches it under `target/qemu-cache` (Debian 13's `qemu-user-static` is a transitional symlink-only package, so it is not used). An `x86_64-*` or `aarch64-*` Rust build fails when it cannot obtain qemu; the `cakwe-vm` and `cakwe-core` libraries never bundle qemu, and any release that ships qemu must include its GPL notice and source offer.
 
-The CLI also embeds the gvproxy network proxy for the build target (pinned `v0.9.1`). Set `CAKWE_GVPROXY_BIN` to embed a local binary instead. Without it, the build downloads the pinned release binary. The build checks its SHA-256. The build caches the binary under `target/gvproxy-cache`. A build for a mapped target fails when it cannot obtain gvproxy. On Unix hosts the supervisor spawns gvproxy for each VM with guest networking enabled. The guest gets a virtio-net interface with DHCP from the proxy. The step monitor reports real network counters. On Windows the VM keeps libkrun TSI networking. The monitor network counters stay at zero there.
+The CLI also embeds the gvproxy network proxy for the build target (pinned `v0.9.1`). Set `CAKWE_GVPROXY_BIN` to embed a local binary instead. Without it, the build downloads the pinned release binary. The build checks its SHA-256. The build caches the binary under `target/gvproxy-cache`. A build for a mapped target fails when it cannot obtain gvproxy. The supervisor spawns gvproxy for each VM with guest networking enabled. The guest gets a virtio-net interface with DHCP from the proxy. The step monitor reports real network counters.
 
 For libkrunfw, the library comes from one of two sources:
 
@@ -317,7 +317,7 @@ Statuses are tracked by Rust target triple. The Build column follows `crates/cak
 | `aarch64-unknown-linux-gnu` | Experimental warning; nested linker below | Guest control server did not answer, cross-built and native alike (600s timeout also failed); workers now surface the early guest boot log (PL011 serial + `loglevel=8`) in the failure tail |
 | `aarch64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
 | `aarch64-apple-darwin` | Experimental warning; the libkrunfw dylib cross-builds on Linux (driver-level, verified), but no full macOS build has run on a Mac | Not tested; no successful runtime test yet |
-| `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` | Experimental warning | Working: boots under WHP and completes the `examples/zig` job (2026-12-11) |
+| `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` | Experimental warning | Working: boots under WHP and completes the `examples/zig` job (2026-12-11). Guest networking now uses virtio-net through gvproxy. That path is not yet re-verified on a Windows host |
 | `aarch64-pc-windows-gnu`, `aarch64-pc-windows-msvc` | Experimental warning; compiles from a cross-build | Not tested |
 | Any other Rust target | Unsupported warning; no libkrunfw source build | No source build or runtime support |
 

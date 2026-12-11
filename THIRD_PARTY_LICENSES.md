@@ -60,7 +60,7 @@ exact version. Record that version next to the release artifacts.
 gvproxy is licensed under **Apache-2.0**. The `cakwe-vm` and `cakwe-core`
 libraries do not build, embed, or bundle gvproxy. The `cakwe` CLI embeds
 one static gvproxy binary for the build target. The supervisor spawns it
-for each VM with guest network access on Unix hosts.
+for each VM with guest network access.
 
 The build uses `CAKWE_GVPROXY_BIN` when it is set. Otherwise it downloads
 the pinned gvproxy release binary, verifies its SHA-256, and caches it

@@ -92,14 +92,15 @@ impl CakweBuilder {
         self
     }
 
-    /// Set the guest network proxy binary for Unix hosts.
+    /// Set the guest network proxy binary.
     ///
     /// The application owns this payload. `cakwe-core` does not build or
-    /// bundle the proxy. On a Unix host the supervisor spawns this
-    /// `gvproxy` binary for each VM with guest network access enabled.
+    /// bundle the proxy. The supervisor spawns this `gvproxy` binary
+    /// for each VM with guest network access enabled.
     /// The VM worker attaches a virtio-net device backed by it.
     /// Without a value the supervisor reads `CAKWE_GVPROXY_BIN`, then a
-    /// `gvproxy` binary on `PATH`. The last call wins.
+    /// `gvproxy` binary on `PATH`. The binary is `gvproxy.exe` on Windows.
+    /// The last call wins.
     pub fn gvproxy_bin(mut self, binary: impl Into<PathBuf>) -> Self {
         self.gvproxy_bin = Some(binary.into());
         self
