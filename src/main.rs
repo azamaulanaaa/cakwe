@@ -603,8 +603,9 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
         VolumeCommand::Export { name, dir } => {
             let name: VolumeName = name.parse()?;
             let manager = build_cakwe_with_progress(cli, true, logging::progress_sink(None))?;
-            let exported = manager.export_volume(&name, dir).await?;
+            let exported = manager.export_volume(&name, dir).await;
             logging::emit_progress_finish(None);
+            let exported = exported?;
             if exported.skipped > 0 {
                 logging::emit_export_skipped_warning(None, exported.skipped);
             }

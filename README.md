@@ -204,7 +204,7 @@ The server writes one log line per event to standard error. Each line holds a ti
 
 Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `--verbose`.
 
-Pull and first-run preparation print progress to standard error: each layer shows one status line (state, percent, sizes), updated in place on a terminal and shown as finished lines only in a pipe or CI log. Standard output keeps the result lines. Use `--verbose` to show cached layers and disk details.
+Pull and first-run preparation print progress to standard error: each layer shows one status line (state, byte counts), updated in place on a terminal and shown as finished lines only in a pipe or CI log. On a terminal, each animated bar shows the done and total byte counts after the bar. Standard output keeps the result lines. Use `--verbose` to show cached layers and disk details.
 
 The client writes each app line to standard error with the `[cakwe]` prefix. Guest output and result lines stay on standard output. `RUST_LOG` sets the diagnostic filter: the client default is `warn`. A client `RUST_LOG` value with no `cakwe::ui` directive gains `cakwe::ui=trace`, so the app lines stay. Set `cakwe::ui=off` in `RUST_LOG` to hide the app lines. Set `cakwe::ui=error` to show errors only. The server uses `RUST_LOG` as set, with no added directive.
 

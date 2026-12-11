@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use cakwe_progress::{ProgressEvent, SnapshotProgressThrottle};
+use cakwe_progress::ProgressEvent;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 /// The layer label column width. Each layer colon sits after this
@@ -76,14 +76,6 @@ struct State {
     queued: Option<QueuedState>,
     /// The queued display finished flag for this run.
     queued_done: bool,
-    /// The disk conversion start line was printed in a plain log.
-    disk_convert_announced: bool,
-    /// The gate for later disk conversion lines in a plain log.
-    disk_convert_throttle: SnapshotProgressThrottle,
-    /// The export start line was printed in a plain log.
-    export_announced: bool,
-    /// The gate for later export lines in a plain log.
-    export_throttle: SnapshotProgressThrottle,
 }
 
 /// The state of one queued admission wait.
@@ -959,6 +951,20 @@ impl TerminalProgress {
                 self.report_transient(progress, state);
                 return;
             }
+            if let UiProgress::LayerDownloadStarted {
+                digest, size_bytes, ..
+            } = progress
+            {
+                let key = BarKey::LayerDownload(digest.clone());
+                self.upsert_bar(
+                    state,
+                    key,
+                    layer_line(digest, "downloading"),
+                    0,
+                    *size_bytes,
+                );
+                return;
+            }
             if let UiProgress::LayerExtractStarted { index, digest, .. } = progress {
                 if is_internal_layer(state, *index) && !self.verbose {
                     return;
@@ -1045,8 +1051,11 @@ impl TerminalProgress {
     }
 
     /// Create one bar or update one bar in place.
+    ///
+    /// The message after the bar shows the done byte count over the
+    /// total byte count. The bar shows no percent.
     fn upsert_bar(&self, state: &mut State, key: BarKey, prefix: String, done: u64, total: u64) {
-        let message = progress_value(done, total);
+        let message = format_byte_values(done, total);
         if let Some(bar) = state.bars.get(&key) {
             bar.set_style(bar_style());
             bar.set_length(total);
@@ -1108,6 +1117,9 @@ fn queued_bar_style() -> ProgressStyle {
 
 /// Return the style for one animated bar.
 ///
+/// The template shows the prefix, the bar, and the message. The
+/// message after the bar shows the done byte count over the total
+/// byte count.
 /// The style uses ASCII characters only. The library computes the
 /// bar width from the terminal width and the template text.
 fn bar_style() -> ProgressStyle {
@@ -1267,13 +1279,21 @@ fn percent(done: u64, total: u64) -> u64 {
     u64::try_from(value.min(100)).unwrap_or(100)
 }
 
+/// Format the done byte count over the total byte count.
+fn format_byte_values(done: u64, total: u64) -> String {
+    format!(
+        "{}/{}",
+        crate::table::human_bytes(done),
+        crate::table::human_bytes(total)
+    )
+}
+
 /// Format one progress value as percent and done over total.
 fn progress_value(done: u64, total: u64) -> String {
     format!(
-        "{}% {}/{}",
+        "{}% {}",
         percent(done, total),
-        crate::table::human_bytes(done),
-        crate::table::human_bytes(total)
+        format_byte_values(done, total)
     )
 }
 
@@ -1312,9 +1332,9 @@ fn event_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Stri
 /// Format the finished lines for one event.
 ///
 /// The function updates the base layer count for agent detection.
-/// Snapshot byte progress returns a line. Disk convert and export
-/// return a line on the first event and then periodically. Layer
-/// byte progress returns no lines.
+/// Snapshot byte progress returns a line. Layer byte progress,
+/// disk conversion byte progress, and export byte progress return
+/// no lines. The animated bars show those stages in a terminal.
 fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<String> {
     match event {
         UiProgress::PullStarted { reference } => vec![format!(
@@ -1411,50 +1431,8 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 vec![layer_line(digest, "extract complete")]
             }
         }
-        UiProgress::DiskConvertProgress {
-            done_bytes,
-            total_bytes,
-        } => {
-            if *total_bytes > 0 && *done_bytes >= *total_bytes {
-                Vec::new()
-            } else if !state.disk_convert_announced {
-                state.disk_convert_announced = true;
-                state.disk_convert_throttle = SnapshotProgressThrottle::new();
-                vec![format!(
-                    "[cakwe] disk: converting {}",
-                    progress_value(*done_bytes, *total_bytes)
-                )]
-            } else if state.disk_convert_throttle.should_report(*done_bytes) {
-                vec![format!(
-                    "[cakwe] disk: converting {}",
-                    progress_value(*done_bytes, *total_bytes)
-                )]
-            } else {
-                Vec::new()
-            }
-        }
-        UiProgress::ExportProgress {
-            done_bytes,
-            total_bytes,
-        } => {
-            if *total_bytes > 0 && *done_bytes >= *total_bytes {
-                Vec::new()
-            } else if !state.export_announced {
-                state.export_announced = true;
-                state.export_throttle = SnapshotProgressThrottle::new();
-                vec![format!(
-                    "[cakwe] export: exporting {}",
-                    progress_value(*done_bytes, *total_bytes)
-                )]
-            } else if state.export_throttle.should_report(*done_bytes) {
-                vec![format!(
-                    "[cakwe] export: exporting {}",
-                    progress_value(*done_bytes, *total_bytes)
-                )]
-            } else {
-                Vec::new()
-            }
-        }
+        UiProgress::DiskConvertProgress { .. } => Vec::new(),
+        UiProgress::ExportProgress { .. } => Vec::new(),
         UiProgress::DiskStored {
             virtual_bytes,
             stored_bytes,
@@ -1541,9 +1519,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        BarKey, Mode, State, UiProgress, display_reference, event_lines, format_queued_elapsed,
-        format_queued_final_line, format_queued_line, layer_line, percent, pinned_lines,
-        progress_value, repository, select_mode, short_digest, snapshot_progress_line,
+        BarKey, Mode, State, UiProgress, display_reference, event_lines, format_byte_values,
+        format_queued_elapsed, format_queued_final_line, format_queued_line, layer_line, percent,
+        pinned_lines, progress_value, repository, select_mode, short_digest,
+        snapshot_progress_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1730,6 +1709,13 @@ mod tests {
         assert_eq!(percent(99, 10), 100);
         assert_eq!(progress_value(5, 10), "50% 5B/10B");
         assert_eq!(progress_value(1024, 2048), "50% 1.00KiB/2.00KiB");
+    }
+
+    #[test]
+    fn format_byte_values_show_done_over_total() {
+        assert_eq!(format_byte_values(5, 10), "5B/10B");
+        assert_eq!(format_byte_values(1024, 2048), "1.00KiB/2.00KiB");
+        assert_eq!(format_byte_values(0, 0), "0B/0B");
     }
 
     #[test]
@@ -2076,12 +2062,80 @@ mod tests {
         if let Some(bar) = bar {
             assert_eq!(bar.position(), 5, "the bar must track the done count");
             assert_eq!(bar.length(), Some(10), "the bar must track the total count");
-            assert_eq!(bar.message().as_str(), "50% 5B/10B");
+            assert_eq!(bar.message().as_str(), "5B/10B");
             assert_eq!(
                 bar.prefix().as_str(),
                 layer_line(LAYER, "downloading").as_str()
             );
         }
+    }
+
+    #[test]
+    fn a_download_start_creates_the_bar_in_animated_mode() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::LayerDownloadStarted {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+        });
+        let key = BarKey::LayerDownload(LAYER.to_owned());
+        let bar = bar(&renderer, &key);
+        assert!(bar.is_some(), "the download bar must exist at the start");
+        if let Some(bar) = bar {
+            assert_eq!(bar.position(), 0, "the bar must start at zero");
+            assert_eq!(bar.length(), Some(10), "the bar must carry the layer size");
+            assert_eq!(bar.message().as_str(), "0B/10B");
+            assert_eq!(
+                bar.prefix().as_str(),
+                layer_line(LAYER, "downloading").as_str()
+            );
+        }
+        assert!(
+            renderer.captured_lines().is_empty(),
+            "an animated start must pin no line"
+        );
+    }
+
+    #[test]
+    fn a_download_finish_clears_the_bar_and_pins_the_complete_line() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::LayerDownloadStarted {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+        });
+        renderer.report_progress(&UiProgress::LayerDownloaded {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+            elapsed_ms: 0,
+        });
+        assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
+        assert_eq!(
+            renderer.captured_lines(),
+            [layer_line(LAYER, "download complete (10B)")],
+            "the finished bar must carry the pinned line"
+        );
+    }
+
+    #[test]
+    fn a_download_start_pins_the_pulling_line_in_plain_mode() {
+        let plain = super::TerminalProgress::with_mode(super::Mode::Plain, false);
+        plain.report_progress(&UiProgress::LayerDownloadStarted {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+        });
+        assert_eq!(bar_count(&plain), 0, "plain mode must create no bar");
+        assert_eq!(
+            plain.captured_lines(),
+            [layer_line(LAYER, "pulling fs layer (10B)")],
+            "plain mode must pin the pulling line"
+        );
     }
 
     #[test]
@@ -2171,65 +2225,40 @@ mod tests {
     }
 
     #[test]
-    fn plain_logs_repeat_convert_and_export_progress_periodically() {
+    fn plain_convert_and_export_progress_pin_no_lines() {
         let mut state = State::default();
-        let convert = UiProgress::DiskConvertProgress {
-            done_bytes: 50,
-            total_bytes: 100,
-        };
-        assert_eq!(
-            event_lines(&convert, &mut state, false),
-            ["[cakwe] disk: converting 50% 50B/100B"]
-        );
-        assert!(
-            event_lines(&convert, &mut state, false).is_empty(),
-            "the convert line must wait for the next report"
-        );
-        let convert_later = UiProgress::DiskConvertProgress {
-            done_bytes: 16 * 1024 * 1024,
-            total_bytes: 32 * 1024 * 1024,
-        };
-        assert_eq!(
-            event_lines(&convert_later, &mut state, false),
-            ["[cakwe] disk: converting 50% 16.00MiB/32.00MiB"]
-        );
-        let convert_done = UiProgress::DiskConvertProgress {
-            done_bytes: 32 * 1024 * 1024,
-            total_bytes: 32 * 1024 * 1024,
-        };
-        assert!(
-            event_lines(&convert_done, &mut state, false).is_empty(),
-            "the convert finish must follow without a progress line"
-        );
-
-        let export = UiProgress::ExportProgress {
-            done_bytes: 1024,
-            total_bytes: 2048,
-        };
-        assert_eq!(
-            event_lines(&export, &mut state, false),
-            ["[cakwe] export: exporting 50% 1.00KiB/2.00KiB"]
-        );
-        assert!(
-            event_lines(&export, &mut state, false).is_empty(),
-            "the export line must wait for the next report"
-        );
-        let export_later = UiProgress::ExportProgress {
-            done_bytes: 16 * 1024 * 1024,
-            total_bytes: 32 * 1024 * 1024,
-        };
-        assert_eq!(
-            event_lines(&export_later, &mut state, false),
-            ["[cakwe] export: exporting 50% 16.00MiB/32.00MiB"]
-        );
-        let export_done = UiProgress::ExportProgress {
-            done_bytes: 32 * 1024 * 1024,
-            total_bytes: 32 * 1024 * 1024,
-        };
-        assert!(
-            event_lines(&export_done, &mut state, false).is_empty(),
-            "the export finish must follow without a progress line"
-        );
+        let events = [
+            UiProgress::DiskConvertProgress {
+                done_bytes: 50,
+                total_bytes: 100,
+            },
+            UiProgress::DiskConvertProgress {
+                done_bytes: 16 * 1024 * 1024,
+                total_bytes: 32 * 1024 * 1024,
+            },
+            UiProgress::DiskConvertProgress {
+                done_bytes: 32 * 1024 * 1024,
+                total_bytes: 32 * 1024 * 1024,
+            },
+            UiProgress::ExportProgress {
+                done_bytes: 1024,
+                total_bytes: 2048,
+            },
+            UiProgress::ExportProgress {
+                done_bytes: 16 * 1024 * 1024,
+                total_bytes: 32 * 1024 * 1024,
+            },
+            UiProgress::ExportProgress {
+                done_bytes: 32 * 1024 * 1024,
+                total_bytes: 32 * 1024 * 1024,
+            },
+        ];
+        for event in &events {
+            assert!(
+                event_lines(event, &mut state, false).is_empty(),
+                "plain progress must pin no line: {event:?}"
+            );
+        }
     }
 
     #[test]
@@ -2249,6 +2278,11 @@ mod tests {
                 bar.prefix().as_str(),
                 "[cakwe] snapshot /data: copying",
                 "the bar must name the stage and the snapshot"
+            );
+            assert_eq!(
+                bar.message().as_str(),
+                "0B/2.00KiB",
+                "the bar must show the done byte count over the total byte count after the bar"
             );
         }
         assert!(
