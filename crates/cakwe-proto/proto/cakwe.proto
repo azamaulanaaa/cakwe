@@ -102,6 +102,8 @@ message Step {
   optional string cwd = 5;
   optional uint64 timeout_millis = 6;
   repeated VolumeMount volumes = 7;
+  // Guest network state for this step only. Absent keeps the job state.
+  optional bool network = 8;
 }
 
 // One step with the name from the client configuration. The name is

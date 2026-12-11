@@ -91,7 +91,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 
 Run these from the repository root. The job's `data: .` entry snapshots the directory containing the YAML file (`examples/zig/`), so copy that whole directory — not just the YAML — when adapting the example. The docs step's “See README.md” comment refers to `examples/zig/README.md`.
 
-Each step sets exactly one of `run` (a shell script) or `cmd` (an argument list; the program is the first element). Steps may also set `env`, `env_unset`, `cwd`, `timeout`, and `volumes`. The job level may also set `cwd` (the default for steps without one), `env_unset`, `data`, and `volumes`. A missing volume is created before the job starts; `size` sets a new volume's virtual size, and an existing volume with a different size is an error.
+Each step sets exactly one of `run` (a shell script) or `cmd` (an argument list; the program is the first element). Steps may also set `env`, `env_unset`, `cwd`, `timeout`, `volumes`, and `network`. A step `network` value overrides the job network state for that step only. The next step receives the job value again. The job level may also set `cwd` (the default for steps without one), `env_unset`, `data`, and `volumes`. A missing volume is created before the job starts; `size` sets a new volume's virtual size, and an existing volume with a different size is an error.
 
 Each `data` entry sets `dir` (a host directory) and `path` (an absolute guest mount path). A relative `dir` resolves against the configuration file's directory — against the current directory with `--file -`; an absolute `dir` is valid.
 

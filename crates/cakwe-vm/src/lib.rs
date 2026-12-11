@@ -148,6 +148,8 @@ pub mod error;
 pub mod exec;
 mod network_proxy;
 pub mod state;
+#[cfg(windows)]
+mod suspend;
 pub mod vm;
 #[cfg(windows)]
 pub mod winclient;

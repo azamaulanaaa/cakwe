@@ -86,6 +86,7 @@ impl CakweBuilder {
     /// at boot. [`crate::Job::network`] with [`Network::Disabled`] also
     /// disables network access for one job. [`Network::Disabled`] on this
     /// manager wins against [`Network::Enabled`] in [`crate::Job`].
+    /// This manager value also wins against an enabled step value.
     /// Code cannot change this value for a running VM. The last call wins.
     pub fn network(mut self, network: Network) -> Self {
         self.network = Some(network);

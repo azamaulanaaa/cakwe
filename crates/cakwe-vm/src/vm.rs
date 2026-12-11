@@ -223,6 +223,35 @@ impl Vm {
         u64::from(self.memory_mib).saturating_mul(1024 * 1024)
     }
 
+    /// Freeze the guest network proxy process, when one runs.
+    ///
+    /// Guest networking stops while the proxy stays frozen. The guest
+    /// keeps its address. The call does nothing when the VM runs
+    /// without a network proxy.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when the freeze call fails.
+    pub fn freeze_network_proxy(&self) -> Result<()> {
+        match &self._network_proxy {
+            Some(proxy) => proxy.freeze(),
+            None => Ok(()),
+        }
+    }
+
+    /// Resume the guest network proxy process after
+    /// [`Self::freeze_network_proxy`].
+    ///
+    /// The call does nothing when the VM runs without a network proxy.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when the resume call fails.
+    pub fn resume_network_proxy(&self) -> Result<()> {
+        match &self._network_proxy {
+            Some(proxy) => proxy.resume(),
+            None => Ok(()),
+        }
+    }
+
     /// Start a guest process with pipe stdio.
     ///
     /// The returned [`GuestProcess`] carries a signal pipe. Use

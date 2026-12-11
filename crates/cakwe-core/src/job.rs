@@ -18,10 +18,11 @@ use cakwe_image::Platform;
 use crate::monitoring::{JobReport, StepReport};
 use crate::resource::{ImageId, VolumeName};
 
-/// Guest network access at VM boot.
+/// Guest network access for a VM or for one step.
 ///
-/// The default is [`Network::Enabled`]. A VM reads the value at boot.
-/// Code cannot change the value for a running VM.
+/// The default is [`Network::Enabled`]. A VM reads the job value at boot.
+/// A step value applies at step run time. The session freezes or resumes
+/// the guest network proxy on the host to apply a step value.
 ///
 /// The core crate defines the enum. The VM crate defines a matching enum
 /// for the VM builder. The manager converts the value at the crate boundary.
@@ -145,11 +146,12 @@ pub struct Job {
     pub resources: Resources,
     /// Guest network access in the job VM.
     ///
-    /// The VM reads this value at boot. The value applies to every step.
-    /// Code cannot change this value for a running VM.
+    /// The VM reads this value at boot. The value is the default for
+    /// every step. A step value overrides this value for that step
+    /// only.
     /// [`crate::CakweBuilder::network`] with [`Network::Disabled`] disables
-    /// network access for every job. That setting wins against
-    /// [`Network::Enabled`] in this field.
+    /// network access for every job. That setting also wins against an
+    /// enabled step value.
     pub network: Network,
 }
 
@@ -321,6 +323,12 @@ pub struct Step {
     /// VM. Mounting happens inside the guest with the injected agent, so the
     /// image needs no tools, and a distroless image works.
     pub volumes: Vec<VolumeMount>,
+    /// The guest network state for this step only.
+    ///
+    /// The value overrides the job network state for this step. The
+    /// next step receives the job value again. `None` keeps the job
+    /// value for this step.
+    pub network: Option<Network>,
 }
 
 impl Step {
@@ -413,6 +421,16 @@ impl Step {
     /// [`VolumeMount::size`] call.
     pub fn volume(mut self, mount: VolumeMount) -> Self {
         self.volumes.push(mount);
+        self
+    }
+
+    /// Set the guest network state for this step only.
+    ///
+    /// Without a call, the step keeps the job network state. The
+    /// value overrides the job network state for this step. The
+    /// next step receives the job value again. The last call wins.
+    pub fn network(mut self, network: Network) -> Self {
+        self.network = Some(network);
         self
     }
 }
@@ -826,6 +844,26 @@ mod tests {
         assert_eq!(Job::new("alpine:3.20").network, Network::Enabled);
         assert_eq!(Job::default().network, Network::Enabled);
         assert!(Job::new("alpine:3.20").network.is_enabled());
+    }
+
+    #[test]
+    fn step_network_is_unset_by_default() {
+        assert_eq!(Step::new("true").network, None);
+    }
+
+    #[test]
+    fn step_network_last_call_wins() {
+        assert_eq!(
+            Step::new("true").network(Network::Disabled).network,
+            Some(Network::Disabled)
+        );
+        assert_eq!(
+            Step::new("true")
+                .network(Network::Disabled)
+                .network(Network::Enabled)
+                .network,
+            Some(Network::Enabled)
+        );
     }
 
     #[test]

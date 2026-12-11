@@ -383,6 +383,7 @@ dependencies = [
  "krun-init-common",
  "libc",
  "libkrun",
+ "nix 0.31.4",
  "serde",
  "serde_json",
  "socket2",

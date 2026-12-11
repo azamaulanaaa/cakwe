@@ -821,6 +821,7 @@ impl Cakwe {
         )
         .await?;
         let network = self.network;
+        let network_default = network.is_enabled();
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -831,6 +832,7 @@ impl Cakwe {
                 job_volumes: Vec::new(),
                 snapshots: attached_snapshots,
                 network,
+                network_default,
                 resources: Resources::default(),
                 env: SessionEnv::default(),
                 admission: permit,
@@ -924,6 +926,7 @@ impl Cakwe {
             job_volumes,
             snapshots,
             network,
+            network_default,
             resources,
             env,
             admission,
@@ -974,6 +977,7 @@ impl Cakwe {
                 lower_devices,
                 admission,
                 cancel,
+                network_default,
             },
             env,
             prepared.workload.clone(),
@@ -1001,8 +1005,9 @@ impl Cakwe {
     /// [`Step::env_unset`] removes the value below it for that step only.
     /// A name in [`Job::env_unset`] removes the value from every step.
     ///
-    /// The job VM gets guest network access only if the job enables network
-    /// access and the manager enables network access.
+    /// The job VM gets guest network access only if the manager enables
+    /// network access. The job value gives the default for every step.
+    /// A step value overrides the job default for that step only.
     ///
     /// Use [`RunOptions::image_id`] to run an already indexed image without
     /// a registry request.
@@ -1033,8 +1038,9 @@ impl Cakwe {
     /// boot and mounted for the whole job. The caller must keep each spool
     /// file until this call returns.
     ///
-    /// The job VM gets guest network access only if the job enables network
-    /// access and the manager enables network access.
+    /// The job VM gets guest network access only if the manager enables
+    /// network access. The job value gives the default for every step.
+    /// A step value overrides the job default for that step only.
     ///
     /// # Errors
     ///
@@ -1103,7 +1109,14 @@ impl Cakwe {
             env: job.env.clone(),
             env_unset: job.env_unset.clone(),
         };
-        let network = Network::from_enabled(self.network.is_enabled() && job.network.is_enabled());
+        let network_default = self.network.is_enabled() && job.network.is_enabled();
+        let step_enables_network = job
+            .steps
+            .iter()
+            .any(|step| step.network == Some(Network::Enabled));
+        let network = Network::from_enabled(
+            network_default || (self.network.is_enabled() && step_enables_network),
+        );
         let on_output: Option<OutputCallback> = on_output.map(|callback| {
             Arc::new(Mutex::new(Some(
                 Box::new(callback) as Box<dyn FnMut(StepOutputChunk) + Send>
@@ -1117,6 +1130,7 @@ impl Cakwe {
                 job_volumes: job.volumes.clone(),
                 env,
                 network,
+                network_default,
                 resources: job.resources,
                 permit,
                 requests,
@@ -1152,6 +1166,7 @@ impl Cakwe {
             job_volumes,
             env,
             network,
+            network_default,
             resources,
             permit,
             requests,
@@ -1193,6 +1208,7 @@ impl Cakwe {
                     job_volumes,
                     snapshots: attached_snapshots,
                     network,
+                    network_default,
                     resources,
                     env,
                     admission: permit,
@@ -1468,6 +1484,8 @@ struct ExecuteRequest {
     job_volumes: Vec<VolumeMount>,
     env: SessionEnv,
     network: Network,
+    /// The job default network state for the steps.
+    network_default: bool,
     resources: Resources,
     permit: AdmissionPermit,
     requests: Vec<volume::VolumeRequest>,
@@ -1486,6 +1504,8 @@ struct SessionStart<'a> {
     snapshots: Vec<snapshot::AttachedSnapshot>,
     /// Guest network access in the VM at boot.
     network: Network,
+    /// The default network state the steps restore after each step.
+    network_default: bool,
     /// The VM resource limits.
     resources: Resources,
     env: SessionEnv,

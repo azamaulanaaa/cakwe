@@ -428,6 +428,13 @@ pub struct CakweConfigStep {
     /// The volumes to mount for this step.
     #[serde(default)]
     pub volumes: Vec<VolumeMount>,
+    /// The guest network state for this step only.
+    ///
+    /// The value overrides the job network state for this step. The
+    /// next step receives the job value again. A missing value keeps
+    /// the job value for this step.
+    #[serde(default)]
+    pub network: Option<bool>,
 }
 
 /// Read an environment mapping as name and value pairs.

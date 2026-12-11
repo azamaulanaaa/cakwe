@@ -92,6 +92,68 @@ impl NetworkProxy {
     pub(crate) fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+
+    /// Freeze the proxy process. The guest keeps its address. No frame
+    /// crosses the proxy until [`Self::resume`] runs.
+    ///
+    /// Frames the guest sends while frozen stay in the host socket
+    /// buffer. The buffer is bounded by the host socket limit.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when the freeze call fails.
+    pub(crate) fn freeze(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            signal_process(self.child.id(), nix::sys::signal::Signal::SIGSTOP, "freeze")
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, AsRawHandle};
+
+            crate::suspend::suspend_process(self.child.as_handle().as_raw_handle())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(())
+        }
+    }
+
+    /// Resume the proxy process after [`Self::freeze`].
+    ///
+    /// Frames queued during the freeze cross the proxy again.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] when the resume call fails.
+    pub(crate) fn resume(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            signal_process(self.child.id(), nix::sys::signal::Signal::SIGCONT, "resume")
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, AsRawHandle};
+
+            crate::suspend::resume_process(self.child.as_handle().as_raw_handle())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// Send one signal to one proxy child process.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Io`] when the signal fails.
+#[cfg(unix)]
+fn signal_process(pid: u32, signal: nix::sys::signal::Signal, action: &str) -> Result<()> {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal).map_err(|error| {
+        Error::Io(std::io::Error::other(format!(
+            "the network proxy {action} signal failed: {error}"
+        )))
+    })
 }
 
 impl Drop for NetworkProxy {
@@ -214,6 +276,44 @@ mod tests {
     fn a_short_socket_path_is_valid() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let text = validate_socket_path(Path::new("/tmp/net.sock"))?;
         assert_eq!(text, "/tmp/net.sock");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_continues_a_frozen_child() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let child = Command::new("sleep").arg("30").spawn()?;
+        let pid = child.id();
+        let proxy = NetworkProxy {
+            child,
+            socket_path: PathBuf::from("/tmp/net.sock"),
+            _directory: tempfile::tempdir()?,
+        };
+        // Signal delivery is asynchronous. Poll the child state with
+        // a deadline instead of reading it once.
+        let is_stopped = |pid: u32| -> std::result::Result<bool, Box<dyn std::error::Error>> {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+            let line = status
+                .lines()
+                .find(|line| line.starts_with("State:"))
+                .ok_or("the child status must name a state")?;
+            Ok(line.contains("\tT"))
+        };
+        let wait_stopped =
+            |pid: u32, want: bool| -> std::result::Result<(), Box<dyn std::error::Error>> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while is_stopped(pid)? != want {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!("the child state must reach stopped={want}").into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(())
+            };
+        proxy.freeze()?;
+        wait_stopped(pid, true)?;
+        proxy.resume()?;
+        wait_stopped(pid, false)?;
         Ok(())
     }
 

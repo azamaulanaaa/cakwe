@@ -6,8 +6,23 @@ rust-version = "1.89"
 description = "Boots libkrun VMs and runs guest commands through a vsock-to-AF_UNIX-socket control channel, from a supervised worker process"
 license = "MIT OR Apache-2.0"
 
-[lints]
-workspace = true
+# A copy of the workspace lint set with one change: unsafe_code is
+# deny here, not forbid. The Windows suspend file (src/suspend.rs)
+# is the one place with unsafe code. Every other module stays free
+# of unsafe code.
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
 
 [dependencies]
 krun = { package = "libkrun", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef", features = ["blk", "net"] }
@@ -17,6 +32,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["process", "signal"] }
 
 # Windows host side: upstream krun-init-blob's host controller is Unix-only,
 # so the Windows client speaks the same wire protocol (krun-init-common)

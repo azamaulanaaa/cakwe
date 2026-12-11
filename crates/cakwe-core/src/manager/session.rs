@@ -118,6 +118,8 @@ pub struct VmSession {
     _admission: crate::admission::AdmissionPermit,
     /// The cancel token for the steps of this session, when set.
     cancel: Option<CancelToken>,
+    /// The default network state the steps restore after each step.
+    network_default: bool,
 }
 
 /// The disks attached to one session.
@@ -137,6 +139,8 @@ pub(crate) struct SessionDisks {
     pub(crate) admission: crate::admission::AdmissionPermit,
     /// The cancel token for the session steps, when the caller set one.
     pub(crate) cancel: Option<CancelToken>,
+    /// The default network state the steps restore after each step.
+    pub(crate) network_default: bool,
 }
 
 impl VmSession {
@@ -162,6 +166,7 @@ impl VmSession {
             lower_devices,
             admission,
             cancel,
+            network_default,
         } = disks;
         // Check the image and session layers here. A job with no steps
         // then still reports an invalid name or value instead of a silent
@@ -210,6 +215,7 @@ impl VmSession {
             _directory: directory,
             _admission: admission,
             cancel,
+            network_default,
         };
         session.monitor.set_host_disks(host_starts);
         // Compose the root first. The guest boots the blank upper disk.
@@ -226,6 +232,13 @@ impl VmSession {
         }
         session.mount_snapshots()?;
         session.mount_job_volumes()?;
+        // A default-off session freezes the proxy before the first
+        // step. The freeze does nothing when no proxy runs.
+        if !session.network_default
+            && let Some(vm) = session.vm.as_ref()
+        {
+            vm.freeze_network_proxy()?;
+        }
         Ok(session)
     }
 
@@ -471,6 +484,11 @@ impl VmSession {
     /// values apply only to this step. The next step receives the session
     /// (and image) value again, and no step changes the session layer.
     ///
+    /// A step network value overrides the job default for this step
+    /// only. The session freezes or resumes the guest network proxy on
+    /// the host. The next step receives the job value again. The
+    /// session restores the job value after the step on every path.
+    ///
     /// Monitoring takes one snapshot before the mounts.
     /// Monitoring takes one snapshot after the step run and before the unmounts.
     /// A sampler polls guest stats during the step run on a second control handle.
@@ -491,6 +509,8 @@ impl VmSession {
     /// Returns [`crate::Error`] when the guest cannot mount a volume.
     /// Returns [`crate::Error`] when the guest cannot unmount a volume.
     /// Returns [`crate::Error::Cancelled`] when a holder cancelled the token.
+    /// Returns [`crate::Error`] when the guest network proxy cannot be
+    /// frozen or resumed for the step.
     /// Returns [`crate::Error`] when a file operation fails.
     /// Returns [`crate::Error`] when the VM stage fails.
     /// Returns [`crate::Error`] when an output reader thread stops early.
@@ -581,6 +601,18 @@ impl VmSession {
             mounted.push(mount);
         }
 
+        // The step network value overrides the job default for this
+        // step only. A failed toggle fails the step before it runs.
+        // The restore after the step puts the job default back.
+        let effective_network = step
+            .network
+            .map_or(self.network_default, |network| network.is_enabled());
+        if let Err(error) = self.apply_network(effective_network) {
+            let _ = unmount_all(vm, &mounted, self.cancel.as_ref());
+            self.monitor.clear_current_step();
+            return Err(error);
+        }
+
         let sampler = start_sampler(
             vm,
             &paths,
@@ -599,6 +631,7 @@ impl VmSession {
         );
         stop_sampler(sampler, &mut self.monitor);
         self.last_emitted_key = self.monitor.samples().last().map(sample_line_key);
+        let restored = self.apply_network(self.network_default);
 
         // The after snapshot runs while the step mounts stay mounted.
         // A failed after snapshot keeps the step result.
@@ -620,7 +653,7 @@ impl VmSession {
             None
         };
 
-        let unmounted = unmount_all(vm, &mounted, self.cancel.as_ref());
+        let unmounted = unmount_all(vm, &mounted, self.cancel.as_ref()).and(restored);
 
         if matches!((&result, &unmounted), (Ok(_), Ok(()))) {
             let time_taken = step_started_at.elapsed();
@@ -634,6 +667,25 @@ impl VmSession {
             (Ok(_), Err(error)) => Err(error),
             (Err(error), _) => Err(error),
         }
+    }
+
+    /// Apply one network state to the guest network proxy.
+    ///
+    /// The call does nothing when the VM runs without a proxy. The
+    /// caller passes `true` to resume the proxy. The caller passes
+    /// `false` to freeze the proxy.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
+    /// Returns [`crate::Error`] when the VM stage fails.
+    fn apply_network(&self, enabled: bool) -> Result<()> {
+        let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
+        if enabled {
+            vm.resume_network_proxy()?;
+        } else {
+            vm.freeze_network_proxy()?;
+        }
+        Ok(())
     }
 
     /// Pause the VM.

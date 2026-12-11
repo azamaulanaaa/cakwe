@@ -375,10 +375,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         &job.image,
         u64::try_from(job.steps.len()).unwrap_or(u64::MAX),
     );
+    // The job network state stays on the job. The manager gate keeps
+    // its default here so a step can enable network in a default-off
+    // job. The core combines the manager gate with the job state.
     let mut builder = Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
-        .network(job.network)
         .progress(logging::progress_sink(Some(span.clone())));
     if let Some(binary) = cli.gvproxy_bin() {
         builder = builder.gvproxy_bin(binary);

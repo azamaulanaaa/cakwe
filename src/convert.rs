@@ -137,6 +137,9 @@ fn step_from_config(
     for volume in step.volumes {
         core_step = core_step.volume(volume_from_config(volume)?);
     }
+    if let Some(enabled) = step.network {
+        core_step = core_step.network(Network::from_enabled(enabled));
+    }
 
     Ok(core_step)
 }
@@ -565,6 +568,7 @@ steps:
     cmd: ["true"]
     cwd: /other
     timeout: "5s"
+    network: false
     volumes:
       - name: cargo-cache
         path: /cache
@@ -583,6 +587,15 @@ steps:
         assert_eq!(job.steps[0].timeout, Some(Duration::from_secs(600)));
         assert_eq!(job.steps[1].cwd.as_deref(), Some("/other"));
         assert_eq!(job.steps[1].timeout, Some(Duration::from_secs(5)));
+        assert_eq!(
+            job.steps[0].network, None,
+            "the first step inherits the job network"
+        );
+        assert_eq!(
+            job.steps[1].network,
+            Some(cakwe_core::Network::Disabled),
+            "the second step disables network for itself only"
+        );
         assert_eq!(job.snapshots.len(), 1);
         assert_eq!(job.snapshots[0].path, "/data");
         assert!(job.snapshots[0].spool.is_file(), "the spool file exists");

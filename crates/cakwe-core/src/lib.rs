@@ -84,12 +84,14 @@
 //!
 //! # Network
 //!
-//! Guest network access is set at VM boot. The setting applies to every
-//! step in the VM. Code cannot change the setting for a running VM.
+//! Guest network access is set at VM boot. A step can override the
+//! job value for that step only. The session freezes or resumes the
+//! guest network proxy on the host to apply the override. Code cannot
+//! change the manager setting for a running VM.
 //! [`CakweBuilder::network`] with [`Network::Disabled`] disables network
-//! access for every VM on one manager. [`Job::network`] with
-//! [`Network::Disabled`] disables network access for one job.
-//! A VM has network access only if the manager and the job both enable it.
+//! access for every VM on one manager. That manager value also wins
+//! against a step value. [`Job::network`] with [`Network::Disabled`]
+//! disables network access for one job by default.
 //!
 //! # Admission
 //!

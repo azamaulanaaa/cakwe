@@ -159,6 +159,7 @@ fn step_to_proto(step: &Step) -> cakwe_proto::pb::Step {
         cwd: step.cwd.clone(),
         timeout_millis: step.timeout.map(millis),
         volumes: step.volumes.iter().map(volume_mount_to_proto).collect(),
+        network: step.network.map(|network| network.is_enabled()),
     }
 }
 
@@ -185,6 +186,9 @@ fn step_from_proto(step: cakwe_proto::pb::Step) -> Result<Step> {
     }
     for mount in step.volumes {
         core = core.volume(volume_mount_from_proto(mount)?);
+    }
+    if let Some(enabled) = step.network {
+        core = core.network(Network::from_enabled(enabled));
     }
     Ok(core)
 }
@@ -987,9 +991,8 @@ mod tests {
                     .env_unset("CI")
                     .cwd("/work")
                     .timeout(std::time::Duration::from_secs(300))
-                    .volume(
-                        VolumeMount::new(volume, "/cache").size(2 * cakwe_disk::MIN_IMAGE_SIZE),
-                    ),
+                    .volume(VolumeMount::new(volume, "/cache").size(2 * cakwe_disk::MIN_IMAGE_SIZE))
+                    .network(Network::Enabled),
             )
             .network(Network::Disabled);
         let names = ["test".to_owned()];
@@ -1037,6 +1040,7 @@ mod tests {
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume.as_str(), "cargo:test");
         assert_eq!(step.volumes[0].size, Some(2 * cakwe_disk::MIN_IMAGE_SIZE));
+        assert_eq!(step.network, Some(Network::Enabled));
         Ok(())
     }
 

@@ -72,8 +72,6 @@ fn platform_note(state: PlatformState, target: &str) -> &'static str {
                 "no successful build or runtime test yet"
             } else if target == "x86_64-pc-windows-gnu" {
                 "VM boots under WHP on x86_64 and runs steps (gnu target)"
-            } else if target.contains("windows") {
-                "runtime untested"
             } else {
                 "runtime untested"
             }

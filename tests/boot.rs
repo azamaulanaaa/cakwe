@@ -187,6 +187,64 @@ steps:
 
 #[test]
 #[ignore = "requires KVM and network access to a registry"]
+fn step_network_overrides_the_job_default_temporarily() -> TestResult<()> {
+    if !kvm_available() {
+        eprintln!("skip: /dev/kvm is missing");
+        return Ok(());
+    }
+    let (store, cache) = test_dirs("step-network")?;
+    let root = store.parent().ok_or("the store path has no parent")?;
+    let url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.1-x86_64.tar.gz";
+    let probe = |label: &str| {
+        format!(
+            "if curl -fsS --max-time 10 -o /dev/null {url}; then echo NETWORK_LEAK; exit 1; \
+             else echo {label}-offline-ok; fi"
+        )
+    };
+    let online = "curl -fsS -o /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.1-x86_64.tar.gz && echo online-ok";
+
+    // Default on: one isolated step must not reach the network. The
+    // next step gets the job default again.
+    let job_on = root.join("step-network-on.yaml");
+    std::fs::write(
+        &job_on,
+        format!(
+            "version: \"1\"\nimage: alpine:3.22\nsteps:\n  - name: install-curl\n    run: apk add --no-cache curl\n  - name: online\n    run: {online}\n  - name: isolated\n    network: false\n    run: {}\n  - name: online-again\n    run: {online}\n",
+            probe("isolated")
+        ),
+    )?;
+    let args = vec!["--file".to_owned(), job_on.to_string_lossy().into_owned()];
+    let output = run_cakwe(&args, &store, &cache)?;
+    assert_markers(&output, &["online-ok", "isolated-offline-ok"])?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("NETWORK_LEAK"),
+        "the isolated step must not reach the network:\n{stdout}"
+    );
+
+    // Default off: one enabled step reaches the network. The next
+    // step gets the job default again.
+    let job_off = root.join("step-network-off.yaml");
+    std::fs::write(
+        &job_off,
+        format!(
+            "version: \"1\"\nimage: alpine:3.22\nresources:\n  network: false\nsteps:\n  - name: install-curl\n    network: true\n    run: apk add --no-cache curl\n  - name: online\n    network: true\n    run: {online}\n  - name: isolated\n    run: {}\n",
+            probe("default-off")
+        ),
+    )?;
+    let args = vec!["--file".to_owned(), job_off.to_string_lossy().into_owned()];
+    let output = run_cakwe(&args, &store, &cache)?;
+    assert_markers(&output, &["online-ok", "default-off-offline-ok"])?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("NETWORK_LEAK"),
+        "the default-off step must not reach the network:\n{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires KVM and network access to a registry"]
 fn upper_size_gives_capacity_without_a_rootfs_rebuild() -> TestResult<()> {
     if !kvm_available() {
         eprintln!("skip: /dev/kvm is missing");
