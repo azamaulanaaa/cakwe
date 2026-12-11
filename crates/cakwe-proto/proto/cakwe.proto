@@ -157,9 +157,36 @@ message ErrorInfo {
 
 message GetServerInfoRequest {}
 
+// The kind of one embedded payload.
+enum EmbeddedKind {
+  EMBEDDED_KIND_UNSPECIFIED = 0;
+  EMBEDDED_KIND_LIBKRUNFW = 1;
+  EMBEDDED_KIND_KERNEL = 2;
+  EMBEDDED_KIND_QEMU_USER = 3;
+  EMBEDDED_KIND_GVPROXY = 4;
+}
+
+// One payload embedded in the server binary.
+// The target holds the qemu emulated architecture and is empty otherwise.
+// The version is empty for an explicit payload.
+// The detail holds the commit text or the sha256 text.
+// The license holds the license text for the payload kind.
+message EmbeddedPayloadInfo {
+  EmbeddedKind kind = 1;
+  string target = 2;
+  string version = 3;
+  string detail = 4;
+  string license = 5;
+}
+
 message ServerInfoReply {
   string api_version = 1;
   string version = 2;
+  repeated EmbeddedPayloadInfo embedded = 3;
+  // The server platform as `<os>/<arch>`.
+  // The value names the operating system and the architecture of the server process.
+  // An old server sends the empty string.
+  string platform = 4;
 }
 
 // One message in the RunJob client stream. The first message carries

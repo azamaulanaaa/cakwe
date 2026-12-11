@@ -9,6 +9,9 @@
 //!
 //! The formatter stays platform-free. The `clap_long_version` function
 //! appends the host platform line after the formatter output.
+//!
+//! The conversion between the proto kind enum and this kind enum happens at
+//! the server boundary in the `server` module.
 
 /// The kind of one embedded payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

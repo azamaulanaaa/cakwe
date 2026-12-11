@@ -493,6 +493,31 @@ pub(crate) fn validate_snapshot_set(
     Ok(())
 }
 
+/// Convert one embedded payload record to the proto record.
+///
+/// The function is the single server boundary for the kind enum. An
+/// explicit payload sends an empty version text.
+fn embedded_to_proto(entry: &crate::version::EmbeddedVersionInfo<'_>) -> pb::EmbeddedPayloadInfo {
+    let (version, detail) = match entry.provenance {
+        crate::version::Provenance::Pinned { version, detail } => {
+            (version.to_owned(), detail.to_owned())
+        }
+        crate::version::Provenance::Explicit { detail } => (String::new(), detail.to_owned()),
+    };
+    pb::EmbeddedPayloadInfo {
+        kind: match entry.kind {
+            crate::version::EmbeddedKind::Libkrunfw => pb::EmbeddedKind::Libkrunfw as i32,
+            crate::version::EmbeddedKind::Kernel => pb::EmbeddedKind::Kernel as i32,
+            crate::version::EmbeddedKind::QemuUser => pb::EmbeddedKind::QemuUser as i32,
+            crate::version::EmbeddedKind::Gvproxy => pb::EmbeddedKind::Gvproxy as i32,
+        },
+        target: entry.target.to_owned(),
+        version,
+        detail,
+        license: entry.license.to_owned(),
+    }
+}
+
 /// The broadcast sender for realtime monitor samples.
 type LiveSender = tokio::sync::broadcast::Sender<pb::MonitorSample>;
 
@@ -522,6 +547,11 @@ impl CakweService for Service {
         let reply = pb::ServerInfoReply {
             api_version: "cakwe.v1".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            embedded: crate::version::list()
+                .iter()
+                .map(embedded_to_proto)
+                .collect(),
+            platform: crate::version::format_platform(),
         };
         logging::emit_rpc_finished("get_server_info", None, None, started, "ok", "", "");
         Ok(Response::new(reply))
