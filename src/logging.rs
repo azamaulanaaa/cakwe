@@ -49,7 +49,9 @@
 //!   `mount_deltas`. The `mount_deltas` text holds `path=delta`
 //!   entries. A comma joins the entries.
 //! - `job_finished`: `exit_code`, `steps`, and `duration_ms`.
-//! - `job_queued`: `reason`. An empty reason names the resources.
+//! - `job_queued`: `reason`, `position`, and `waited_millis`.
+//!   An empty reason names the resources. A position of zero names
+//!   an unknown position.
 //! - `job_report`: `time_taken_ms`, `cpu_seconds_ms`,
 //!   `cpu_percent_avg`, `cpu_peak_percent`, `ram_peak_bytes`,
 //!   `ram_peak_step`, `net_rx_bytes`, `net_tx_bytes`,
@@ -735,10 +737,15 @@ pub(crate) fn emit_job_finished(
 
 /// Emit one queued job notice for admission waiting.
 ///
-/// The server emits the event from the queued callback. The client
-/// emits the event from the queued wire event. The UI layer renders
-/// one wait line. An empty reason names the resources.
-pub(crate) fn emit_job_queued(parent: Option<&Span>, reason: &str) {
+/// The server emits the event from the queued callback. The UI layer
+/// renders one wait line. An empty reason names the resources.
+/// A position of zero names an unknown position.
+pub(crate) fn emit_job_queued(
+    parent: Option<&Span>,
+    reason: &str,
+    position: u32,
+    waited_millis: u64,
+) {
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     tracing::info!(
@@ -746,6 +753,8 @@ pub(crate) fn emit_job_queued(parent: Option<&Span>, reason: &str) {
         target: UI_TARGET,
         parent: parent,
         reason = %sanitize(reason),
+        position = u64::from(position),
+        waited_millis = waited_millis,
         "job_queued"
     );
 }
@@ -1971,9 +1980,9 @@ mod tests {
         let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
         let captured_renderer = renderer.clone();
         with_ui(renderer, || {
-            emit_job_queued(None, "resources");
-            emit_job_queued(None, "volume cache");
-            emit_job_queued(None, "");
+            emit_job_queued(None, "resources", 1, 0);
+            emit_job_queued(None, "volume cache", 2, 0);
+            emit_job_queued(None, "", 0, 0);
         });
         assert_eq!(
             captured_renderer.captured_lines(),

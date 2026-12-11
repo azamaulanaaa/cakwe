@@ -12,8 +12,9 @@ use std::time::Duration;
 use cakwe_config::CakweConfig;
 use cakwe_core::{
     BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome,
-    OutputStream, ProgressEvent, QueuedReason, Resources, SnapshotMount, StartedStep, Step,
-    StepOutputChunk, StepReport, StepResult, VmMonitorSample, Volume, VolumeMount, VolumeName,
+    OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount, StartedStep,
+    Step, StepOutputChunk, StepReport, StepResult, VmMonitorSample, Volume, VolumeMount,
+    VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -345,16 +346,40 @@ pub(crate) fn queued_reason_text(reason: &QueuedReason) -> String {
     }
 }
 
-/// Convert one queued reason to the wire form.
-pub(crate) fn job_queued_to_proto(reason: &str) -> cakwe_proto::pb::JobQueued {
+/// One queued notice from the wire.
+///
+/// The reason keeps the wire text form.
+/// The waited time is absent for an old server.
+/// The position is absent for an old server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedWireNotice {
+    /// The wait reason text. The text is `resources` or `volume {name}`.
+    pub reason: String,
+    /// The waited time from the server. The value is `None` for an old server.
+    pub waited: Option<Duration>,
+    /// The 1-based queue position. The value is `None` for an old server.
+    pub position: Option<u32>,
+}
+
+/// Convert one queued notice to the wire form.
+pub(crate) fn job_queued_to_proto(notice: &QueuedNotice) -> cakwe_proto::pb::JobQueued {
     cakwe_proto::pb::JobQueued {
-        reason: reason.to_owned(),
+        reason: queued_reason_text(&notice.reason),
+        waited_millis: Some(millis(notice.waited)),
+        position: Some(notice.position),
     }
 }
 
-/// Convert one wire queued event to the reason string.
-pub(crate) fn job_queued_from_proto(queued: cakwe_proto::pb::JobQueued) -> String {
-    queued.reason
+/// Convert one wire queued event to a wire notice.
+///
+/// Absent fields stay absent. An old server sends no waited time.
+/// An old server sends no position.
+pub(crate) fn job_queued_from_proto(queued: cakwe_proto::pb::JobQueued) -> QueuedWireNotice {
+    QueuedWireNotice {
+        reason: queued.reason,
+        waited: queued.waited_millis.map(duration_from_millis),
+        position: queued.position,
+    }
 }
 
 /// Convert milliseconds from the wire to a duration.
@@ -940,8 +965,8 @@ mod tests {
     use crate::error::Result;
     use cakwe_config::CakweConfig;
     use cakwe_core::{
-        Job, OutputStream, ProgressEvent, Resources, SnapshotMount, StartedStep, Step, VolumeMount,
-        VolumeName,
+        Job, OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount,
+        StartedStep, Step, VolumeMount, VolumeName,
     };
 
     #[test]
@@ -1329,10 +1354,45 @@ mod tests {
     }
 
     #[test]
-    fn queued_reason_round_trips_through_the_wire() {
-        let wire = job_queued_to_proto("volume cache");
+    fn queued_notice_round_trips_through_the_wire() {
+        let volume: VolumeName = "cache".parse().expect("the test volume name is valid");
+        let notice = QueuedNotice::new(
+            QueuedReason::Volume(volume),
+            3,
+            std::time::Duration::from_millis(65000),
+        );
 
-        assert_eq!(job_queued_from_proto(wire), "volume cache");
+        let wire = job_queued_to_proto(&notice);
+        let back = job_queued_from_proto(wire);
+
+        assert_eq!(back.reason, "volume cache");
+        assert_eq!(back.waited, Some(std::time::Duration::from_millis(65000)));
+        assert_eq!(back.position, Some(3));
+    }
+
+    #[test]
+    fn queued_reason_round_trips_through_the_wire() {
+        let volume: VolumeName = "cache".parse().expect("the test volume name is valid");
+        let notice = QueuedNotice::new(QueuedReason::Volume(volume), 1, std::time::Duration::ZERO);
+
+        let wire = job_queued_to_proto(&notice);
+
+        assert_eq!(job_queued_from_proto(wire).reason, "volume cache");
+    }
+
+    #[test]
+    fn queued_notice_without_new_fields_decodes_as_unknown_position_and_wait() {
+        let wire = cakwe_proto::pb::JobQueued {
+            reason: "resources".to_owned(),
+            waited_millis: None,
+            position: None,
+        };
+
+        let back = job_queued_from_proto(wire);
+
+        assert_eq!(back.reason, "resources");
+        assert_eq!(back.waited, None);
+        assert_eq!(back.position, None);
     }
 
     #[test]

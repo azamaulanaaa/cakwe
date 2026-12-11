@@ -991,11 +991,17 @@ impl CakweService for Service {
                                 let _sent = chunk_events.try_send(Ok(event));
                             })
                             .on_queued(move |notice| {
-                                let reason = wire::queued_reason_text(&notice.reason);
-                                logging::emit_job_queued(Some(&queued_span), &reason);
+                                let waited_millis =
+                                    u64::try_from(notice.waited.as_millis()).unwrap_or(u64::MAX);
+                                logging::emit_job_queued(
+                                    Some(&queued_span),
+                                    &wire::queued_reason_text(&notice.reason),
+                                    notice.position,
+                                    waited_millis,
+                                );
                                 let event = pb::RunJobEvent {
                                     event: Some(pb::run_job_event::Event::Queued(
-                                        wire::job_queued_to_proto(&reason),
+                                        wire::job_queued_to_proto(&notice),
                                     )),
                                 };
                                 let _sent = queued_events.try_send(Ok(event));

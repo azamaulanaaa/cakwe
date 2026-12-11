@@ -51,6 +51,17 @@ pub struct QueuedNotice {
     pub waited: Duration,
 }
 
+impl QueuedNotice {
+    /// Create one queued notice from its fields.
+    pub fn new(reason: QueuedReason, position: u32, waited: Duration) -> Self {
+        Self {
+            reason,
+            position,
+            waited,
+        }
+    }
+}
+
 /// The sink that receives queued notices for one job.
 pub(crate) type QueuedSink = Arc<Mutex<Option<Box<dyn FnMut(QueuedNotice) + Send>>>>;
 

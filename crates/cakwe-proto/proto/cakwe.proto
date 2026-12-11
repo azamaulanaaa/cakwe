@@ -193,8 +193,13 @@ message RunJobEvent {
 // The job waits for admission on the host.
 // The reason names the resources or one volume.
 // An old server sends no queued event.
+// The waited time and the position are absent for an old server.
 message JobQueued {
   string reason = 1;
+  // The time that the job waited before this notice. The unit is milliseconds.
+  optional uint64 waited_millis = 2;
+  // The 1-based queue position. The count includes this job.
+  optional uint32 position = 3;
 }
 
 // The kind of one guest stream. The client treats an unknown kind as
