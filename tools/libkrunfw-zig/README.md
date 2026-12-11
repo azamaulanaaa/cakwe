@@ -11,7 +11,9 @@ installs the result under `zig-out/lib/`.
 The driver is self-contained. The kernel bundler, the ABI wrapper, the kernel
 type shims, the `.config` editor, and the Kbuild toolchain dispatcher all live
 in this directory. Only Kbuild (`make`, `gcc`, `/bin/sh`, `bc`, `bison`,
-`flex`, `perl`), `git`, `curl`, and `tar` remain external.
+`flex`, `perl`), `git`, `curl`, and `tar` remain external; the binutils
+operations Kbuild needs come from the dispatcher, so no host or cross
+binutils package is required for any variant.
 
 ## Files
 
@@ -21,8 +23,14 @@ in this directory. Only Kbuild (`make`, `gcc`, `/bin/sh`, `bc`, `bison`,
 | `orchestrate.zig` | Entry point. Parses options and calls the builder. |
 | `target.zig` | Target matrix, quirks, and pinned versions. |
 | `cli.zig` | Options, usage text, and spec output. |
-| `builder.zig` | Build steps: kernel, bundle, and wrapper link. |
-| `toolchain.zig` | Kbuild `cc`, `ld`, and `ar` dispatcher. |
+| `builder.zig` | Build orchestration: kernel stage, bundle stage, wrapper link. |
+| `fetch.zig` | Source acquisition: pinned libkrunfw checkout, kernel tarball. |
+| `toolchain.zig` | Dispatcher entry: `argv[0]` roles, `cc` flag translation, `ld`/`ar` forwarding. |
+| `elf.zig` | ELF32/ELF64 reader shared by the binutils roles. |
+| `nm.zig` | `nm` role: symbol listing for kallsyms, vDSO offsets, export symbols. |
+| `readelf.zig` | `readelf` role: header/program/section/symbol/relocation/note dumps. |
+| `objdump.zig` | `objdump` role: `-h` section dump; other modes delegate to `zig objdump`. |
+| `objcopy.zig` | `objcopy`/`strip` roles: image extraction, section removal, prefix rewrites. |
 | `config.zig` | Kernel `.config` editor. |
 | `bundle.zig` | Kernel image bundler. |
 | `abi.zig` | libkrunfw ABI 6 wrapper. |
@@ -75,14 +83,21 @@ target/libkrunfw-zig/zig/<default_out>/<lib_name>
 
 Set `OUT_DIR` or `--out-dir` to change it.
 
-The build also writes `toolchain` and `bin/zig-{cc,ld,ar}` under the output
+The build also writes `toolchain` and
+`bin/zig-{cc,ld,ar,nm,objcopy,objdump,readelf,strip}` under the output
 directory. Kbuild invokes those links.
 
 ## Toolchain
 
 `toolchain.zig` is compiled once per build. Kbuild then calls it as `CC`, `LD`,
-and `AR`. The dispatcher carries the compatibility rules that the kernel build
-needs:
+`AR`, `NM`, `OBJCOPY`, `OBJDUMP`, `READELF`, and `STRIP`. The binutils roles
+(`nm.zig`, `readelf.zig`, `objdump.zig`, `objcopy.zig`) implement the
+operations this kernel build performs over `elf.zig` — symbol listing,
+`-O binary` extraction, section removal/stripping, `--dump-section`,
+`--prefix-symbols`/`--prefix-alloc-sections`, and the relocation/note dumps
+behind the vDSO checks — so no host or cross binutils package is needed on
+any host, native or cross-building. The `cc` role carries the compatibility
+rules that the kernel build needs:
 
 - translate `-march=armv8*` into Zig's `-mcpu` spelling with EL2/EL3 features
 - preserve the `armv8.N` level as `+v8_Na`
