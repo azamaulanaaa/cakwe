@@ -24,9 +24,12 @@
 //! No event writes to standard output.
 //!
 //! - `server_started`: `listen`, `store_dir`, `cache_dir`, `network`, `auth`.
-//! - `server_shutdown`: `listen`, `duration_ms`, `outcome`, `error_code`.
+//! - `server_shutdown`: `listen`, `duration_ms`, `outcome`, `error_code`,
+//!   `detail`.
 //! - `server_auth_disabled`: `listen`. The event is a warning.
-//! - `auth_rejected`: `reason`. The event is a warning.
+//! - `auth_rejected`: `reason`, `suppressed`. The event is a warning.
+//!   The `suppressed` value counts the hidden rejections since the
+//!   previous warning. The warning prints at most once per minute.
 //! - `rpc_started`: `rpc`, `target`.
 //! - `rpc_finished`: `rpc`, `target`, `duration_ms`, `outcome`,
 //!   `error_code`, `detail`.
@@ -459,16 +462,19 @@ pub(crate) fn emit_server_auth_disabled(listen: &std::net::SocketAddr) {
 /// Emit one server shutdown event.
 ///
 /// The outcome `ok` logs at info level. Each other outcome logs
-/// at error level.
+/// at error level. The `detail` text holds the failure text.
+/// The text is empty for a clean shutdown.
 pub(crate) fn emit_server_shutdown(
     listen: &std::net::SocketAddr,
     started: Instant,
     outcome: &str,
     error_code: &str,
+    detail: &str,
 ) {
     let duration_ms = duration_ms_since(started);
     let outcome_text = sanitize(outcome);
     let error_code = sanitize(error_code);
+    let detail = sanitize(detail);
     match outcome {
         "ok" => tracing::info!(
             name: "server_shutdown",
@@ -477,6 +483,7 @@ pub(crate) fn emit_server_shutdown(
             duration_ms = duration_ms,
             outcome = %outcome_text,
             error_code = %error_code,
+            detail = %detail,
             "server_shutdown"
         ),
         _ => tracing::error!(
@@ -486,17 +493,23 @@ pub(crate) fn emit_server_shutdown(
             duration_ms = duration_ms,
             outcome = %outcome_text,
             error_code = %error_code,
+            detail = %detail,
             "server_shutdown"
         ),
     }
 }
 
 /// Emit one auth rejection warning. The event holds no token value.
-pub(crate) fn emit_auth_rejected() {
+///
+/// The `suppressed` value counts the hidden rejections since the
+/// previous warning. The gate in the server calls this function at
+/// most once per minute. A hidden rejection stays in the next count.
+pub(crate) fn emit_auth_rejected(suppressed: u64) {
     tracing::warn!(
         name: "auth_rejected",
         target: SERVER_TARGET,
         reason = "invalid_token",
+        suppressed = suppressed,
         "auth_rejected"
     );
 }
@@ -1842,10 +1855,10 @@ mod tests {
 
     use super::{
         LogMode, ServerFormat, UiLayer, emit_empty_notice, emit_error, emit_export_skipped_warning,
-        emit_job_queued, emit_job_report, emit_progress, emit_rpc_finished, emit_server_started,
-        emit_step_finished, emit_step_report, emit_step_started, emit_step_stderr_header,
-        emit_step_truncated, resolve_directive, resolve_server_format, server_fmt_layer,
-        server_json_layer,
+        emit_job_queued, emit_job_report, emit_progress, emit_rpc_finished, emit_server_shutdown,
+        emit_server_started, emit_step_finished, emit_step_report, emit_step_started,
+        emit_step_stderr_header, emit_step_truncated, resolve_directive, resolve_server_format,
+        server_fmt_layer, server_json_layer,
     };
     use crate::progress::{Mode, TerminalProgress};
 
@@ -1989,6 +2002,91 @@ mod tests {
         assert!(
             !text.contains('\u{1b}'),
             "the JSON line must hold no ANSI: {text:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn server_shutdown_text_keeps_the_event_name_and_a_detail_field()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_fmt_layer(writer, false, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let listen: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
+        tracing::subscriber::with_default(subscriber, || {
+            emit_server_shutdown(
+                &listen,
+                Instant::now(),
+                "error",
+                "cli.transport",
+                "the server transport stopped\nwith an error",
+            );
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "one event must write one line: {text:?}");
+        assert!(
+            text.contains("ERROR"),
+            "the failure must log at error level: {text:?}"
+        );
+        assert!(
+            text.contains("server_shutdown"),
+            "the line must name the event: {text:?}"
+        );
+        assert!(
+            text.contains("detail=the server transport stopped with an error"),
+            "the line must hold the detail field: {text:?}"
+        );
+        assert!(
+            !text.contains("\nwith"),
+            "a newline must not forge a line: {text:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn server_shutdown_json_keeps_one_message_key_and_a_detail_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let listen: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
+        tracing::subscriber::with_default(subscriber, || {
+            emit_server_shutdown(
+                &listen,
+                Instant::now(),
+                "error",
+                "cli.transport",
+                "the transport stopped",
+            );
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "one event must write one line: {text:?}");
+        assert_eq!(
+            text.matches("\"message\"").count(),
+            1,
+            "the object must hold one message key: {text:?}"
+        );
+        assert!(
+            text.contains("\"message\":\"server_shutdown\""),
+            "the message key must hold the event name: {text:?}"
+        );
+        assert!(
+            text.contains("\"detail\":\"the transport stopped\""),
+            "the object must hold the detail field: {text:?}"
         );
         Ok(())
     }

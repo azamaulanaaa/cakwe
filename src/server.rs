@@ -72,6 +72,10 @@ pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
 /// Return an error for a remote listen address with no token. Return an
 /// error for a listen address conflict with the client `--server` option.
 /// Return an error for two different server token values.
+/// After `server_started` is logged, the function emits one shutdown
+/// event for a transport failure. The event carries the failure text.
+/// The function returns exit code 1. The caller writes no second
+/// error event.
 pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if cli.server.is_some() {
         return Err(Error::ConflictingServeOptions);
@@ -117,19 +121,31 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let result = tonic::transport::Server::builder()
         .serve_with_shutdown(
             args.listen,
-            CakweServer::with_interceptor(service, Auth { token }),
+            CakweServer::with_interceptor(
+                service,
+                Auth {
+                    token,
+                    gate: Arc::new(AuthRejectionGate::default()),
+                },
+            ),
             shutdown_signal(),
         )
         .await;
     match result {
         Ok(()) => {
-            logging::emit_server_shutdown(&args.listen, started, "ok", "");
+            logging::emit_server_shutdown(&args.listen, started, "ok", "", "");
             Ok(0)
         }
         Err(error) => {
             let error = Error::Transport(error.to_string());
-            logging::emit_server_shutdown(&args.listen, started, "error", &error.code());
-            Err(error)
+            logging::emit_server_shutdown(
+                &args.listen,
+                started,
+                "error",
+                &error.code(),
+                &error.to_string(),
+            );
+            Ok(1)
         }
     }
 }
@@ -161,6 +177,9 @@ async fn shutdown_signal() {
 struct Auth {
     /// The token that clients must send. `None` accepts every request.
     token: Option<String>,
+    /// The gate for the rejection warnings. The value is shared by
+    /// every clone of the interceptor.
+    gate: Arc<AuthRejectionGate>,
 }
 
 impl tonic::service::Interceptor for Auth {
@@ -175,7 +194,9 @@ impl tonic::service::Interceptor for Auth {
                 .get("authorization")
                 .and_then(|value| value.to_str().ok());
             if !token_matches(provided.unwrap_or_default(), &expected) {
-                logging::emit_auth_rejected();
+                if let Some(suppressed) = self.gate.take(Instant::now()) {
+                    logging::emit_auth_rejected(suppressed);
+                }
                 return Err(Status::new(
                     Code::Unauthenticated,
                     "the request has no valid token. Send a token with `--token`.",
@@ -184,6 +205,49 @@ impl tonic::service::Interceptor for Auth {
             request.metadata_mut().remove("authorization");
         }
         Ok(request)
+    }
+}
+
+/// The minimum time between `auth_rejected` warnings.
+const AUTH_REJECTED_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The state of the auth rejection warning gate.
+#[derive(Debug, Default)]
+struct AuthRejectionGate {
+    /// The gate state behind one lock.
+    state: Mutex<AuthGateState>,
+}
+
+/// The mutable state of the auth rejection warning gate.
+#[derive(Debug, Default)]
+struct AuthGateState {
+    /// The time of the last warning. The value is `None` before the
+    /// first warning.
+    last: Option<Instant>,
+    /// The hidden rejection count since the last warning.
+    suppressed: u64,
+}
+
+impl AuthRejectionGate {
+    /// Decide whether one rejection warns at `now`.
+    ///
+    /// Return the hidden rejection count when the interval is over.
+    /// The caller logs one warning with that count. Return `None`
+    /// inside the interval. A suppressed call adds one to the next
+    /// count.
+    fn take(&self, now: Instant) -> Option<u64> {
+        let Ok(mut state) = self.state.lock() else {
+            return None;
+        };
+        let due = state
+            .last
+            .is_none_or(|last| now.duration_since(last) >= AUTH_REJECTED_INTERVAL);
+        if !due {
+            state.suppressed = state.suppressed.saturating_add(1);
+            return None;
+        }
+        state.last = Some(now);
+        Some(std::mem::take(&mut state.suppressed))
     }
 }
 
@@ -1871,8 +1935,9 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     use super::{
-        LiveSlotGuard, RunJobEventStream, fail, panic_detail, serve_admission_policy, server_token,
-        spawn_job_supervisor, token_matches, validate_snapshot_set,
+        AUTH_REJECTED_INTERVAL, AuthRejectionGate, LiveSlotGuard, RunJobEventStream, fail,
+        panic_detail, serve_admission_policy, server_token, spawn_job_supervisor, token_matches,
+        validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -2184,5 +2249,32 @@ mod tests {
         drop(guard);
         let kept = matches!(live.lock(), Ok(slot) if slot.is_some());
         assert!(kept, "a disarmed guard must keep the slot");
+    }
+
+    #[test]
+    fn the_auth_gate_warns_once_per_interval() {
+        let gate = AuthRejectionGate::default();
+        let start = std::time::Instant::now();
+        assert_eq!(gate.take(start), Some(0), "the first warning prints");
+        assert_eq!(
+            gate.take(start + std::time::Duration::from_secs(1)),
+            None,
+            "a rejection inside the interval waits"
+        );
+        assert_eq!(
+            gate.take(start + std::time::Duration::from_secs(2)),
+            None,
+            "a second rejection inside the interval waits"
+        );
+        assert_eq!(
+            gate.take(start + AUTH_REJECTED_INTERVAL),
+            Some(2),
+            "the next warning carries the hidden rejection count"
+        );
+        assert_eq!(
+            gate.take(start + AUTH_REJECTED_INTERVAL + std::time::Duration::from_secs(1)),
+            None,
+            "the interval starts again at the warning"
+        );
     }
 }
