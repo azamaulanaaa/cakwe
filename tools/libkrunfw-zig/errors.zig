@@ -71,6 +71,10 @@ pub fn get(err: anyerror) ?Diagnostic {
             .code = "CAKWE-E016",
             .message = "Add the missing value to the versions file.",
         },
+        error.MissingKernelVersion => .{
+            .code = "CAKWE-E017",
+            .message = "The build cannot read the guest kernel version. Run the Zig driver build again.",
+        },
         else => null,
     };
 }

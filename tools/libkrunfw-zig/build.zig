@@ -88,6 +88,14 @@ fn addTarget(
     install.step.dependOn(&run.step);
     b.getInstallStep().dependOn(&install.step);
     build_step.dependOn(&install.step);
+
+    const version_rel = b.fmt("{s}/kernel-version.txt", .{out_rel});
+    const version_abs = b.root.joinString(b.allocator, version_rel) catch @panic("OOM");
+    const version = b.graph.cwdRelativePath(version_abs);
+    const install_version = b.addInstallFile(version, "kernel-version.txt");
+    install_version.step.dependOn(&run.step);
+    b.getInstallStep().dependOn(&install_version.step);
+    build_step.dependOn(&install_version.step);
     return &run.step;
 }
 

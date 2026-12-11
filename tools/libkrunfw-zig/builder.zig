@@ -76,6 +76,7 @@ pub fn build(
     // tree is deleted on every kernel rebuild, so without this copy a later
     // bundle-only or library-only change could not reuse the kernel.
     const kernel_artifact = try std.fs.path.join(arena, &.{ paths.out, "kernel-image" });
+    const kernel_version_path = try std.fs.path.join(arena, &.{ paths.out, "kernel-version.txt" });
 
     const kernel_stamp = try fsutil.stageStamp(io, gpa, arena, paths.driver, .kernel, &.{
         config_hash,
@@ -102,6 +103,7 @@ pub fn build(
 
     if (kernel_cached) {
         exec.outPrint(io, "The build reuses the cached kernel image: {s}\n", .{kernel_artifact});
+        try ensureKernelVersion(io, gpa, arena, paths, kernel_version_path);
     } else {
         artifact_sha = try buildKernel(io, gpa, arena, spec, env, paths, kernel_stamp, kernel_stamp_path, kernel_artifact);
     }
@@ -217,6 +219,14 @@ fn buildKernel(
         return error.ConfigVerificationFailed;
     }
     try config.verify(io, gpa, auto_conf, verify_changes.items);
+
+    const utsrelease = try std.fs.path.join(arena, &.{ kernel_dir, "include/generated/utsrelease.h" });
+    const kernel_version_text = readKernelVersion(io, gpa, arena, utsrelease) catch |err| {
+        std.debug.print("The build cannot read the guest kernel version from {s}.\n", .{utsrelease});
+        return err;
+    };
+    const kernel_version_file = try std.fs.path.join(arena, &.{ paths.out, "kernel-version.txt" });
+    try writeKernelVersion(io, arena, kernel_version_file, kernel_version_text);
 
     // Preserve the kernel image before the shared tree is deleted by the
     // next kernel rebuild. Later stages read only this copy.
@@ -432,6 +442,58 @@ fn checkZigVersion(io: Io, gpa: Allocator, zig: []const u8) ![]u8 {
         return error.UnsupportedZigVersion;
     }
     return version;
+}
+
+/// Keep the kernel version file on a cache hit.
+/// The function returns at once when the file holds a version.
+/// The function reads the version from the extracted tree when the file is absent.
+/// The function returns error.MissingKernelVersion when no source holds a version.
+fn ensureKernelVersion(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    paths: Paths,
+    version_path: []const u8,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (fsutil.pathExists(io, version_path)) {
+        const data = cwd.readFileAlloc(io, version_path, gpa, .limited(4096)) catch return error.MissingKernelVersion;
+        defer gpa.free(data);
+        if (std.mem.trim(u8, data, " \t\r\n").len > 0) return;
+    }
+    const kernel_dir = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_DIR });
+    const utsrelease = try std.fs.path.join(arena, &.{ kernel_dir, "include/generated/utsrelease.h" });
+    const version = readKernelVersion(io, gpa, arena, utsrelease) catch |err| {
+        std.debug.print("The build cannot read the guest kernel version from {s}.\n", .{utsrelease});
+        return err;
+    };
+    try writeKernelVersion(io, arena, version_path, version);
+}
+
+/// Read the guest kernel version from one utsrelease.h file.
+/// The function extracts the UTS_RELEASE text.
+/// The function returns error.MissingKernelVersion when the file holds no version.
+fn readKernelVersion(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const data = cwd.readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return error.MissingKernelVersion;
+    defer gpa.free(data);
+    const marker = "UTS_RELEASE";
+    const marker_at = std.mem.indexOf(u8, data, marker) orelse return error.MissingKernelVersion;
+    const after_marker = data[marker_at + marker.len ..];
+    const open_at = std.mem.indexOfScalar(u8, after_marker, '"') orelse return error.MissingKernelVersion;
+    const rest = after_marker[open_at + 1 ..];
+    const close_at = std.mem.indexOfScalar(u8, rest, '"') orelse return error.MissingKernelVersion;
+    const version = std.mem.trim(u8, rest[0..close_at], " \t\r\n");
+    if (version.len == 0) return error.MissingKernelVersion;
+    return arena.dupe(u8, version);
+}
+
+/// Write the guest kernel version to one file.
+/// The function writes the version text plus one newline.
+/// The write is atomic.
+fn writeKernelVersion(io: Io, arena: Allocator, path: []const u8, version: []const u8) !void {
+    const data = try std.fmt.allocPrint(arena, "{s}\n", .{version});
+    try writeStampAtomic(io, arena, path, data);
 }
 
 fn writeStampAtomic(io: Io, arena: Allocator, stamp_path: []const u8, stamp: []const u8) !void {
