@@ -1354,8 +1354,8 @@ mod tests {
     }
 
     #[test]
-    fn queued_notice_round_trips_through_the_wire() {
-        let volume: VolumeName = "cache".parse().expect("the test volume name is valid");
+    fn queued_notice_round_trips_through_the_wire() -> Result<()> {
+        let volume: VolumeName = "cache".parse()?;
         let notice = QueuedNotice::new(
             QueuedReason::Volume(volume),
             3,
@@ -1368,16 +1368,18 @@ mod tests {
         assert_eq!(back.reason, "volume cache");
         assert_eq!(back.waited, Some(std::time::Duration::from_millis(65000)));
         assert_eq!(back.position, Some(3));
+        Ok(())
     }
 
     #[test]
-    fn queued_reason_round_trips_through_the_wire() {
-        let volume: VolumeName = "cache".parse().expect("the test volume name is valid");
+    fn queued_reason_round_trips_through_the_wire() -> Result<()> {
+        let volume: VolumeName = "cache".parse()?;
         let notice = QueuedNotice::new(QueuedReason::Volume(volume), 1, std::time::Duration::ZERO);
 
         let wire = job_queued_to_proto(&notice);
 
         assert_eq!(job_queued_from_proto(wire).reason, "volume cache");
+        Ok(())
     }
 
     #[test]

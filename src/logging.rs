@@ -84,7 +84,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, Registry};
 
-use crate::progress::{TerminalProgress, UiProgress};
+use crate::progress::{TerminalProgress, UiProgress, format_queued_line};
 
 /// The tracing target for events that the client renders as UI lines.
 pub(crate) const UI_TARGET: &str = "cakwe::ui";
@@ -1713,12 +1713,14 @@ where
                     .print_line(&crate::monitor::format_job_report(&report));
             }
             "job_queued" => {
-                let reason = fields.text("reason");
-                let line = if reason.is_empty() {
-                    "queued: waiting for resources".to_owned()
+                let position_raw = fields.unsigned("position");
+                let position = if fields.has("position") && position_raw > 0 {
+                    u32::try_from(position_raw).ok()
                 } else {
-                    format!("queued: waiting for {reason}")
+                    None
                 };
+                let waited = Duration::from_millis(fields.unsigned("waited_millis"));
+                let line = format_queued_line(&fields.text("reason"), waited, position);
                 self.renderer.print_line(&line);
             }
             "job_finished" | "step_output" => {}
@@ -1981,15 +1983,15 @@ mod tests {
         let captured_renderer = renderer.clone();
         with_ui(renderer, || {
             emit_job_queued(None, "resources", 1, 0);
-            emit_job_queued(None, "volume cache", 2, 0);
+            emit_job_queued(None, "volume cache", 2, 65_000);
             emit_job_queued(None, "", 0, 0);
         });
         assert_eq!(
             captured_renderer.captured_lines(),
             [
-                "queued: waiting for resources",
-                "queued: waiting for volume cache",
-                "queued: waiting for resources",
+                "queued: waiting for resources (0s, position 1)",
+                "queued: waiting for volume cache (1m05s, position 2)",
+                "queued: waiting for resources (0s)",
             ]
         );
     }

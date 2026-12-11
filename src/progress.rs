@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use cakwe_progress::ProgressEvent;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -36,6 +37,11 @@ const KIB_BYTES: f64 = 1_024.0;
 const LAYER_LABEL_WIDTH: usize = 12;
 /// The redraw rate for animated bars in updates per second.
 const BAR_REDRAW_HZ: u8 = 10;
+/// The plain-mode interval for queued line updates.
+///
+/// The first plain line prints at once.
+/// A later plain tick line waits for this interval.
+const QUEUED_PLAIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How the renderer writes progress lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +69,8 @@ enum BarKey {
     SnapshotSpool(String),
     /// The bar for one snapshot upload. The value is the snapshot label.
     SnapshotUpload(String),
+    /// The bar for one queued admission wait.
+    Queued,
 }
 
 /// The mutable state for one renderer.
@@ -72,6 +80,23 @@ struct State {
     base_layers: Option<usize>,
     /// The active animated bars by stage key.
     bars: HashMap<BarKey, ProgressBar>,
+    /// The active queued wait. The value is `None` before the first notice.
+    queued: Option<QueuedState>,
+    /// The queued display finished flag for this run.
+    queued_done: bool,
+}
+
+/// The state of one queued admission wait.
+#[derive(Debug)]
+struct QueuedState {
+    /// The receipt time of the first notice.
+    started: Instant,
+    /// The wait reason text.
+    reason: String,
+    /// The latest queue position. The value is `None` when unknown.
+    position: Option<u32>,
+    /// The time of the last plain line. The value is `None` before the first line.
+    last_plain: Option<Instant>,
 }
 
 /// The state of the reentrant terminal lock.
@@ -615,8 +640,53 @@ impl UiProgress {
 }
 
 /// Return a duration in milliseconds. Cap the value at `u64` range.
-fn duration_ms(duration: std::time::Duration) -> u64 {
+fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Format one queued elapsed time.
+///
+/// A time below one minute uses plain seconds.
+/// A later time uses minutes and two digit seconds.
+pub(crate) fn format_queued_elapsed(elapsed: Duration) -> String {
+    let total_seconds = elapsed.as_secs();
+    if total_seconds < 60 {
+        format!("{total_seconds}s")
+    } else {
+        format!("{}m{:02}s", total_seconds / 60, total_seconds % 60)
+    }
+}
+
+/// Format one queued wait line.
+///
+/// An empty reason names the resources.
+/// An unknown position omits the position part.
+pub(crate) fn format_queued_line(reason: &str, elapsed: Duration, position: Option<u32>) -> String {
+    let reason = if reason.is_empty() {
+        "resources"
+    } else {
+        reason
+    };
+    let elapsed = format_queued_elapsed(elapsed);
+    match position {
+        Some(position) => format!("queued: waiting for {reason} ({elapsed}, position {position})"),
+        None => format!("queued: waiting for {reason} ({elapsed})"),
+    }
+}
+
+/// Format the final queued line for one finished wait.
+///
+/// An empty reason names the resources.
+pub(crate) fn format_queued_final_line(reason: &str, elapsed: Duration) -> String {
+    let reason = if reason.is_empty() {
+        "resources"
+    } else {
+        reason
+    };
+    format!(
+        "queued for {}: waiting for {reason}",
+        format_queued_elapsed(elapsed)
+    )
 }
 
 /// A progress renderer for standard error.
@@ -708,6 +778,127 @@ impl TerminalProgress {
     /// suspends the bars around each guest write in animated mode.
     pub(crate) fn multi_progress(&self) -> Option<MultiProgress> {
         self.multi.clone()
+    }
+
+    /// Return `true` when a queued wait is active.
+    pub(crate) fn queued_active(&self) -> bool {
+        match self.state.lock() {
+            Ok(state) => state.queued.is_some() && !state.queued_done,
+            Err(_) => false,
+        }
+    }
+
+    /// Record one queued notice and render the queued line.
+    ///
+    /// The first notice stamps the receipt time.
+    /// A later notice updates the reason and the position.
+    /// A notice after the finish call does nothing.
+    pub(crate) fn note_queued(&self, reason: &str, position: Option<u32>) {
+        let _terminal = self.terminal_lock.lock();
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.queued_done {
+            return;
+        }
+        match &mut state.queued {
+            Some(queued) => {
+                queued.reason = reason.to_owned();
+                queued.position = position;
+            }
+            None => {
+                state.queued = Some(QueuedState {
+                    started: Instant::now(),
+                    reason: reason.to_owned(),
+                    position,
+                    last_plain: None,
+                });
+            }
+        }
+        self.render_queued(&mut state);
+    }
+
+    /// Render the queued line again for one tick.
+    ///
+    /// Return `true` while a ticker must keep the tick loop.
+    /// Return `false` after the finish call.
+    pub(crate) fn tick_queued(&self) -> bool {
+        let _terminal = self.terminal_lock.lock();
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.queued_done {
+            return false;
+        }
+        self.render_queued(&mut state);
+        true
+    }
+
+    /// Finish the queued display for this run. Print one final line.
+    ///
+    /// The call clears the transient queued bar. The call prints the
+    /// final line only when a wait was active. Later calls do nothing.
+    pub(crate) fn finish_queued(&self) {
+        let _terminal = self.terminal_lock.lock();
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.queued_done {
+            return;
+        }
+        state.queued_done = true;
+        let Some(queued) = state.queued.take() else {
+            return;
+        };
+        if let Some(bar) = state.bars.remove(&BarKey::Queued) {
+            bar.finish_and_clear();
+        }
+        let line = format_queued_final_line(&queued.reason, queued.started.elapsed());
+        self.write_line(&line);
+    }
+
+    /// Render the active queued line. The caller holds both locks.
+    ///
+    /// Animated mode updates the queued bar in place.
+    /// Plain mode prints the first line at once.
+    /// Plain mode prints a tick line at most once per plain interval.
+    fn render_queued(&self, state: &mut State) {
+        let Some(queued) = &state.queued else {
+            return;
+        };
+        let line = format_queued_line(&queued.reason, queued.started.elapsed(), queued.position);
+        if self.mode == Mode::Animated {
+            self.upsert_queued_bar(state, &line);
+            return;
+        }
+        let now = Instant::now();
+        let due = queued
+            .last_plain
+            .is_none_or(|last| now.duration_since(last) >= QUEUED_PLAIN_INTERVAL);
+        if due {
+            self.write_line(&line);
+            if let Some(queued) = &mut state.queued {
+                queued.last_plain = Some(now);
+            }
+        }
+    }
+
+    /// Create the queued bar or update the queued bar in place.
+    fn upsert_queued_bar(&self, state: &mut State, line: &str) {
+        if let Some(bar) = state.bars.get(&BarKey::Queued) {
+            bar.set_style(queued_bar_style());
+            bar.set_length(0);
+            bar.set_position(0);
+            bar.set_message(line.to_owned());
+            return;
+        }
+        let Some(multi) = &self.multi else {
+            return;
+        };
+        let bar = multi.add(ProgressBar::new(0));
+        bar.set_style(queued_bar_style());
+        bar.set_message(line.to_owned());
+        state.bars.insert(BarKey::Queued, bar);
     }
 
     /// Write one force line to standard error.
@@ -883,6 +1074,17 @@ impl Drop for TerminalProgress {
         for bar in state.bars.values() {
             bar.finish_and_clear();
         }
+    }
+}
+
+/// Return the style for the queued bar.
+///
+/// The template shows the message only. The queued line has no bar fill.
+/// The style uses ASCII characters only.
+fn queued_bar_style() -> ProgressStyle {
+    match ProgressStyle::with_template("{msg}") {
+        Ok(style) => style,
+        Err(_) => ProgressStyle::default_bar(),
     }
 }
 
@@ -1252,10 +1454,12 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
 mod tests {
     use indicatif::ProgressBar;
 
+    use std::time::{Duration, Instant};
+
     use super::{
-        BarKey, Mode, State, UiProgress, display_reference, event_lines, layer_line, percent,
-        pinned_lines, progress_value, repository, select_mode, short_digest,
-        snapshot_progress_line,
+        BarKey, Mode, State, UiProgress, display_reference, event_lines, format_queued_elapsed,
+        format_queued_final_line, format_queued_line, layer_line, percent, pinned_lines,
+        progress_value, repository, select_mode, short_digest, snapshot_progress_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1284,6 +1488,139 @@ mod tests {
         assert_eq!(select_mode(false, true, true, false), Mode::Plain);
         assert_eq!(select_mode(false, true, false, true), Mode::Plain);
         assert_eq!(select_mode(false, true, false, false), Mode::Animated);
+    }
+
+    #[test]
+    fn queued_elapsed_format_covers_zero_and_minute_edges() {
+        assert_eq!(format_queued_elapsed(Duration::ZERO), "0s");
+        assert_eq!(format_queued_elapsed(Duration::from_secs(59)), "59s");
+        assert_eq!(format_queued_elapsed(Duration::from_secs(60)), "1m00s");
+        assert_eq!(format_queued_elapsed(Duration::from_secs(61)), "1m01s");
+        assert_eq!(format_queued_elapsed(Duration::from_secs(65)), "1m05s");
+        assert_eq!(format_queued_elapsed(Duration::from_secs(3600)), "60m00s");
+    }
+
+    #[test]
+    fn queued_line_format_includes_elapsed_and_position() {
+        assert_eq!(
+            format_queued_line("volume cache", Duration::from_secs(65), Some(2)),
+            "queued: waiting for volume cache (1m05s, position 2)"
+        );
+        assert_eq!(
+            format_queued_line("resources", Duration::from_secs(12), Some(1)),
+            "queued: waiting for resources (12s, position 1)"
+        );
+    }
+
+    #[test]
+    fn queued_line_format_omits_an_unknown_position() {
+        assert_eq!(
+            format_queued_line("resources", Duration::from_secs(12), None),
+            "queued: waiting for resources (12s)"
+        );
+        assert_eq!(
+            format_queued_line("", Duration::ZERO, None),
+            "queued: waiting for resources (0s)"
+        );
+    }
+
+    #[test]
+    fn queued_final_line_format_names_elapsed_and_reason() {
+        assert_eq!(
+            format_queued_final_line("volume cache", Duration::from_secs(61)),
+            "queued for 1m01s: waiting for volume cache"
+        );
+        assert_eq!(
+            format_queued_final_line("", Duration::ZERO),
+            "queued for 0s: waiting for resources"
+        );
+    }
+
+    #[test]
+    fn plain_queued_note_prints_the_line_with_position() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Plain, false);
+
+        renderer.note_queued("volume cache", Some(2));
+
+        assert_eq!(
+            renderer.captured_lines(),
+            ["queued: waiting for volume cache (0s, position 2)"]
+        );
+        assert!(renderer.queued_active(), "the wait must stay active");
+    }
+
+    #[test]
+    fn plain_queued_note_omits_an_unknown_position() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Plain, false);
+
+        renderer.note_queued("resources", None);
+
+        assert_eq!(
+            renderer.captured_lines(),
+            ["queued: waiting for resources (0s)"]
+        );
+    }
+
+    #[test]
+    fn plain_queued_tick_waits_for_the_plain_interval() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Plain, false);
+        renderer.note_queued("resources", Some(1));
+
+        assert!(renderer.tick_queued(), "the ticker must keep the loop");
+        assert_eq!(renderer.captured_lines().len(), 1);
+
+        if let Ok(mut state) = renderer.state.lock()
+            && let Some(queued) = &mut state.queued
+        {
+            queued.last_plain = Some(Instant::now() - Duration::from_secs(31));
+        }
+        assert!(renderer.tick_queued(), "the ticker must keep the loop");
+        assert_eq!(
+            renderer.captured_lines(),
+            [
+                "queued: waiting for resources (0s, position 1)",
+                "queued: waiting for resources (0s, position 1)",
+            ]
+        );
+    }
+
+    #[test]
+    fn queued_finish_prints_one_final_line() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Plain, false);
+        renderer.note_queued("volume cache", Some(3));
+
+        renderer.finish_queued();
+        renderer.finish_queued();
+
+        assert_eq!(
+            renderer.captured_lines(),
+            [
+                "queued: waiting for volume cache (0s, position 3)",
+                "queued for 0s: waiting for volume cache",
+            ]
+        );
+        assert!(!renderer.queued_active(), "the wait must end");
+        assert!(!renderer.tick_queued(), "the ticker must stop");
+    }
+
+    #[test]
+    fn animated_queued_bar_shows_and_clears_on_finish() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Animated, false);
+
+        renderer.note_queued("resources", Some(1));
+        assert_eq!(bar_count(&renderer), 1, "the queued bar must show");
+        assert!(
+            bar(&renderer, &BarKey::Queued).is_some(),
+            "the queued bar must exist"
+        );
+
+        renderer.finish_queued();
+
+        assert_eq!(bar_count(&renderer), 0, "the queued bar must clear");
+        assert_eq!(
+            renderer.captured_lines().last().map(String::as_str),
+            Some("queued for 0s: waiting for resources")
+        );
     }
 
     #[test]

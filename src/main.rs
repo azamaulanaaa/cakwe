@@ -384,11 +384,26 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         builder = builder.library_dir(directory);
     }
     let manager = builder.build()?;
+    let queued_renderer = renderer.clone();
     let printer = std::sync::Arc::new(std::sync::Mutex::new(
         output::StepPrinter::new(renderer).parent_span(span.clone()),
     ));
     let start_printer = printer.clone();
     let chunk_printer = printer.clone();
+    let queued_notice_renderer = queued_renderer.clone();
+    let queued_start_renderer = queued_renderer.clone();
+    let queued_ticker_renderer = queued_renderer.clone();
+    // The ticker redraws the queued line each second. The local run
+    // has no event loop to poll. The finish call stops the ticker
+    // loop. The abort after the run also stops the ticker task.
+    let queued_ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if !queued_ticker_renderer.tick_queued() {
+                break;
+            }
+        }
+    });
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let start_error = print_error.clone();
@@ -401,11 +416,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .collect();
     let chunk_labels = labels.clone();
     let mut live_index = 0_u32;
-    let outcome = manager
+    let outcome_result = manager
         .run_with(
             &job,
             RunOptions::new()
                 .on_step_start(move |started| {
+                    queued_start_renderer.finish_queued();
                     let printed: Result<()> = match start_printer.lock() {
                         Ok(mut printer) => {
                             printer.start(started.index, &started.name);
@@ -465,10 +481,22 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                         record_print_error(&chunk_error, error);
                     }
                 })
+                // The local path calls the renderer direct. The remote
+                // path calls the same renderer methods. One line form
+                // serves both paths.
+                .on_queued(move |notice| {
+                    queued_notice_renderer.note_queued(
+                        &wire::queued_reason_text(&notice.reason),
+                        Some(notice.position),
+                    );
+                })
                 .progress(logging::progress_sink(Some(span.clone()))),
         )
         .instrument(span.clone())
-        .await?;
+        .await;
+    queued_ticker.abort();
+    queued_renderer.finish_queued();
+    let outcome = outcome_result?;
     if let Some(error) = print_error.lock().ok().and_then(|mut slot| slot.take()) {
         return Err(error);
     }

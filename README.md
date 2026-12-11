@@ -196,6 +196,8 @@ The address can also come from `CAKWE_ADDR`, the token from `CAKWE_TOKEN`. Set t
 
 Admission uses the host CPU and memory budget. A job that exceeds the budget fails at once. A job that fits later waits with no timeout. A job also waits while another job holds a named volume. Use `--max-vcpus`, `--max-memory-mib`, `--max-jobs`, and `--max-queued-jobs` to set operator limits. Use `--admission-mode fail-fast` to return an error instead of a wait. Use `--admission-mode unlimited` to skip admission. The server default allows one concurrent job. Volume export still fails at once when a job holds the volume.
 
+The client shows the wait when admission queues a job. The line names the reason, the elapsed wait, and the queue position. The client prints one final line when the job starts or ends. Local runs show the same queued lines.
+
 ## Command reference
 
 Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `-q`/`--quiet`, `--verbose`.

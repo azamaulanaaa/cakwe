@@ -6,6 +6,7 @@
 //! server runs the job and streams step events back.
 
 use std::io::Write;
+use std::time::Duration;
 
 use cakwe_progress::{ProgressEvent, SnapshotProgressThrottle};
 use cakwe_proto::CakweClient;
@@ -249,10 +250,37 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         .into_inner();
     let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
     let renderer = logging::renderer_or_new(cli.quiet, cli.verbose);
+    let queued_renderer = renderer.clone();
     let mut printer = crate::output::StepPrinter::new(renderer).parent_span(span.clone());
     let mut seen_step_report = false;
-    while let Some(item) = stream.next().await {
-        let event = item.map_err(remote_error)?;
+    loop {
+        // The poll timeout lets the queued line tick each second.
+        // The stream next call resumes after a timeout tick.
+        let item = if queued_renderer.queued_active() {
+            match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
+                Ok(Some(item)) => item,
+                Ok(None) => {
+                    queued_renderer.finish_queued();
+                    return Err(remote_missing("job completion"));
+                }
+                Err(_) => {
+                    queued_renderer.tick_queued();
+                    continue;
+                }
+            }
+        } else {
+            match stream.next().await {
+                Some(item) => item,
+                None => return Err(remote_missing("job completion")),
+            }
+        };
+        let event = match item {
+            Ok(event) => event,
+            Err(status) => {
+                queued_renderer.finish_queued();
+                return Err(remote_error(status));
+            }
+        };
         match event.event {
             Some(pb::run_job_event::Event::Progress(wire_event)) => {
                 if let Some(progress_event) = wire::progress_from_proto(wire_event) {
@@ -260,6 +288,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 }
             }
             Some(pb::run_job_event::Event::StepStarted(started)) => {
+                queued_renderer.finish_queued();
                 let started = wire::step_started_from_proto(started);
                 let program = program_for(started.index, &programs);
                 let label = step_label(&started.name, program);
@@ -292,19 +321,15 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 printer.chunk(chunk.index, &label, chunk.stream, &chunk.data)?;
             }
             Some(pb::run_job_event::Event::Queued(queued)) => {
+                // The remote path calls the renderer direct. The local
+                // path calls the same renderer methods. One line form
+                // serves both paths. The receipt time stamps the wait.
                 let notice = wire::job_queued_from_proto(queued);
-                let waited_millis = notice.waited.map_or(0, |waited| {
-                    u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)
-                });
-                logging::emit_job_queued(
-                    Some(&span),
-                    &notice.reason,
-                    notice.position.unwrap_or(0),
-                    waited_millis,
-                );
+                queued_renderer.note_queued(&notice.reason, notice.position);
             }
             Some(pb::run_job_event::Event::MonitorSample(_)) => {}
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
+                queued_renderer.finish_queued();
                 if let Some(report) = finished.report {
                     let report = wire::job_report_from_proto(report);
                     if !seen_step_report {
@@ -329,12 +354,12 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 return Ok(finished.exit_code);
             }
             Some(pb::run_job_event::Event::Error(info)) => {
+                queued_renderer.finish_queued();
                 return Err(remote_info(info));
             }
             None => {}
         }
     }
-    Err(remote_missing("job completion"))
 }
 
 /// Return the step program for the one-based `index`, or an empty string.
