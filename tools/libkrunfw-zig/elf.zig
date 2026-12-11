@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-only
-//! Minimal ELF64 reader for the binutils roles in `binutils.zig`.
+//! Minimal ELF64 reader for the binutils roles (`nm.zig`, `readelf.zig`, `objdump.zig`, `objcopy.zig`).
 //!
 //! Parses section headers, symbol tables, and relocation sections of the
 //! objects Kbuild produces and consumes (relocatables, executables, shared

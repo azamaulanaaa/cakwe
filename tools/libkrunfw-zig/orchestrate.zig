@@ -19,9 +19,13 @@
 //! Module layout:
 //!   target.zig     target matrix, quirks, pinned versions
 //!   cli.zig        options and output
-//!   builder.zig    build steps
+//!   builder.zig    build steps (kernel stage, bundle/link stages)
+//!   fetch.zig      source acquisition (libkrunfw clone, kernel tarball)
 //!   toolchain.zig  Kbuild dispatcher (cc flag translation, ld/ar roles)
-//!   binutils.zig   nm/objcopy/objdump/readelf/strip roles
+//!   nm.zig         nm role (symbol listing)
+//!   readelf.zig    readelf role (header/reloc/note dumps)
+//!   objdump.zig    objdump role (-h sections, else delegates to zig)
+//!   objcopy.zig    objcopy/strip roles (image extraction, prefix rewrites)
 //!   elf.zig        ELF64 reader shared by the binutils roles
 //!   config.zig     kernel .config editor
 //!   bundle.zig     kernel bundler

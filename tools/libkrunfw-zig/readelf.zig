@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+//! `readelf` role of the Kbuild toolchain dispatcher: header, program,
+//! section, symbol, relocation, and note dumps over `elf.zig` objects.
+//! The kernel build uses it for the vDSO BUILD_ID and dynamic-relocation
+//! checks, so the `-r`/`-n` formats must stay grep-compatible with GNU.
+
+const std = @import("std");
+
+const elf_mod = @import("elf.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Elf = elf_mod.Elf;
+const ElfSection = elf_mod.ElfSection;
+const ElfSym = elf_mod.ElfSym;
+const SHT_NULL = elf_mod.SHT_NULL;
+const SHT_PROGBITS = elf_mod.SHT_PROGBITS;
+const SHT_SYMTAB = elf_mod.SHT_SYMTAB;
+const SHT_STRTAB = elf_mod.SHT_STRTAB;
+const SHT_RELA = elf_mod.SHT_RELA;
+const SHT_NOBITS = elf_mod.SHT_NOBITS;
+const SHT_REL = elf_mod.SHT_REL;
+const SHT_DYNSYM = elf_mod.SHT_DYNSYM;
+const SHT_NOTE = elf_mod.SHT_NOTE;
+const SHF_WRITE = elf_mod.SHF_WRITE;
+const SHF_ALLOC = elf_mod.SHF_ALLOC;
+const SHF_EXECINSTR = elf_mod.SHF_EXECINSTR;
+const STB_LOCAL = elf_mod.STB_LOCAL;
+const STB_WEAK = elf_mod.STB_WEAK;
+const STT_SECTION = elf_mod.STT_SECTION;
+const STT_FILE = elf_mod.STT_FILE;
+const STT_GNU_IFUNC = elf_mod.STT_GNU_IFUNC;
+const SHN_UNDEF = elf_mod.SHN_UNDEF;
+const SHN_ABS = elf_mod.SHN_ABS;
+const SHN_COMMON = elf_mod.SHN_COMMON;
+const ru16 = elf_mod.ru16;
+const ru32 = elf_mod.ru32;
+const ru64 = elf_mod.ru64;
+const cstrAt = elf_mod.cstrAt;
+const parseElf = elf_mod.parseElf;
+const sectionBytes = elf_mod.sectionBytes;
+const parseSymbols = elf_mod.parseSymbols;
+const symbolLetter = elf_mod.symbolLetter;
+const wildcardMatch = elf_mod.wildcardMatch;
+
+fn writeStdout(io: Io, bytes: []const u8) !void {
+    try std.Io.File.stdout().writeStreamingAll(io, bytes);
+}
+
+fn machineName(machine: u16) []const u8 {
+    return switch (machine) {
+        3 => "Intel 80386",
+        40 => "ARM",
+        62 => "Advanced Micro Devices X86-64",
+        183 => "AArch64",
+        243 => "RISC-V",
+        else => "Unknown",
+    };
+}
+
+fn elfTypeName(typ: u16) []const u8 {
+    return switch (typ) {
+        0 => "NONE (None)",
+        1 => "REL (Relocatable file)",
+        2 => "EXEC (Executable file)",
+        3 => "DYN (Shared object file)",
+        4 => "CORE (Core file)",
+        else => "Unknown",
+    };
+}
+
+fn sectionTypeName(gpa: Allocator, typ: u32) ![]const u8 {
+    return switch (typ) {
+        0 => "NULL",
+        1 => "PROGBITS",
+        2 => "SYMTAB",
+        3 => "STRTAB",
+        4 => "RELA",
+        5 => "HASH",
+        6 => "DYNAMIC",
+        7 => "NOTE",
+        8 => "NOBITS",
+        9 => "REL",
+        11 => "DYNSYM",
+        14 => "INIT_ARRAY",
+        15 => "FINI_ARRAY",
+        16 => "PREINIT_ARRAY",
+        17 => "GROUP",
+        18 => "SYMTAB_SHNDX",
+        0x6ffffff6 => "GNU_HASH",
+        0x6ffffffd => "VERDEF",
+        0x6ffffffe => "VERNEED",
+        0x6fffffff => "VERSYM",
+        else => try std.fmt.allocPrint(gpa, "0x{x:0>8}", .{typ}),
+    };
+}
+
+fn sectionFlagLetters(gpa: Allocator, flags: u64) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    if (flags & SHF_WRITE != 0) try buf.append(gpa, 'W');
+    if (flags & SHF_ALLOC != 0) try buf.append(gpa, 'A');
+    if (flags & SHF_EXECINSTR != 0) try buf.append(gpa, 'X');
+    if (flags & 0x10 != 0) try buf.append(gpa, 'M');
+    if (flags & 0x20 != 0) try buf.append(gpa, 'S');
+    if (flags & 0x40 != 0) try buf.append(gpa, 'I');
+    if (flags & 0x80 != 0) try buf.append(gpa, 'L');
+    if (flags & 0x100 != 0) try buf.append(gpa, 'O');
+    if (flags & 0x200 != 0) try buf.append(gpa, 'G');
+    if (flags & 0x400 != 0) try buf.append(gpa, 'T');
+    if (flags & 0x800 != 0) try buf.append(gpa, 'x');
+    return buf.toOwnedSlice(gpa);
+}
+
+fn relocTypeName(gpa: Allocator, machine: u16, typ: u32) ![]const u8 {
+    if (machine == 183) {
+        const name: ?[]const u8 = switch (typ) {
+            0 => "R_AARCH64_NONE",
+            257 => "R_AARCH64_ABS64",
+            258 => "R_AARCH64_ABS32",
+            259 => "R_AARCH64_ABS16",
+            260 => "R_AARCH64_PREL64",
+            261 => "R_AARCH64_PREL32",
+            262 => "R_AARCH64_PREL16",
+            275 => "R_AARCH64_TLSDESC",
+            282 => "R_AARCH64_LDST16_ABS_LO12_NC",
+            283 => "R_AARCH64_LDST32_ABS_LO12_NC",
+            284 => "R_AARCH64_LDST64_ABS_LO12_NC",
+            285 => "R_AARCH64_MOVW_PREL_G0",
+            291 => "R_AARCH64_LDST128_ABS_LO12_NC",
+            299 => "R_AARCH64_MOVW_GOTOFF_G0",
+            300 => "R_AARCH64_MOVW_GOTOFF_G0_NC",
+            301 => "R_AARCH64_MOVW_GOTOFF_G1",
+            302 => "R_AARCH64_MOVW_GOTOFF_G2",
+            303 => "R_AARCH64_MOVW_GOTOFF_G3",
+            307 => "R_AARCH64_GOTREL64",
+            308 => "R_AARCH64_GOTREL32",
+            1024 => "R_AARCH64_COPY",
+            1025 => "R_AARCH64_GLOB_DAT",
+            1026 => "R_AARCH64_JUMP_SLOT",
+            1027 => "R_AARCH64_RELATIVE",
+            1028 => "R_AARCH64_TLS_DTPMOD64",
+            1029 => "R_AARCH64_TLS_DTPOFF64",
+            1030 => "R_AARCH64_TLS_TPOFF64",
+            1031 => "R_AARCH64_TLSDESC",
+            1032 => "R_AARCH64_IRELATIVE",
+            else => null,
+        };
+        if (name) |n| return n;
+        return try std.fmt.allocPrint(gpa, "R_AARCH64_{d}_", .{typ});
+    }
+    if (machine == 3) {
+        const name: ?[]const u8 = switch (typ) {
+            0 => "R_386_NONE",
+            1 => "R_386_32",
+            2 => "R_386_PC32",
+            3 => "R_386_GOT32",
+            4 => "R_386_PLT32",
+            5 => "R_386_COPY",
+            6 => "R_386_GLOB_DAT",
+            7 => "R_386_JUMP_SLOT",
+            8 => "R_386_RELATIVE",
+            9 => "R_386_GOTOFF",
+            10 => "R_386_GOTPC",
+            11 => "R_386_32PLT",
+            22 => "R_386_DTPMOD32",
+            23 => "R_386_DTPOFF32",
+            24 => "R_386_TPOFF32",
+            else => null,
+        };
+        if (name) |n| return n;
+        return try std.fmt.allocPrint(gpa, "R_386_{d}_", .{typ});
+    }
+    if (machine == 62) {
+        const name: ?[]const u8 = switch (typ) {
+            0 => "R_X86_64_NONE",
+            1 => "R_X86_64_64",
+            2 => "R_X86_64_PC32",
+            4 => "R_X86_64_PLT32",
+            5 => "R_X86_64_COPY",
+            6 => "R_X86_64_GLOB_DAT",
+            7 => "R_X86_64_JUMP_SLOT",
+            8 => "R_X86_64_RELATIVE",
+            10 => "R_X86_64_32",
+            11 => "R_X86_64_32S",
+            16 => "R_X86_64_DTPMOD64",
+            17 => "R_X86_64_DTPOFF64",
+            18 => "R_X86_64_TPOFF64",
+            37 => "R_X86_64_IRELATIVE",
+            else => null,
+        };
+        if (name) |n| return n;
+        return try std.fmt.allocPrint(gpa, "R_X86_64_{d}_", .{typ});
+    }
+    return try std.fmt.allocPrint(gpa, "R_{d}_", .{typ});
+}
+
+fn symTypeName(typ: u8) []const u8 {
+    return switch (typ) {
+        0 => "NOTYPE",
+        1 => "OBJECT",
+        2 => "FUNC",
+        3 => "SECTION",
+        4 => "FILE",
+        5 => "COMMON",
+        6 => "TLS",
+        10 => "GNU_IFUNC",
+        else => "NOTYPE",
+    };
+}
+
+fn symBindName(bind: u8) []const u8 {
+    return switch (bind) {
+        0 => "LOCAL",
+        1 => "GLOBAL",
+        2 => "WEAK",
+        else => "GLOBAL",
+    };
+}
+
+fn appendReadelfHeader(gpa: Allocator, out: *std.ArrayList(u8), elf: *const Elf, path: []const u8) !void {
+    _ = path;
+    const e = elf.endian;
+    const data = elf.data;
+    const class_name = if (elf.is64) "ELF64" else "ELF32";
+    const data_name = if (e == .little) "2's complement, little endian" else "2's complement, big endian";
+    const osabi = data[7];
+    const osabi_name: []const u8 = switch (osabi) {
+        0 => "UNIX - System V",
+        3 => "UNIX - Linux",
+        else => "UNIX - System V",
+    };
+    const flags = try ru32(e, data, if (elf.is64) 48 else 36);
+    try out.appendSlice(gpa, try std.fmt.allocPrint(gpa,
+        \\ELF Header:
+        \\  Magic:   {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2}
+        \\  Class:                             {s}
+        \\  Data:                              {s}
+        \\  Version:                           1 (current)
+        \\  OS/ABI:                            {s}
+        \\  ABI Version:                       {d}
+        \\  Type:                              {s}
+        \\  Machine:                           {s}
+        \\  Version:                           0x1
+        \\  Entry point address:               0x{x}
+        \\  Start of program headers:          {d} (bytes into file)
+        \\  Start of section headers:          {d} (bytes into file)
+        \\  Flags:                             0x{x}
+        \\  Size of this header:               {d} (bytes)
+        \\  Size of program headers:           {d} (bytes)
+        \\  Number of program headers:         {d}
+        \\  Size of section headers:           {d} (bytes)
+        \\  Number of section headers:         {d}
+        \\  Number of section header string table indexes: {d}
+        \\
+    , .{
+        data[0],    data[1],   data[2],                                     data[3],       data[4],              data[5],                  data[6],          data[7],
+        data[8],    data[9],   data[10],                                    data[11],      data[12],             data[13],                 data[14],         data[15],
+        class_name, data_name, osabi_name,                                  data[8],       elfTypeName(elf.typ), machineName(elf.machine), elf.entry,        elf.phoff,
+        elf.shoff,  flags,     try ru16(e, data, if (elf.is64) 52 else 40), elf.phentsize, elf.phnum,            elf.shentsize,            elf.sections.len, elf.shstrndx,
+    }));
+}
+
+fn appendReadelfSections(gpa: Allocator, out: *std.ArrayList(u8), elf: *const Elf) !void {
+    try out.appendSlice(gpa, "Section Headers:\n");
+    try out.appendSlice(gpa, "  [Nr] Name              Type             Address           Off    Size   ES Flg Lk Inf Al\n");
+    for (elf.sections) |*sec| {
+        const tname = try sectionTypeName(gpa, sec.typ);
+        const flg = try sectionFlagLetters(gpa, sec.flags);
+        try out.appendSlice(gpa, try std.fmt.allocPrint(
+            gpa,
+            "  [{d:>2}] {s:<17} {s:<15}  {x:0>16}  {x:0>6} {x:0>6}  {x:0>2} {s:<3} {d:<2} {d:<3} {d}\n",
+            .{ sec.index, sec.name, tname, sec.addr, sec.offset, sec.size, sec.entsize, flg, sec.link, sec.info, sec.addralign },
+        ));
+    }
+    try out.appendSlice(gpa, "\n");
+}
+
+fn appendReadelfPrograms(gpa: Allocator, out: *std.ArrayList(u8), elf: *const Elf) !void {
+    const e = elf.endian;
+    try out.appendSlice(gpa, "Program Headers:\n");
+    try out.appendSlice(gpa, "  Type           Offset             VirtAddr           PhysAddr               FileSiz            MemSiz              Flg Align\n");
+    var i: u64 = 0;
+    while (i < elf.phnum) : (i += 1) {
+        const stride: usize = if (elf.phentsize == 0) (if (elf.is64) 56 else 32) else @intCast(elf.phentsize);
+        const base: usize = @as(usize, @intCast(elf.phoff)) + @as(usize, @intCast(i)) * stride;
+        const ptype = try ru32(e, elf.data, base + 0);
+        var pflags: u32 = 0;
+        var poff: u64 = 0;
+        var vaddr: u64 = 0;
+        var paddr: u64 = 0;
+        var filesz: u64 = 0;
+        var memsz: u64 = 0;
+        var palign: u64 = 0;
+        if (elf.is64) {
+            pflags = try ru32(e, elf.data, base + 4);
+            poff = try ru64(e, elf.data, base + 8);
+            vaddr = try ru64(e, elf.data, base + 16);
+            paddr = try ru64(e, elf.data, base + 24);
+            filesz = try ru64(e, elf.data, base + 32);
+            memsz = try ru64(e, elf.data, base + 40);
+            palign = try ru64(e, elf.data, base + 48);
+        } else {
+            poff = try ru32(e, elf.data, base + 4);
+            vaddr = try ru32(e, elf.data, base + 8);
+            paddr = try ru32(e, elf.data, base + 12);
+            filesz = try ru32(e, elf.data, base + 16);
+            memsz = try ru32(e, elf.data, base + 20);
+            pflags = try ru32(e, elf.data, base + 24);
+            palign = try ru32(e, elf.data, base + 28);
+        }
+        const tname: []const u8 = switch (ptype) {
+            0 => "NULL",
+            1 => "LOAD",
+            2 => "DYNAMIC",
+            3 => "INTERP",
+            4 => "NOTE",
+            6 => "PHDR",
+            7 => "TLS",
+            0x6474e550 => "GNU_EH_FRAME",
+            0x6474e551 => "GNU_STACK",
+            0x6474e552 => "GNU_RELRO",
+            else => "LOAD",
+        };
+        var flg_buf: [4]u8 = .{ ' ', ' ', ' ', 0 };
+        if (pflags & 0x4 != 0) flg_buf[0] = 'R';
+        if (pflags & 0x2 != 0) flg_buf[1] = 'W';
+        if (pflags & 0x1 != 0) flg_buf[2] = 'E';
+        try out.appendSlice(gpa, try std.fmt.allocPrint(
+            gpa,
+            "  {s:<15}0x{x:0>16} 0x{x:0>16} 0x{x:0>16} 0x{x:0>16} 0x{x:0>16}  {s} 0x{x}\n",
+            .{ tname, poff, vaddr, paddr, filesz, memsz, flg_buf[0..3], palign },
+        ));
+    }
+    try out.appendSlice(gpa, "\n");
+}
+
+fn appendReadelfSymbols(gpa: Allocator, out: *std.ArrayList(u8), elf: *const Elf) !void {
+    for (elf.sections) |*sec| {
+        if (sec.typ != SHT_SYMTAB and sec.typ != SHT_DYNSYM) continue;
+        const syms = try parseSymbols(gpa, elf, sec);
+        try out.appendSlice(gpa, try std.fmt.allocPrint(gpa, "Symbol table '{s}' contains {d} entries:\n", .{ sec.name, syms.len }));
+        try out.appendSlice(gpa, "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n");
+        for (syms, 0..) |*sym, idx| {
+            const ndx_text: []const u8 = if (sym.shndx == SHN_UNDEF)
+                "UND"
+            else if (sym.shndx == SHN_ABS)
+                "ABS"
+            else if (sym.shndx == SHN_COMMON)
+                "COM"
+            else
+                try std.fmt.allocPrint(gpa, "{d}", .{sym.shndx});
+            try out.appendSlice(gpa, try std.fmt.allocPrint(
+                gpa,
+                "{d:>6}: {x:0>16} {d:>5} {s:<7} {s:<6} DEFAULT  {s:<3} {s}\n",
+                .{ idx, sym.value, sym.size, symTypeName(sym.info & 0xf), symBindName(sym.info >> 4), ndx_text, sym.name },
+            ));
+        }
+        try out.appendSlice(gpa, "\n");
+    }
+}
+
+fn appendReadelfRelocs(gpa: Allocator, out: *std.ArrayList(u8), elf: *const Elf) !void {
+    const e = elf.endian;
+    for (elf.sections) |*sec| {
+        if (sec.typ != SHT_RELA and sec.typ != SHT_REL) continue;
+        const is_rela = sec.typ == SHT_RELA;
+        const default_entsize: usize = if (elf.is64) (if (is_rela) 24 else 16) else (if (is_rela) 12 else 8);
+        const entsize: usize = if (sec.entsize == 0) default_entsize else @intCast(sec.entsize);
+        if (entsize < default_entsize) continue;
+        const count: usize = @intCast(sec.size / entsize);
+        try out.appendSlice(gpa, try std.fmt.allocPrint(gpa, "Relocation section '{s}' at offset 0x{x} contains {d} entries:\n", .{ sec.name, sec.offset, count }));
+        // Resolve symbol names for the linked symtab.
+        var linked_syms: []ElfSym = &.{};
+        if (sec.link < elf.sections.len) {
+            linked_syms = parseSymbols(gpa, elf, &elf.sections[sec.link]) catch &.{};
+        }
+        for (0..count) |idx| {
+            const base: usize = @as(usize, @intCast(sec.offset)) + idx * entsize;
+            const r_offset: u64 = if (elf.is64) try ru64(e, elf.data, base + 0) else try ru32(e, elf.data, base + 0);
+            const r_info: u64 = if (elf.is64) try ru64(e, elf.data, base + 8) else try ru32(e, elf.data, base + 4);
+            const r_sym: usize = if (elf.is64) @intCast(r_info >> 32) else @intCast(r_info >> 8);
+            const r_type: u32 = if (elf.is64) @intCast(r_info & 0xffffffff) else @intCast(r_info & 0xff);
+            const tname = try relocTypeName(gpa, elf.machine, r_type);
+            var sym_name: []const u8 = "";
+            var sym_value: u64 = 0;
+            if (r_sym < linked_syms.len) {
+                sym_name = linked_syms[r_sym].name;
+                sym_value = linked_syms[r_sym].value;
+            }
+            if (is_rela) {
+                const addend: i64 = if (elf.is64)
+                    @as(i64, @bitCast(try ru64(e, elf.data, base + 16)))
+                else
+                    @as(i64, @intCast(@as(i32, @bitCast(try ru32(e, elf.data, base + 8)))));
+                const sign: []const u8 = if (addend >= 0) "+" else "";
+                try out.appendSlice(gpa, try std.fmt.allocPrint(
+                    gpa,
+                    "{x:0>16}  {x:0>16} {s:<24} {x:0>16} {s} {s}{d}\n",
+                    .{ r_offset, r_info, tname, sym_value, sym_name, sign, addend },
+                ));
+            } else {
+                try out.appendSlice(gpa, try std.fmt.allocPrint(
+                    gpa,
+                    "{x:0>16}  {x:0>16} {s:<24} {x:0>16} {s}\n",
+                    .{ r_offset, r_info, tname, sym_value, sym_name },
+                ));
+            }
+        }
+        try out.appendSlice(gpa, "\n");
+    }
+}
+
+fn appendReadelfNotes(gpa: Allocator, out: *std.ArrayList(u8), elf: *const Elf) !void {
+    const e = elf.endian;
+    for (elf.sections) |*sec| {
+        if (sec.typ != SHT_NOTE) continue;
+        const bytes = try sectionBytes(elf, sec);
+        try out.appendSlice(gpa, try std.fmt.allocPrint(gpa, "Displaying notes found in: {s}\n", .{sec.name}));
+        var pos: usize = 0;
+        while (pos + 12 <= bytes.len) {
+            const namesz: usize = @intCast(try ru32(e, bytes, pos + 0));
+            const descsz: usize = @intCast(try ru32(e, bytes, pos + 4));
+            const ntype = try ru32(e, bytes, pos + 8);
+            const name_start = pos + 12;
+            const name = cstrAt(bytes, name_start, @min(name_start + namesz, bytes.len));
+            const desc_start = name_start + ((namesz + 3) & ~@as(usize, 3));
+            const desc_end = @min(desc_start + descsz, bytes.len);
+            const desc = if (desc_start <= desc_end) bytes[desc_start..desc_end] else "";
+            try out.appendSlice(gpa, try std.fmt.allocPrint(gpa, "  {s:<18} 0x{x:0>8} NT_GNU_BUILD_ID (unique build ID bitstring)\n", .{ name, descsz }));
+            if (std.mem.eql(u8, name, "GNU") and ntype == 3) {
+                var hex: std.ArrayList(u8) = .empty;
+                defer hex.deinit(gpa);
+                for (desc) |b| try hex.appendSlice(gpa, try std.fmt.allocPrint(gpa, "{x:0>2}", .{b}));
+                try out.appendSlice(gpa, try std.fmt.allocPrint(gpa, "    Build ID: {s}\n", .{hex.items}));
+            }
+            pos = desc_start + ((descsz + 3) & ~@as(usize, 3));
+            if (descsz == 0 and namesz == 0) break;
+        }
+    }
+}
+
+pub fn runReadelf(io: Io, gpa: Allocator, raw_args: []const [:0]const u8) !void {
+    var want_header = false;
+    var want_programs = false;
+    var want_sections = false;
+    var want_symbols = false;
+    var want_relocs = false;
+    var want_notes = false;
+    var any_flag = false;
+    var files: std.ArrayList([]const u8) = .empty;
+    defer files.deinit(gpa);
+    for (raw_args) |a| {
+        const arg: []const u8 = a;
+        if (std.mem.startsWith(u8, arg, "--")) {
+            any_flag = true;
+            if (std.mem.eql(u8, arg, "--file-header")) want_header = true else if (std.mem.eql(u8, arg, "--program-headers")) want_programs = true else if (std.mem.eql(u8, arg, "--section-headers")) want_sections = true else if (std.mem.eql(u8, arg, "--syms")) want_symbols = true else if (std.mem.eql(u8, arg, "--relocs")) want_relocs = true else if (std.mem.eql(u8, arg, "--notes")) want_notes = true else if (std.mem.eql(u8, arg, "--wide")) {} else {
+                std.debug.print("zig-readelf: unsupported option: {s}\n", .{arg});
+                return error.UnsupportedReadelfOption;
+            }
+        } else if (arg.len > 1 and arg[0] == '-') {
+            any_flag = true;
+            for (arg[1..]) |c| {
+                switch (c) {
+                    'h' => want_header = true,
+                    'l' => want_programs = true,
+                    'S' => want_sections = true,
+                    's' => want_symbols = true,
+                    'r' => want_relocs = true,
+                    'n' => want_notes = true,
+                    'W', 'a', 'd', 'H', 'I' => {},
+                    else => {
+                        std.debug.print("zig-readelf: unsupported option: -{c}\n", .{c});
+                        return error.UnsupportedReadelfOption;
+                    },
+                }
+            }
+        } else {
+            try files.append(gpa, arg);
+        }
+    }
+    if (!any_flag) {
+        want_header = true;
+        want_programs = true;
+        want_sections = true;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for (files.items, 0..) |path, idx| {
+        if (files.items.len > 1) {
+            try out.appendSlice(gpa, try std.fmt.allocPrint(gpa, "File: {s}\n", .{path}));
+            _ = idx;
+        }
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 31));
+        defer gpa.free(data);
+        const elf = try parseElf(gpa, data);
+        if (want_header) try appendReadelfHeader(gpa, &out, &elf, path);
+        if (want_programs) try appendReadelfPrograms(gpa, &out, &elf);
+        if (want_sections) try appendReadelfSections(gpa, &out, &elf);
+        if (want_symbols) try appendReadelfSymbols(gpa, &out, &elf);
+        if (want_relocs) try appendReadelfRelocs(gpa, &out, &elf);
+        if (want_notes) try appendReadelfNotes(gpa, &out, &elf);
+    }
+    try writeStdout(io, out.items);
+}

@@ -16,7 +16,10 @@
 
 const std = @import("std");
 
-const binutils = @import("binutils.zig");
+const nm_mod = @import("nm.zig");
+const objcopy_mod = @import("objcopy.zig");
+const objdump_mod = @import("objdump.zig");
+const readelf_mod = @import("readelf.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -45,11 +48,11 @@ pub fn main(init: std.process.Init) !void {
         // The binutils roles allocate through the arena: they build many
         // temporary strings and never free them; the arena releases all
         // memory at process exit.
-        .nm => try binutils.runNm(io, arena, arena, args[1..]),
-        .objcopy => try binutils.runObjcopy(io, arena, arena, args[1..], false),
-        .objdump => try binutils.runObjdump(io, arena, arena, env, zig, args[1..]),
-        .readelf => try binutils.runReadelf(io, arena, args[1..]),
-        .strip => try binutils.runObjcopy(io, arena, arena, args[1..], true),
+        .nm => try nm_mod.runNm(io, arena, arena, args[1..]),
+        .objcopy => try objcopy_mod.runObjcopy(io, arena, arena, args[1..], false),
+        .objdump => try objdump_mod.runObjdump(io, arena, arena, env, zig, args[1..]),
+        .readelf => try readelf_mod.runReadelf(io, arena, args[1..]),
+        .strip => try objcopy_mod.runObjcopy(io, arena, arena, args[1..], true),
     }
 }
 
