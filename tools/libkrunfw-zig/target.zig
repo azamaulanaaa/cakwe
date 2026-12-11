@@ -4,14 +4,10 @@
 const std = @import("std");
 const config = @import("config.zig");
 
-pub const LIBKRUNFW_REF = "v6.0.0";
-pub const LIBKRUNFW_COMMIT = "0197bbc420fdeed30831065ee83bc7450e23db03";
-// Only KERNEL_COMMIT and KERNEL_SHA256 change on a kernel bump. The
-// directory and tarball names below are stable local staging paths.
-pub const KERNEL_COMMIT = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea";
+// The libkrunfw and kernel pins live in versions.toml.
+// The directory and tarball names below are stable local staging paths.
 pub const KERNEL_DIR = "linux-kernel";
 pub const KERNEL_TARBALL = "tarballs/kernel.tar.gz";
-pub const KERNEL_SHA256 = "3d87857ee9cb95bd621ee4a9f67486ecbf9eb13531cbf3ce1666bc56b420e74a";
 pub const KBUILD_TIMESTAMP = "Wed Nov 25 03:57:23 PM CET 2026";
 
 pub const Status = enum { tested, experimental, blocked, unsupported };

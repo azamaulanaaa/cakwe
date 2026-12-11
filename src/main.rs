@@ -8,6 +8,8 @@ mod logging;
 mod monitor;
 mod output;
 mod payload;
+#[cfg(test)]
+mod pinfile;
 mod progress;
 mod remote;
 mod server;

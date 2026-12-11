@@ -1,0 +1,30 @@
+# Pinned payload versions and licenses for the cakwe CLI.
+# The Zig driver and the root build script read this one file.
+# Each section holds string assignments only.
+# Comment lines and blank lines are allowed.
+
+[libkrunfw]
+ref = "v6.0.0"
+commit = "0197bbc420fdeed30831065ee83bc7450e23db03"
+license = "LGPL-2.1-only"
+
+[kernel]
+commit = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
+sha256 = "3d87857ee9cb95bd621ee4a9f67486ecbf9eb13531cbf3ce1666bc56b420e74a"
+license = "GPL-2.0-only"
+
+# Debian 12 ships the static qemu binaries. Debian 13 holds symlinks only.
+[qemu]
+version = "7.2+dfsg-7+deb12u18+b3"
+amd64_sha256 = "c3e3ba2bd87f8c5b9a5da5ef21b5a3b82d7c63b89dd448d9ddaa4eabc5b6e402"
+arm64_sha256 = "e420c417c12b42ca774795b62888d5388da0e08c1ef263dea1490e5ce4e32a0b"
+license = "GPL-2.0 family"
+
+[gvproxy]
+version = "0.9.1"
+linux_amd64_sha256 = "57130c0ca7f7d26e6980a8065afb097b7081bda81f866c87357b3eb614b8b4e3"
+linux_arm64_sha256 = "f5aa87a85f24d644b9533db705d874409d4ac4729e3d28e9f3c17928ab816300"
+darwin_sha256 = "25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3"
+windows_amd64_sha256 = "67d39fd25bb883814c4d0e6d914d717e3795719a08818c516391f032a2d171dc"
+windows_arm64_sha256 = "cda8091bc4698510af3b094eb9c88bec100f2018b326140e2efab31d3e90360f"
+license = "Apache-2.0"

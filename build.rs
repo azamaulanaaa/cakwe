@@ -34,6 +34,13 @@
 //!
 //! A build for a mapped target fails when it cannot obtain gvproxy.
 //! Docs.rs builds embed none.
+//!
+//! The pinned versions and the licenses live in
+//! `tools/libkrunfw-zig/versions.toml`. The Zig driver reads the same file.
+//!
+//! The shared pin rule lives in the pin file parser module docs. The file
+//! `src/pinfile.rs` holds the canonical rule. The Zig parser module follows
+//! the same rule.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -42,37 +49,15 @@ use std::process::Command;
 
 #[path = "src/payload.rs"]
 mod payload;
+#[path = "src/pinfile.rs"]
+mod pinfile;
 
-/// The Debian qemu-user-static version that the build downloads.
-///
-/// Debian 13 made `qemu-user-static` a transitional package that only holds
-/// symlinks. Debian 12 still ships the actual static binaries.
-const QEMU_VERSION: &str = "7.2+dfsg-7+deb12u18+b3";
+use pinfile::{VersionsFile, read_versions_file};
+
 /// The URL prefix for the Debian qemu-user-static packages.
 const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
-/// The SHA-256 of the amd64 qemu-user-static package.
-const QEMU_AMD64_SHA256: &str = "c3e3ba2bd87f8c5b9a5da5ef21b5a3b82d7c63b89dd448d9ddaa4eabc5b6e402";
-/// The SHA-256 of the arm64 qemu-user-static package.
-const QEMU_ARM64_SHA256: &str = "e420c417c12b42ca774795b62888d5388da0e08c1ef263dea1490e5ce4e32a0b";
-/// The gvproxy release that the build downloads.
-const GVPROXY_VERSION: &str = "0.9.1";
 /// The URL prefix for the gvproxy release binaries.
 const GVPROXY_URL_PREFIX: &str = "https://github.com/containers/gvisor-tap-vsock/releases/download";
-/// The SHA-256 of the gvproxy linux amd64 binary.
-const GVPROXY_LINUX_AMD64_SHA256: &str =
-    "57130c0ca7f7d26e6980a8065afb097b7081bda81f866c87357b3eb614b8b4e3";
-/// The SHA-256 of the gvproxy linux arm64 binary.
-const GVPROXY_LINUX_ARM64_SHA256: &str =
-    "f5aa87a85f24d644b9533db705d874409d4ac4729e3d28e9f3c17928ab816300";
-/// The SHA-256 of the gvproxy macOS universal binary.
-const GVPROXY_DARWIN_SHA256: &str =
-    "25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3";
-/// The SHA-256 of the gvproxy windows amd64 binary.
-const GVPROXY_WINDOWS_AMD64_SHA256: &str =
-    "67d39fd25bb883814c4d0e6d914d717e3795719a08818c516391f032a2d171dc";
-/// The SHA-256 of the gvproxy windows arm64 binary.
-const GVPROXY_WINDOWS_ARM64_SHA256: &str =
-    "cda8091bc4698510af3b094eb9c88bec100f2018b326140e2efab31d3e90360f";
 
 fn main() {
     if let Err(error) = try_main() {
@@ -96,6 +81,9 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_DIR");
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_BIN");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
+    println!("cargo:rerun-if-changed=tools/libkrunfw-zig/versions.toml");
+
+    let versions = read_versions_file(&manifest.join("tools/libkrunfw-zig/versions.toml"))?;
 
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
@@ -116,10 +104,10 @@ fn try_main() -> Result<(), BuildError> {
             .bytes(data)
             .build()?,
         );
-        if let Some(payload) = qemu_payload(&target, &manifest)? {
+        if let Some(payload) = qemu_payload(&target, &manifest, &versions)? {
             payloads.push(payload);
         }
-        if let Some(payload) = gvproxy_payload(&target, &manifest)? {
+        if let Some(payload) = gvproxy_payload(&target, &manifest, &versions)? {
             payloads.push(payload);
         }
     }
@@ -163,6 +151,7 @@ fn write_payload_data(
 fn qemu_payload(
     target: &str,
     manifest: &Path,
+    versions: &VersionsFile,
 ) -> Result<Option<payload::build::BuildPayload>, BuildError> {
     let Some(qemu_target) = foreign_target(target) else {
         return Ok(None);
@@ -173,8 +162,11 @@ fn qemu_payload(
     builder = match explicit_qemu(qemu_target, &file_name) {
         Some(path) => builder.file(path),
         None => {
-            let package = qemu_package(target);
-            let deb_name = format!("qemu-user-static_{QEMU_VERSION}_{}.deb", package.arch);
+            let package = qemu_package(target, versions);
+            let deb_name = format!(
+                "qemu-user-static_{}_{}.deb",
+                versions.qemu_version, package.arch
+            );
             let url = format!("{QEMU_URL_PREFIX}/{deb_name}");
             builder.download_deb(url, package.sha256, file_name.clone())
         }
@@ -185,28 +177,28 @@ fn qemu_payload(
 }
 
 /// One gvproxy release binary for a build target.
-struct GvproxyAsset {
+struct GvproxyAsset<'a> {
     /// The release asset name.
     asset: &'static str,
     /// The expected SHA-256 of the asset.
-    sha256: &'static str,
+    sha256: &'a str,
     /// The file name in the extracted payload directory.
     file_name: &'static str,
 }
 
 /// Return the gvproxy release binary for `target`, if one exists.
-fn gvproxy_asset(target: &str) -> Option<GvproxyAsset> {
+fn gvproxy_asset<'a>(target: &str, versions: &'a VersionsFile) -> Option<GvproxyAsset<'a>> {
     let arch = expected_arch(target)?;
     if target.contains("windows") {
         return Some(match arch {
             Arch::X86_64 => GvproxyAsset {
                 asset: "gvproxy-windows.exe",
-                sha256: GVPROXY_WINDOWS_AMD64_SHA256,
+                sha256: &versions.gvproxy_windows_amd64_sha256,
                 file_name: "gvproxy.exe",
             },
             Arch::Aarch64 => GvproxyAsset {
                 asset: "gvproxy-windows-arm64.exe",
-                sha256: GVPROXY_WINDOWS_ARM64_SHA256,
+                sha256: &versions.gvproxy_windows_arm64_sha256,
                 file_name: "gvproxy.exe",
             },
         });
@@ -214,19 +206,19 @@ fn gvproxy_asset(target: &str) -> Option<GvproxyAsset> {
     if target.contains("apple") {
         return Some(GvproxyAsset {
             asset: "gvproxy-darwin",
-            sha256: GVPROXY_DARWIN_SHA256,
+            sha256: &versions.gvproxy_darwin_sha256,
             file_name: "gvproxy",
         });
     }
     Some(match arch {
         Arch::X86_64 => GvproxyAsset {
             asset: "gvproxy-linux-amd64",
-            sha256: GVPROXY_LINUX_AMD64_SHA256,
+            sha256: &versions.gvproxy_linux_amd64_sha256,
             file_name: "gvproxy",
         },
         Arch::Aarch64 => GvproxyAsset {
             asset: "gvproxy-linux-arm64",
-            sha256: GVPROXY_LINUX_ARM64_SHA256,
+            sha256: &versions.gvproxy_linux_arm64_sha256,
             file_name: "gvproxy",
         },
     })
@@ -239,8 +231,9 @@ fn gvproxy_asset(target: &str) -> Option<GvproxyAsset> {
 fn gvproxy_payload(
     target: &str,
     manifest: &Path,
+    versions: &VersionsFile,
 ) -> Result<Option<payload::build::BuildPayload>, BuildError> {
-    let Some(asset) = gvproxy_asset(target) else {
+    let Some(asset) = gvproxy_asset(target, versions) else {
         return Ok(None);
     };
     let mut builder = payload::build::BuildPayloadBuilder::new("cakwe-gvproxy", asset.file_name)
@@ -248,7 +241,10 @@ fn gvproxy_payload(
     builder = match env::var_os("CAKWE_GVPROXY_BIN") {
         Some(path) => builder.file(PathBuf::from(path)),
         None => {
-            let url = format!("{GVPROXY_URL_PREFIX}/v{GVPROXY_VERSION}/{}", asset.asset);
+            let url = format!(
+                "{GVPROXY_URL_PREFIX}/v{}/{}",
+                versions.gvproxy_version, asset.asset
+            );
             builder.download(url, asset.sha256)
         }
     };
@@ -351,24 +347,24 @@ fn validate_qemu_binary(data: &[u8], path: &Path, target: &str) -> Result<(), Bu
 }
 
 /// The Debian package that supplies the qemu binary for one build target.
-struct QemuPackage {
+struct QemuPackage<'a> {
     /// The Debian package architecture.
     arch: &'static str,
     /// The expected SHA-256 of the package.
-    sha256: &'static str,
+    sha256: &'a str,
 }
 
 /// Return the Debian package for the build target.
-fn qemu_package(target: &str) -> QemuPackage {
+fn qemu_package<'a>(target: &str, versions: &'a VersionsFile) -> QemuPackage<'a> {
     if target.starts_with("x86_64") {
         QemuPackage {
             arch: "amd64",
-            sha256: QEMU_AMD64_SHA256,
+            sha256: &versions.qemu_amd64_sha256,
         }
     } else {
         QemuPackage {
             arch: "arm64",
-            sha256: QEMU_ARM64_SHA256,
+            sha256: &versions.qemu_arm64_sha256,
         }
     }
 }
@@ -799,11 +795,25 @@ enum BuildError {
         /// The OS error.
         source: std::io::Error,
     },
+    /// The shared pin file has no value for one required key.
+    MissingVersionValue(String),
+    /// One line in the shared pin file is outside the subset.
+    InvalidVersionLine(usize),
 }
 
 impl From<payload::build::BuildError> for BuildError {
     fn from(error: payload::build::BuildError) -> Self {
         Self::Payload(Box::new(error))
+    }
+}
+
+impl From<pinfile::PinFileError> for BuildError {
+    fn from(error: pinfile::PinFileError) -> Self {
+        match error {
+            pinfile::PinFileError::MissingValue(name) => Self::MissingVersionValue(name),
+            pinfile::PinFileError::InvalidLine(line) => Self::InvalidVersionLine(line),
+            pinfile::PinFileError::Read { path, source } => Self::ReadArtifact { path, source },
+        }
     }
 }
 
@@ -896,6 +906,10 @@ impl fmt::Display for BuildError {
                     "The build cannot write a generated data file: {source}"
                 )
             }
+            Self::MissingVersionValue(name) => {
+                pinfile::write_missing_value_message(formatter, name)
+            }
+            Self::InvalidVersionLine(line) => pinfile::write_invalid_line_message(formatter, *line),
         }
     }
 }

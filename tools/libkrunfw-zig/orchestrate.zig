@@ -17,7 +17,8 @@
 //! CAKWE_LIBKRUNFW_ZIG_CACHE, ZIG.
 //!
 //! Module layout:
-//!   target.zig     target matrix, quirks, pinned versions
+//!   target.zig     target matrix, quirks
+//!   versions.zig   shared pin file parser for versions.toml
 //!   cli.zig        options and output
 //!   builder.zig    build steps (kernel stage, bundle/link stages)
 //!   fetch.zig      source acquisition (libkrunfw clone, kernel tarball)
@@ -43,6 +44,7 @@ const builder = @import("builder.zig");
 const cli = @import("cli.zig");
 const errors = @import("errors.zig");
 const fsutil = @import("fsutil.zig");
+const versions_mod = @import("versions.zig");
 
 pub fn main(init: std.process.Init) !void {
     dispatch(init) catch |err| {
@@ -87,6 +89,9 @@ fn dispatch(init: std.process.Init) !void {
     // belong to the workspace, not to the directory it runs in.
     const workspace = workspaceRoot(driver) orelse root;
 
+    const versions_path = try std.fs.path.join(arena, &.{ driver, "versions.toml" });
+    const versions = try versions_mod.readVersions(io, arena, versions_path);
+
     const cache = if (env.get("CAKWE_LIBKRUNFW_ZIG_CACHE")) |dir|
         try absolutePath(arena, workspace, dir)
     else
@@ -122,6 +127,7 @@ fn dispatch(init: std.process.Init) !void {
         .jobs = jobs,
         .force = force,
         .zig = zig,
+        .versions = versions,
     });
 }
 

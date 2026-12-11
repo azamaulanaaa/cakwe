@@ -63,6 +63,14 @@ pub fn get(err: anyerror) ?Diagnostic {
             .code = "CAKWE-E014",
             .message = "A requested kernel config symbol did not survive configuration.",
         },
+        error.InvalidVersionLine => .{
+            .code = "CAKWE-E015",
+            .message = "Write the line as a section header or a quoted `key = \"value\"` assignment.",
+        },
+        error.MissingVersionValue => .{
+            .code = "CAKWE-E016",
+            .message = "Add the missing value to the versions file.",
+        },
         else => null,
     };
 }

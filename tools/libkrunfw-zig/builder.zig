@@ -10,6 +10,7 @@ const fetch = @import("fetch.zig");
 const exec = @import("exec.zig");
 const fsutil = @import("fsutil.zig");
 const target_mod = @import("target.zig");
+const versions_mod = @import("versions.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -24,6 +25,7 @@ pub const Paths = struct {
     jobs: usize,
     force: bool,
     zig: []const u8,
+    versions: versions_mod.Versions,
 };
 
 pub fn build(
@@ -48,10 +50,10 @@ pub fn build(
     defer lock_file.close(io);
 
     try requireTool(io, gpa, env, "git");
-    // Pins the checkout to LIBKRUNFW_COMMIT. The stamp identity that matters
+    // Pins the checkout to the libkrunfw commit in versions.toml. The stamp identity that matters
     // is the config file content hashed below, not the checkout's path or
     // whether unrelated files in it are dirty.
-    try fetch.ensureLibkrunfwSource(io, gpa, arena, env, paths.src);
+    try fetch.ensureLibkrunfwSource(io, gpa, arena, env, paths.src, paths.versions);
 
     const config_path = try std.fs.path.join(arena, &.{ paths.src, spec.kernel_config });
     const config_hash = try fsutil.sha256FileHex(io, gpa, arena, config_path);
@@ -74,9 +76,9 @@ pub fn build(
 
     const kernel_stamp = try fsutil.stageStamp(io, gpa, arena, paths.driver, .kernel, &.{
         config_hash,
-        target_mod.KERNEL_SHA256,
-        target_mod.KERNEL_COMMIT,
-        target_mod.LIBKRUNFW_COMMIT,
+        paths.versions.kernel_sha256,
+        paths.versions.kernel_commit,
+        paths.versions.libkrunfw_commit,
         @tagName(target),
         spec.kernel_arch orelse "",
         spec.zig_cc_target,
@@ -119,8 +121,8 @@ fn buildKernel(
     try requireBuildTools(io, gpa, env);
 
     const tarball = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_TARBALL });
-    const kernel_url = try std.fmt.allocPrint(arena, "https://github.com/libkrun/linux/archive/{s}.tar.gz", .{target_mod.KERNEL_COMMIT});
-    try fetch.ensureKernelTarball(io, gpa, arena, tarball, kernel_url, target_mod.KERNEL_SHA256);
+    const kernel_url = try std.fmt.allocPrint(arena, "https://github.com/libkrun/linux/archive/{s}.tar.gz", .{paths.versions.kernel_commit});
+    try fetch.ensureKernelTarball(io, gpa, arena, tarball, kernel_url, paths.versions.kernel_sha256);
 
     const kernel_dir = try std.fs.path.join(arena, &.{ paths.src, target_mod.KERNEL_DIR });
     try prepareKernelTree(io, gpa, arena, spec, paths, kernel_dir, tarball);
@@ -360,7 +362,7 @@ fn prepareKernelTree(
     try cwd.deleteTree(io, kernel_dir);
     try cwd.createDirPath(io, paths.src);
     try exec.run(io, gpa, &.{ "tar", "--no-same-owner", "-xf", tarball, "-C", paths.src });
-    const archive_name = try std.fmt.allocPrint(arena, "linux-{s}", .{target_mod.KERNEL_COMMIT});
+    const archive_name = try std.fmt.allocPrint(arena, "linux-{s}", .{paths.versions.kernel_commit});
     const archive_dir = try std.fs.path.join(arena, &.{ paths.src, archive_name });
     if (!std.mem.eql(u8, archive_dir, kernel_dir)) {
         try cwd.rename(archive_dir, cwd, kernel_dir, io);

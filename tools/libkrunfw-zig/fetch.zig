@@ -7,7 +7,7 @@
 const std = @import("std");
 const exec = @import("exec.zig");
 const fsutil = @import("fsutil.zig");
-const target_mod = @import("target.zig");
+const versions_mod = @import("versions.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -18,6 +18,7 @@ pub fn ensureLibkrunfwSource(
     arena: Allocator,
     env: *const std.process.Environ.Map,
     src_dir: []const u8,
+    versions: versions_mod.Versions,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     const explicit = env.get("LIBKRUNFW_DIR") != null;
@@ -34,30 +35,30 @@ pub fn ensureLibkrunfwSource(
             try cwd.createDirPath(io, std.fs.path.dirname(src_dir) orelse ".");
             try exec.run(io, gpa, &.{
                 "git",                                     "-c",      "http.lowSpeedLimit=1000", "-c",       "http.lowSpeedTime=30",
-                "clone",                                   "--depth", "1",                       "--branch", target_mod.LIBKRUNFW_REF,
+                "clone",                                   "--depth", "1",                       "--branch", versions.libkrunfw_ref,
                 "https://github.com/containers/libkrunfw", src_dir,
             });
         }
     }
 
     var commit = try gitRevParse(io, gpa, arena, src_dir);
-    if (!std.mem.eql(u8, commit, target_mod.LIBKRUNFW_COMMIT)) {
+    if (!std.mem.eql(u8, commit, versions.libkrunfw_commit)) {
         if (explicit) {
             std.debug.print(
                 "LIBKRUNFW_DIR is at {s}, expected {s} ({s}). Use a tree at the pinned commit.\n",
-                .{ commit, target_mod.LIBKRUNFW_REF, target_mod.LIBKRUNFW_COMMIT },
+                .{ commit, versions.libkrunfw_ref, versions.libkrunfw_commit },
             );
             return error.LibkrunfwCommitMismatch;
         }
 
         // Recover the default checkout automatically.
-        try gitFetchCheckout(io, gpa, arena, src_dir, target_mod.LIBKRUNFW_REF, target_mod.LIBKRUNFW_COMMIT);
+        try gitFetchCheckout(io, gpa, arena, src_dir, versions.libkrunfw_ref, versions.libkrunfw_commit);
         gpa.free(commit);
         commit = try gitRevParse(io, gpa, arena, src_dir);
-        if (!std.mem.eql(u8, commit, target_mod.LIBKRUNFW_COMMIT)) {
+        if (!std.mem.eql(u8, commit, versions.libkrunfw_commit)) {
             std.debug.print(
                 "The libkrunfw checkout is still at {s}, expected {s} ({s}).\n",
-                .{ commit, target_mod.LIBKRUNFW_REF, target_mod.LIBKRUNFW_COMMIT },
+                .{ commit, versions.libkrunfw_ref, versions.libkrunfw_commit },
             );
             return error.LibkrunfwCommitMismatch;
         }
