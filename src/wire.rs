@@ -12,8 +12,8 @@ use std::time::Duration;
 use cakwe_config::CakweConfig;
 use cakwe_core::{
     BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome,
-    OutputStream, ProgressEvent, Resources, SnapshotMount, StartedStep, Step, StepOutputChunk,
-    StepReport, StepResult, VmMonitorSample, Volume, VolumeMount, VolumeName,
+    OutputStream, ProgressEvent, QueuedReason, Resources, SnapshotMount, StartedStep, Step,
+    StepOutputChunk, StepReport, StepResult, VmMonitorSample, Volume, VolumeMount, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -330,6 +330,18 @@ fn output_stream_from_proto(stream: i32) -> OutputStream {
         OutputStream::Stderr
     } else {
         OutputStream::Stdout
+    }
+}
+
+/// Return the text form of one queued reason.
+///
+/// The resources reason converts to `resources`.
+/// The volume reason converts to `volume {name}`.
+pub(crate) fn queued_reason_text(reason: &QueuedReason) -> String {
+    match reason {
+        QueuedReason::Resources => "resources".to_owned(),
+        QueuedReason::Volume(volume) => format!("volume {volume}"),
+        _ => "resources".to_owned(),
     }
 }
 

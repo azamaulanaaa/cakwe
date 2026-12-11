@@ -990,7 +990,8 @@ impl CakweService for Service {
                                 };
                                 let _sent = chunk_events.try_send(Ok(event));
                             })
-                            .on_queued(move |reason| {
+                            .on_queued(move |notice| {
+                                let reason = wire::queued_reason_text(&notice.reason);
                                 logging::emit_job_queued(Some(&queued_span), &reason);
                                 let event = pb::RunJobEvent {
                                     event: Some(pb::run_job_event::Event::Queued(

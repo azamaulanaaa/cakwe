@@ -28,7 +28,7 @@ use object_store::local::LocalFileSystem;
 
 use crate::admission::{
     AdmissionMode, AdmissionPermit, AdmissionPolicy, AdmissionRequest, AdmissionScheduler,
-    CancelToken, QueuedSink, host_pressure_low,
+    CancelToken, QueuedNotice, QueuedSink, host_pressure_low,
 };
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
@@ -1064,7 +1064,7 @@ impl Cakwe {
             .collect::<Vec<_>>();
         let on_queued_sink: Option<QueuedSink> = on_queued.map(|callback| {
             Arc::new(Mutex::new(Some(
-                Box::new(callback) as Box<dyn FnMut(String) + Send>
+                Box::new(callback) as Box<dyn FnMut(QueuedNotice) + Send>
             )))
         });
         let permit = self
@@ -1337,7 +1337,7 @@ pub struct RunOptions {
     on_step_start: Option<StartSink>,
     on_sample: Option<Box<dyn FnMut(VmMonitorSample) + Send>>,
     on_output: Option<Box<dyn FnMut(StepOutputChunk) + Send>>,
-    on_queued: Option<Box<dyn FnMut(String) + Send>>,
+    on_queued: Option<Box<dyn FnMut(QueuedNotice) + Send>>,
     progress: Option<Progress>,
     cancel: Option<CancelToken>,
 }
@@ -1400,14 +1400,15 @@ impl RunOptions {
         self
     }
 
-    /// Call `callback` one time when admission queues the job.
+    /// Call `callback` when admission queues the job.
     ///
-    /// The callback runs before admission waits.
+    /// The callback may fire again. The callback fires again when
+    /// the reason changes. The callback fires again when the position changes.
     /// The callback runs on the thread that calls the run.
-    /// It must not block for long and must not panic.
-    /// The reason names the resources or one volume.
+    /// The callback must not block for long. The callback must not panic.
+    /// The notice names the reason, the position, and the waited time.
     /// The last callback wins.
-    pub fn on_queued(mut self, callback: impl FnMut(String) + Send + 'static) -> Self {
+    pub fn on_queued(mut self, callback: impl FnMut(QueuedNotice) + Send + 'static) -> Self {
         self.on_queued = Some(Box::new(callback));
         self
     }

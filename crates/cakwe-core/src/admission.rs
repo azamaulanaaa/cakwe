@@ -8,7 +8,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -19,8 +19,40 @@ use crate::resource::VolumeName;
 /// The wait between two admission polls.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// The sink that receives one queued reason for one job.
-pub(crate) type QueuedSink = Arc<Mutex<Option<Box<dyn FnMut(String) + Send>>>>;
+/// Why one job waits in the admission queue.
+///
+/// The resources variant names a CPU, memory, or job count block.
+/// The volume variant names one held volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QueuedReason {
+    /// The job waits for resources.
+    Resources,
+    /// The job waits for one named volume.
+    Volume(VolumeName),
+}
+
+/// One structured notice about one queued job.
+///
+/// The notice fires when the job enters the queue.
+/// The notice fires again when the reason changes.
+/// The notice fires again when the position changes.
+/// The notice does not repeat an unchanged reason and position pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QueuedNotice {
+    /// Why the job waits.
+    pub reason: QueuedReason,
+    /// The 1-based position among waiters that have no grant yet.
+    ///
+    /// The count includes this job.
+    pub position: u32,
+    /// The time since this wait call started.
+    pub waited: Duration,
+}
+
+/// The sink that receives queued notices for one job.
+pub(crate) type QueuedSink = Arc<Mutex<Option<Box<dyn FnMut(QueuedNotice) + Send>>>>;
 
 /// A shared flag that cancels one job run cooperatively.
 ///
@@ -227,8 +259,8 @@ enum WaitStep {
     Wait {
         /// The scan granted one other waiter.
         granted_any: bool,
-        /// The first wait reason for this waiter.
-        reason: Option<String>,
+        /// The queued notice for this waiter, when reason or position changed.
+        notice: Option<QueuedNotice>,
     },
 }
 
@@ -461,7 +493,8 @@ impl AdmissionScheduler {
     ) -> Result<AdmissionPermit> {
         let mut guard: Option<WaiterGuard> = None;
         let mut waited = false;
-        let mut reported = false;
+        let started = Instant::now();
+        let mut last_reported: Option<(QueuedReason, u32)> = None;
 
         loop {
             // Dropping the guard on this return removes the waiter
@@ -479,7 +512,7 @@ impl AdmissionScheduler {
                 let mut state = self.lock_state();
                 let mut step = WaitStep::Wait {
                     granted_any: false,
-                    reason: None,
+                    notice: None,
                 };
 
                 if guard.is_none() {
@@ -554,15 +587,29 @@ impl AdmissionScheduler {
                         }
                         step = WaitStep::Granted(granted_any);
                     } else {
-                        let reason = if reported {
+                        let reason = wait_reason(&state, &request);
+                        let position = guard
+                            .as_ref()
+                            .map_or(1, |waiter_guard| queue_position(&state, waiter_guard.id));
+                        let unchanged =
+                            last_reported
+                                .as_ref()
+                                .is_some_and(|(seen_reason, seen_position)| {
+                                    *seen_reason == reason && *seen_position == position
+                                });
+                        let notice = if unchanged {
                             None
                         } else {
-                            reported = true;
-                            Some(wait_reason(&state, &request))
+                            last_reported = Some((reason.clone(), position));
+                            Some(QueuedNotice {
+                                reason,
+                                position,
+                                waited: started.elapsed(),
+                            })
                         };
                         step = WaitStep::Wait {
                             granted_any,
-                            reason,
+                            notice,
                         };
                     }
                 }
@@ -583,13 +630,13 @@ impl AdmissionScheduler {
                 }
                 WaitStep::Wait {
                     granted_any,
-                    reason,
+                    notice,
                 } => {
                     if granted_any {
                         self.notify.notify_waiters();
                     }
-                    if let Some(reason) = reason {
-                        report_wait(&on_wait, reason);
+                    if let Some(notice) = notice {
+                        report_wait(&on_wait, notice);
                     }
                 }
             }
@@ -724,19 +771,39 @@ fn scan(
     granted_any
 }
 
-/// Build the reason string for one queued job.
+/// Build the reason for one queued job.
 ///
 /// A volume conflict names the volume.
 /// Another conflict names the resources.
-fn wait_reason(state: &AdmissionState, request: &AdmissionRequest) -> String {
+fn wait_reason(state: &AdmissionState, request: &AdmissionRequest) -> QueuedReason {
     match first_held_volume(state, &request.volumes) {
-        Some(volume) => format!("volume {volume}"),
-        None => "resources".to_owned(),
+        Some(volume) => QueuedReason::Volume(volume),
+        None => QueuedReason::Resources,
     }
 }
 
-/// Send one queued reason to the sink when the sink exists.
-fn report_wait(on_wait: &Option<QueuedSink>, reason: String) {
+/// Return the 1-based queue position of one waiter.
+///
+/// The count includes only waiters with no grant yet.
+/// The count follows queue order.
+/// The count includes the waiter with `id`.
+/// A missing waiter returns the count plus one.
+fn queue_position(state: &AdmissionState, id: u64) -> u32 {
+    let mut position = 0_u32;
+    for waiter in &state.waiters {
+        if waiter.granted {
+            continue;
+        }
+        position = position.saturating_add(1);
+        if waiter.id == id {
+            return position;
+        }
+    }
+    position.saturating_add(1)
+}
+
+/// Send one queued notice to the sink when the sink exists.
+fn report_wait(on_wait: &Option<QueuedSink>, notice: QueuedNotice) {
     let Some(sink) = on_wait else {
         return;
     };
@@ -744,7 +811,7 @@ fn report_wait(on_wait: &Option<QueuedSink>, reason: String) {
         return;
     };
     if let Some(callback) = slot.as_mut() {
-        callback(reason);
+        callback(notice);
     }
 }
 
@@ -862,7 +929,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AdmissionMode, AdmissionPolicy, AdmissionRequest, AdmissionScheduler, CancelToken, HostInfo,
+        AdmissionMode, AdmissionPolicy, AdmissionRequest, AdmissionScheduler, CancelToken,
+        HostInfo, QueuedNotice, QueuedReason, QueuedSink,
     };
     use crate::error::{Error, ResourceError};
     use crate::resource::VolumeName;
@@ -879,6 +947,38 @@ mod tests {
             memory_mib,
             volumes: volumes.iter().map(|name| volume(name)).collect(),
         }
+    }
+
+    /// Build one sink that captures notices for a test.
+    fn notice_sink() -> (QueuedSink, Arc<std::sync::Mutex<Vec<QueuedNotice>>>) {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&captured);
+        let sink: QueuedSink = Arc::new(std::sync::Mutex::new(Some(Box::new(move |notice| {
+            if let Ok(mut list) = seen.lock() {
+                list.push(notice);
+            }
+        }))));
+        (sink, captured)
+    }
+
+    /// Return the captured notices.
+    fn captured_notices(captured: &Arc<std::sync::Mutex<Vec<QueuedNotice>>>) -> Vec<QueuedNotice> {
+        captured.lock().map(|list| list.clone()).unwrap_or_default()
+    }
+
+    /// Wait until one capture holds a notice with `position`.
+    async fn wait_for_position(
+        captured: &Arc<std::sync::Mutex<Vec<QueuedNotice>>>,
+        position: u32,
+    ) -> Vec<QueuedNotice> {
+        for _attempt in 0..500 {
+            let notices = captured_notices(captured);
+            if notices.iter().any(|notice| notice.position == position) {
+                return notices;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        captured_notices(captured)
     }
 
     /// Build one scheduler with a fake budget.
@@ -1115,6 +1215,142 @@ mod tests {
         let permit = scheduler.acquire(request(2, 2048, &[]), None).await?;
         assert_eq!(scheduler.counts(), (1, 0));
         drop(permit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_notice_fires_on_entry_with_resources_and_position_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scheduler = scheduler(AdmissionPolicy::new());
+        let holder = scheduler.acquire(request(4, 8192, &[]), None).await?;
+        let (sink, captured) = notice_sink();
+        let waiting = Arc::clone(&scheduler);
+        let waiter =
+            tokio::spawn(async move { waiting.acquire(request(2, 2048, &[]), Some(sink)).await });
+
+        let notices = wait_for_position(&captured, 1).await;
+        assert!(
+            !notices.is_empty(),
+            "the entry notice must fire: {notices:?}"
+        );
+        assert_eq!(notices[0].reason, QueuedReason::Resources);
+        assert_eq!(notices[0].position, 1);
+        assert!(
+            notices[0].waited < Duration::from_secs(5),
+            "the waited time must stay small on entry: {notices:?}"
+        );
+
+        waiter.abort();
+        let _joined = waiter.await;
+        drop(holder);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_notice_names_the_held_volume() -> Result<(), Box<dyn std::error::Error>> {
+        let scheduler = scheduler(AdmissionPolicy::new());
+        let holder = scheduler
+            .acquire(request(1, 1024, &["cache"]), None)
+            .await?;
+        let (sink, captured) = notice_sink();
+        let waiting = Arc::clone(&scheduler);
+        let waiter = tokio::spawn(async move {
+            waiting
+                .acquire(request(1, 1024, &["cache"]), Some(sink))
+                .await
+        });
+
+        let notices = wait_for_position(&captured, 1).await;
+        assert!(
+            !notices.is_empty(),
+            "the volume notice must fire: {notices:?}"
+        );
+        assert_eq!(notices[0].reason, QueuedReason::Volume(volume("cache")));
+
+        waiter.abort();
+        let _joined = waiter.await;
+        drop(holder);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_notice_does_not_repeat_an_unchanged_reason_and_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scheduler = scheduler(AdmissionPolicy::new());
+        let holder = scheduler.acquire(request(4, 8192, &[]), None).await?;
+        let (sink, captured) = notice_sink();
+        let waiting = Arc::clone(&scheduler);
+        let waiter =
+            tokio::spawn(async move { waiting.acquire(request(2, 2048, &[]), Some(sink)).await });
+
+        let notices = wait_for_position(&captured, 1).await;
+        assert_eq!(notices.len(), 1, "one entry notice must fire: {notices:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let notices = captured_notices(&captured);
+        assert_eq!(
+            notices.len(),
+            1,
+            "an unchanged pair must not repeat: {notices:?}"
+        );
+
+        waiter.abort();
+        let _joined = waiter.await;
+        drop(holder);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_position_decreases_after_the_waiter_ahead_cancels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scheduler = scheduler(AdmissionPolicy::new());
+        let holder = scheduler.acquire(request(4, 8192, &[]), None).await?;
+
+        let (first_sink, first_captured) = notice_sink();
+        let cancel = CancelToken::new();
+        let first_cancel = cancel.clone();
+        let waiting = Arc::clone(&scheduler);
+        let first_waiter = tokio::spawn(async move {
+            waiting
+                .acquire_cancellable(request(2, 2048, &[]), Some(first_sink), Some(&first_cancel))
+                .await
+        });
+        let first_notices = wait_for_position(&first_captured, 1).await;
+        assert!(
+            first_notices.iter().any(|notice| notice.position == 1),
+            "the first waiter must hold position one: {first_notices:?}"
+        );
+
+        let (second_sink, second_captured) = notice_sink();
+        let waiting = Arc::clone(&scheduler);
+        let second_waiter = tokio::spawn(async move {
+            waiting
+                .acquire(request(2, 2048, &[]), Some(second_sink))
+                .await
+        });
+        let second_notices = wait_for_position(&second_captured, 2).await;
+        assert!(
+            second_notices.iter().any(|notice| notice.position == 2),
+            "the second waiter must hold position two first: {second_notices:?}"
+        );
+
+        cancel.cancel();
+        let notices = wait_for_position(&second_captured, 1).await;
+        let positions: Vec<u32> = notices.iter().map(|notice| notice.position).collect();
+        assert!(
+            positions.windows(2).any(|pair| pair == [2, 1]),
+            "the position must decrease from two to one: {notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .all(|notice| notice.reason == QueuedReason::Resources),
+            "the reason must stay resources: {notices:?}"
+        );
+
+        let _first_joined = first_waiter.await;
+        second_waiter.abort();
+        let _joined = second_waiter.await;
+        drop(holder);
         Ok(())
     }
 
