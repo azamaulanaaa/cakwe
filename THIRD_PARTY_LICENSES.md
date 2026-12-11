@@ -36,7 +36,7 @@ The kernel source is downloaded from:
 https://github.com/libkrun/linux/archive/refs/heads/libkrunfw-linux-7.3.x.tar.gz
 ```
 
-The pinned SHA-256 is in `tools/libkrunfw-zig/target.zig`.
+The pinned SHA-256 is in `tools/libkrunfw-zig/versions.toml`.
 
 ## qemu-user
 
@@ -48,8 +48,9 @@ static qemu-user binary for the opposite architecture. An x86_64 build embeds
 The build uses `CAKWE_QEMU_<TARGET>_BIN` or `CAKWE_QEMU_DIR` when set.
 Otherwise it downloads the pinned Debian `qemu-user-static` package, verifies
 its SHA-256, and caches it under `target/qemu-cache`. The pinned version is
-`7.2+dfsg-7+deb12u18+b3` from Debian bookworm. The URL and hashes are in
-`build.rs`. An x86_64 or aarch64 build fails when it cannot obtain qemu.
+`7.2+dfsg-7+deb12u18+b3` from Debian bookworm. The pinned version and hashes
+are in `tools/libkrunfw-zig/versions.toml`. An x86_64 or aarch64 build fails
+when it cannot obtain qemu.
 Docs.rs builds embed none.
 
 A release that ships qemu must include the qemu source and license for the
@@ -65,7 +66,8 @@ for each VM with guest network access.
 The build uses `CAKWE_GVPROXY_BIN` when it is set. Otherwise it downloads
 the pinned gvproxy release binary, verifies its SHA-256, and caches it
 under `target/gvproxy-cache`. The pinned version is `v0.9.1` from
-`containers/gvisor-tap-vsock`. The URL and hashes are in `build.rs`. A
+`containers/gvisor-tap-vsock`. The pinned version and hashes are in
+`tools/libkrunfw-zig/versions.toml`. A
 build for a mapped target fails when it cannot obtain gvproxy. Docs.rs
 builds embed none.
 
