@@ -315,7 +315,7 @@ Statuses are tracked by Rust target triple. The Build column follows `crates/cak
 | `aarch64-unknown-linux-gnu` | Experimental warning; nested linker below | Guest control server did not answer, cross-built and native alike (600s timeout also failed); workers now surface the early guest boot log (PL011 serial + `loglevel=8`) in the failure tail |
 | `aarch64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
 | `aarch64-apple-darwin` | Experimental warning; the libkrunfw dylib cross-builds on Linux (driver-level, verified), but no full macOS build has run on a Mac | Not tested; no successful runtime test yet |
-| `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` | Experimental warning | Fails at VM start (`os error 10054`) with WHP enabled |
+| `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` | Experimental warning | Working: boots under WHP and completes the `examples/zig` job (2026-12-11) |
 | `aarch64-pc-windows-gnu`, `aarch64-pc-windows-msvc` | Experimental warning; compiles from a cross-build | Not tested |
 | Any other Rust target | Unsupported warning; no libkrunfw source build | No source build or runtime support |
 
@@ -333,7 +333,7 @@ In driver terms, that Linux step is still a Linux-target kernel build: every var
 
 The musl host targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` are in the libkrunfw source-build list and are marked blocked by `crates/cakwe-vm/build.rs` — the build warns and proceeds. They cannot run as the default static musl build: libkrun loads libkrunfw dynamically with `dlopen`, and a fully static musl binary cannot load a shared library that way, so the VM cannot start. That block is about musl for the *host* binary only. Musl is still required for the *guest binaries*: `crates/cakwe-core/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`, and the upstream `krun-init-blob` build script (a `crates/cakwe-vm` dependency) builds the guest init for the same musl target and panics if that stdlib is missing. Both are static guest binaries that never load libkrunfw. Alpine OCI images are unaffected. A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
 
-Also, on the Windows targets above, the ext4 formatter cannot build the root disk: it treats the root path component as a child name and stops with `the ext4 formatter stopped with an error: / not found`. The Windows libkrunfw artifacts are not published either.
+The Windows libkrunfw artifacts are not published either.
 
 The `aarch64-unknown-linux-gnu` cross-build (exercised from the `x86_64-unknown-linux-gnu` reference host) also triggers nested builds of the static `aarch64-unknown-linux-musl` guest binaries: the guest agent (`crates/cakwe-agent`, spawned by `crates/cakwe-core/build.rs`) and the guest init (the upstream `krun-init-blob` dependency of `crates/cakwe-vm`, spawned by that dependency's build script). Point those nested builds' linker and compiler at the musl wrapper that `cargo-zigbuild` generates (the path is local to the cargo-zigbuild cache and version; rerun the musl wrapper build after upgrading cargo-zigbuild):
 

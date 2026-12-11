@@ -108,8 +108,8 @@
 //! # Requirements
 //!
 //! The host needs KVM and `libkrunfw` on Linux, or HVF on macOS. Windows builds
-//! with a warning: the libkrun/WHP VM path does not boot a guest, and the
-//! control channel is reset with `os error 10054`. The guest image must contain
+//! with a warning. Windows support is experimental. The VM boots under WHP on
+//! x86_64 and runs steps. The guest image must contain
 //! the idle command, by default `/bin/sh` and `sleep`.
 //!
 //! This crate does not build or embed libkrunfw. The host needs a compatible

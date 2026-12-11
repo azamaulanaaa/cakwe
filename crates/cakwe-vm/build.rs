@@ -1,8 +1,8 @@
 //! Validate the host for the VM layer.
 //!
 //! The supported hosts are Unix: KVM on Linux and HVF on macOS. Windows builds
-//! with a warning: the current libkrun/WHP VM path does not boot a guest, and
-//! the control channel is reset with `os error 10054`. Musl hosts build with
+//! with a warning. Windows support is experimental. The VM boots under WHP on
+//! x86_64 and runs steps. Musl hosts build with
 //! a warning: the default musl target is static, and static musl cannot load
 //! libkrunfw with `dlopen`. AArch64 Linux builds with a warning: the VM starts,
 //! but the guest control server never answers. No platform state stops the
@@ -66,7 +66,7 @@ fn platform_note(state: PlatformState, target: &str) -> &'static str {
             } else if target == "aarch64-apple-darwin" {
                 "no successful build or runtime test yet"
             } else if target.contains("windows") {
-                "WHP guest boot fails at VM start (os error 10054)"
+                "VM boots under WHP on x86_64 and runs steps"
             } else {
                 "Zig cross-build; runtime untested"
             }
