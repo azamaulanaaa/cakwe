@@ -89,7 +89,7 @@ fn dispatch(init: std.process.Init) !void {
     // belong to the workspace, not to the directory it runs in.
     const workspace = workspaceRoot(driver) orelse root;
 
-    const versions_path = try std.fs.path.join(arena, &.{ driver, "versions.toml" });
+    const versions_path = try std.fs.path.join(arena, &.{ workspace, "versions.toml" });
     const versions = try versions_mod.readVersions(io, arena, versions_path);
 
     const cache = if (env.get("CAKWE_LIBKRUNFW_ZIG_CACHE")) |dir|

@@ -1,6 +1,6 @@
 //! The shared pin file parser.
 //!
-//! The parser reads the payload pin file `tools/libkrunfw-zig/versions.toml`.
+//! The parser reads the payload pin file `versions.toml` at the workspace root.
 //! The binary crate holds this module for tests only. The build script
 //! includes this module by path. The build script uses this module in
 //! every build.

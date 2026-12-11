@@ -21,7 +21,7 @@ binutils package is required for any variant.
 |---|---|
 | `build.zig` | Regular Zig front end. Run it from this directory. |
 | `orchestrate.zig` | Entry point. Parses options and calls the builder. |
-| `target.zig` | Target matrix and quirks. The pinned versions live in `versions.toml`, parsed by `versions.zig`. |
+| `target.zig` | Target matrix and quirks. The pinned versions live in `versions.toml` at the workspace root, parsed by `versions.zig`. |
 | `cli.zig` | Options, usage text, and spec output. |
 | `builder.zig` | Build orchestration: kernel stage, bundle stage, wrapper link. |
 | `fetch.zig` | Source acquisition: pinned libkrunfw checkout, kernel tarball. |
@@ -130,7 +130,7 @@ rebuild. The kernel and bundle stamp files also record the SHA-256 of that
 image and of `blob.bin`, so a damaged cached artifact is detected and rebuilt
 instead of silently reused. The libkrunfw checkout contributes only its
 kernel config content to the stamps; its path, commit, and dirty state do not
-invalidate anything (the checkout pin lives in `versions.toml`).
+invalidate anything (the checkout pin lives in `versions.toml` at the workspace root).
 
 The driver directory is explicit in every stamp, so it cannot accidentally
 walk the repository.

@@ -35,8 +35,8 @@
 //! A build for a mapped target fails when it cannot obtain gvproxy.
 //! Docs.rs builds embed none.
 //!
-//! The pinned versions and the licenses live in
-//! `tools/libkrunfw-zig/versions.toml`. The Zig driver reads the same file.
+//! The pinned versions and the licenses live in `versions.toml` at
+//! the workspace root. The Zig driver reads the same file.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -77,9 +77,9 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_DIR");
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_BIN");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
-    println!("cargo:rerun-if-changed=tools/libkrunfw-zig/versions.toml");
+    println!("cargo:rerun-if-changed=versions.toml");
 
-    let versions = read_versions_file(&manifest.join("tools/libkrunfw-zig/versions.toml"))?;
+    let versions = read_versions_file(&manifest.join("versions.toml"))?;
 
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
