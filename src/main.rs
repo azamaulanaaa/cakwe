@@ -561,6 +561,9 @@ async fn list_images(cli: &Cli) -> Result<i32> {
     for text in table::format(&["ID", "REFERENCE", "PLATFORM", "LAYER_SIZE"], &rows) {
         line(text)?;
     }
+    if images.is_empty() {
+        logging::emit_empty_notice("images", "none found");
+    }
     Ok(0)
 }
 
@@ -635,6 +638,9 @@ async fn cache(cli: &Cli, command: &CacheCommand) -> Result<i32> {
             for text in table::format(&["KEY", "REFERENCE", "STORED_SIZE"], &rows) {
                 line(text)?;
             }
+            if disks.is_empty() {
+                logging::emit_empty_notice("base disks", "none found");
+            }
         }
         CacheCommand::Rm { key } => {
             cakwe.remove_base_disk(key).await?;
@@ -666,6 +672,9 @@ async fn list_volumes(cli: &Cli) -> Result<i32> {
         .collect::<Vec<_>>();
     for text in table::format(&["NAME", "STORED_SIZE"], &rows) {
         line(text)?;
+    }
+    if volumes.is_empty() {
+        logging::emit_empty_notice("volumes", "none found");
     }
     Ok(0)
 }

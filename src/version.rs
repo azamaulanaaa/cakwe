@@ -102,7 +102,7 @@ pub(crate) fn format_server_version(
 /// last. The function has no error case.
 pub(crate) fn long_version() -> String {
     let block = format_long_version(env!("CARGO_PKG_VERSION"), list());
-    format!("{block}\nhost platform {}", format_platform())
+    format!("{block}\nhost platform: {}", format_platform())
 }
 
 /// Return the long version text for clap.
@@ -113,7 +113,7 @@ pub(crate) fn long_version() -> String {
 /// has no error case.
 pub(crate) fn clap_long_version() -> &'static str {
     let block = format_block("", env!("CARGO_PKG_VERSION"), list());
-    let text = format!("{block}\nhost platform {}", format_platform());
+    let text = format!("{block}\nhost platform: {}", format_platform());
     Box::leak(text.into_boxed_str())
 }
 
@@ -130,22 +130,22 @@ fn format_block(prefix: &str, first_line: &str, entries: &[EmbeddedVersionInfo<'
         match entry.kind {
             EmbeddedKind::Libkrunfw => {
                 seen_libkrunfw = true;
-                lines.push(format!("{prefix}libkrunfw {}", provenance_suffix(entry)));
+                lines.push(format!("{prefix}libkrunfw: {}", provenance_suffix(entry)));
             }
             EmbeddedKind::Kernel => {
-                lines.push(format!("{prefix}kernel {}", provenance_suffix(entry)));
+                lines.push(format!("{prefix}kernel: {}", provenance_suffix(entry)));
             }
             EmbeddedKind::QemuUser => {
                 seen_qemu_user = true;
                 lines.push(format!(
-                    "{prefix}qemu-user {}{}",
+                    "{prefix}qemu-user: {}{}",
                     entry.target,
                     qemu_provenance_suffix(entry)
                 ));
             }
             EmbeddedKind::Gvproxy => {
                 seen_gvproxy = true;
-                lines.push(format!("{prefix}gvproxy {}", provenance_suffix(entry)));
+                lines.push(format!("{prefix}gvproxy: {}", provenance_suffix(entry)));
             }
         }
     }
@@ -275,7 +275,7 @@ mod tests {
         ];
         assert_eq!(
             format_long_version("0.1.0", &entries),
-            "cakwe 0.1.0\nlibkrunfw 6.0.0 (commit 0197bbc) LGPL-2.1-only\nkernel 7.3.6 (guest, sha256 3d87857ee9cb) GPL-2.0-only\nqemu-user aarch64 7.2+dfsg-7+deb12u18+b3 GPL-2.0 family\ngvproxy 0.9.1 (gvproxy-linux-amd64) Apache-2.0"
+            "cakwe 0.1.0\nlibkrunfw: 6.0.0 (commit 0197bbc) LGPL-2.1-only\nkernel: 7.3.6 (guest, sha256 3d87857ee9cb) GPL-2.0-only\nqemu-user: aarch64 7.2+dfsg-7+deb12u18+b3 GPL-2.0 family\ngvproxy: 0.9.1 (gvproxy-linux-amd64) Apache-2.0"
         );
     }
 
@@ -305,7 +305,7 @@ mod tests {
         ];
         let block = format_long_version("0.1.0", &entries);
         assert!(
-            block.contains("libkrunfw explicit (sha256 0123456789ab) LGPL-2.1-only"),
+            block.contains("libkrunfw: explicit (sha256 0123456789ab) LGPL-2.1-only"),
             "block: {block}"
         );
         assert!(!block.contains("kernel"), "block: {block}");
@@ -321,7 +321,7 @@ mod tests {
         )];
         let block = format_long_version("0.1.0", &entries);
         assert!(
-            block.contains("qemu-user x86_64 explicit (sha256 abcdef012345) GPL-2.0 family"),
+            block.contains("qemu-user: x86_64 explicit (sha256 abcdef012345) GPL-2.0 family"),
             "block: {block}"
         );
     }
@@ -336,7 +336,7 @@ mod tests {
         )];
         let block = format_long_version("0.1.0", &entries);
         assert!(
-            block.contains("gvproxy explicit (sha256 abcdef012345) Apache-2.0"),
+            block.contains("gvproxy: explicit (sha256 abcdef012345) Apache-2.0"),
             "block: {block}"
         );
     }
@@ -369,8 +369,8 @@ mod tests {
             ),
         ];
         let block = format_long_version("0.1.0", &entries);
-        let first = block.find("qemu-user aarch64").unwrap_or(usize::MAX);
-        let second = block.find("qemu-user x86_64").unwrap_or(usize::MAX);
+        let first = block.find("qemu-user: aarch64").unwrap_or(usize::MAX);
+        let second = block.find("qemu-user: x86_64").unwrap_or(usize::MAX);
         assert!(first < second, "block: {block}");
     }
 
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(
             last,
             format!(
-                "host platform {}/{}",
+                "host platform: {}/{}",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             )

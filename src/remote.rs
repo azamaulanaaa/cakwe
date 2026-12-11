@@ -221,7 +221,7 @@ fn server_platform_line(platform: &str) -> String {
     if platform.is_empty() {
         "server platform: not reported (update the server)".to_owned()
     } else {
-        format!("server platform {platform}")
+        format!("server platform: {platform}")
     }
 }
 
@@ -594,6 +594,7 @@ fn job_request_stream(
 ///
 /// The function prints the table header and one row per received sample.
 /// The stream ends when no job runs or when the active job ends.
+/// A stream with no sample emits the idle notice.
 async fn stats(client: &mut Client) -> Result<i32> {
     let mut stream = client
         .watch_monitor(Request::new(pb::WatchMonitorRequest {}))
@@ -601,10 +602,15 @@ async fn stats(client: &mut Client) -> Result<i32> {
         .map_err(remote_error)?
         .into_inner();
     crate::line(crate::monitor::sample_header())?;
+    let mut samples = 0_u64;
     while let Some(item) = stream.next().await {
         let sample = item.map_err(remote_error)?;
         let sample = wire::monitor_sample_from_proto(sample);
         crate::line(crate::monitor::format_sample(&sample))?;
+        samples += 1;
+    }
+    if samples == 0 {
+        logging::emit_empty_notice("stats", "no active job");
     }
     Ok(0)
 }
@@ -630,6 +636,9 @@ async fn list_images(client: &mut Client) -> Result<i32> {
         .collect::<Vec<_>>();
     for text in crate::table::format(&["ID", "REFERENCE", "PLATFORM", "LAYER_SIZE"], &rows) {
         crate::line(text)?;
+    }
+    if reply.images.is_empty() {
+        logging::emit_empty_notice("images", "none found");
     }
     Ok(0)
 }
@@ -804,6 +813,9 @@ async fn list_base_disks(client: &mut Client) -> Result<i32> {
     for text in crate::table::format(&["KEY", "REFERENCE", "STORED_SIZE"], &rows) {
         crate::line(text)?;
     }
+    if reply.disks.is_empty() {
+        logging::emit_empty_notice("base disks", "none found");
+    }
     Ok(0)
 }
 
@@ -826,6 +838,9 @@ async fn list_volumes(client: &mut Client) -> Result<i32> {
         .collect::<Vec<_>>();
     for text in crate::table::format(&["NAME", "STORED_SIZE"], &rows) {
         crate::line(text)?;
+    }
+    if reply.volumes.is_empty() {
+        logging::emit_empty_notice("volumes", "none found");
     }
     Ok(0)
 }
@@ -873,7 +888,7 @@ mod tests {
         );
         assert_eq!(
             server_platform_line("linux/x86_64"),
-            "server platform linux/x86_64"
+            "server platform: linux/x86_64"
         );
     }
 

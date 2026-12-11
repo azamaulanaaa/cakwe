@@ -266,23 +266,23 @@ fn long_version_flag_prints_the_embedded_payloads() -> TestResult {
     let expected_first = format!("cakwe {}", env!("CARGO_PKG_VERSION"));
     assert_eq!(lines.first(), Some(&expected_first.as_str()));
     assert!(
-        lines.iter().any(|line| line.starts_with("libkrunfw ")),
+        lines.iter().any(|line| line.starts_with("libkrunfw:")),
         "stdout: {stdout}"
     );
     assert!(
-        lines.iter().any(|line| line.starts_with("kernel ")),
+        lines.iter().any(|line| line.starts_with("kernel:")),
         "stdout: {stdout}"
     );
     assert!(
-        lines.iter().any(|line| line.starts_with("qemu-user ")),
+        lines.iter().any(|line| line.starts_with("qemu-user:")),
         "stdout: {stdout}"
     );
     assert!(
-        lines.iter().any(|line| line.starts_with("gvproxy ")),
+        lines.iter().any(|line| line.starts_with("gvproxy:")),
         "stdout: {stdout}"
     );
     let expected_last = format!(
-        "host platform {}/{}",
+        "host platform: {}/{}",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -300,17 +300,17 @@ fn version_subcommand_prints_the_long_block() -> TestResult {
     let expected_first = format!("cakwe {}", env!("CARGO_PKG_VERSION"));
     assert_eq!(lines.first(), Some(&expected_first.as_str()));
     let expected_last = format!(
-        "host platform {}/{}",
+        "host platform: {}/{}",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
     assert_eq!(lines.last(), Some(&expected_last.as_str()));
     assert!(
-        lines.iter().any(|line| line.starts_with("libkrunfw ")),
+        lines.iter().any(|line| line.starts_with("libkrunfw:")),
         "stdout: {stdout}"
     );
     assert!(
-        lines.iter().any(|line| line.starts_with("gvproxy ")),
+        lines.iter().any(|line| line.starts_with("gvproxy:")),
         "stdout: {stdout}"
     );
     Ok(())

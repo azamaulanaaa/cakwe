@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use cakwe_progress::ProgressEvent;
+use cakwe_progress::{ProgressEvent, SnapshotProgressThrottle};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 /// The layer label column width. Each layer colon sits after this
@@ -78,8 +78,12 @@ struct State {
     queued_done: bool,
     /// The disk conversion start line was printed in a plain log.
     disk_convert_announced: bool,
+    /// The gate for later disk conversion lines in a plain log.
+    disk_convert_throttle: SnapshotProgressThrottle,
     /// The export start line was printed in a plain log.
     export_announced: bool,
+    /// The gate for later export lines in a plain log.
+    export_throttle: SnapshotProgressThrottle,
 }
 
 /// The state of one queued admission wait.
@@ -1309,8 +1313,8 @@ fn event_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Stri
 ///
 /// The function updates the base layer count for agent detection.
 /// Snapshot byte progress returns a line. Disk convert and export
-/// return a line on the first event only. Layer byte progress
-/// returns no lines.
+/// return a line on the first event and then periodically. Layer
+/// byte progress returns no lines.
 fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<String> {
     match event {
         UiProgress::PullStarted { reference } => vec![format!(
@@ -1411,28 +1415,44 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             done_bytes,
             total_bytes,
         } => {
-            if state.disk_convert_announced {
+            if *total_bytes > 0 && *done_bytes >= *total_bytes {
                 Vec::new()
-            } else {
+            } else if !state.disk_convert_announced {
                 state.disk_convert_announced = true;
+                state.disk_convert_throttle = SnapshotProgressThrottle::new();
                 vec![format!(
                     "[cakwe] disk: converting {}",
                     progress_value(*done_bytes, *total_bytes)
                 )]
+            } else if state.disk_convert_throttle.should_report(*done_bytes) {
+                vec![format!(
+                    "[cakwe] disk: converting {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            } else {
+                Vec::new()
             }
         }
         UiProgress::ExportProgress {
             done_bytes,
             total_bytes,
         } => {
-            if state.export_announced {
+            if *total_bytes > 0 && *done_bytes >= *total_bytes {
                 Vec::new()
-            } else {
+            } else if !state.export_announced {
                 state.export_announced = true;
+                state.export_throttle = SnapshotProgressThrottle::new();
                 vec![format!(
                     "[cakwe] export: exporting {}",
                     progress_value(*done_bytes, *total_bytes)
                 )]
+            } else if state.export_throttle.should_report(*done_bytes) {
+                vec![format!(
+                    "[cakwe] export: exporting {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            } else {
+                Vec::new()
             }
         }
         UiProgress::DiskStored {
@@ -2151,7 +2171,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_convert_and_export_events_announce_in_plain_logs() {
+    fn plain_logs_repeat_convert_and_export_progress_periodically() {
         let mut state = State::default();
         let convert = UiProgress::DiskConvertProgress {
             done_bytes: 50,
@@ -2163,7 +2183,23 @@ mod tests {
         );
         assert!(
             event_lines(&convert, &mut state, false).is_empty(),
-            "the convert start line must print once"
+            "the convert line must wait for the next report"
+        );
+        let convert_later = UiProgress::DiskConvertProgress {
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&convert_later, &mut state, false),
+            ["[cakwe] disk: converting 50% 16.00MiB/32.00MiB"]
+        );
+        let convert_done = UiProgress::DiskConvertProgress {
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert!(
+            event_lines(&convert_done, &mut state, false).is_empty(),
+            "the convert finish must follow without a progress line"
         );
 
         let export = UiProgress::ExportProgress {
@@ -2176,7 +2212,23 @@ mod tests {
         );
         assert!(
             event_lines(&export, &mut state, false).is_empty(),
-            "the export start line must print once"
+            "the export line must wait for the next report"
+        );
+        let export_later = UiProgress::ExportProgress {
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&export_later, &mut state, false),
+            ["[cakwe] export: exporting 50% 16.00MiB/32.00MiB"]
+        );
+        let export_done = UiProgress::ExportProgress {
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert!(
+            event_lines(&export_done, &mut state, false).is_empty(),
+            "the export finish must follow without a progress line"
         );
     }
 

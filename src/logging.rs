@@ -12,6 +12,8 @@
 //! the preset filter second. The mode sets the default filter
 //! last. The server default is `info`. The client default is `warn`
 //! for diagnostics. The client always accepts UI target events.
+//! A client `RUST_LOG` value with no `cakwe::ui` directive gains
+//! the directive `cakwe::ui=trace`. An explicit UI directive stands.
 //! An invalid `RUST_LOG` value falls back to the preset filter.
 //!
 //! Event names and fields follow. A field holds a raw typed value.
@@ -59,6 +61,10 @@
 //!   `disk_total_bytes`, `host_disk_count`, `host_total_bytes`,
 //!   `host_delta_present`, and `host_delta_bytes`.
 //! - `export_skipped_warning`: `skipped`.
+//! - `empty_notice`: `subject` and `text`. The client renders the
+//!   text `[cakwe] subject: text` to standard error. A list command
+//!   emits the event for an empty list. The stats command emits
+//!   the event with no active job.
 //! - `error`: `error_code`, `message`, and `source`. The client
 //!   renders the text `[cakwe] error: error_code: message` to
 //!   standard error. The source stays in the event fields.
@@ -169,8 +175,17 @@ impl LoggingBuilder {
 ///
 /// A non-empty env value wins over the verbose flag.
 /// A blank env value counts as no env value.
+/// In client mode, an env value with no `cakwe::ui` directive gains
+/// one. The client lines are UI events. A filter with no UI
+/// directive would drop them without a warning.
 fn resolve_directive(mode: LogMode, verbose: bool, rust_log: Option<&str>) -> String {
     if let Some(value) = rust_log.map(str::trim).filter(|value| !value.is_empty()) {
+        if mode == LogMode::Client && !value.contains("cakwe::ui") {
+            if let Some(prefix) = value.strip_suffix(',') {
+                return format!("{prefix},cakwe::ui=trace");
+            }
+            return format!("{value},cakwe::ui=trace");
+        }
         return value.to_owned();
     }
     match mode {
@@ -511,6 +526,21 @@ pub(crate) fn emit_export_skipped_warning(parent: Option<&Span>, skipped: u64) {
         parent: parent,
         skipped = skipped,
         "export_skipped_warning"
+    );
+}
+
+/// Emit one empty-list or idle notice.
+///
+/// The UI layer renders `[cakwe] subject: text` to standard error.
+/// A list command emits the event for an empty list. The stats
+/// command emits the event with no active job.
+pub(crate) fn emit_empty_notice(subject: &str, text: &str) {
+    tracing::info!(
+        name: "empty_notice",
+        target: UI_TARGET,
+        subject = %sanitize(subject),
+        text = %sanitize(text),
+        "empty_notice"
     );
 }
 
@@ -1688,6 +1718,13 @@ where
                 self.renderer.print_line(&line);
             }
             "job_finished" | "step_output" => {}
+            "empty_notice" => {
+                self.renderer.print_line(&format!(
+                    "[cakwe] {}: {}",
+                    fields.text("subject"),
+                    fields.text("text")
+                ));
+            }
             "export_skipped_warning" => {
                 self.renderer.print_line(&format!(
                     "[cakwe] warning: skipped {} special files in the volume. \
@@ -1710,10 +1747,10 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        LogMode, UiLayer, emit_error, emit_export_skipped_warning, emit_job_queued,
-        emit_job_report, emit_progress, emit_rpc_finished, emit_server_started, emit_step_finished,
-        emit_step_report, emit_step_started, emit_step_stderr_header, emit_step_truncated,
-        resolve_directive, server_fmt_layer,
+        LogMode, UiLayer, emit_empty_notice, emit_error, emit_export_skipped_warning,
+        emit_job_queued, emit_job_report, emit_progress, emit_rpc_finished, emit_server_started,
+        emit_step_finished, emit_step_report, emit_step_started, emit_step_stderr_header,
+        emit_step_truncated, resolve_directive, server_fmt_layer,
     };
     use crate::progress::{Mode, TerminalProgress};
 
@@ -1770,7 +1807,23 @@ mod tests {
         );
         assert_eq!(
             resolve_directive(LogMode::Client, true, Some("info")),
-            "info"
+            "info,cakwe::ui=trace"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, false, Some("warn")),
+            "warn,cakwe::ui=trace"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, false, Some("warn,")),
+            "warn,cakwe::ui=trace"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Client, false, Some("cakwe::ui=off")),
+            "cakwe::ui=off"
+        );
+        assert_eq!(
+            resolve_directive(LogMode::Server, false, Some("warn")),
+            "warn"
         );
         assert_eq!(resolve_directive(LogMode::Server, true, None), "debug");
         assert_eq!(resolve_directive(LogMode::Server, false, None), "info");
@@ -1924,6 +1977,20 @@ mod tests {
                 "[cakwe] error: vm.krun: the worker stopped",
                 "[cakwe] warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
             ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_an_empty_notice_line() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_empty_notice("images", "none found");
+            emit_empty_notice("stats", "no active job");
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            ["[cakwe] images: none found", "[cakwe] stats: no active job",]
         );
     }
 

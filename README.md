@@ -204,6 +204,8 @@ Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/
 
 Pull and first-run preparation print progress to standard error: each layer shows one status line (state, percent, sizes), updated in place on a terminal and shown as finished lines only in a pipe or CI log. Standard output keeps the result lines. Use `--verbose` to show cached layers and disk details.
 
+The client writes each app line to standard error with the `[cakwe]` prefix. Guest output and result lines stay on standard output. `RUST_LOG` sets the diagnostic filter: the client default is `warn`. A client `RUST_LOG` value with no `cakwe::ui` directive gains `cakwe::ui=trace`, so the app lines stay. Set `cakwe::ui=off` in `RUST_LOG` to hide the app lines. Set `cakwe::ui=error` to show errors only. The server uses `RUST_LOG` as set, with no added directive.
+
 | Command | Purpose |
 |---|---|
 | `run [-f FILE \| IMAGE [COMMAND...]]` | Run a config file, a `--run` script, or one command in an image |

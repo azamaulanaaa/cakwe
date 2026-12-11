@@ -211,8 +211,8 @@ fn remote_version_prints_local_and_server_blocks() -> TestResult {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
-    let host_line = format!("host platform {platform}");
-    let server_line = format!("server platform {platform}");
+    let host_line = format!("host platform: {platform}");
+    let server_line = format!("server platform: {platform}");
     assert!(
         lines.iter().any(|line| *line == host_line),
         "stdout: {stdout}"
@@ -224,7 +224,7 @@ fn remote_version_prints_local_and_server_blocks() -> TestResult {
     assert_eq!(lines.last(), Some(&server_line.as_str()));
     let libkrunfw = lines
         .iter()
-        .find(|line| line.starts_with("libkrunfw "))
+        .find(|line| line.starts_with("libkrunfw:"))
         .ok_or("the local libkrunfw line must exist")?;
     let expected_server_libkrunfw = format!("server {libkrunfw}");
     assert!(
@@ -233,7 +233,7 @@ fn remote_version_prints_local_and_server_blocks() -> TestResult {
     );
     let gvproxy = lines
         .iter()
-        .find(|line| line.starts_with("gvproxy "))
+        .find(|line| line.starts_with("gvproxy:"))
         .ok_or("the local gvproxy line must exist")?;
     let expected_server_gvproxy = format!("server {gvproxy}");
     assert!(
