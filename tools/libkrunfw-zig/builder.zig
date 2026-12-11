@@ -40,7 +40,10 @@ pub fn build(
     const cwd = std.Io.Dir.cwd();
 
     // One driver at a time. Every target shares the kernel source tree.
-    try cwd.createDirPath(io, paths.cache);
+    // The cache path can be a symlink. Accept an existing directory.
+    if (!fsutil.pathExists(io, paths.cache)) {
+        try cwd.createDirPath(io, paths.cache);
+    }
     const lock_path = try std.fs.path.join(arena, &.{ paths.cache, ".lock" });
     const lock_file = try cwd.createFile(io, lock_path, .{
         .read = true,
