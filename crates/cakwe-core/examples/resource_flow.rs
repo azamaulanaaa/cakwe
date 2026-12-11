@@ -6,14 +6,15 @@
 //! cargo run -p cakwe-core --example resource_flow -- ./store ./cache
 //! ```
 
-use cakwe_core::{Cakwe, Job, RunOptions, Step, VolumeMount, VolumeName};
-use cakwe_disk::MIN_IMAGE_SIZE;
+use cakwe_core::{
+    Cakwe, Job, MIN_IMAGE_SIZE, RunOptions, Step, VolumeMount, VolumeName, is_worker, worker_main,
+};
 
 fn main() -> anyhow::Result<()> {
     // The VM runs in a supervised worker that re-execs this binary. Dispatch
     // before creating the runtime; the worker is synchronous and blocking.
-    if cakwe_vm::is_worker() {
-        cakwe_vm::worker_main()?;
+    if is_worker() {
+        worker_main()?;
         return Ok(());
     }
 

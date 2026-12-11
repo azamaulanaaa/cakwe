@@ -42,6 +42,11 @@ enum Source {
 
 impl CakweBuilder {
     /// Use `store` as the object store.
+    ///
+    /// Build a custom store with [`Store::new`] over an `object_store`
+    /// backend. The backend type comes from the `object_store` crate.
+    /// Add that crate as a direct dependency to construct a custom store.
+    /// A store from [`Cakwe::store`] needs no extra dependency.
     pub fn store(mut self, store: Store) -> Self {
         self.source = Some(Source::Store(store));
         self

@@ -75,8 +75,8 @@ use session::{SessionDisks, SessionEnv};
 ///
 /// Build a manager with [`Cakwe::builder`].
 ///
-/// The current executable must dispatch [`cakwe_vm::worker_main`] when
-/// [`cakwe_vm::is_worker`] is true; the VM runs in a supervised worker
+/// The current executable must dispatch [`crate::worker_main`] when
+/// [`crate::is_worker`] is true; the VM runs in a supervised worker
 /// process.
 ///
 /// The guest entrypoint must exist in the image. The default is the injected

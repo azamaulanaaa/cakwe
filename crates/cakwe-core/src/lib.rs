@@ -6,10 +6,11 @@
 //!
 //! The crate turns a [`Job`] into a booted VM and a list of step results:
 //!
-//! 1. pull the OCI image into the [`cakwe_store::Store`] and index it
+//! 1. pull the OCI image into the [`Store`] and index it
 //! 2. build the base qcow2 once per image manifest and agent version
 //! 3. create a fresh blank upper disk for the job, with the agent inside
-//! 4. boot one VM with [`cakwe_vm`], compose the root in the guest, and
+//! 4. boot one VM with [`is_worker`] and [`worker_main`], compose the root
+//!    in the guest, and
 //!    probe the guest control channel
 //! 5. run the steps in order, capturing stdout, stderr, and the exit code
 //! 6. stop the VM and remove the per-job directory
@@ -59,9 +60,9 @@
 //! # Snapshots
 //!
 //! A snapshot holds the content of one host directory at the spool
-//! moment. Spool the directory to one tar file. Then mount the snapshot
-//! for a job with [`Job::snapshot`] or [`Cakwe::boot`]. The snapshot has
-//! no name. The snapshot is job-scoped and ephemeral.
+//! moment. Spool the directory to one tar file with [`spool_dir`]. Then
+//! mount the snapshot for a job with [`Job::snapshot`] or [`Cakwe::boot`].
+//! The snapshot has no name. The snapshot is job-scoped and ephemeral.
 //!
 //! The snapshot is not a live mount. Host changes after the spool step
 //! are not visible in the guest. The block device and the mount are
@@ -195,10 +196,17 @@ mod monitoring;
 mod resource;
 
 pub use admission::{AdmissionMode, AdmissionPolicy, CancelToken, QueuedNotice, QueuedReason};
-pub use cakwe_disk::GROUP_ALIGN;
-pub use cakwe_image::{Platform, WorkloadError};
-pub use cakwe_progress::{Progress, ProgressEvent};
-pub use error::{Error, Result};
+pub use cakwe_disk::{
+    Error as DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE, spool_dir, spool_dir_with_progress,
+};
+pub use cakwe_image::Error as ImageError;
+pub use cakwe_platform::{
+    Architecture, Binfmt, Error as WorkloadError, Execution, Os, Platform, PlatformError,
+};
+pub use cakwe_progress::{Progress, ProgressEvent, ProgressSink};
+pub use cakwe_store::{Digest, Error as StoreError, Reader, Store, Writer};
+pub use cakwe_vm::{Error as VmError, VmState, is_worker, worker_main};
+pub use error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 pub use host::HostInfo;
 pub use job::{
     FinishedStep, Job, Network, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
@@ -214,3 +222,5 @@ pub use resource::{
     BaseDisk, DEFAULT_VOLUME_SIZE, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, VmStatus,
     Volume, VolumeName,
 };
+pub use serde_json::Error as JsonError;
+pub use tokio::task::JoinError;

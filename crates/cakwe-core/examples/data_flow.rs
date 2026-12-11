@@ -8,13 +8,13 @@
 //! cargo run -p cakwe-core --example data_flow -- ./store ./cache
 //! ```
 
-use cakwe_core::{Cakwe, Job, RunOptions, SnapshotMount, Step};
+use cakwe_core::{Cakwe, Job, RunOptions, SnapshotMount, Step, is_worker, spool_dir, worker_main};
 
 fn main() -> anyhow::Result<()> {
     // The VM runs in a supervised worker that re-execs this binary. Dispatch
     // before creating the runtime; the worker is synchronous and blocking.
-    if cakwe_vm::is_worker() {
-        cakwe_vm::worker_main()?;
+    if is_worker() {
+        worker_main()?;
         return Ok(());
     }
 
@@ -43,7 +43,7 @@ async fn run() -> anyhow::Result<()> {
     std::fs::write(source.path().join("hello.txt"), b"hello from data\n")?;
     let spools = tempfile::tempdir()?;
     let spool = spools.path().join("snapshot.tar");
-    cakwe_disk::spool_dir(source.path(), &spool)?;
+    spool_dir(source.path(), &spool)?;
     println!("spooled {} to {}", source.path().display(), spool.display());
 
     // The snapshot mount is always writable in the guest. A tool can

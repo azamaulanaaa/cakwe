@@ -3,7 +3,10 @@
 //! [`Error`] groups a failure by cause. Match the group first. Then match
 //! the detail enum when the caller needs the exact failure. The group
 //! enums are `#[non_exhaustive]`, so a new failure in one area adds no
-//! variant to the other areas.
+//! variant to the other areas. The stage errors are [`crate::DiskError`],
+//! [`crate::ImageError`], [`crate::StoreError`], and [`crate::VmError`].
+//! Callers read a stage error detail through `Display` and `code`.
+//! Callers reach the source error through `source`.
 //!
 //! This is the orchestrator's error and stays in the process that runs the
 //! VM. It is not a wire type. A remote client maps the server's failure to
