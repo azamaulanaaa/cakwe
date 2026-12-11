@@ -88,6 +88,9 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         .cache_dir(cli.cache_dir())
         .network(Network::from_enabled(!args.no_network))
         .admission_policy(serve_admission_policy(args));
+    if let Some(binary) = cli.gvproxy_bin() {
+        builder = builder.gvproxy_bin(binary);
+    }
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }

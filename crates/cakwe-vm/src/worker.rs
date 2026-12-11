@@ -19,6 +19,8 @@ use krun::{
     BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, Payload,
     TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
 };
+#[cfg(not(windows))]
+use krun::{NetDevice, NetFlags};
 #[cfg(unix)]
 use krun_init_blob::Config as InitConfig;
 
@@ -175,9 +177,13 @@ fn run(config: VmConfig) -> Result<()> {
     // PL011 serial console below for pre-console output.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     payload.append_cmdline("loglevel=8");
+    // A supervisor-spawned network proxy socket selects virtio-net.
+    // TSI stays off then. Without a socket the enabled network keeps
+    // TSI, which is the Windows path.
+    let network_socket = config.network_socket.as_deref();
     let mut vsock = VsockDevice::new(
         VSOCK_CID,
-        if config.network.is_enabled() {
+        if config.network.is_enabled() && network_socket.is_none() {
             TsiFlags::HIJACK_INET
         } else {
             TsiFlags::empty()
@@ -189,6 +195,10 @@ fn run(config: VmConfig) -> Result<()> {
         .args(&idle)
         .control_socket(socket)
         .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None);
+    #[cfg(unix)]
+    if network_socket.is_some() {
+        init_builder = init_builder.dhcp(true);
+    }
     #[cfg(unix)]
     if !config.dns_servers.is_empty() {
         let joined = config
@@ -244,6 +254,19 @@ fn run(config: VmConfig) -> Result<()> {
 
     devices.add(console);
     devices.add(vsock);
+
+    #[cfg(not(windows))]
+    if let Some(net_path) = network_socket {
+        let mac = guest_mac(
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos() as u64),
+        );
+        let net =
+            NetDevice::new_unixgram_path("net0", path_str(net_path)?, &mac, 0, NetFlags::VFKIT)?;
+        devices.add(net);
+    }
 
     let vmm_builder = VmmBuilder::new()
         .vcpus(config.vcpus)?
@@ -456,6 +479,30 @@ fn path_str(path: &std::path::Path) -> Result<&str> {
         .ok_or_else(|| Error::NonUtf8Path(path.to_owned()))
 }
 
+/// Build the guest network address from a process id and a nonce.
+///
+/// The function is Unix-only because only Unix workers attach the
+/// virtio-net device that takes the address.
+///
+/// The first three bytes stay fixed. The local bit in the first byte is
+/// set. The address is locally administered unicast. The last three
+/// bytes mix the process id and the nonce. Two VMs then do not share an
+/// address in the common case. The proxy keys its address lease by
+/// this value.
+#[cfg(not(windows))]
+fn guest_mac(pid: u32, nonce: u64) -> [u8; 6] {
+    let mixed = nonce ^ u64::from(pid).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = mixed ^ (mixed >> 32);
+    [
+        0x5a,
+        0x94,
+        0xef,
+        (mixed & 0xff) as u8,
+        ((mixed >> 8) & 0xff) as u8,
+        ((mixed >> 16) & 0xff) as u8,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -474,6 +521,29 @@ mod tests {
         fn resume(&mut self) {
             self.commands.push("resume");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn guest_mac_prefix_is_local_unicast() {
+        let mac = guest_mac(1234, 987_654_321);
+        assert_eq!(&mac[..3], &[0x5a, 0x94, 0xef], "the prefix stays fixed");
+        assert_eq!(mac[0] & 0x03, 0x02, "the local unicast bits must be set");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn guest_mac_varies_with_process_and_nonce() {
+        assert_ne!(
+            guest_mac(1234, 987_654_321),
+            guest_mac(1234, 987_654_322),
+            "the nonce must change the address"
+        );
+        assert_ne!(
+            guest_mac(1, 7),
+            guest_mac(2, 7),
+            "the process id must change the address"
+        );
     }
 
     #[test]

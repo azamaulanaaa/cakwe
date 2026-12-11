@@ -217,6 +217,9 @@ fn build_cakwe_with_progress(
         .cache_dir(cli.cache_dir())
         .network(Network::from_enabled(network))
         .progress(progress_sink);
+    if let Some(binary) = cli.gvproxy_bin() {
+        builder = builder.gvproxy_bin(binary);
+    }
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
@@ -377,6 +380,9 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .cache_dir(cli.cache_dir())
         .network(job.network)
         .progress(logging::progress_sink(Some(span.clone())));
+    if let Some(binary) = cli.gvproxy_bin() {
+        builder = builder.gvproxy_bin(binary);
+    }
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }

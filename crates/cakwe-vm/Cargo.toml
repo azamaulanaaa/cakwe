@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
-krun = { package = "libkrun", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef", features = ["blk"] }
+krun = { package = "libkrun", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef", features = ["blk", "net"] }
 krun-init-blob = { package = "krun-init-blob", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

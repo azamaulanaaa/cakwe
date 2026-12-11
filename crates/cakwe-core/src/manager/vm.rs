@@ -45,6 +45,8 @@ pub(crate) struct VmStart<'a> {
     pub(crate) library_dirs: &'a [PathBuf],
     /// Guest network access.
     pub(crate) network: Network,
+    /// The guest network proxy binary, when the caller set one.
+    pub(crate) network_proxy: Option<&'a Path>,
     /// The VM resource limits.
     pub(crate) resources: Resources,
     /// The attached data disks.
@@ -59,6 +61,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Err
         idle,
         library_dirs,
         network,
+        network_proxy,
         resources,
         disks,
     } = start;
@@ -74,6 +77,9 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Err
                 .stderr(ConsoleOutput::File(console.to_path_buf())),
         )
         .disks(disks);
+    if let Some(proxy) = network_proxy {
+        builder = builder.network_proxy(proxy);
+    }
     if let Some(idle) = idle {
         builder = builder.idle(idle.iter().map(String::as_str));
     }

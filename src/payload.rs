@@ -649,6 +649,7 @@ mod runtime {
                 .join(format!("{:016x}-{}", fnv1a(bytes), bytes.len()));
         let target = dir.join(file_name);
         if std::fs::metadata(&target).is_ok_and(|meta| meta.len() == bytes.len() as u64) {
+            make_executable_best_effort(&target);
             return Ok(dir);
         }
 
@@ -665,7 +666,25 @@ mod runtime {
                 }
             }
         }
+        make_executable_best_effort(&target);
         Ok(dir)
+    }
+
+    /// Try to mark one extracted payload file executable on Unix hosts.
+    ///
+    /// Payloads are binaries or shared libraries. A payload that the
+    /// host runs directly, such as the network proxy, needs the
+    /// execute bits. A failure is not fatal here: the caller reports
+    /// the spawn failure with the same path when the bits stay unset.
+    #[cfg(unix)]
+    fn make_executable_best_effort(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(metadata) = std::fs::metadata(path)
+            && metadata.permissions().mode() & 0o111 == 0
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
     }
 
     /// FNV-1a offset basis: the hash state before the first byte.
@@ -740,6 +759,27 @@ mod tests {
             extracted, b"fake payload",
             "extracted file must hold the embedded bytes"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builder_marks_the_extracted_file_executable() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let payload = PayloadBuilder::new()
+            .bytes(b"fake payload")
+            .cache("cakwe-payload-test-exec")
+            .file_name("payload.bin")
+            .build()?;
+        assert!(payload.is_some(), "the builder must return a payload");
+        let Some(payload) = payload else {
+            return Ok(());
+        };
+        let mode = std::fs::metadata(payload.directory().join("payload.bin"))?
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "the extracted payload must be executable");
         Ok(())
     }
 

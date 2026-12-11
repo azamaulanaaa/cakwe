@@ -277,6 +277,8 @@ cargo-zigbuild build --release --target x86_64-unknown-linux-gnu
 
 The CLI embeds a libkrunfw library (and, for Rust targets starting with `x86_64-` or `aarch64-`, the opposite architecture's qemu-user binary, as described under [Foreign-architecture workloads](#foreign-architecture-workloads)). For qemu, set `CAKWE_QEMU_<TARGET>_BIN` or put `qemu-<target>-static` in `CAKWE_QEMU_DIR`; without either, the build downloads the pinned Debian `qemu-user-static_7.2+dfsg-7+deb12u18+b3` (bookworm) package, checks its SHA-256, and caches it under `target/qemu-cache` (Debian 13's `qemu-user-static` is a transitional symlink-only package, so it is not used). An `x86_64-*` or `aarch64-*` Rust build fails when it cannot obtain qemu; the `cakwe-vm` and `cakwe-core` libraries never bundle qemu, and any release that ships qemu must include its GPL notice and source offer.
 
+The CLI also embeds the gvproxy network proxy for the build target (pinned `v0.9.1`). Set `CAKWE_GVPROXY_BIN` to embed a local binary instead. Without it, the build downloads the pinned release binary. The build checks its SHA-256. The build caches the binary under `target/gvproxy-cache`. A build for a mapped target fails when it cannot obtain gvproxy. On Unix hosts the supervisor spawns gvproxy for each VM with guest networking enabled. The guest gets a virtio-net interface with DHCP from the proxy. The step monitor reports real network counters. On Windows the VM keeps libkrun TSI networking. The monitor network counters stay at zero there.
+
 For libkrunfw, the library comes from one of two sources:
 
 1. `CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw` embeds that file (an ABI 6 library for the target).
@@ -418,10 +420,10 @@ cargo-zigbuild test --workspace   # a few registry tests are ignored without net
 cargo deny check                  # advisories, bans, licenses, and sources with all features
 ```
 
-The first `x86_64-*` or `aarch64-*` Rust build downloads the pinned qemu package unless `CAKWE_QEMU_<TARGET>_BIN` (where `<TARGET>` is the qemu architecture, `X86_64` or `AARCH64`), `CAKWE_QEMU_DIR`, or the matching `target/qemu-cache` entry is present; the build fails when it cannot obtain qemu.
+The first `x86_64-*` or `aarch64-*` Rust build downloads the pinned qemu package unless `CAKWE_QEMU_<TARGET>_BIN` (where `<TARGET>` is the qemu architecture, `X86_64` or `AARCH64`), `CAKWE_QEMU_DIR`, or the matching `target/qemu-cache` entry is present; the build fails when it cannot obtain qemu. The first build for a mapped target likewise downloads the pinned gvproxy binary unless `CAKWE_GVPROXY_BIN` or the matching `target/gvproxy-cache` entry is present. The build fails when it cannot obtain gvproxy.
 
 ## License
 
 This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
 
-The libkrunfw library and the Zig build driver are LGPL-2.1-only. The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only. qemu-user is in the GPL-2.0 family. The `cakwe` CLI embeds one qemu-user binary for the opposite architecture; a release that ships it must include the qemu source and license for the exact version. The `cakwe-vm` and `cakwe-core` libraries do not embed libkrunfw, the guest kernel, or qemu. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+The libkrunfw library and the Zig build driver are LGPL-2.1-only. The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only. qemu-user is in the GPL-2.0 family. The `cakwe` CLI embeds one qemu-user binary for the opposite architecture; a release that ships it must include the qemu source and license for the exact version. gvproxy is Apache-2.0. The CLI embeds one pinned gvproxy binary for the build target. The `cakwe-vm` and `cakwe-core` libraries do not embed libkrunfw, the guest kernel, qemu, or gvproxy. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

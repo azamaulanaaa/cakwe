@@ -477,6 +477,33 @@ impl Cli {
             .or_else(|| crate::payload::directory("cakwe-qemu"))
             .or_else(default_qemu_dir)
     }
+
+    /// Return the guest network proxy binary.
+    ///
+    /// The file named by `CAKWE_GVPROXY_BIN` wins. The embedded proxy
+    /// file is next. A proxy file next to the executable is last.
+    /// The VM supervisor falls back to the environment and `PATH`
+    /// itself. `None` is not an error here.
+    pub(crate) fn gvproxy_bin(&self) -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("CAKWE_GVPROXY_BIN") {
+            return Some(PathBuf::from(path));
+        }
+        if let Some(directory) = crate::payload::directory("cakwe-gvproxy") {
+            return Some(directory.join(gvproxy_file_name()));
+        }
+        let executable = std::env::current_exe().ok()?;
+        let candidate = executable.parent()?.join(gvproxy_file_name());
+        candidate.is_file().then_some(candidate)
+    }
+}
+
+/// Return the guest network proxy file name for this host.
+fn gvproxy_file_name() -> &'static str {
+    if cfg!(windows) {
+        "gvproxy.exe"
+    } else {
+        "gvproxy"
+    }
 }
 
 /// Return the directory next to the executable for external qemu files.

@@ -93,6 +93,8 @@ pub struct Cakwe {
     cache_dir: PathBuf,
     idle: Option<Vec<String>>,
     network: Network,
+    /// The application-provided guest network proxy binary.
+    gvproxy_bin: Option<PathBuf>,
     /// The application-provided qemu directory for foreign workloads.
     qemu_dir: Option<PathBuf>,
     /// Extra directories for the VM worker's loader search path.
@@ -111,6 +113,7 @@ impl std::fmt::Debug for Cakwe {
             .field("cache_dir", &self.cache_dir)
             .field("idle", &self.idle)
             .field("network", &self.network)
+            .field("gvproxy_bin", &self.gvproxy_bin)
             .field("qemu_dir", &self.qemu_dir)
             .field("library_dirs", &self.library_dirs)
             .field("progress", &self.progress)
@@ -942,6 +945,7 @@ impl Cakwe {
             idle: self.idle.as_deref(),
             library_dirs: &self.library_dirs,
             network,
+            network_proxy: self.gvproxy_bin.as_deref(),
             resources,
             disks,
         }) {
@@ -1614,6 +1618,36 @@ mod tests {
             .build()?;
 
         assert!(!manager.network());
+        Ok(())
+    }
+
+    #[test]
+    fn gvproxy_bin_is_unset_by_default() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+
+        assert_eq!(manager.gvproxy_bin, None, "the proxy binary starts unset");
+        Ok(())
+    }
+
+    #[test]
+    fn gvproxy_bin_setters_last_call_wins() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .gvproxy_bin("/first/gvproxy")
+            .gvproxy_bin("/second/gvproxy")
+            .build()?;
+
+        assert_eq!(
+            manager.gvproxy_bin.as_deref(),
+            Some(std::path::Path::new("/second/gvproxy")),
+            "the last proxy binary must win"
+        );
         Ok(())
     }
 

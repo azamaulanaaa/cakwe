@@ -73,10 +73,10 @@ pub enum Error {
     Config(#[from] serde_json::Error),
     /// The VM worker could not start.
     #[error("the VM worker could not start: {0}")]
-    WorkerSpawn(std::io::Error),
+    WorkerSpawn(#[source] std::io::Error),
     /// The guest process signal pipe failed.
     #[error("the guest process signal pipe returned an error: {0}")]
-    SignalWrite(std::io::Error),
+    SignalWrite(#[source] std::io::Error),
     /// The signal number does not fit in the control protocol.
     #[error("the signal number {0} is outside the range 0 to 255")]
     InvalidSignal(i32),
@@ -123,6 +123,18 @@ pub enum Error {
     /// The control socket path is too long for the host socket address.
     #[error("the control socket path `{0}` exceeds the host address limit")]
     InvalidControlPath(PathBuf),
+    /// The guest network proxy binary is missing.
+    #[error("the guest network proxy `gvproxy` is missing")]
+    MissingNetworkProxy,
+    /// The guest network proxy could not start.
+    #[error("the guest network proxy could not start: {0}")]
+    NetworkProxySpawn(#[source] std::io::Error),
+    /// The guest network proxy exited before it was ready.
+    #[error("the guest network proxy exited before it was ready: {}", exit_status_text(.0))]
+    NetworkProxyExited(ExitStatus),
+    /// The guest network proxy did not become ready in time.
+    #[error("the guest network proxy did not become ready within {} ms", .0.as_millis())]
+    NetworkProxyStartupTimeout(Duration),
 }
 
 impl Error {
@@ -159,6 +171,10 @@ impl Error {
             Self::Apply(_) => "vm.apply",
             Self::Control(_) => "vm.control",
             Self::InvalidControlPath(_) => "vm.invalid_control_path",
+            Self::MissingNetworkProxy => "vm.missing_network_proxy",
+            Self::NetworkProxySpawn(_) => "vm.network_proxy_spawn",
+            Self::NetworkProxyExited(_) => "vm.network_proxy_exited",
+            Self::NetworkProxyStartupTimeout(_) => "vm.network_proxy_startup_timeout",
         }
     }
 
@@ -179,6 +195,7 @@ impl Error {
             | Self::MissingDisk { .. }
             | Self::InvalidTimeout(_)
             | Self::InvalidControlPath(_)
+            | Self::MissingNetworkProxy
             | Self::Config(_) => 2,
             _ => 1,
         }
@@ -335,6 +352,10 @@ mod tests {
             Error::Init(init_error()?),
             Error::Control(control_error()?),
             Error::InvalidControlPath(std::path::PathBuf::from("control.sock")),
+            Error::MissingNetworkProxy,
+            Error::NetworkProxySpawn(std::io::Error::other("test failure")),
+            Error::NetworkProxyExited(exited_status()?),
+            Error::NetworkProxyStartupTimeout(Duration::from_secs(1)),
         ];
         #[cfg(unix)]
         errors.push(Error::Apply(apply_error()?));
@@ -402,6 +423,15 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "the VM worker did not report that it was ready within 30 ms"
+        );
+    }
+
+    #[test]
+    fn network_proxy_startup_timeout_states_the_duration() {
+        let error = Error::NetworkProxyStartupTimeout(Duration::from_millis(30));
+        assert_eq!(
+            error.to_string(),
+            "the guest network proxy did not become ready within 30 ms"
         );
     }
 }

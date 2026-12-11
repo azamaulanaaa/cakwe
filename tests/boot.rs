@@ -142,6 +142,51 @@ fn composed_root_boots_and_merges() -> TestResult<()> {
 
 #[test]
 #[ignore = "requires KVM and network access to a registry"]
+fn step_monitor_reports_guest_network() -> TestResult<()> {
+    if !kvm_available() {
+        eprintln!("skip: /dev/kvm is missing");
+        return Ok(());
+    }
+    let (store, cache) = test_dirs("monitor-network")?;
+    let root = store.parent().ok_or("the store path has no parent")?;
+    let job = root.join("monitor-network.yaml");
+    std::fs::write(
+        &job,
+        r#"version: "1"
+image: alpine:3.22
+steps:
+  - name: install-curl
+    run: apk add --no-cache curl
+  - name: download
+    run: |
+      set -eu
+      cat /proc/net/dev
+      total=0
+      i=0
+      while [ "$i" -lt 25 ]; do
+        n=$(curl -fsS -o /dev/null -w '%{size_download}' \
+          https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.1-x86_64.tar.gz)
+        total=$((total + n))
+        i=$((i + 1))
+      done
+      echo "DOWNLOADED_BYTES=$total"
+    timeout: "300s"
+"#,
+    )?;
+    let args = vec!["--file".to_owned(), job.to_string_lossy().into_owned()];
+    let output = run_cakwe(&args, &store, &cache)?;
+    assert_markers(&output, &["DOWNLOADED_BYTES=", "eth0"])?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("net=0.00GiB"),
+        "the step reports must show the curl traffic, not zero:\n{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires KVM and network access to a registry"]
 fn upper_size_gives_capacity_without_a_rootfs_rebuild() -> TestResult<()> {
     if !kvm_available() {
         eprintln!("skip: /dev/kvm is missing");

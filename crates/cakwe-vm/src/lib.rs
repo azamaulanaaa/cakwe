@@ -143,6 +143,7 @@ pub mod control;
 pub mod disk;
 pub mod error;
 pub mod exec;
+mod network_proxy;
 pub mod state;
 pub mod vm;
 #[cfg(windows)]

@@ -24,6 +24,7 @@ pub struct CakweBuilder {
     cache_dir: Option<PathBuf>,
     idle: Option<Vec<String>>,
     network: Option<Network>,
+    gvproxy_bin: Option<PathBuf>,
     qemu_dir: Option<PathBuf>,
     library_dirs: Vec<PathBuf>,
     progress: Option<Progress>,
@@ -88,6 +89,19 @@ impl CakweBuilder {
     /// Code cannot change this value for a running VM. The last call wins.
     pub fn network(mut self, network: Network) -> Self {
         self.network = Some(network);
+        self
+    }
+
+    /// Set the guest network proxy binary for Unix hosts.
+    ///
+    /// The application owns this payload. `cakwe-core` does not build or
+    /// bundle the proxy. On a Unix host the supervisor spawns this
+    /// `gvproxy` binary for each VM with guest network access enabled.
+    /// The VM worker attaches a virtio-net device backed by it.
+    /// Without a value the supervisor reads `CAKWE_GVPROXY_BIN`, then a
+    /// `gvproxy` binary on `PATH`. The last call wins.
+    pub fn gvproxy_bin(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.gvproxy_bin = Some(binary.into());
         self
     }
 
@@ -239,6 +253,7 @@ impl CakweBuilder {
             cache_dir,
             idle,
             network,
+            gvproxy_bin: self.gvproxy_bin,
             qemu_dir: self.qemu_dir,
             library_dirs: self.library_dirs,
             agent,

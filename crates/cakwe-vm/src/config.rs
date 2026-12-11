@@ -21,7 +21,9 @@ const DEFAULT_IDLE: &[&str] = &["/bin/sh", "-c", "exec sleep 3600"];
 /// Guest network access at VM boot.
 ///
 /// The default is [`Network::Enabled`]. A VM reads the value at boot.
-/// Code cannot change the value for a running VM.
+/// Code cannot change the value for a running VM. On Unix hosts an
+/// enabled VM gets a virtio-net device through the guest network proxy.
+/// On Windows an enabled VM keeps libkrun TSI networking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Network {
@@ -66,6 +68,18 @@ pub struct VmConfig {
     pub(crate) disks: Vec<DiskAttachment>,
     #[serde(default)]
     pub(crate) dns_servers: Vec<IpAddr>,
+    /// The guest network proxy binary for the supervisor to spawn.
+    ///
+    /// The supervisor reads the value at VM start. It spawns the proxy
+    /// only when guest network access is enabled.
+    #[serde(default)]
+    pub(crate) network_proxy: Option<PathBuf>,
+    /// The network proxy vfkit socket for the worker.
+    ///
+    /// The supervisor sets the value after it spawns the proxy. The
+    /// worker attaches a virtio-net device backed by the socket.
+    #[serde(default)]
+    pub(crate) network_socket: Option<PathBuf>,
     /// Extra directories for the worker's dynamic-loader search path.
     #[serde(default)]
     pub(crate) library_dirs: Vec<PathBuf>,
@@ -161,6 +175,7 @@ impl VmBuilder {
             console: Console::new(),
             disks: Vec::new(),
             dns_servers: Vec::new(),
+            network_proxy: None,
             library_dirs: Vec::new(),
         }
     }
@@ -212,6 +227,7 @@ pub struct VmBuilder {
     console: Console,
     disks: Vec<DiskAttachment>,
     dns_servers: Vec<IpAddr>,
+    network_proxy: Option<PathBuf>,
     library_dirs: Vec<PathBuf>,
 }
 
@@ -252,10 +268,12 @@ impl VmBuilder {
         self
     }
 
-    /// Set guest network access through libkrun TSI.
+    /// Set guest network access at VM boot.
     ///
-    /// The worker reads this value at VM boot.
-    /// Code cannot change this value for a running VM.
+    /// On Unix hosts the supervisor spawns the network proxy from
+    /// [`Self::network_proxy`] and the worker attaches a virtio-net device.
+    /// On Windows the worker enables libkrun TSI. The worker reads this
+    /// value at VM boot. Code cannot change this value for a running VM.
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self
@@ -268,6 +286,18 @@ impl VmBuilder {
     /// no content. Code cannot change this value for a running VM.
     pub fn dns_servers(mut self, servers: impl IntoIterator<Item = IpAddr>) -> Self {
         self.dns_servers = servers.into_iter().collect();
+        self
+    }
+
+    /// Set the guest network proxy binary for the supervisor.
+    ///
+    /// On Unix hosts the supervisor spawns the binary for each VM with
+    /// guest network access enabled. The worker attaches a virtio-net
+    /// device backed by the proxy. Without a value the supervisor reads
+    /// `CAKWE_GVPROXY_BIN`, then a `gvproxy` binary on `PATH`.
+    /// The default is no value. The last call wins.
+    pub fn network_proxy(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.network_proxy = Some(binary.into());
         self
     }
 
@@ -326,6 +356,8 @@ impl VmBuilder {
             console: self.console,
             disks: self.disks,
             dns_servers: self.dns_servers,
+            network_proxy: self.network_proxy,
+            network_socket: None,
             library_dirs: self.library_dirs,
         };
         config.validate_structure()?;
@@ -481,6 +513,27 @@ mod tests {
     }
 
     #[test]
+    fn network_proxy_fields_round_trip_through_the_worker_config()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        let config = VmBuilder::new(file.path())
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .network_proxy("/opt/gvproxy")
+            .build()?;
+
+        let json = serde_json::to_vec(&config)?;
+        let decoded: VmConfig = serde_json::from_slice(&json)?;
+
+        assert_eq!(
+            decoded.network_proxy.as_deref(),
+            Some(std::path::Path::new("/opt/gvproxy")),
+            "the proxy binary must reach the worker config"
+        );
+        assert_eq!(decoded.network_socket, None, "the socket starts unset");
+        Ok(())
+    }
+
+    #[test]
     fn rejects_an_overlong_control_socket_path() {
         let long = format!("/{}.sock", "x".repeat(108));
         let result = VmBuilder::new("/missing/job.qcow2")
@@ -498,6 +551,30 @@ mod tests {
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .build()?;
         assert!(config.network_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn network_proxy_is_unset_by_default() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmBuilder::new("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .build()?;
+        assert_eq!(config.network_proxy, None, "the proxy binary starts unset");
+        Ok(())
+    }
+
+    #[test]
+    fn network_proxy_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmBuilder::new("/missing/job.qcow2")
+            .control(Control::unix_socket("/tmp/cakwe.sock"))
+            .network_proxy("/first/gvproxy")
+            .network_proxy("/second/gvproxy")
+            .build()?;
+        assert_eq!(
+            config.network_proxy.as_deref(),
+            Some(std::path::Path::new("/second/gvproxy")),
+            "the last proxy binary must win"
+        );
         Ok(())
     }
 

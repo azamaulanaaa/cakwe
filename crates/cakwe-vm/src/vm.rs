@@ -59,6 +59,7 @@ pub struct Vm {
     memory_mib: u32,
     control_socket: PathBuf,
     control_timeout: Duration,
+    _network_proxy: Option<crate::network_proxy::NetworkProxy>,
 }
 
 impl Vm {
@@ -89,9 +90,36 @@ impl Vm {
     /// Returns [`crate::Error::WorkerStartup`] when the worker reports a startup failure.
     /// Returns [`crate::Error::WorkerExitedBeforeStart`] when the worker exits first.
     /// Returns [`crate::Error::StartupTimeout`] when the worker stays silent.
+    /// Returns [`crate::Error::MissingNetworkProxy`] when guest networking is
+    /// enabled on a Unix host and no network proxy binary exists.
+    /// Returns [`crate::Error::NetworkProxySpawn`] when the network proxy binary does not start.
+    /// Returns [`crate::Error::NetworkProxyExited`] when the network proxy exits first.
+    /// Returns [`crate::Error::NetworkProxyStartupTimeout`] when the network proxy socket does not appear in time.
     /// Returns [`crate::Error::Control`] when the control channel cannot open.
     pub fn start(config: &VmConfig) -> Result<Self> {
         config.validate()?;
+
+        // On Unix hosts an enabled network spawns the guest network
+        // proxy first. The worker then attaches virtio-net backed by
+        // the proxy socket. The guard lives in the returned VM and
+        // kills the proxy when the VM stops or drops.
+        #[cfg(unix)]
+        let mut network_proxy = None;
+        #[cfg(unix)]
+        let mut proxied_config = None;
+        #[cfg(unix)]
+        if config.network.is_enabled() {
+            let proxy = crate::network_proxy::NetworkProxy::spawn(config.network_proxy.as_deref())?;
+            let mut owned = config.clone();
+            owned.network_socket = Some(proxy.socket_path().to_path_buf());
+            proxied_config = Some(owned);
+            network_proxy = Some(proxy);
+        }
+        #[cfg(not(unix))]
+        let network_proxy = None;
+        #[cfg(not(unix))]
+        let proxied_config: Option<VmConfig> = None;
+        let config: &VmConfig = proxied_config.as_ref().unwrap_or(config);
 
         let socket = match &config.control {
             Control::UnixSocket(path) => path_str(path)?.to_owned(),
@@ -156,6 +184,7 @@ impl Vm {
             memory_mib: config.memory_mib,
             control_socket: PathBuf::from(&socket),
             control_timeout,
+            _network_proxy: network_proxy,
         })
     }
 

@@ -23,6 +23,17 @@
 //!
 //! An x86_64 or aarch64 build fails when it cannot obtain qemu. Docs.rs builds
 //! embed none.
+//!
+//! The CLI also embeds the gvproxy network proxy for the build target.
+//! The supervisor spawns it for each VM with guest network access. The
+//! source is selected in this order:
+//!
+//! 1. `CAKWE_GVPROXY_BIN` names a gvproxy binary for the target.
+//! 2. A cached copy under `target/gvproxy-cache`.
+//! 3. A verified download of the pinned gvproxy release binary.
+//!
+//! A build for a mapped target fails when it cannot obtain gvproxy.
+//! Docs.rs builds embed none.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -43,6 +54,25 @@ const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
 const QEMU_AMD64_SHA256: &str = "c3e3ba2bd87f8c5b9a5da5ef21b5a3b82d7c63b89dd448d9ddaa4eabc5b6e402";
 /// The SHA-256 of the arm64 qemu-user-static package.
 const QEMU_ARM64_SHA256: &str = "e420c417c12b42ca774795b62888d5388da0e08c1ef263dea1490e5ce4e32a0b";
+/// The gvproxy release that the build downloads.
+const GVPROXY_VERSION: &str = "0.9.1";
+/// The URL prefix for the gvproxy release binaries.
+const GVPROXY_URL_PREFIX: &str = "https://github.com/containers/gvisor-tap-vsock/releases/download";
+/// The SHA-256 of the gvproxy linux amd64 binary.
+const GVPROXY_LINUX_AMD64_SHA256: &str =
+    "57130c0ca7f7d26e6980a8065afb097b7081bda81f866c87357b3eb614b8b4e3";
+/// The SHA-256 of the gvproxy linux arm64 binary.
+const GVPROXY_LINUX_ARM64_SHA256: &str =
+    "f5aa87a85f24d644b9533db705d874409d4ac4729e3d28e9f3c17928ab816300";
+/// The SHA-256 of the gvproxy macOS universal binary.
+const GVPROXY_DARWIN_SHA256: &str =
+    "25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3";
+/// The SHA-256 of the gvproxy windows amd64 binary.
+const GVPROXY_WINDOWS_AMD64_SHA256: &str =
+    "67d39fd25bb883814c4d0e6d914d717e3795719a08818c516391f032a2d171dc";
+/// The SHA-256 of the gvproxy windows arm64 binary.
+const GVPROXY_WINDOWS_ARM64_SHA256: &str =
+    "cda8091bc4698510af3b094eb9c88bec100f2018b326140e2efab31d3e90360f";
 
 fn main() {
     if let Err(error) = try_main() {
@@ -64,6 +94,7 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_AARCH64_BIN");
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_X86_64_BIN");
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_DIR");
+    println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_BIN");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
 
     let docs_build =
@@ -86,6 +117,9 @@ fn try_main() -> Result<(), BuildError> {
             .build()?,
         );
         if let Some(payload) = qemu_payload(&target, &manifest)? {
+            payloads.push(payload);
+        }
+        if let Some(payload) = gvproxy_payload(&target, &manifest)? {
             payloads.push(payload);
         }
     }
@@ -146,8 +180,140 @@ fn qemu_payload(
         }
     };
     let payload = builder.build()?;
-    check_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
+    validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     Ok(Some(payload))
+}
+
+/// One gvproxy release binary for a build target.
+struct GvproxyAsset {
+    /// The release asset name.
+    asset: &'static str,
+    /// The expected SHA-256 of the asset.
+    sha256: &'static str,
+    /// The file name in the extracted payload directory.
+    file_name: &'static str,
+}
+
+/// Return the gvproxy release binary for `target`, if one exists.
+fn gvproxy_asset(target: &str) -> Option<GvproxyAsset> {
+    let arch = expected_arch(target)?;
+    if target.contains("windows") {
+        return Some(match arch {
+            Arch::X86_64 => GvproxyAsset {
+                asset: "gvproxy-windows.exe",
+                sha256: GVPROXY_WINDOWS_AMD64_SHA256,
+                file_name: "gvproxy.exe",
+            },
+            Arch::Aarch64 => GvproxyAsset {
+                asset: "gvproxy-windows-arm64.exe",
+                sha256: GVPROXY_WINDOWS_ARM64_SHA256,
+                file_name: "gvproxy.exe",
+            },
+        });
+    }
+    if target.contains("apple") {
+        return Some(GvproxyAsset {
+            asset: "gvproxy-darwin",
+            sha256: GVPROXY_DARWIN_SHA256,
+            file_name: "gvproxy",
+        });
+    }
+    Some(match arch {
+        Arch::X86_64 => GvproxyAsset {
+            asset: "gvproxy-linux-amd64",
+            sha256: GVPROXY_LINUX_AMD64_SHA256,
+            file_name: "gvproxy",
+        },
+        Arch::Aarch64 => GvproxyAsset {
+            asset: "gvproxy-linux-arm64",
+            sha256: GVPROXY_LINUX_ARM64_SHA256,
+            file_name: "gvproxy",
+        },
+    })
+}
+
+/// Build the gvproxy payload for the build target.
+///
+/// The file named by `CAKWE_GVPROXY_BIN` wins. Otherwise the build
+/// downloads the pinned release binary and checks its SHA-256.
+fn gvproxy_payload(
+    target: &str,
+    manifest: &Path,
+) -> Result<Option<payload::build::BuildPayload>, BuildError> {
+    let Some(asset) = gvproxy_asset(target) else {
+        return Ok(None);
+    };
+    let mut builder = payload::build::BuildPayloadBuilder::new("cakwe-gvproxy", asset.file_name)
+        .cache_root(gvproxy_cache_dir(manifest));
+    builder = match env::var_os("CAKWE_GVPROXY_BIN") {
+        Some(path) => builder.file(PathBuf::from(path)),
+        None => {
+            let url = format!("{GVPROXY_URL_PREFIX}/v{GVPROXY_VERSION}/{}", asset.asset);
+            builder.download(url, asset.sha256)
+        }
+    };
+    let payload = builder.build()?;
+    validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
+    Ok(Some(payload))
+}
+
+/// Return the build cache directory for downloaded gvproxy binaries.
+fn gvproxy_cache_dir(manifest: &Path) -> PathBuf {
+    let root = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("target"));
+    root.join("gvproxy-cache")
+}
+
+/// Check that one gvproxy binary is not empty and matches the build target.
+fn validate_gvproxy_binary(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
+    if data.is_empty() {
+        return Err(BuildError::EmptyGvproxy {
+            path: path.to_path_buf(),
+        });
+    }
+    let Some(expected) = expected_arch(target) else {
+        return Ok(());
+    };
+    if gvproxy_arch_matches(data, expected) {
+        return Ok(());
+    }
+    Err(BuildError::GvproxyArtifactMismatch {
+        path: path.to_path_buf(),
+        target: target.to_owned(),
+    })
+}
+
+/// Return `true` when `data` holds a binary for `expected`.
+///
+/// A fat Mach-O binary holds one slice per architecture. Any matching
+/// slice counts, because the loader picks the slice for this host.
+fn gvproxy_arch_matches(data: &[u8], expected: Arch) -> bool {
+    if data.len() >= 8 && data[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
+        let count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        for index in 0..count {
+            let offset = 8 + index * 20;
+            if offset + 8 > data.len() {
+                return false;
+            }
+            let cpu = u32::from_be_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            let arch = match cpu {
+                0x0100_0007 => Some(Arch::X86_64),
+                0x0100_000c => Some(Arch::Aarch64),
+                _ => None,
+            };
+            if arch == Some(expected) {
+                return true;
+            }
+        }
+        return false;
+    }
+    artifact_arch(data) == Some(expected)
 }
 
 /// Return the explicit qemu source, if the environment names one.
@@ -169,7 +335,7 @@ fn explicit_qemu(qemu_target: &str, file_name: &str) -> Option<PathBuf> {
 }
 
 /// Check that one qemu binary is empty-free, static, and for the build target.
-fn check_qemu_binary(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
+fn validate_qemu_binary(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
     if data.is_empty() {
         return Err(BuildError::EmptyQemu {
             path: path.to_path_buf(),
@@ -387,7 +553,7 @@ impl Source {
                     path: path.clone(),
                     source,
                 })?;
-                check_artifact(&data, path, target)?;
+                validate_artifact(&data, path, target)?;
                 Ok(data)
             }
             Self::Build { workspace, prefix } => {
@@ -438,7 +604,7 @@ impl Source {
                     path: lib.clone(),
                     source,
                 })?;
-                check_artifact(&data, &lib, target)?;
+                validate_artifact(&data, &lib, target)?;
                 Ok(data)
             }
         }
@@ -527,7 +693,7 @@ fn artifact_arch(data: &[u8]) -> Option<Arch> {
     None
 }
 
-fn check_artifact(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
+fn validate_artifact(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
     let Some(expected) = expected_arch(target) else {
         return Ok(());
     };
@@ -575,6 +741,18 @@ enum BuildError {
     },
     /// The selected qemu source gave no bytes.
     EmptyQemu {
+        /// The empty file.
+        path: PathBuf,
+    },
+    /// A gvproxy file does not match the target architecture.
+    GvproxyArtifactMismatch {
+        /// The file that does not match.
+        path: PathBuf,
+        /// The build target triple.
+        target: String,
+    },
+    /// The selected gvproxy source gave no bytes.
+    EmptyGvproxy {
         /// The empty file.
         path: PathBuf,
     },
@@ -663,6 +841,17 @@ impl fmt::Display for BuildError {
                 formatter,
                 "`{}` gave no bytes. Point the qemu build variable at a static \
                  qemu-user binary.",
+                path.display()
+            ),
+            Self::GvproxyArtifactMismatch { path, target } => write!(
+                formatter,
+                "`{}` is not a gvproxy binary for {target}. \
+                 Set CAKWE_GVPROXY_BIN to a binary that matches the build target.",
+                path.display()
+            ),
+            Self::EmptyGvproxy { path } => write!(
+                formatter,
+                "`{}` gave no bytes. Point CAKWE_GVPROXY_BIN at a gvproxy binary.",
                 path.display()
             ),
             Self::ReadArtifact { path, source } => {
