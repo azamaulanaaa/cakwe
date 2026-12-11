@@ -14,7 +14,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use cakwe_core::{
-    AdmissionPolicy, Cakwe as CoreCakwe, CancelToken, ImageId, Progress, RunOptions, VolumeName,
+    AdmissionPolicy, Cakwe as CoreCakwe, CancelToken, ImageId, Network, Progress, RunOptions,
+    VolumeName,
 };
 use cakwe_progress::SnapshotProgressThrottle;
 use cakwe_proto::pb;
@@ -85,7 +86,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let mut builder = CoreCakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
-        .network(!args.no_network)
+        .network(Network::from_enabled(!args.no_network))
         .admission_policy(serve_admission_policy(args));
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
@@ -472,7 +473,7 @@ impl Drop for RunJobEventStream {
 /// An id in `received` without a mount in `expected` is an unknown id
 /// error. An id in `expected` without received data is a missing id
 /// error. Both errors name the offending id.
-pub(crate) fn check_snapshot_set(
+pub(crate) fn validate_snapshot_set(
     expected: &BTreeSet<String>,
     received: &BTreeSet<String>,
 ) -> Result<()> {
@@ -804,7 +805,7 @@ impl CakweService for Service {
             }
         }
         let received: BTreeSet<String> = spools.keys().cloned().collect();
-        if let Err(error) = check_snapshot_set(&expected, &received) {
+        if let Err(error) = validate_snapshot_set(&expected, &received) {
             logging::emit_rpc_finished(
                 "run_job",
                 Some(&job_image),
@@ -1832,8 +1833,8 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     use super::{
-        LiveSlotGuard, RunJobEventStream, check_snapshot_set, fail, panic_detail,
-        serve_admission_policy, server_token, spawn_job_supervisor, token_matches,
+        LiveSlotGuard, RunJobEventStream, fail, panic_detail, serve_admission_policy, server_token,
+        spawn_job_supervisor, token_matches, validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -1927,7 +1928,7 @@ mod tests {
                 .collect();
         let received = expected.clone();
 
-        assert!(check_snapshot_set(&expected, &received).is_ok());
+        assert!(validate_snapshot_set(&expected, &received).is_ok());
     }
 
     #[test]
@@ -1939,7 +1940,7 @@ mod tests {
                 .into_iter()
                 .collect();
 
-        let result = check_snapshot_set(&expected, &received);
+        let result = validate_snapshot_set(&expected, &received);
 
         assert!(
             matches!(result, Err(Error::UnknownSnapshotId(ref id)) if id.as_str() == "snapshot-9"),
@@ -1956,7 +1957,7 @@ mod tests {
         let received: std::collections::BTreeSet<String> =
             ["snapshot-0".to_owned()].into_iter().collect();
 
-        let result = check_snapshot_set(&expected, &received);
+        let result = validate_snapshot_set(&expected, &received);
 
         assert!(
             matches!(result, Err(Error::MissingSnapshotId(ref id)) if id.as_str() == "snapshot-1"),

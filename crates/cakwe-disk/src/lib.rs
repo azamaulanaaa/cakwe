@@ -139,13 +139,13 @@ pub mod snapshot;
 pub mod store;
 mod tar;
 
-pub use builder::{DiskBuilder, FromLayers};
+pub use builder::DiskBuilder;
 pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use export::{Exported, export_to_dir, extract_tar_to_dir, write_tar};
 pub use ext4::{Ext4Disk, Ext4Image};
-pub use job::{FromBase, JobDisk, create_job};
+pub use job::{JobDisk, JobDiskBuilder, create_job};
 pub use oci::{LayerFile, LayerPlan, OciLayers, PreparedLayers, file_layer, files_layer};
 pub use qcow2::{QcowImage, convert, convert_with_progress};
 pub use root::{

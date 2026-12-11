@@ -78,9 +78,8 @@ mod tests {
 
     use super::Error;
 
-    #[test]
-    fn codes_are_unique() {
-        let errors = [
+    fn all_errors() -> Vec<Error> {
+        vec![
             Error::ObjectStore(object_store::Error::Generic {
                 store: "test",
                 source: Box::new(std::io::Error::other("test failure")),
@@ -100,9 +99,41 @@ mod tests {
             },
             Error::InvalidName(String::new()),
             Error::InvalidPrefix(String::new()),
-        ];
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn codes_are_unique() {
+        let errors = all_errors();
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_digest_states_the_form() {
+        let error = Error::InvalidDigest("bad".to_owned());
+        assert_eq!(
+            error.to_string(),
+            "`bad` is not a valid digest: use `sha256:` and 64 hex characters"
+        );
+        assert_eq!(error.code(), "store.invalid_digest");
     }
 
     #[test]

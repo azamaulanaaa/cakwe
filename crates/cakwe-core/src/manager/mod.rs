@@ -24,27 +24,28 @@ use cakwe_platform::{Error as WorkloadError, Execution};
 use cakwe_progress::Progress;
 use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
-use object_store::local::LocalFileSystem;
 
 use crate::admission::{
     AdmissionMode, AdmissionPermit, AdmissionPolicy, AdmissionRequest, AdmissionScheduler,
-    CancelToken, QueuedNotice, QueuedSink, host_pressure_low,
+    CancelToken, QueuedNotice, QueuedSink,
 };
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
-    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
+    FinishedStep, Job, Network, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, VolumeMount,
 };
-use crate::monitoring::{StepReport, VmMonitorSample};
+use crate::monitoring::StepReport;
 use crate::resource::{
     BaseDisk, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
 };
 
 mod agent;
 mod async_session;
+mod builder;
 mod cache;
 mod emulator;
 mod image;
+mod options;
 mod session;
 mod snapshot;
 mod store_lock;
@@ -54,8 +55,11 @@ mod volume;
 
 use agent::Agent;
 pub use async_session::AsyncVmSession;
+pub use builder::CakweBuilder;
 use emulator::BinfmtRegistration;
 use image::ImageRecord;
+pub use options::{PullOptions, RunOptions};
+use options::{StartSink, StepSink};
 pub use session::VmSession;
 use session::{SessionDisks, SessionEnv};
 
@@ -81,14 +85,14 @@ use session::{SessionDisks, SessionEnv};
 /// different entrypoint.
 ///
 /// Guest network access is a setting at VM boot. Use
-/// [`CakweBuilder::network`] with `false` to disable network access for
-/// every VM. Code cannot change this value for a running VM.
+/// [`CakweBuilder::network`] with [`Network::Disabled`] to disable network
+/// access for every VM. Code cannot change this value for a running VM.
 #[derive(Clone)]
 pub struct Cakwe {
     store: Store,
     cache_dir: PathBuf,
     idle: Option<Vec<String>>,
-    network: bool,
+    network: Network,
     /// The application-provided qemu directory for foreign workloads.
     qemu_dir: Option<PathBuf>,
     /// Extra directories for the VM worker's loader search path.
@@ -120,7 +124,7 @@ impl std::fmt::Debug for Cakwe {
 impl Cakwe {
     /// Return a builder for a manager.
     pub fn builder() -> CakweBuilder {
-        CakweBuilder::new()
+        CakweBuilder::default()
     }
 
     /// Return the store.
@@ -141,7 +145,7 @@ impl Cakwe {
 
     /// Return `true` when a new VM gets guest network access at boot.
     pub fn network(&self) -> bool {
-        self.network
+        self.network.is_enabled()
     }
 
     /// Return the host facts from the build time probe.
@@ -1095,7 +1099,7 @@ impl Cakwe {
             env: job.env.clone(),
             env_unset: job.env_unset.clone(),
         };
-        let network = self.network && job.network;
+        let network = Network::from_enabled(self.network.is_enabled() && job.network.is_enabled());
         let on_output: Option<OutputCallback> = on_output.map(|callback| {
             Arc::new(Mutex::new(Some(
                 Box::new(callback) as Box<dyn FnMut(StepOutputChunk) + Send>
@@ -1301,153 +1305,6 @@ fn admission_request(resources: Resources, volumes: Vec<VolumeName>) -> Admissio
     }
 }
 
-/// Options for one image pull.
-///
-/// The default pulls the guest platform. Use [`PullOptions::platform`] to
-/// select another workload platform.
-#[derive(Clone, Debug, Default)]
-pub struct PullOptions {
-    platform: Option<Platform>,
-}
-
-impl PullOptions {
-    /// Create the default options.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Pull `platform` instead of the guest platform.
-    ///
-    /// The last call wins.
-    pub fn platform(mut self, platform: Platform) -> Self {
-        self.platform = Some(platform);
-        self
-    }
-}
-
-/// Options for one job run.
-///
-/// Start with [`RunOptions::new`] and chain the setters. The default runs the
-/// job with no callbacks and the manager progress sink. A new option is one
-/// method, not a new run function.
-#[derive(Default)]
-pub struct RunOptions {
-    image_id: Option<ImageId>,
-    on_step: Option<StepSink>,
-    on_step_start: Option<StartSink>,
-    on_sample: Option<Box<dyn FnMut(VmMonitorSample) + Send>>,
-    on_output: Option<Box<dyn FnMut(StepOutputChunk) + Send>>,
-    on_queued: Option<Box<dyn FnMut(QueuedNotice) + Send>>,
-    progress: Option<Progress>,
-    cancel: Option<CancelToken>,
-}
-
-impl RunOptions {
-    /// Create the default options.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Run the indexed image instead of pulling the job reference.
-    ///
-    /// The image id replaces the image pull. The job image text can be empty.
-    pub fn image_id(mut self, id: ImageId) -> Self {
-        self.image_id = Some(id);
-        self
-    }
-
-    /// Call `callback` after each step finishes.
-    ///
-    /// The callback runs on the thread that runs the steps. It must not block
-    /// for long and must not panic. The last callback wins.
-    pub fn on_step(mut self, callback: impl FnMut(FinishedStep) + Send + 'static) -> Self {
-        self.on_step = Some(Box::new(callback));
-        self
-    }
-
-    /// Call `callback` before each step starts.
-    ///
-    /// The callback runs on the thread that runs the steps. It must not block
-    /// for long and must not panic. The last callback wins.
-    pub fn on_step_start(mut self, callback: impl FnMut(StartedStep) + Send + 'static) -> Self {
-        self.on_step_start = Some(Box::new(callback));
-        self
-    }
-
-    /// Call `callback` for each measured realtime sample.
-    ///
-    /// The callback runs on the sampler thread and on the session thread. It
-    /// must not block for long and must not panic. The last callback wins.
-    pub fn on_sample(mut self, callback: impl FnMut(VmMonitorSample) + Send + 'static) -> Self {
-        self.on_sample = Some(Box::new(callback));
-        self
-    }
-
-    /// Call `callback` for each guest output chunk during a step.
-    ///
-    /// The callback runs on the session execution thread. It must not block
-    /// for long and must not panic. The last callback wins.
-    pub fn on_output(mut self, callback: impl FnMut(StepOutputChunk) + Send + 'static) -> Self {
-        self.on_output = Some(Box::new(callback));
-        self
-    }
-
-    /// Report progress to `progress` instead of the manager sink.
-    ///
-    /// The last sink wins.
-    pub fn progress(mut self, progress: Progress) -> Self {
-        self.progress = Some(progress);
-        self
-    }
-
-    /// Call `callback` when admission queues the job.
-    ///
-    /// The callback may fire again. The callback fires again when
-    /// the reason changes. The callback fires again when the position changes.
-    /// The callback runs on the thread that calls the run.
-    /// The callback must not block for long. The callback must not panic.
-    /// The notice names the reason, the position, and the waited time.
-    /// The last callback wins.
-    pub fn on_queued(mut self, callback: impl FnMut(QueuedNotice) + Send + 'static) -> Self {
-        self.on_queued = Some(Box::new(callback));
-        self
-    }
-
-    /// Cancel the run cooperatively when a holder cancels `token`.
-    ///
-    /// The run checks the token while admission waits, between
-    /// the setup phases, between steps, and during each guest
-    /// step. Cancellation kills the running guest step, stops
-    /// the session, and discards volume changes. The run then
-    /// returns [`crate::Error::Cancelled`]. The last call wins.
-    pub fn cancel_token(mut self, token: CancelToken) -> Self {
-        self.cancel = Some(token);
-        self
-    }
-}
-
-impl std::fmt::Debug for RunOptions {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RunOptions")
-            .field("image_id", &self.image_id)
-            .field("on_step", &self.on_step.is_some())
-            .field("on_step_start", &self.on_step_start.is_some())
-            .field("on_sample", &self.on_sample.is_some())
-            .field("on_output", &self.on_output.is_some())
-            .field("on_queued", &self.on_queued.is_some())
-            .field("progress", &self.progress.is_some())
-            .field("cancel", &self.cancel.is_some())
-            .finish()
-    }
-}
-
-/// The callback that receives each started step before the step runs.
-type StartSink = Box<dyn FnMut(StartedStep) + Send>;
-
-/// The callback that receives each finished step as the step finishes.
-type StepSink = Box<dyn FnMut(FinishedStep) + Send>;
-
 /// Return the report that the step at `reports_before` added.
 ///
 /// The session stores one report per finished step.
@@ -1606,7 +1463,7 @@ struct ExecuteRequest {
     snapshots: Vec<SnapshotMount>,
     job_volumes: Vec<VolumeMount>,
     env: SessionEnv,
-    network: bool,
+    network: Network,
     resources: Resources,
     permit: AdmissionPermit,
     requests: Vec<volume::VolumeRequest>,
@@ -1623,8 +1480,8 @@ struct SessionStart<'a> {
     /// The volumes to mount for the whole session.
     job_volumes: Vec<VolumeMount>,
     snapshots: Vec<snapshot::AttachedSnapshot>,
-    /// Enable guest network access in the VM at boot.
-    network: bool,
+    /// Guest network access in the VM at boot.
+    network: Network,
     /// The VM resource limits.
     resources: Resources,
     env: SessionEnv,
@@ -1632,254 +1489,6 @@ struct SessionStart<'a> {
     admission: AdmissionPermit,
     /// The cancel token for the session steps, when the caller set one.
     cancel: Option<CancelToken>,
-}
-
-/// A builder for [`Cakwe`].
-///
-/// The store and the cache directory are required. [`CakweBuilder::build`]
-/// fails when either is missing, and creates the directories that do not exist.
-#[derive(Default)]
-pub struct CakweBuilder {
-    source: Option<Source>,
-    cache_dir: Option<PathBuf>,
-    idle: Option<Vec<String>>,
-    network: Option<bool>,
-    qemu_dir: Option<PathBuf>,
-    library_dirs: Vec<PathBuf>,
-    progress: Option<Progress>,
-    admission_policy: Option<AdmissionPolicy>,
-}
-
-/// Where the object store comes from.
-#[derive(Clone)]
-enum Source {
-    /// Use the store the caller supplied.
-    Store(Store),
-    /// Create a local store in this directory.
-    Directory(PathBuf),
-}
-
-impl CakweBuilder {
-    /// Create an empty builder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Use `store` as the object store.
-    pub fn store(mut self, store: Store) -> Self {
-        self.source = Some(Source::Store(store));
-        self
-    }
-
-    /// Create a local object store in `store_dir`.
-    ///
-    /// The directory is created by [`CakweBuilder::build`] when it is
-    /// missing.
-    pub fn store_dir(mut self, store_dir: impl Into<PathBuf>) -> Self {
-        self.source = Some(Source::Directory(store_dir.into()));
-        self
-    }
-
-    /// Set the cache directory.
-    ///
-    /// The directory holds prepared base disks and per-VM temporary
-    /// directories. Its internal layout is not part of the API. The directory
-    /// is created by [`CakweBuilder::build`] when it is missing.
-    pub fn cache_dir(mut self, cache_dir: impl Into<PathBuf>) -> Self {
-        self.cache_dir = Some(cache_dir.into());
-        self
-    }
-
-    /// Set the idle workload that keeps the guest alive.
-    ///
-    /// The first element is the executable. It must exist in the image.
-    ///
-    /// The default is the injected agent at `/.cakwe/agent` with `idle`. The
-    /// agent is in every base image, so the default works without a shell. Use
-    /// this method when the image must run a different entrypoint. The setting
-    /// applies to every job that the manager runs, so use a separate manager
-    /// when jobs need different idle workloads.
-    pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.idle = Some(argv.into_iter().map(Into::into).collect());
-        self
-    }
-
-    /// Set guest network access in every new VM.
-    ///
-    /// Guest network access is enabled by default. The VM reads this value
-    /// at boot. [`Job::network`] with `false` also disables network access
-    /// for one job. A `false` value on this manager wins against a `true`
-    /// value in [`Job`].
-    /// Code cannot change this value for a running VM. The last call wins.
-    pub fn network(mut self, network: bool) -> Self {
-        self.network = Some(network);
-        self
-    }
-
-    /// Set the directory that holds qemu-user binaries for foreign workloads.
-    ///
-    /// The application owns this payload. `cakwe-core` does not build or bundle
-    /// qemu. The directory must contain `qemu-<target>-static` files, for
-    /// example `qemu-aarch64-static`. The manager checks this directory before
-    /// the environment and the host path. A missing file falls back to those
-    /// sources. The last call wins.
-    pub fn qemu_dir(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.qemu_dir = Some(directory.into());
-        self
-    }
-
-    /// Add a directory to the VM worker's dynamic-loader search path.
-    ///
-    /// The application can use this for a runtime library such as libkrunfw.
-    /// The manager does not inspect the directory. Directories are passed to
-    /// the worker in call order, and each is prepended to the loader path, so
-    /// the last directory has the highest priority.
-    pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.library_dirs.push(directory.into());
-        self
-    }
-
-    /// Set the progress sink for pull and base disk steps.
-    ///
-    /// The default sink drops each event. A per-call progress method
-    /// replaces this sink for that one call. The last call wins.
-    pub fn progress(mut self, progress: Progress) -> Self {
-        self.progress = Some(progress);
-        self
-    }
-
-    /// Set the host admission policy for the manager.
-    ///
-    /// The call replaces the policy from earlier admission calls.
-    /// The default policy waits with no operator limit.
-    /// The last call wins.
-    pub fn admission_policy(mut self, policy: AdmissionPolicy) -> Self {
-        self.admission_policy = Some(policy);
-        self
-    }
-
-    /// Set the admission mode for the manager. The last call wins.
-    ///
-    /// The call changes the mode of the current policy.
-    /// Use [`CakweBuilder::admission_policy`] to replace the whole policy.
-    pub fn admission_mode(mut self, mode: AdmissionMode) -> Self {
-        let policy = self.admission_policy.take().unwrap_or_default().mode(mode);
-        self.admission_policy = Some(policy);
-        self
-    }
-
-    /// Set the operator vCPU limit. The last call wins.
-    pub fn max_vcpus(mut self, limit: u32) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_vcpus(limit);
-        self.admission_policy = Some(policy);
-        self
-    }
-
-    /// Set the operator memory limit in MiB. The last call wins.
-    pub fn max_memory_mib(mut self, limit: u32) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_memory_mib(limit);
-        self.admission_policy = Some(policy);
-        self
-    }
-
-    /// Set the operator concurrent job limit. The last call wins.
-    pub fn max_concurrent_jobs(mut self, limit: usize) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_concurrent_jobs(limit);
-        self.admission_policy = Some(policy);
-        self
-    }
-
-    /// Set the operator queued job limit. The last call wins.
-    pub fn max_queued_jobs(mut self, limit: usize) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_queued_jobs(limit);
-        self.admission_policy = Some(policy);
-        self
-    }
-
-    /// Set the CPU overcommit factor. The last call wins.
-    pub fn cpu_overcommit(mut self, factor: f64) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .cpu_overcommit(factor);
-        self.admission_policy = Some(policy);
-        self
-    }
-
-    /// Build the manager.
-    ///
-    /// Fails when the store or the cache directory is missing. Creates the
-    /// store directory and the cache directory when they do not exist.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error`] when no store is set.
-    /// Returns [`crate::Error`] when no cache directory is set.
-    /// Returns [`crate::Error`] when the admission policy is not valid.
-    /// Returns [`crate::Error`] when a directory cannot be created.
-    pub fn build(self) -> Result<Cakwe> {
-        let admission_policy = self.admission_policy.unwrap_or_default();
-        admission_policy.validate()?;
-        let source = self.source.ok_or(Error::Host(HostError::MissingStore))?;
-        let cache_dir = self
-            .cache_dir
-            .ok_or(Error::Host(HostError::MissingCacheDir))?;
-
-        let store = match source {
-            Source::Store(store) => store,
-            Source::Directory(store_dir) => local_store(&store_dir)?,
-        };
-
-        std::fs::create_dir_all(&cache_dir)?;
-        let agent = Arc::new(Agent::new()?);
-        let idle = self
-            .idle
-            .or_else(|| Some(vec![agent::PATH.to_owned(), "idle".to_owned()]));
-        let network = self.network.unwrap_or(true);
-        let host_info = crate::host::HostInfo::probe();
-        let admission = Arc::new(AdmissionScheduler::new(
-            admission_policy,
-            &host_info,
-            Some(Arc::new(host_pressure_low)),
-        ));
-
-        Ok(Cakwe {
-            store,
-            cache_dir,
-            idle,
-            network,
-            qemu_dir: self.qemu_dir,
-            library_dirs: self.library_dirs,
-            agent,
-            injected: Arc::new(Mutex::new(HashMap::new())),
-            progress: self.progress.unwrap_or_default(),
-            host_info,
-            admission,
-        })
-    }
-}
-
-/// Create a local object store in `store_dir`.
-fn local_store(store_dir: &Path) -> Result<Store> {
-    std::fs::create_dir_all(store_dir)?;
-    let objects = LocalFileSystem::new_with_prefix(store_dir).map_err(std::io::Error::other)?;
-    Ok(Store::new(Arc::new(objects)))
 }
 
 #[cfg(test)]
@@ -1996,12 +1605,12 @@ mod tests {
     }
 
     #[test]
-    fn network_false_disables_network_for_new_vms() -> Result<()> {
+    fn network_disabled_disables_network_for_new_vms() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = Cakwe::builder()
             .store_dir(root.path().join("objects"))
             .cache_dir(root.path().join("cache"))
-            .network(false)
+            .network(Network::Disabled)
             .build()?;
 
         assert!(!manager.network());
@@ -2014,8 +1623,8 @@ mod tests {
         let manager = Cakwe::builder()
             .store_dir(root.path().join("objects"))
             .cache_dir(root.path().join("cache"))
-            .network(false)
-            .network(true)
+            .network(Network::Disabled)
+            .network(Network::Enabled)
             .build()?;
 
         assert!(manager.network());

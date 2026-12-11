@@ -1140,10 +1140,7 @@ mod tests {
         assert_eq!(scheduler.counts(), (1, 1));
 
         cancel.cancel();
-        let permit_result = tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .expect("the cancelled waiter must end")
-            .expect("the waiter task must not panic");
+        let permit_result = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
         assert!(
             matches!(permit_result, Err(Error::Cancelled)),
             "the cancelled waiter must fail as cancelled: {permit_result:?}"

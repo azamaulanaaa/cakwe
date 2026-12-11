@@ -677,4 +677,63 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<super::Error>();
+        assert_bounds::<super::PlatformError>();
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        let errors = [
+            super::Error::InvalidPlatform {
+                text: "linux".to_owned(),
+                reason: super::PlatformError::PartCount { parts: 1 },
+            },
+            super::Error::UnsupportedPlatform {
+                text: "windows/amd64".to_owned(),
+            },
+        ];
+        let reasons = [
+            super::PlatformError::PartCount { parts: 1 },
+            super::PlatformError::EmptyPart { part: 2 },
+            super::PlatformError::Whitespace { part: 1 },
+        ];
+        for error in &errors {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+        for reason in &reasons {
+            let message = reason.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            super::Error::UnsupportedPlatform {
+                text: "windows/amd64".to_owned(),
+            }
+            .to_string(),
+            "`windows/amd64` is not a supported workload platform. \
+             Use `linux/<architecture>` with a qemu-user target."
+        );
+        assert_eq!(
+            super::Error::InvalidPlatform {
+                text: "linux".to_owned(),
+                reason: super::PlatformError::PartCount { parts: 1 },
+            }
+            .to_string(),
+            "`linux` is not a valid platform: the platform does not have two or three parts: it has 1"
+        );
+    }
 }

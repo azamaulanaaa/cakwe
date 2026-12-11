@@ -42,8 +42,8 @@ pub enum Error {
     /// A disk id names the root disk.
     #[error("the disk id `vda` names the root disk")]
     DiskIdIsRoot,
-    /// A disk id is used more than once.
-    #[error("the VM configuration uses the disk id `{id}` more than once")]
+    /// A disk id is a duplicate.
+    #[error("the VM configuration uses the duplicate disk id `{id}`")]
     DuplicateDiskId {
         /// The repeated disk id.
         id: String,
@@ -290,12 +290,11 @@ mod tests {
             .ok_or("the control open must fail".into())
     }
 
-    #[test]
     #[cfg_attr(
         not(unix),
         expect(unused_mut, reason = "the Apply entry is only pushed on Unix")
     )]
-    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+    fn all_errors() -> Result<Vec<Error>, Box<dyn std::error::Error>> {
         let mut errors = vec![
             Error::MissingRootDisk(std::path::PathBuf::from("disk")),
             Error::NonUtf8Path(std::path::PathBuf::from("path")),
@@ -339,9 +338,45 @@ mod tests {
         ];
         #[cfg(unix)]
         errors.push(Error::Apply(apply_error()?));
+        Ok(errors)
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let errors = all_errors()?;
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_disk_id_states_the_problem() {
+        let error = Error::DuplicateDiskId {
+            id: "vdb".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the VM configuration uses the duplicate disk id `vdb`"
+        );
+        assert_eq!(error.code(), "vm.duplicate_disk_id");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cakwe_config::{CakweConfig, CakweConfigStep};
-use cakwe_core::{Job, Platform, SnapshotMount, Step, VolumeMount, VolumeName};
+use cakwe_core::{Job, Network, Platform, SnapshotMount, Step, VolumeMount, VolumeName};
 use cakwe_progress::Progress;
 
 use crate::cli::RunArgs;
@@ -90,7 +90,7 @@ pub(crate) fn job_from_config(
             cakwe_core::Resources::new(resources.vcpus, resources.memory_mib)
                 .with_disk_mib(resources.disk_mib),
         )
-        .network(network),
+        .network(Network::from_enabled(network)),
         spools,
     ))
 }
@@ -231,7 +231,7 @@ pub(crate) fn job_from_run_args(
         job = job.snapshot(mount);
     }
 
-    Ok((job.network(network), spools))
+    Ok((job.network(Network::from_enabled(network)), spools))
 }
 
 /// Parse a workload platform with the shared platform parser.
@@ -268,11 +268,13 @@ fn parse_env_file(text: &str, path: &Path) -> Result<Vec<(String, String)>> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let (name, value) = line.split_once('=').ok_or_else(|| Error::InvalidEnvLine {
-            file: path.display().to_string(),
-            line: index + 1,
-            text: line.to_owned(),
-        })?;
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| Error::InvalidEnvironmentLine {
+                file: path.display().to_string(),
+                line: index + 1,
+                text: line.to_owned(),
+            })?;
         validate_env_name(name)?;
         variables.push((name.to_owned(), value.to_owned()));
     }
@@ -398,20 +400,9 @@ fn spool_snapshots(
 
 /// Check a guest mount path from the command line.
 ///
-/// The path must start with `/`. The path must contain no more than 512
-/// bytes. Each byte must be an ASCII letter, an ASCII digit, `/`, `.`,
-/// `-`, `_`, or `:`.
+/// The mount path rule lives in `cakwe-config`.
 fn validate_mount_path(path: &str) -> Result<()> {
-    let valid = path.starts_with('/')
-        && path.len() <= 512
-        && path.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':')
-        });
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::InvalidMountPath(path.to_owned()))
-    }
+    cakwe_config::validate_mount_path(path).map_err(|_| Error::InvalidMountPath(path.to_owned()))
 }
 
 /// Read a size text as a number of bytes.
@@ -488,7 +479,7 @@ steps:
             &Progress::noop(),
         )?;
 
-        assert!(!job.network);
+        assert!(!job.network.is_enabled());
         assert_eq!(job.env, [("CI".to_owned(), "true".to_owned())]);
         assert_eq!(job.env_unset, ["IMAGE_ONLY"]);
         assert_eq!(job.steps.len(), 2);
@@ -632,7 +623,7 @@ steps:
             job.resources,
             cakwe_core::Resources::new(4, 4096).with_disk_mib(8192)
         );
-        assert!(!job.network);
+        assert!(!job.network.is_enabled());
         Ok(())
     }
 
@@ -663,7 +654,7 @@ steps:
         let (job, _spools) =
             super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
 
-        assert!(!job.network);
+        assert!(!job.network.is_enabled());
         assert_eq!(job.image, "alpine:3.20");
         assert!(job.env.is_empty());
         assert_eq!(job.steps[0].program, "echo");
@@ -725,7 +716,10 @@ steps:
     fn an_env_file_line_without_equals_fails() {
         let error = super::parse_env_file("FOO\n", std::path::Path::new("test.env"));
 
-        assert!(matches!(error, Err(Error::InvalidEnvLine { line: 1, .. })));
+        assert!(matches!(
+            error,
+            Err(Error::InvalidEnvironmentLine { line: 1, .. })
+        ));
     }
 
     #[test]

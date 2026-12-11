@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use cakwe_disk::DiskBuilder;
+use cakwe_disk::{DiskBuilder, JobDiskBuilder};
 use cakwe_image::{ImageBuilder, Store};
 use object_store::local::LocalFileSystem;
 
@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
     println!("wrote {} bytes to {}", size, base_path.display());
 
     let job_path = workdir.path().join("job.qcow2");
-    let job = DiskBuilder::job(&base_path, &job_path).build().await?;
+    let job = JobDiskBuilder::new(&base_path, &job_path).build().await?;
     println!(
         "created {} ({} bytes virtual)",
         job.path().display(),

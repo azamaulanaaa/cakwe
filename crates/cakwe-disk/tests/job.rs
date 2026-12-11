@@ -5,7 +5,7 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use anyhow::Result;
-use cakwe_disk::DiskBuilder;
+use cakwe_disk::{DiskBuilder, JobDiskBuilder};
 use cakwe_store::{Digest, Store};
 use object_store::memory::InMemory;
 use tar::{Builder as TarBuilder, EntryType, Header};
@@ -57,7 +57,7 @@ async fn creates_a_writable_job_overlay() -> Result<()> {
     assert_qcow2(&base_path)?;
 
     let job_path = workdir.path().join("job.qcow2");
-    let job = DiskBuilder::job(&base_path, &job_path).build().await?;
+    let job = JobDiskBuilder::new(&base_path, &job_path).build().await?;
 
     assert!(job.path().exists());
     assert_eq!(job.size(), base.size());

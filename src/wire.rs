@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cakwe_config::CakweConfig;
 use cakwe_core::{
-    BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome,
+    BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Network, Outcome,
     OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount, StartedStep,
     Step, StepOutputChunk, StepReport, StepResult, VmMonitorSample, Volume, VolumeMount,
     VolumeName,
@@ -100,7 +100,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
                 path: mount.path.clone(),
             })
             .collect(),
-        network: job.network,
+        network: job.network.is_enabled(),
         volumes: job.volumes.iter().map(volume_mount_to_proto).collect(),
         resources: Some(resources_to_proto(&job.resources)),
     }
@@ -146,7 +146,7 @@ pub(crate) fn job_from_proto(
         names.push(name);
     }
 
-    Ok((core.network(job.network), names))
+    Ok((core.network(Network::from_enabled(job.network)), names))
 }
 
 /// Convert one core step to a wire step.
@@ -965,8 +965,8 @@ mod tests {
     use crate::error::Result;
     use cakwe_config::CakweConfig;
     use cakwe_core::{
-        Job, OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount,
-        StartedStep, Step, VolumeMount, VolumeName,
+        Job, Network, OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources,
+        SnapshotMount, StartedStep, Step, VolumeMount, VolumeName,
     };
 
     #[test]
@@ -991,7 +991,7 @@ mod tests {
                         VolumeMount::new(volume, "/cache").size(2 * cakwe_disk::MIN_IMAGE_SIZE),
                     ),
             )
-            .network(false);
+            .network(Network::Disabled);
         let names = ["test".to_owned()];
 
         let wire = job_to_proto(&job, &names);
@@ -1011,7 +1011,7 @@ mod tests {
             back.platform.as_ref().map(ToString::to_string).as_deref(),
             Some("linux/arm64")
         );
-        assert!(!back.network);
+        assert_eq!(back.network, Network::Disabled);
         assert_eq!(back.env, [("CI".to_owned(), "true".to_owned())]);
         assert_eq!(back.env_unset, ["IMAGE_ONLY"]);
         assert_eq!(back.snapshots.len(), 2);

@@ -63,7 +63,7 @@ pub enum Error {
 
     /// The manifest and the config have different layer counts.
     #[error(
-        "the manifest has {manifest} layers. The config has {config} layers. The counts must be equal."
+        "the manifest has {manifest} layers. The config has {config} layers. The counts must be equal"
     )]
     LayerCount {
         /// The number of layers in the manifest.
@@ -114,15 +114,14 @@ mod tests {
             .ok_or("the json parse must fail".into())
     }
 
-    #[test]
-    fn error_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+    fn all_errors() -> Result<Vec<Error>, Box<dyn std::error::Error>> {
         let reference = crate::ImageSource::parse(" ", crate::Platform::guest())
             .err()
             .ok_or("the reference parse must fail")?;
         let store = crate::Digest::parse("bad")
             .err()
             .ok_or("the digest parse must fail")?;
-        let errors = [
+        Ok(vec![
             reference,
             Error::Platform(cakwe_platform::Error::InvalidPlatform {
                 text: "linux".to_owned(),
@@ -150,10 +149,46 @@ mod tests {
                 manifest: 1,
                 config: 2,
             },
-        ];
+        ])
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn error_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let errors = all_errors()?;
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn layer_count_states_both_counts() {
+        let error = Error::LayerCount {
+            manifest: 1,
+            config: 2,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the manifest has 1 layers. The config has 2 layers. The counts must be equal"
+        );
+        assert_eq!(error.code(), "image.layer_count");
     }
 
     #[test]

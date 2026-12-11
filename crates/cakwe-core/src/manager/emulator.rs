@@ -181,7 +181,7 @@ fn configured_path(target: &str, qemu_dir: Option<&Path>) -> Option<PathBuf> {
 
 /// Check that `bytes` is a static ELF for the guest architecture.
 fn validate(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Err(reason) = check_elf(bytes) {
+    if let Err(reason) = validate_elf(bytes) {
         return Err(Error::Input(InputError::InvalidEmulator {
             path: path.display().to_string(),
             reason,
@@ -191,7 +191,7 @@ fn validate(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Return why the bytes are not a static ELF of the guest architecture.
-fn check_elf(bytes: &[u8]) -> std::result::Result<(), String> {
+fn validate_elf(bytes: &[u8]) -> std::result::Result<(), String> {
     if bytes.len() < 64 {
         return Err("the file is too short to be an ELF binary".to_owned());
     }
@@ -317,7 +317,7 @@ fn read_u64(bytes: &[u8], offset: usize, little: bool) -> u64 {
 mod tests {
     use std::sync::Arc;
 
-    use super::{BinfmtRegistration, Emulator, check_elf, guest_path, hex, resolve_with};
+    use super::{BinfmtRegistration, Emulator, guest_path, hex, resolve_with, validate_elf};
     use cakwe_platform::{Execution, Platform};
     use cakwe_store::Store;
     use object_store::memory::InMemory;
@@ -343,7 +343,7 @@ mod tests {
         let Some(machine) = super::expected_machine() else {
             return;
         };
-        assert!(check_elf(&elf64(machine as u16, &[1, 2])).is_ok());
+        assert!(validate_elf(&elf64(machine as u16, &[1, 2])).is_ok());
     }
 
     #[test]
@@ -351,7 +351,7 @@ mod tests {
         let Some(machine) = super::expected_machine() else {
             return;
         };
-        let Err(error) = check_elf(&elf64(machine as u16, &[1, 3])) else {
+        let Err(error) = validate_elf(&elf64(machine as u16, &[1, 3])) else {
             return;
         };
         assert!(error.contains("dynamic loader"));
@@ -363,7 +363,7 @@ mod tests {
             return;
         };
         let other = if machine == 183 { 62 } else { 183 };
-        let Err(error) = check_elf(&elf64(other, &[1])) else {
+        let Err(error) = validate_elf(&elf64(other, &[1])) else {
             return;
         };
         assert!(error.contains("ELF machine"));
@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn rejects_a_short_file() {
-        assert!(check_elf(b"ELF").is_err());
+        assert!(validate_elf(b"ELF").is_err());
     }
 
     #[test]

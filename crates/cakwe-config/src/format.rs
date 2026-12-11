@@ -48,7 +48,7 @@ impl FormatOptions {
 
     /// Return a builder for the options.
     pub fn builder() -> FormatOptionsBuilder {
-        FormatOptionsBuilder::new()
+        FormatOptionsBuilder::default()
     }
 
     /// Return the indent width, in spaces.
@@ -92,15 +92,6 @@ pub struct FormatOptionsBuilder {
 }
 
 impl FormatOptionsBuilder {
-    /// Create a builder with the default values.
-    pub fn new() -> Self {
-        Self {
-            indent_width: DEFAULT_INDENT_WIDTH,
-            print_width: usize::MAX,
-            line_break: LineBreak::Lf,
-        }
-    }
-
     /// Set the indent width, in spaces.
     ///
     /// Valid values are 1 to 8. The last call wins.
@@ -150,7 +141,11 @@ impl FormatOptionsBuilder {
 
 impl Default for FormatOptionsBuilder {
     fn default() -> Self {
-        Self::new()
+        Self {
+            indent_width: DEFAULT_INDENT_WIDTH,
+            print_width: usize::MAX,
+            line_break: LineBreak::Lf,
+        }
     }
 }
 
@@ -164,10 +159,10 @@ impl Default for FormatOptionsBuilder {
 /// # Errors
 ///
 /// Returns [`Error::Yaml`] when the text is not valid YAML.
-/// Returns [`Error::DuplicateKey`] when one mapping lists a key two times.
+/// Returns [`Error::DuplicateKey`] when one mapping has a duplicate key.
 /// Returns [`Error::MultipleDocuments`] when the text has two documents.
 pub fn format_yaml(text: &str, options: &FormatOptions) -> Result<String> {
-    check_yaml_text(text)?;
+    validate_yaml_text(text)?;
     let pretty_options = pretty_options(options);
     // The formatter error type is private to that crate. The closure converts
     // each error to text without naming the type.
@@ -197,7 +192,7 @@ fn pretty_options(options: &FormatOptions) -> pretty_yaml::config::FormatOptions
 /// The check parses each document with a strict parser. The check records
 /// the first duplicate key that one mapping lists. The check rejects text
 /// with more than one document.
-fn check_yaml_text(text: &str) -> Result<()> {
+fn validate_yaml_text(text: &str) -> Result<()> {
     let duplicate: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let mut documents = 0_usize;
     for document in serde_norway::Deserializer::from_str(text) {

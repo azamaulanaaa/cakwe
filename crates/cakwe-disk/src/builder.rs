@@ -12,18 +12,6 @@ use crate::oci::OciLayers;
 use crate::qcow2::{QcowImage, convert_with_progress};
 use crate::store::StoredDisk;
 
-/// The mode that builds an immutable disk from layers.
-///
-/// Pass this type only when you write an explicit [`DiskBuilder`] type.
-pub struct FromLayers {
-    store: Store,
-    layers: OciLayers,
-    workdir: Option<PathBuf>,
-    size: Option<u64>,
-    min_size: Option<u64>,
-    progress: Progress,
-}
-
 /// Builds and stores the immutable disk.
 ///
 /// The builder composes separate parts:
@@ -51,22 +39,25 @@ pub struct FromLayers {
 /// # Ok(())
 /// # }
 /// ```
-pub struct DiskBuilder<M> {
-    pub(crate) mode: M,
+pub struct DiskBuilder {
+    store: Store,
+    layers: OciLayers,
+    workdir: Option<PathBuf>,
+    size: Option<u64>,
+    min_size: Option<u64>,
+    progress: Progress,
 }
 
-impl DiskBuilder<FromLayers> {
+impl DiskBuilder {
     /// Create a builder that stores the immutable disk in `store`.
     pub fn new(store: Store) -> Self {
         Self {
-            mode: FromLayers {
-                layers: OciLayers::new(store.clone()),
-                store,
-                workdir: None,
-                size: None,
-                min_size: None,
-                progress: Progress::noop(),
-            },
+            layers: OciLayers::new(store.clone()),
+            store,
+            workdir: None,
+            size: None,
+            min_size: None,
+            progress: Progress::noop(),
         }
     }
 
@@ -76,13 +67,13 @@ impl DiskBuilder<FromLayers> {
     /// stores them when the store does not have the digest. Add the layers in
     /// application order, from the base layer to the top layer.
     pub fn layer(mut self, bytes: impl Read + Send + 'static, digest: Digest) -> Self {
-        self.mode.layers = self.mode.layers.layer(bytes, digest);
+        self.layers = self.layers.layer(bytes, digest);
         self
     }
 
     /// Add one layer that is already in the store.
     pub fn stored_layer(mut self, digest: Digest) -> Self {
-        self.mode.layers = self.mode.layers.stored_layer(digest);
+        self.layers = self.layers.stored_layer(digest);
         self
     }
 
@@ -90,7 +81,7 @@ impl DiskBuilder<FromLayers> {
     ///
     /// The function adds the layers in the order of the iterator.
     pub fn stored_layers(mut self, digests: impl IntoIterator<Item = Digest>) -> Self {
-        self.mode.layers = self.mode.layers.stored_layers(digests);
+        self.layers = self.layers.stored_layers(digests);
         self
     }
 
@@ -98,7 +89,7 @@ impl DiskBuilder<FromLayers> {
     ///
     /// The builder uses a temporary directory when this method is not called.
     pub fn workdir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.mode.workdir = Some(path.into());
+        self.workdir = Some(path.into());
         self
     }
 
@@ -111,7 +102,7 @@ impl DiskBuilder<FromLayers> {
     /// least the planned size for the layers. When this method is not called,
     /// the builder uses the planned size.
     pub fn size(mut self, bytes: u64) -> Self {
-        self.mode.size = Some(bytes);
+        self.size = Some(bytes);
         self
     }
 
@@ -122,13 +113,13 @@ impl DiskBuilder<FromLayers> {
     /// minimum (for example from a `disk_mib` resource) where the planned
     /// size varies with the image layers.
     pub fn min_size(mut self, bytes: u64) -> Self {
-        self.mode.min_size = Some(bytes);
+        self.min_size = Some(bytes);
         self
     }
 
     /// Set the progress sink. The default sink drops each event.
     pub fn progress(mut self, progress: Progress) -> Self {
-        self.mode.progress = progress;
+        self.progress = progress;
         self
     }
 
@@ -146,14 +137,14 @@ impl DiskBuilder<FromLayers> {
     /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
     /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
     pub async fn build(self) -> Result<StoredDisk> {
-        let FromLayers {
+        let DiskBuilder {
             store,
             layers,
             workdir,
             size,
             min_size,
             progress,
-        } = self.mode;
+        } = self;
 
         let (directory, _temporary) = match workdir {
             Some(path) => (path, None),

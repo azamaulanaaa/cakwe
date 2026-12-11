@@ -127,16 +127,16 @@ impl RootBuilder<FromLowers> {
     /// Returns [`Error::RootDiskMissing`] when one disk file does not exist.
     pub fn build(self) -> Result<RootDisks> {
         let FromLowers { upper, lowers } = self.mode;
-        ensure_distinct(&upper, &lowers)?;
+        validate_distinct(&upper, &lowers)?;
         if lowers.len() > MAX_LOWERS {
             return Err(Error::TooManyLowers {
                 count: lowers.len(),
                 limit: MAX_LOWERS,
             });
         }
-        ensure_disk_file(&upper)?;
+        check_disk_file(&upper)?;
         for lower in &lowers {
-            ensure_disk_file(lower)?;
+            check_disk_file(lower)?;
         }
         Ok(RootDisks { upper, lowers })
     }
@@ -241,7 +241,7 @@ pub fn create_blank_upper(
 }
 
 /// Return an error when one disk file does not exist.
-fn ensure_disk_file(path: &Path) -> Result<()> {
+fn check_disk_file(path: &Path) -> Result<()> {
     match std::fs::metadata(path) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -251,8 +251,8 @@ fn ensure_disk_file(path: &Path) -> Result<()> {
     }
 }
 
-/// Return an error when the upper path or one lower path appears twice.
-fn ensure_distinct(upper: &Path, lowers: &[PathBuf]) -> Result<()> {
+/// Return an error when the upper path or one lower path is a duplicate.
+fn validate_distinct(upper: &Path, lowers: &[PathBuf]) -> Result<()> {
     let mut seen: Vec<&Path> = Vec::with_capacity(lowers.len() + 1);
     seen.push(upper);
     for lower in lowers {
@@ -268,7 +268,7 @@ fn ensure_distinct(upper: &Path, lowers: &[PathBuf]) -> Result<()> {
 mod tests {
     use std::path::Path;
 
-    use super::{MAX_LOWERS, RootBuilder, create_blank_upper, ensure_disk_file};
+    use super::{MAX_LOWERS, RootBuilder, check_disk_file, create_blank_upper};
     use crate::error::Result;
     use crate::size::GROUP_ALIGN;
 
@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "the disk path `{}` appears twice in one root. \
+                "the disk path `{}` is a duplicate in one root. \
                  Use each disk path once.",
                 rootfs.display()
             )
@@ -453,12 +453,12 @@ mod tests {
     }
 
     #[test]
-    fn ensure_disk_file_names_the_missing_path()
+    fn check_disk_file_names_the_missing_path()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let missing = directory.path().join("missing.qcow2");
 
-        let error = ensure_disk_file(&missing)
+        let error = check_disk_file(&missing)
             .err()
             .ok_or("the missing file must fail")?;
 

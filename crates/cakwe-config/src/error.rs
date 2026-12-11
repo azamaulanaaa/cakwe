@@ -25,7 +25,7 @@ pub enum Error {
         step: usize,
     },
     /// Two steps use the same name.
-    #[error("step name `{0}` is used more than one time. Give each step a different name.")]
+    #[error("step name `{0}` is a duplicate. Give each step a different name.")]
     DuplicateStepName(String),
     /// A step sets no command field.
     #[error("step `{step}` has no command. Set `cmd` or set `run`.")]
@@ -78,10 +78,8 @@ pub enum Error {
         /// The environment variable name.
         name: String,
     },
-    /// One environment layer lists a name more than one time.
-    #[error(
-        "the environment variable `{0}` is listed more than one time in one layer. List each name one time."
-    )]
+    /// One environment layer has a duplicate name.
+    #[error("the environment variable `{0}` is a duplicate in one layer. List each name once.")]
     DuplicateEnvironmentVariable(String),
     /// One environment layer lists a name in `env` and in `env_unset`.
     #[error(
@@ -112,8 +110,8 @@ pub enum Error {
         "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
     )]
     InvalidMountPath(String),
-    /// One list uses a mount path more than one time.
-    #[error("mount path `{0}` is used more than one time. Give each mount a different path.")]
+    /// One list has a duplicate mount path.
+    #[error("`{0}` is a duplicate mount path. Give each mount a different path.")]
     DuplicateMountPath(String),
     /// The `vcpus` value is zero.
     #[error("the `vcpus` value is zero. Set `vcpus` to a value greater than zero.")]
@@ -121,8 +119,8 @@ pub enum Error {
     /// The `memory_mib` value is zero.
     #[error("the `memory_mib` value is zero. Set `memory_mib` to a value greater than zero.")]
     ZeroMemoryMib,
-    /// One mapping lists a key more than one time.
-    #[error("`{0}` is listed more than one time in one mapping. List each key one time.")]
+    /// One mapping has a duplicate key.
+    #[error("`{0}` is a duplicate key in one mapping. List each key once.")]
     DuplicateKey(String),
     /// The YAML text has more than one document.
     #[error("the YAML text has more than one document. Keep one document only.")]
@@ -298,8 +296,20 @@ mod tests {
         );
         assert_eq!(
             Error::DuplicateKey("version".to_owned()).to_string(),
-            "`version` is listed more than one time in one mapping. \
-             List each key one time."
+            "`version` is a duplicate key in one mapping. List each key once."
+        );
+        assert_eq!(
+            Error::DuplicateMountPath("/data".to_owned()).to_string(),
+            "`/data` is a duplicate mount path. Give each mount a different path."
+        );
+        assert_eq!(
+            Error::InvalidMountPath("relative".to_owned()).to_string(),
+            "`relative` is not a valid mount path. \
+             Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
+        );
+        assert_eq!(
+            Error::DuplicateStepName("test".to_owned()).to_string(),
+            "step name `test` is a duplicate. Give each step a different name."
         );
         assert_eq!(
             Error::MultipleDocuments.to_string(),

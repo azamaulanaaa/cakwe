@@ -172,7 +172,7 @@ impl<'de> Deserialize<'de> for CakweConfig {
                     if key == "version" {
                         if version.replace(value).is_some() {
                             return Err(A::Error::custom(
-                                "`version` is listed more than one time. List the field one time.",
+                                "`version` is a duplicate field. List the field once.",
                             ));
                         }
                         continue;
@@ -184,7 +184,7 @@ impl<'de> Deserialize<'de> for CakweConfig {
                     }
                     if !seen.insert(key.clone()) {
                         return Err(A::Error::custom(format!(
-                            "`{key}` is listed more than one time. List the field one time."
+                            "`{key}` is a duplicate field. List the field once."
                         )));
                     }
                     entries.push((key, value));
@@ -747,7 +747,10 @@ fn validate_step_command(step: &CakweConfigStep) -> Result<()> {
 /// The check follows the mount path rules in `cakwe-core`. The path must
 /// start with `/`. The path must contain no more than 512 bytes. Each byte
 /// must be an ASCII letter, an ASCII digit, `/`, `.`, `-`, `_`, or `:`.
-fn validate_mount_path(path: &str) -> Result<()> {
+///
+/// The CLI reuses the function. The CLI maps the error to the CLI error type.
+/// The message text stays in lockstep through the pin test in the CLI crate.
+pub fn validate_mount_path(path: &str) -> Result<()> {
     let valid = path.starts_with('/')
         && path.len() <= MAX_MOUNT_PATH_LEN
         && path.bytes().all(|byte| {

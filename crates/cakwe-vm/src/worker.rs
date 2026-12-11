@@ -177,7 +177,7 @@ fn run(config: VmConfig) -> Result<()> {
     payload.append_cmdline("loglevel=8");
     let mut vsock = VsockDevice::new(
         VSOCK_CID,
-        if config.network {
+        if config.network.is_enabled() {
             TsiFlags::HIJACK_INET
         } else {
             TsiFlags::empty()

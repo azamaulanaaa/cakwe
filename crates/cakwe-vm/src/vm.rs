@@ -299,7 +299,7 @@ impl Vm {
     /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
     /// Returns [`crate::Error::Control`] when the guest control channel fails.
     pub fn signal_entrypoint(&self, signal: i32) -> Result<()> {
-        self.ensure_live("running or paused")?;
+        self.check_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(signal)?)
     }
 
@@ -314,7 +314,7 @@ impl Vm {
     /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
     /// Returns [`crate::Error::Control`] when the guest control channel fails.
     pub fn probe(&self) -> Result<()> {
-        self.ensure_live("running or paused")?;
+        self.check_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(0)?)
     }
 
@@ -359,7 +359,7 @@ impl Vm {
     /// Returns [`crate::Error::Io`] when the worker wait fails.
     /// Returns [`crate::Error::WorkerExit`] when the worker exits with an error.
     pub fn stop(mut self) -> Result<()> {
-        self.ensure_live("running or paused")?;
+        self.check_live("running or paused")?;
 
         if self.state == VmState::Paused {
             let _ = self.write_command("resume");
@@ -379,7 +379,7 @@ impl Vm {
     /// Returns [`crate::Error::Io`] when the worker wait fails.
     /// Returns [`crate::Error::WorkerExit`] when the worker exits with an error.
     pub fn wait(mut self) -> Result<()> {
-        self.ensure_live("running or paused")?;
+        self.check_live("running or paused")?;
         let result = self.wait_for_worker();
         self.state = VmState::Stopped;
         result
@@ -397,8 +397,8 @@ impl Vm {
         }
     }
 
-    /// Ensure the VM has not stopped.
-    fn ensure_live(&self, name: &'static str) -> Result<()> {
+    /// Check that the VM has not stopped.
+    fn check_live(&self, name: &'static str) -> Result<()> {
         if self.state == VmState::Stopped {
             Err(Error::InvalidState {
                 expected: name,

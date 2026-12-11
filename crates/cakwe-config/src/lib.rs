@@ -62,7 +62,7 @@ mod format;
 pub mod cakwe;
 pub use cakwe::{
     CakweConfig, CakweConfigStep, Resources, SnapshotMount, VolumeMount, parse_size, parse_timeout,
-    validate_cwd, validate_env_name,
+    validate_cwd, validate_env_name, validate_mount_path,
 };
 pub use error::{Error, Result};
 pub use format::{FormatOptions, FormatOptionsBuilder, LineBreak, format_yaml};

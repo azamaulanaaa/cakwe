@@ -149,7 +149,7 @@ pub mod vm;
 pub mod winclient;
 pub mod worker;
 
-pub use config::{VmBuilder, VmConfig};
+pub use config::{Network, VmBuilder, VmConfig};
 pub use console::{Console, ConsoleOutput};
 pub use control::Control;
 pub use disk::DiskAttachment;

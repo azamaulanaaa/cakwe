@@ -46,10 +46,12 @@ pub enum Error {
 #[non_exhaustive]
 pub enum InputError {
     /// The job has no image reference.
-    #[error("the job image reference is empty or contains only whitespace")]
+    #[error(
+        "the job image reference is empty or contains only whitespace. Set `image` to an image reference."
+    )]
     MissingImage,
     /// The text is not a 64-character hex image id.
-    #[error("`{0}` is not a 64-character hex image id")]
+    #[error("`{0}` is not a 64-character hex image id. Pass the 64-character hex image id.")]
     InvalidImageId(String),
     /// The text is not a valid volume name.
     #[error(
@@ -75,7 +77,9 @@ pub enum InputError {
         name: String,
     },
     /// A step mounts a volume that the VM did not attach.
-    #[error("the volume `{volume}` is not attached to VM `{vm}`")]
+    #[error(
+        "the volume `{volume}` is not attached to VM `{vm}`. Attach the volume to the VM before the job mounts it."
+    )]
     VolumeNotAttached {
         /// The volume name.
         volume: VolumeName,
@@ -83,14 +87,18 @@ pub enum InputError {
         vm: VmId,
     },
     /// A VM has more volumes than the virtio device names allow.
-    #[error("the job requests {0} volumes, but the virtio block device names allow at most 25")]
+    #[error(
+        "the job requests {0} volumes, but the virtio block device names allow at most 25. Reduce the number of volumes to at most 25."
+    )]
     TooManyVolumes(usize),
     /// A volume index does not map to a virtio device name.
-    #[error("the volume index {0} is outside the virtio block device name range")]
+    #[error(
+        "the volume index {0} is outside the virtio block device name range. Reduce the number of volumes in the job."
+    )]
     DeviceIdOverflow(usize),
     /// The job stream holds data for an unknown snapshot id.
     #[error(
-        "the job stream holds data for the unknown snapshot id `{0}`. The job must reference each snapshot id one time."
+        "the job stream holds data for the unknown snapshot id `{0}`. Send data only for snapshot ids in the job."
     )]
     UnknownSnapshotId(String),
     /// The job stream has no data for one snapshot id.
@@ -801,12 +809,52 @@ mod tests {
     }
 
     #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            InputError::InvalidMountPath("relative".to_owned()).to_string(),
+            "`relative` is not a valid mount path. \
+             Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
+        );
+        assert_eq!(
+            InputError::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
+            "`1FOO` is not a valid environment variable name. \
+             Use ASCII letters, digits, or `_`. \
+             Start the name with a letter or `_`."
+        );
+        assert_eq!(
+            InputError::UnknownSnapshotId("snapshot-9".to_owned()).to_string(),
+            "the job stream holds data for the unknown snapshot id `snapshot-9`. \
+             Send data only for snapshot ids in the job."
+        );
+        assert_eq!(
+            InputError::MissingSnapshotId("snapshot-0".to_owned()).to_string(),
+            "the job stream has no data for the snapshot id `snapshot-0`. \
+             Send the snapshot data for each snapshot in the job."
+        );
+        assert_eq!(
+            InputError::InvalidImageId("bad".to_owned()).to_string(),
+            "`bad` is not a 64-character hex image id. Pass the 64-character hex image id."
+        );
+        assert_eq!(
+            InputError::TooManyVolumes(26).to_string(),
+            "the job requests 26 volumes, but the virtio block device names allow at most 25. \
+             Reduce the number of volumes to at most 25."
+        );
+        assert_eq!(
+            InputError::DeviceIdOverflow(26).to_string(),
+            "the volume index 26 is outside the virtio block device name range. \
+             Reduce the number of volumes in the job."
+        );
+    }
+
+    #[test]
     fn a_group_keeps_the_message_and_the_code() {
         let error = Error::from(InputError::MissingImage);
 
         assert_eq!(
             error.to_string(),
-            "the job image reference is empty or contains only whitespace"
+            "the job image reference is empty or contains only whitespace. \
+             Set `image` to an image reference."
         );
         assert_eq!(error.code(), "core.missing_image");
     }

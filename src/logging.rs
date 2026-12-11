@@ -116,7 +116,11 @@ pub(crate) struct Logging {
 impl Logging {
     /// Create a logging builder with the client defaults.
     pub(crate) fn builder() -> LoggingBuilder {
-        LoggingBuilder::new()
+        LoggingBuilder {
+            mode: LogMode::Client,
+            quiet: false,
+            verbose: false,
+        }
     }
 
     /// Return the filter directive for this configuration.
@@ -145,15 +149,6 @@ pub(crate) struct LoggingBuilder {
 }
 
 impl LoggingBuilder {
-    /// Create a builder with the client defaults.
-    pub(crate) fn new() -> Self {
-        Self {
-            mode: LogMode::Client,
-            quiet: false,
-            verbose: false,
-        }
-    }
-
     /// Set the process mode.
     pub(crate) fn mode(mut self, mode: LogMode) -> Self {
         self.mode = mode;

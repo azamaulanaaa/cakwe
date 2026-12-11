@@ -54,7 +54,7 @@ pub(crate) enum Error {
     #[error(
         "`{text}` is not a valid environment line at {file}:{line}. Set the line as `NAME=value`."
     )]
-    InvalidEnvLine {
+    InvalidEnvironmentLine {
         /// The file path.
         file: String,
         /// The 1-based line number.
@@ -91,12 +91,12 @@ pub(crate) enum Error {
         "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
     )]
     InvalidMountPath(String),
-    /// One job uses a mount path more than one time.
-    #[error("mount path `{0}` is used more than one time. Give each mount a different path.")]
+    /// One job has a duplicate mount path.
+    #[error("`{0}` is a duplicate mount path. Give each mount a different path.")]
     DuplicateMountPath(String),
     /// The job stream holds data for an unknown snapshot id.
     #[error(
-        "the job stream holds data for the unknown snapshot id `{0}`. The job must reference each snapshot id one time."
+        "the job stream holds data for the unknown snapshot id `{0}`. Send data only for snapshot ids in the job."
     )]
     UnknownSnapshotId(String),
     /// The job stream has no data for one snapshot id.
@@ -146,7 +146,7 @@ pub(crate) enum Error {
     ConflictingServeOptions,
     /// The server token is set in two places with two different values.
     #[error(
-        "the server token is set two times. Use `--token` in one place. Remove the other token."
+        "the server token is set in two places with different values. Use `--token` in one place. Remove the other token."
     )]
     ConflictingTokens,
     /// The stats command has no server.
@@ -181,7 +181,7 @@ impl Error {
             Self::Platform(error) => error.code(),
             Self::InvalidResource { .. } => "cli.invalid_resource",
             Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
-            Self::InvalidEnvLine { .. } => "cli.invalid_env_line",
+            Self::InvalidEnvironmentLine { .. } => "cli.invalid_environment_line",
             Self::InvalidEnvironmentVariableName(_) => "cli.invalid_environment_variable_name",
             Self::InvalidVolumeSpec(_) => "cli.invalid_volume_spec",
             Self::InvalidDataDirSpec(_) => "cli.invalid_data_dir_spec",
@@ -243,7 +243,7 @@ mod tests {
                 max: 255,
             },
             Error::InvalidEnvironmentAssignment("FOO".to_owned()),
-            Error::InvalidEnvLine {
+            Error::InvalidEnvironmentLine {
                 file: "test.env".to_owned(),
                 line: 1,
                 text: "FOO".to_owned(),
@@ -329,5 +329,43 @@ mod tests {
         };
         assert_eq!(remote.code(), "core.missing_image");
         assert_eq!(remote.to_string(), "the job image reference is empty");
+    }
+
+    #[test]
+    fn shared_validation_messages_match_the_other_crates() {
+        // The CLI, config, and core crates keep separate error types.
+        // The shared texts stay identical. The core crate pins the same
+        // literals in the `messages_state_the_fix` test in its error module.
+        assert_eq!(
+            Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
+            cakwe_config::Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string()
+        );
+        assert_eq!(
+            Error::InvalidMountPath("relative".to_owned()).to_string(),
+            cakwe_config::Error::InvalidMountPath("relative".to_owned()).to_string()
+        );
+        assert_eq!(
+            Error::DuplicateMountPath("/data".to_owned()).to_string(),
+            cakwe_config::Error::DuplicateMountPath("/data".to_owned()).to_string()
+        );
+        assert_eq!(
+            Error::UnknownSnapshotId("snapshot-9".to_owned()).to_string(),
+            "the job stream holds data for the unknown snapshot id `snapshot-9`. \
+             Send data only for snapshot ids in the job."
+        );
+        assert_eq!(
+            Error::MissingSnapshotId("snapshot-0".to_owned()).to_string(),
+            "the job stream has no data for the snapshot id `snapshot-0`. \
+             Send the snapshot data for each snapshot in the job."
+        );
+        assert_eq!(
+            Error::InvalidEnvironmentLine {
+                file: "test.env".to_owned(),
+                line: 1,
+                text: "FOO".to_owned(),
+            }
+            .code(),
+            "cli.invalid_environment_line"
+        );
     }
 }

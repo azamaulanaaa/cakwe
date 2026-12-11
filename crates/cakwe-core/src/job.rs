@@ -18,6 +18,43 @@ use cakwe_image::Platform;
 use crate::monitoring::{JobReport, StepReport};
 use crate::resource::{ImageId, VolumeName};
 
+/// Guest network access at VM boot.
+///
+/// The default is [`Network::Enabled`]. A VM reads the value at boot.
+/// Code cannot change the value for a running VM.
+///
+/// The core crate defines the enum. The VM crate defines a matching enum
+/// for the VM builder. The manager converts the value at the crate boundary.
+/// The job module keeps no dependency on the VM crate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Network {
+    /// Guest network access is enabled.
+    #[default]
+    Enabled,
+    /// Guest network access is disabled.
+    Disabled,
+}
+
+impl Network {
+    /// Return `true` when guest network access is enabled.
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// Return the setting for one enabled flag.
+    ///
+    /// The function converts a wire or file flag to the enum.
+    /// Builders and setters take the enum. The flag form stays at the edge.
+    pub const fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 /// The VM resource limits for one job.
 ///
 /// The values match the `cakwe-vm` defaults when the job sets nothing.
@@ -106,14 +143,14 @@ pub struct Job {
     pub volumes: Vec<VolumeMount>,
     /// The VM resource limits.
     pub resources: Resources,
-    /// Enable guest network access in the job VM.
+    /// Guest network access in the job VM.
     ///
     /// The VM reads this value at boot. The value applies to every step.
     /// Code cannot change this value for a running VM.
-    /// [`crate::CakweBuilder::network`] with `false` sets the value to
-    /// `false` for every job. That setting wins against a `true` value in
-    /// this field.
-    pub network: bool,
+    /// [`crate::CakweBuilder::network`] with [`Network::Disabled`] disables
+    /// network access for every job. That setting wins against
+    /// [`Network::Enabled`] in this field.
+    pub network: Network,
 }
 
 impl Default for Job {
@@ -127,7 +164,7 @@ impl Default for Job {
             snapshots: Vec::new(),
             volumes: Vec::new(),
             resources: Resources::default(),
-            network: true,
+            network: Network::Enabled,
         }
     }
 }
@@ -144,7 +181,7 @@ impl Job {
             snapshots: Vec::new(),
             volumes: Vec::new(),
             resources: Resources::default(),
-            network: true,
+            network: Network::Enabled,
         }
     }
 
@@ -227,8 +264,9 @@ impl Job {
     ///
     /// The VM reads this value at boot. The last call wins.
     /// [`crate::Cakwe::run`] combines this value with the manager value.
-    /// The job VM has network access only if both values are `true`.
-    pub fn network(mut self, network: bool) -> Self {
+    /// The job VM has network access only if both values are
+    /// [`Network::Enabled`].
+    pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self
     }
@@ -620,7 +658,7 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        FinishedStep, ImageId, Job, Outcome, Resources, SnapshotMount, Step, StepResult,
+        FinishedStep, ImageId, Job, Network, Outcome, Resources, SnapshotMount, Step, StepResult,
         VolumeMount, VolumeName,
     };
 
@@ -785,13 +823,23 @@ mod tests {
 
     #[test]
     fn job_enables_network_by_default() {
-        assert!(Job::new("alpine:3.20").network);
-        assert!(Job::default().network);
+        assert_eq!(Job::new("alpine:3.20").network, Network::Enabled);
+        assert_eq!(Job::default().network, Network::Enabled);
+        assert!(Job::new("alpine:3.20").network.is_enabled());
     }
 
     #[test]
     fn job_network_setters_last_call_wins() {
-        assert!(!Job::new("alpine:3.20").network(false).network);
-        assert!(Job::new("alpine:3.20").network(false).network(true).network);
+        assert_eq!(
+            Job::new("alpine:3.20").network(Network::Disabled).network,
+            Network::Disabled
+        );
+        assert_eq!(
+            Job::new("alpine:3.20")
+                .network(Network::Disabled)
+                .network(Network::Enabled)
+                .network,
+            Network::Enabled
+        );
     }
 }

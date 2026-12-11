@@ -86,9 +86,9 @@
 //!
 //! Guest network access is set at VM boot. The setting applies to every
 //! step in the VM. Code cannot change the setting for a running VM.
-//! [`CakweBuilder::network`] with `false` disables network access for
-//! every VM on one manager. [`Job::network`] with `false` disables network
-//! access for one job.
+//! [`CakweBuilder::network`] with [`Network::Disabled`] disables network
+//! access for every VM on one manager. [`Job::network`] with
+//! [`Network::Disabled`] disables network access for one job.
 //! A VM has network access only if the manager and the job both enable it.
 //!
 //! # Admission
@@ -199,7 +199,7 @@ pub use cakwe_progress::{Progress, ProgressEvent};
 pub use error::{Error, Result};
 pub use host::HostInfo;
 pub use job::{
-    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
+    FinishedStep, Job, Network, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, StepResult, VolumeMount,
 };
 pub use manager::{AsyncVmSession, Cakwe, CakweBuilder, PullOptions, RunOptions, VmSession};

@@ -8,27 +8,22 @@ use imago::FormatCreateBuilder;
 use imago::file::File as ImagoFile;
 use imago::qcow2::{Qcow2, Qcow2CreateBuilder};
 
-use crate::builder::DiskBuilder;
 use crate::error::{Error, Result};
 
-/// The mode that builds a job overlay over an existing disk.
-///
-/// Pass this type only when you write an explicit [`DiskBuilder`] type.
-pub struct FromBase {
+/// Builds a job overlay over an existing disk.
+pub struct JobDiskBuilder {
     base: PathBuf,
     path: PathBuf,
 }
 
-impl DiskBuilder<FromBase> {
+impl JobDiskBuilder {
     /// Create a builder for a job overlay.
     ///
     /// `base` is a local qcow2 image. `path` is the overlay to write.
-    pub fn job(base: impl Into<PathBuf>, path: impl Into<PathBuf>) -> Self {
+    pub fn new(base: impl Into<PathBuf>, path: impl Into<PathBuf>) -> Self {
         Self {
-            mode: FromBase {
-                base: base.into(),
-                path: path.into(),
-            },
+            base: base.into(),
+            path: path.into(),
         }
     }
 
@@ -41,8 +36,7 @@ impl DiskBuilder<FromBase> {
     /// Returns [`crate::Error::InvalidPath`] when the base path is not valid UTF-8.
     /// Returns [`crate::Error::Io`] when a file operation fails.
     pub async fn build(self) -> Result<JobDisk> {
-        let FromBase { base, path } = self.mode;
-        create_job(&base, &path)
+        create_job(&self.base, &self.path)
     }
 }
 

@@ -764,4 +764,39 @@ mod tests {
         assert!(PayloadBuilder::new().build()?.is_none());
         Ok(())
     }
+
+    fn all_runtime_errors() -> Vec<Error> {
+        vec![
+            Error::MissingCache,
+            Error::MissingFileName,
+            Error::Io {
+                cache: "cakwe-test",
+                source: std::io::Error::other("test failure"),
+            },
+        ]
+    }
+
+    #[test]
+    fn payload_error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn payload_error_codes_are_unique() {
+        let errors = all_runtime_errors();
+        let codes: std::collections::BTreeSet<_> = errors.iter().map(Error::code).collect();
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn payload_error_messages_have_no_semicolon() {
+        for error in all_runtime_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
 }

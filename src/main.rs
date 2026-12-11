@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
-use cakwe_core::{Cakwe, ImageId, PullOptions, RunOptions, VolumeName};
+use cakwe_core::{Cakwe, ImageId, Network, PullOptions, RunOptions, VolumeName};
 use clap::Parser;
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
@@ -215,7 +215,7 @@ fn build_cakwe_with_progress(
     let mut builder = Cakwe::builder()
         .store_dir(cli.store_dir())
         .cache_dir(cli.cache_dir())
-        .network(network)
+        .network(Network::from_enabled(network))
         .progress(progress_sink);
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);

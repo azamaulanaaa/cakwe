@@ -18,6 +18,39 @@ use crate::error::{Error, Result};
 /// the trap until the sleep returns and make a graceful stop impossible.
 const DEFAULT_IDLE: &[&str] = &["/bin/sh", "-c", "exec sleep 3600"];
 
+/// Guest network access at VM boot.
+///
+/// The default is [`Network::Enabled`]. A VM reads the value at boot.
+/// Code cannot change the value for a running VM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Network {
+    /// Guest network access is enabled.
+    #[default]
+    Enabled,
+    /// Guest network access is disabled.
+    Disabled,
+}
+
+impl Network {
+    /// Return `true` when guest network access is enabled.
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// Return the setting for one enabled flag.
+    ///
+    /// The function converts a wire or file flag to the enum.
+    /// Builders take the enum. The flag form stays at the edge.
+    pub const fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 /// Configuration for one job VM.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -28,7 +61,7 @@ pub struct VmConfig {
     pub(crate) control_timeout: Duration,
     pub(crate) shutdown_timeout: Duration,
     pub(crate) idle: Vec<String>,
-    pub(crate) network: bool,
+    pub(crate) network: Network,
     pub(crate) console: Console,
     pub(crate) disks: Vec<DiskAttachment>,
     #[serde(default)]
@@ -124,7 +157,7 @@ impl VmBuilder {
             control_timeout: Duration::from_secs(30),
             shutdown_timeout: Duration::from_secs(10),
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
-            network: true,
+            network: Network::Enabled,
             console: Console::new(),
             disks: Vec::new(),
             dns_servers: Vec::new(),
@@ -141,26 +174,26 @@ impl VmConfig {
 
     /// Return `true` when the worker enables guest network access at VM boot.
     pub fn network_enabled(&self) -> bool {
-        self.network
+        self.network.is_enabled()
     }
 
     /// Return the number of vCPUs in the configuration.
-    pub fn vcpu_count(&self) -> u8 {
+    pub fn vcpus(&self) -> u8 {
         self.vcpus
     }
 
     /// Return the guest memory in MiB in the configuration.
-    pub fn guest_memory_mib(&self) -> u32 {
+    pub fn memory_mib(&self) -> u32 {
         self.memory_mib
     }
 
     /// Return the DNS servers for the guest resolver.
-    pub fn dns_server_list(&self) -> &[IpAddr] {
+    pub fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
     }
 
     /// Return the extra directories for the worker's loader search path.
-    pub fn library_dir_list(&self) -> &[PathBuf] {
+    pub fn library_dirs(&self) -> &[PathBuf] {
         &self.library_dirs
     }
 }
@@ -175,7 +208,7 @@ pub struct VmBuilder {
     control_timeout: Duration,
     shutdown_timeout: Duration,
     idle: Vec<String>,
-    network: bool,
+    network: Network,
     console: Console,
     disks: Vec<DiskAttachment>,
     dns_servers: Vec<IpAddr>,
@@ -223,7 +256,7 @@ impl VmBuilder {
     ///
     /// The worker reads this value at VM boot.
     /// Code cannot change this value for a running VM.
-    pub fn network(mut self, network: bool) -> Self {
+    pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self
     }
@@ -353,7 +386,7 @@ mod tests {
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .library_dir("/tmp/cakwe-lib")
             .build()?;
-        assert_eq!(config.library_dir_list(), [PathBuf::from("/tmp/cakwe-lib")]);
+        assert_eq!(config.library_dirs(), [PathBuf::from("/tmp/cakwe-lib")]);
         Ok(())
     }
 
@@ -472,8 +505,8 @@ mod tests {
     fn network_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .network(false)
-            .network(true)
+            .network(Network::Disabled)
+            .network(Network::Enabled)
             .build()?;
 
         assert!(config.network_enabled());
@@ -485,7 +518,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .network(false)
+            .network(Network::Disabled)
             .build()?;
 
         let json = serde_json::to_vec(&config)?;
@@ -511,7 +544,7 @@ mod tests {
         let json = serde_json::to_vec(&config)?;
         let decoded: VmConfig = serde_json::from_slice(&json)?;
 
-        assert_eq!(decoded.dns_server_list(), dns.as_slice());
+        assert_eq!(decoded.dns_servers(), dns.as_slice());
         Ok(())
     }
 }

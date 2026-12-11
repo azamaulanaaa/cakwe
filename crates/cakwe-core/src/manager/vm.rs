@@ -8,7 +8,7 @@ use cakwe_disk::RootDisks;
 use cakwe_vm::{Console, ConsoleOutput, Control, DiskAttachment, Vm, VmBuilder};
 
 use crate::error::{Error, HostError};
-use crate::job::Resources;
+use crate::job::{Network, Resources};
 
 /// The maximum number of lines in a console tail.
 const CONSOLE_TAIL_MAX_LINES: usize = 20;
@@ -43,8 +43,8 @@ pub(crate) struct VmStart<'a> {
     pub(crate) idle: Option<&'a [String]>,
     /// Extra directories for the worker's loader search path.
     pub(crate) library_dirs: &'a [PathBuf],
-    /// Enable guest network access.
-    pub(crate) network: bool,
+    /// Guest network access.
+    pub(crate) network: Network,
     /// The VM resource limits.
     pub(crate) resources: Resources,
     /// The attached data disks.
@@ -64,7 +64,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Err
     } = start;
     let mut builder = VmBuilder::new(root.upper().to_path_buf())
         .control(Control::unix_socket(socket.to_path_buf()))
-        .network(network)
+        .network(cakwe_vm::Network::from_enabled(network.is_enabled()))
         .vcpus(resources.vcpus)
         .memory_mib(resources.memory_mib)
         .dns_servers(guest_dns_servers())

@@ -102,9 +102,9 @@ pub enum Error {
     )]
     RootDiskMissing(PathBuf),
 
-    /// The same disk path appears twice in one root.
+    /// One root uses the same disk path for two disks.
     #[error(
-        "the disk path `{0}` appears twice in one root. \
+        "the disk path `{0}` is a duplicate in one root. \
          Use each disk path once."
     )]
     DuplicateRootDisk(PathBuf),
@@ -168,12 +168,11 @@ mod tests {
 
     use super::Error;
 
-    #[test]
-    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn all_errors() -> std::result::Result<Vec<Error>, Box<dyn std::error::Error>> {
         let store = Digest::parse("bad")
             .err()
             .ok_or("the digest parse must fail")?;
-        let errors = [
+        Ok(vec![
             Error::Store(store),
             Error::Io(std::io::Error::other("test failure")),
             Error::Format(arcbox_ext4::error::FormatError::NotFound(
@@ -207,10 +206,51 @@ mod tests {
                 count: 17,
                 limit: 16,
             },
-        ];
+        ])
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let errors = all_errors()?;
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            Error::EmptyLayer.to_string(),
+            "the layer has no files. Add at least one file to the layer."
+        );
+        assert_eq!(
+            Error::InvalidSnapshotDir(std::path::PathBuf::from("missing")).to_string(),
+            "the snapshot directory `missing` does not exist or is not a directory. \
+             Set `dir` to an existing directory."
+        );
+        assert_eq!(
+            Error::DuplicateRootDisk(std::path::PathBuf::from("upper.qcow2")).to_string(),
+            "the disk path `upper.qcow2` is a duplicate in one root. \
+             Use each disk path once."
+        );
     }
 
     #[test]
