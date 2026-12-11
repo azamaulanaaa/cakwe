@@ -1335,15 +1335,36 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 Vec::new()
             }
         }
-        UiProgress::LayerDownloadStarted { digest, .. } => {
-            vec![layer_line(digest, "pulling fs layer")]
+        UiProgress::LayerDownloadStarted {
+            digest, size_bytes, ..
+        } => {
+            vec![layer_line(
+                digest,
+                &format!(
+                    "pulling fs layer ({})",
+                    crate::table::human_bytes(*size_bytes)
+                ),
+            )]
         }
         UiProgress::LayerDownloadProgress { .. } => Vec::new(),
-        UiProgress::LayerDownloaded { digest, .. } => {
-            vec![layer_line(digest, "download complete")]
+        UiProgress::LayerDownloaded {
+            digest, size_bytes, ..
+        } => {
+            vec![layer_line(
+                digest,
+                &format!(
+                    "download complete ({})",
+                    crate::table::human_bytes(*size_bytes)
+                ),
+            )]
         }
-        UiProgress::LayerCached { digest, .. } => {
-            vec![layer_line(digest, "cached")]
+        UiProgress::LayerCached {
+            digest, size_bytes, ..
+        } => {
+            vec![layer_line(
+                digest,
+                &format!("cached ({})", crate::table::human_bytes(*size_bytes)),
+            )]
         }
         UiProgress::PullFinished {
             reference,
@@ -1716,7 +1737,22 @@ mod tests {
             &mut state,
             false,
         );
-        assert_eq!(downloading, ["[cakwe] pull 59e85b249bc5: pulling fs layer"]);
+        assert_eq!(
+            downloading,
+            ["[cakwe] pull 59e85b249bc5: pulling fs layer (10B)"]
+        );
+
+        let cached = pinned_lines(
+            &UiProgress::LayerCached {
+                index: 0,
+                total: 1,
+                digest: LAYER.to_owned(),
+                size_bytes: 10,
+            },
+            &mut state,
+            false,
+        );
+        assert_eq!(cached, ["[cakwe] pull 59e85b249bc5: cached (10B)"]);
 
         let finished = pinned_lines(
             &UiProgress::PullFinished {
@@ -2052,7 +2088,7 @@ mod tests {
         );
         assert_eq!(
             renderer.captured_lines(),
-            [layer_line(LAYER, "download complete")],
+            [layer_line(LAYER, "download complete (10B)")],
             "the finished bar must carry the pinned line"
         );
     }

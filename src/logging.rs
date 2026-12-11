@@ -1982,7 +1982,7 @@ mod tests {
             captured_renderer.captured_lines(),
             [
                 "[cakwe] pull alpine:3.20: pulling from library/alpine",
-                "[cakwe] pull 59e85b249bc5: download complete",
+                "[cakwe] pull 59e85b249bc5: download complete (10B)",
                 "[cakwe] snapshot /data: copying 50% 1.00KiB/2.00KiB",
             ]
         );
