@@ -687,6 +687,13 @@ mod runtime {
         }
     }
 
+    /// Do nothing on non-Unix hosts.
+    ///
+    /// Windows has no execute permission bits.
+    /// The operating system runs the file by its name.
+    #[cfg(not(unix))]
+    fn make_executable_best_effort(_path: &Path) {}
+
     /// FNV-1a offset basis: the hash state before the first byte.
     const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     /// FNV-1a prime: the multiplier applied after each byte.
