@@ -58,10 +58,6 @@ pub(crate) struct Cli {
     )]
     pub(crate) token: Option<String>,
 
-    /// Do not show pull and disk progress.
-    #[arg(short = 'q', long = "quiet", conflicts_with = "verbose")]
-    pub(crate) quiet: bool,
-
     /// Show cached layers and disk details in the progress output.
     #[arg(long = "verbose")]
     pub(crate) verbose: bool,
@@ -927,16 +923,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_quiet_and_verbose_flags() -> Result<(), clap::Error> {
-        let quiet = Cli::try_parse_from(["cakwe", "-q", "image", "ls"])?;
-        assert!(quiet.quiet);
-        assert!(!quiet.verbose);
-
+    fn parses_the_verbose_flag_and_rejects_the_quiet_flag() -> Result<(), clap::Error> {
         let verbose = Cli::try_parse_from(["cakwe", "--verbose", "pull", "alpine:3.20"])?;
-        assert!(!verbose.quiet);
         assert!(verbose.verbose);
 
-        assert!(Cli::try_parse_from(["cakwe", "-q", "--verbose", "image", "ls"]).is_err());
+        assert!(
+            Cli::try_parse_from(["cakwe", "-q", "image", "ls"]).is_err(),
+            "the quiet flag must not parse"
+        );
         Ok(())
     }
 

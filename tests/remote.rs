@@ -338,23 +338,6 @@ fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
         "stderr must show the upload finish: {stderr}"
     );
 
-    let quiet_run = run_cakwe(
-        &["--quiet", "--server", &url, "run", "-f", &config_path_text],
-        None,
-    )?;
-    assert!(
-        !quiet_run.status.success(),
-        "an invalid image must fail the quiet run: {quiet_run:?}"
-    );
-    let quiet_stderr = String::from_utf8_lossy(&quiet_run.stderr);
-    assert!(
-        !quiet_stderr.contains("spooling snapshot"),
-        "quiet mode must suppress spool lines: {quiet_stderr}"
-    );
-    assert!(
-        !quiet_stderr.contains("uploading snapshot"),
-        "quiet mode must suppress upload lines: {quiet_stderr}"
-    );
     drop(server);
     let log = std::fs::read_to_string(&server_log)?;
     assert_eq!(
@@ -362,8 +345,8 @@ fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
             &log,
             "snapshot_spool_started snapshot_id=snapshot-0 target=/data"
         ),
-        2,
-        "the server log must show each spool start: {log}"
+        1,
+        "the server log must show the spool start: {log}"
     );
     assert!(
         !log.contains("snapshot_spool_progress"),

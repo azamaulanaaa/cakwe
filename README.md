@@ -21,7 +21,7 @@ cargo-zigbuild build --release   # first build also compiles the guest kernel
 ./target/release/cakwe run --run 'echo hello' alpine:3.20   # shell script; the image must contain /bin/sh
 ```
 
-Put global options before the subcommand: `cakwe --store-dir ./store --cache-dir ./cache run ...`. Global options are `--store-dir`, `--cache-dir`, `--qemu-dir`, `--server`, and `--token`, plus `-q`/`--quiet` and `--verbose` (see Command reference).
+Put global options before the subcommand: `cakwe --store-dir ./store --cache-dir ./cache run ...`. Global options are `--store-dir`, `--cache-dir`, `--qemu-dir`, `--server`, and `--token`, plus `--verbose` (see Command reference).
 
 ## Features
 
@@ -200,9 +200,9 @@ The client shows the wait when admission queues a job. The line names the reason
 
 ## Command reference
 
-Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `-q`/`--quiet`, `--verbose`.
+Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `--verbose`.
 
-Pull and first-run preparation print progress to standard error: each layer shows one status line (state, percent, sizes), updated in place on a terminal and shown as finished lines only in a pipe or CI log. Standard output keeps the result lines. Use `-q` to hide progress and `--verbose` to show cached layers and disk details.
+Pull and first-run preparation print progress to standard error: each layer shows one status line (state, percent, sizes), updated in place on a terminal and shown as finished lines only in a pipe or CI log. Standard output keeps the result lines. Use `--verbose` to show cached layers and disk details.
 
 | Command | Purpose |
 |---|---|

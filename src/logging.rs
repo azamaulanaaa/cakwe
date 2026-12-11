@@ -8,8 +8,8 @@
 //! current client lines from tracing events. No format layer exists
 //! on the client. Result lines stay direct standard output writes.
 //!
-//! The filter source is `RUST_LOG` first. The quiet and verbose flags
-//! set the preset filter second. The mode sets the default filter
+//! The filter source is `RUST_LOG` first. The verbose flag sets
+//! the preset filter second. The mode sets the default filter
 //! last. The server default is `info`. The client default is `warn`
 //! for diagnostics. The client always accepts UI target events.
 //! An invalid `RUST_LOG` value falls back to the preset filter.
@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 
 use cakwe_core::{HostDiskUsage, JobReport, MountStepReport, StepReport};
 use cakwe_progress::{Progress, ProgressEvent, SnapshotProgressThrottle};
-use tracing::{Level, Span};
+use tracing::Span;
 use tracing_subscriber::filter::Filtered;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
@@ -105,8 +105,6 @@ pub(crate) enum LogMode {
 pub(crate) struct Logging {
     /// The process mode.
     mode: LogMode,
-    /// The quiet flag from the command line.
-    quiet: bool,
     /// The verbose flag from the command line.
     verbose: bool,
     /// The `RUST_LOG` value. The value is `None` without an env value.
@@ -118,19 +116,13 @@ impl Logging {
     pub(crate) fn builder() -> LoggingBuilder {
         LoggingBuilder {
             mode: LogMode::Client,
-            quiet: false,
             verbose: false,
         }
     }
 
     /// Return the filter directive for this configuration.
     fn directive(&self) -> String {
-        resolve_directive(
-            self.mode,
-            self.quiet,
-            self.verbose,
-            self.rust_log.as_deref(),
-        )
+        resolve_directive(self.mode, self.verbose, self.rust_log.as_deref())
     }
 }
 
@@ -142,8 +134,6 @@ impl Logging {
 pub(crate) struct LoggingBuilder {
     /// The process mode.
     mode: LogMode,
-    /// The quiet flag from the command line.
-    quiet: bool,
     /// The verbose flag from the command line.
     verbose: bool,
 }
@@ -152,12 +142,6 @@ impl LoggingBuilder {
     /// Set the process mode.
     pub(crate) fn mode(mut self, mode: LogMode) -> Self {
         self.mode = mode;
-        self
-    }
-
-    /// Set the quiet flag.
-    pub(crate) fn quiet(mut self, quiet: bool) -> Self {
-        self.quiet = quiet;
         self
     }
 
@@ -174,36 +158,31 @@ impl LoggingBuilder {
             .filter(|value| !value.trim().is_empty());
         Logging {
             mode: self.mode,
-            quiet: self.quiet,
             verbose: self.verbose,
             rust_log,
         }
     }
 }
 
-/// Resolve the filter directive from the mode, flags, and env value.
+/// Resolve the filter directive from the mode, the verbose flag,
+/// and the env value.
 ///
-/// A non-empty env value wins over each flag. The quiet flag wins
-/// over the verbose flag. The command line rejects that pair first.
+/// A non-empty env value wins over the verbose flag.
 /// A blank env value counts as no env value.
-fn resolve_directive(mode: LogMode, quiet: bool, verbose: bool, rust_log: Option<&str>) -> String {
+fn resolve_directive(mode: LogMode, verbose: bool, rust_log: Option<&str>) -> String {
     if let Some(value) = rust_log.map(str::trim).filter(|value| !value.is_empty()) {
         return value.to_owned();
     }
     match mode {
         LogMode::Server => {
-            if quiet {
-                "warn".to_owned()
-            } else if verbose {
+            if verbose {
                 "debug".to_owned()
             } else {
                 "info".to_owned()
             }
         }
         LogMode::Client => {
-            if quiet {
-                "error,cakwe::ui=trace".to_owned()
-            } else if verbose {
+            if verbose {
                 "info,cakwe::ui=trace".to_owned()
             } else {
                 "warn,cakwe::ui=trace".to_owned()
@@ -233,8 +212,8 @@ pub(crate) fn ui_renderer() -> Option<Arc<TerminalProgress>> {
 ///
 /// Call sites that run without the install call use the new value.
 /// The production `main` path installs the renderer at start.
-pub(crate) fn renderer_or_new(quiet: bool, verbose: bool) -> Arc<TerminalProgress> {
-    ui_renderer().unwrap_or_else(|| TerminalProgress::from_env(quiet, verbose))
+pub(crate) fn renderer_or_new(verbose: bool) -> Arc<TerminalProgress> {
+    ui_renderer().unwrap_or_else(|| TerminalProgress::from_env(verbose))
 }
 
 /// The server format layer type for one writer type.
@@ -283,7 +262,7 @@ pub(crate) fn init(builder: LoggingBuilder) {
             let _installed = tracing::subscriber::set_global_default(subscriber);
         }
         LogMode::Client => {
-            let renderer = TerminalProgress::from_env(logging.quiet, logging.verbose);
+            let renderer = TerminalProgress::from_env(logging.verbose);
             let _recorded = UI_RENDERER.set(renderer.clone());
             let layer = UiLayer::new(renderer).with_filter(filter);
             let subscriber = tracing_subscriber::registry().with(layer);
@@ -1590,12 +1569,8 @@ impl UiLayer {
     /// Render one event with no known UI form as one fallback line.
     ///
     /// The line holds the level, the target, and the fields. The
-    /// client filter gates each non-UI event. A quiet client shows
-    /// the fallback line for errors only.
+    /// client filter gates each non-UI event.
     fn render_fallback(&self, metadata: &tracing::Metadata<'_>, fields: &Fields) {
-        if self.renderer.quiet() && metadata.level() != &Level::ERROR {
-            return;
-        }
         let message = fields.text("message");
         let message = if message.is_empty() {
             metadata.name().to_owned()
@@ -1794,41 +1769,27 @@ mod tests {
     }
 
     #[test]
-    fn directive_prefers_rust_log_then_flags_then_mode() {
+    fn directive_prefers_rust_log_then_verbose_then_mode() {
         assert_eq!(
-            resolve_directive(LogMode::Server, true, false, Some("debug")),
+            resolve_directive(LogMode::Server, true, Some("debug")),
             "debug"
         );
         assert_eq!(
-            resolve_directive(LogMode::Client, true, false, Some("info")),
+            resolve_directive(LogMode::Client, true, Some("info")),
             "info"
         );
+        assert_eq!(resolve_directive(LogMode::Server, true, None), "debug");
+        assert_eq!(resolve_directive(LogMode::Server, false, None), "info");
         assert_eq!(
-            resolve_directive(LogMode::Server, true, false, None),
-            "warn"
-        );
-        assert_eq!(
-            resolve_directive(LogMode::Server, false, true, None),
-            "debug"
-        );
-        assert_eq!(
-            resolve_directive(LogMode::Server, false, false, None),
-            "info"
-        );
-        assert_eq!(
-            resolve_directive(LogMode::Client, true, false, None),
-            "error,cakwe::ui=trace"
-        );
-        assert_eq!(
-            resolve_directive(LogMode::Client, false, true, None),
+            resolve_directive(LogMode::Client, true, None),
             "info,cakwe::ui=trace"
         );
         assert_eq!(
-            resolve_directive(LogMode::Client, false, false, None),
+            resolve_directive(LogMode::Client, false, None),
             "warn,cakwe::ui=trace"
         );
         assert_eq!(
-            resolve_directive(LogMode::Client, false, false, Some("  ")),
+            resolve_directive(LogMode::Client, false, Some("  ")),
             "warn,cakwe::ui=trace"
         );
     }

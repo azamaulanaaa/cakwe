@@ -249,7 +249,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         .map_err(remote_error)?
         .into_inner();
     let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
-    let renderer = logging::renderer_or_new(cli.quiet, cli.verbose);
+    let renderer = logging::renderer_or_new(cli.verbose);
     let queued_renderer = renderer.clone();
     let mut printer = crate::output::StepPrinter::new(renderer).parent_span(span.clone());
     let mut seen_step_report = false;

@@ -3,9 +3,9 @@
 //! The renderer writes to standard error only. Standard output stays
 //! free for result lines and guest output. A terminal shows active
 //! bars. Each finished layer keeps one line. A pipe or CI log shows
-//! the same finished lines without updates. Quiet mode shows no
-//! progress lines. Force lines still show in quiet mode. Step lines,
-//! report lines, warnings, and errors are force lines.
+//! the same finished lines without updates. Step lines, report
+//! lines, warnings, and errors are force lines. A force line shows
+//! in each mode.
 //! Pull lines keep the Docker pull facts. Layer states, sizes, digest,
 //! and status all stay. The form is the cakwe form. Each app line
 //! starts with `[cakwe]`. Layer lines form one table. The colon after
@@ -46,8 +46,6 @@ const QUEUED_PLAIN_INTERVAL: Duration = Duration::from_secs(30);
 /// How the renderer writes progress lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Write no progress lines. Force lines still show.
-    Quiet,
     /// Write one plain line per finished stage or layer. Use for pipes and CI.
     Plain,
     /// Update active bars in place. Use for a terminal.
@@ -707,7 +705,7 @@ pub(crate) struct TerminalProgress {
     /// The lock for every write to the terminal.
     terminal_lock: Arc<TerminalLock>,
     /// The bar collection for animated mode. The value is `None`
-    /// in quiet mode and in plain mode. Bars exist only on a terminal.
+    /// in plain mode. Bars exist only on a terminal.
     multi: Option<MultiProgress>,
     /// The app lines captured in tests.
     #[cfg(test)]
@@ -715,15 +713,15 @@ pub(crate) struct TerminalProgress {
 }
 
 impl TerminalProgress {
-    /// Create a renderer from quiet and verbose flags and the terminal.
+    /// Create a renderer from the verbose flag and the terminal.
     ///
     /// A pipe, a CI run, or `TERM=dumb` selects plain lines.
-    /// A terminal selects animated bars. Quiet selects no progress lines.
-    pub(crate) fn from_env(quiet: bool, verbose: bool) -> Arc<Self> {
+    /// A terminal selects animated bars.
+    pub(crate) fn from_env(verbose: bool) -> Arc<Self> {
         let is_tty = std::io::stderr().is_terminal();
         let in_ci = env_present("CI") || env_present("GITHUB_ACTIONS");
         let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
-        let mode = select_mode(quiet, is_tty, in_ci, dumb);
+        let mode = select_mode(is_tty, in_ci, dumb);
         let target = if mode == Mode::Animated {
             ProgressDrawTarget::stderr_with_hz(BAR_REDRAW_HZ)
         } else {
@@ -759,11 +757,6 @@ impl TerminalProgress {
     #[cfg(test)]
     pub(crate) fn with_mode(mode: Mode, verbose: bool) -> Self {
         Self::with_draw_target(mode, verbose, ProgressDrawTarget::hidden())
-    }
-
-    /// Return `true` when the mode is quiet.
-    pub(crate) fn quiet(&self) -> bool {
-        self.mode == Mode::Quiet
     }
 
     /// Return the shared terminal lock.
@@ -955,9 +948,6 @@ impl TerminalProgress {
 
     /// Render one client progress event.
     fn report_progress_inner(&self, progress: &UiProgress, state: &mut State) {
-        if self.mode == Mode::Quiet {
-            return;
-        }
         if self.mode == Mode::Animated {
             if progress.byte_counts().is_some() {
                 self.report_transient(progress, state);
@@ -1183,11 +1173,8 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
     }
 }
 
-/// Pick the output mode from the flag and terminal facts.
-fn select_mode(quiet: bool, is_tty: bool, in_ci: bool, dumb_term: bool) -> Mode {
-    if quiet {
-        return Mode::Quiet;
-    }
+/// Pick the output mode from the terminal facts.
+fn select_mode(is_tty: bool, in_ci: bool, dumb_term: bool) -> Mode {
     if in_ci || dumb_term || !is_tty {
         return Mode::Plain;
     }
@@ -1287,16 +1274,12 @@ fn snapshot_progress_line(verb: &str, label: &str, done_bytes: u64, total_bytes:
     )
 }
 
-/// Return the lines to pin for one event in the given mode.
+/// Return the lines to pin for one event.
 ///
-/// Quiet mode returns no lines. The function calls [`pinned_lines`]
-/// for the other modes. Tests use this function. Production calls
-/// `pinned_lines` through the report path.
+/// Tests use this function. Production calls `pinned_lines`
+/// through the report path.
 #[cfg(test)]
-fn event_lines(mode: Mode, event: &UiProgress, state: &mut State, verbose: bool) -> Vec<String> {
-    if mode == Mode::Quiet {
-        return Vec::new();
-    }
+fn event_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<String> {
     pinned_lines(event, state, verbose)
 }
 
@@ -1482,12 +1465,11 @@ mod tests {
     }
 
     #[test]
-    fn mode_uses_quiet_then_plain_then_animated() {
-        assert_eq!(select_mode(true, true, false, false), Mode::Quiet);
-        assert_eq!(select_mode(false, false, false, false), Mode::Plain);
-        assert_eq!(select_mode(false, true, true, false), Mode::Plain);
-        assert_eq!(select_mode(false, true, false, true), Mode::Plain);
-        assert_eq!(select_mode(false, true, false, false), Mode::Animated);
+    fn mode_uses_plain_then_animated() {
+        assert_eq!(select_mode(false, false, false), Mode::Plain);
+        assert_eq!(select_mode(true, true, false), Mode::Plain);
+        assert_eq!(select_mode(true, false, true), Mode::Plain);
+        assert_eq!(select_mode(true, false, false), Mode::Animated);
     }
 
     #[test]
@@ -1766,7 +1748,7 @@ mod tests {
             virtual_bytes: 10,
             stored_bytes: 5,
         };
-        let lines = event_lines(Mode::Plain, &ready, &mut state, false);
+        let lines = event_lines(&ready, &mut state, false);
         assert_eq!(lines, ["[cakwe] base disk ready"]);
         assert!(
             !lines.iter().any(|line| line.contains("cached")),
@@ -1780,27 +1762,8 @@ mod tests {
         let cached = UiProgress::BaseDiskCached {
             manifest_digest: "sha256:abc".to_owned(),
         };
-        let lines = event_lines(Mode::Plain, &cached, &mut state, false);
+        let lines = event_lines(&cached, &mut state, false);
         assert_eq!(lines, ["[cakwe] base disk cached"]);
-    }
-
-    #[test]
-    fn quiet_mode_reports_no_base_disk_lines() {
-        let mut state = State::default();
-        let events = [
-            UiProgress::BaseDiskReady {
-                manifest_digest: "sha256:abc".to_owned(),
-                virtual_bytes: 10,
-                stored_bytes: 5,
-            },
-            UiProgress::BaseDiskCached {
-                manifest_digest: "sha256:abc".to_owned(),
-            },
-        ];
-        for event in &events {
-            let lines = event_lines(Mode::Quiet, event, &mut state, false);
-            assert!(lines.is_empty(), "quiet mode must stay silent: {event:?}");
-        }
     }
 
     #[test]
@@ -1815,11 +1778,11 @@ mod tests {
             manifest_digest: "sha256:abc".to_owned(),
         };
         assert_eq!(
-            event_lines(Mode::Plain, &ready, &mut state, true),
+            event_lines(&ready, &mut state, true),
             ["[cakwe] base disk ready"]
         );
         assert_eq!(
-            event_lines(Mode::Plain, &cached, &mut state, true),
+            event_lines(&cached, &mut state, true),
             ["[cakwe] base disk cached"]
         );
     }
@@ -1832,7 +1795,7 @@ mod tests {
             total_bytes: 2048,
         };
         assert_eq!(
-            event_lines(Mode::Plain, &started, &mut state, false),
+            event_lines(&started, &mut state, false),
             ["[cakwe] spooling snapshot /data: 2.00KiB"]
         );
 
@@ -1842,7 +1805,7 @@ mod tests {
             total_bytes: 2048,
         };
         assert_eq!(
-            event_lines(Mode::Plain, &progress, &mut state, false),
+            event_lines(&progress, &mut state, false),
             ["[cakwe] spooling snapshot /data: 50% 1.00KiB/2.00KiB"]
         );
         assert_eq!(
@@ -1856,7 +1819,7 @@ mod tests {
             total_bytes: 2048,
         };
         assert_eq!(
-            event_lines(Mode::Plain, &finished, &mut state, false),
+            event_lines(&finished, &mut state, false),
             ["[cakwe] spooled snapshot /data: 2.00KiB"]
         );
     }
@@ -1869,7 +1832,7 @@ mod tests {
             total_bytes: 2048,
         };
         assert_eq!(
-            event_lines(Mode::Plain, &started, &mut state, false),
+            event_lines(&started, &mut state, false),
             ["[cakwe] uploading snapshot /data: 2.00KiB"]
         );
 
@@ -1879,7 +1842,7 @@ mod tests {
             total_bytes: 2048,
         };
         assert_eq!(
-            event_lines(Mode::Plain, &progress, &mut state, false),
+            event_lines(&progress, &mut state, false),
             ["[cakwe] uploading snapshot /data: 50% 1.00KiB/2.00KiB"]
         );
 
@@ -1889,7 +1852,7 @@ mod tests {
             total_bytes: 2048,
         };
         assert_eq!(
-            event_lines(Mode::Plain, &finished, &mut state, false),
+            event_lines(&finished, &mut state, false),
             ["[cakwe] uploaded snapshot /data: 2.00KiB"]
         );
     }
@@ -1910,52 +1873,8 @@ mod tests {
             },
         ];
         for event in &events {
-            let lines = event_lines(Mode::Plain, event, &mut state, false);
+            let lines = event_lines(event, &mut state, false);
             assert!(lines.is_empty(), "the finish line must follow: {event:?}");
-        }
-    }
-
-    #[test]
-    fn quiet_mode_reports_no_snapshot_lines() {
-        let mut state = State::default();
-        let events = [
-            UiProgress::SnapshotSpoolStarted {
-                label: "/data".to_owned(),
-                total_bytes: 2048,
-            },
-            UiProgress::SnapshotSpoolProgress {
-                label: "/data".to_owned(),
-                done_bytes: 1024,
-                total_bytes: 2048,
-            },
-            UiProgress::SnapshotSpoolFinished {
-                label: "/data".to_owned(),
-                done_bytes: 2048,
-                total_bytes: 2048,
-            },
-            UiProgress::SnapshotUploadStarted {
-                label: "/data".to_owned(),
-                total_bytes: 2048,
-            },
-            UiProgress::SnapshotUploadProgress {
-                label: "/data".to_owned(),
-                done_bytes: 1024,
-                total_bytes: 2048,
-            },
-            UiProgress::SnapshotUploadFinished {
-                label: "/data".to_owned(),
-                done_bytes: 2048,
-                total_bytes: 2048,
-            },
-        ];
-        for event in &events {
-            let lines = event_lines(Mode::Quiet, event, &mut state, false);
-            assert!(lines.is_empty(), "quiet mode must stay silent: {event:?}");
-            let verbose_lines = event_lines(Mode::Quiet, event, &mut state, true);
-            assert!(
-                verbose_lines.is_empty(),
-                "quiet mode must stay silent with verbose: {event:?}"
-            );
         }
     }
 
@@ -1967,7 +1886,7 @@ mod tests {
             total_bytes: 2048,
         };
         assert_eq!(
-            event_lines(Mode::Plain, &started, &mut state, true),
+            event_lines(&started, &mut state, true),
             ["[cakwe] uploading snapshot /data: 2.00KiB"]
         );
     }

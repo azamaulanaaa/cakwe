@@ -42,12 +42,7 @@ fn main() -> ExitCode {
     } else {
         logging::LogMode::Client
     };
-    logging::init(
-        logging::Logging::builder()
-            .mode(mode)
-            .quiet(cli.quiet)
-            .verbose(cli.verbose),
-    );
+    logging::init(logging::Logging::builder().mode(mode).verbose(cli.verbose));
     if let Err(error) = payload::prepare_all() {
         logging::emit_error("cakwe", error.code(), &error.to_string());
         return ExitCode::FAILURE;
@@ -355,7 +350,7 @@ fn write_config_file(path: &Path, text: &str) -> Result<()> {
 /// at the finish of each step. The job report prints last.
 /// Return the first failing step code, or 124 for a timed out step.
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
-    let renderer = logging::renderer_or_new(cli.quiet, cli.verbose);
+    let renderer = logging::renderer_or_new(cli.verbose);
     // The spool tempdir owns the snapshot tar files. Keep the guard
     // until the run call returns. The manager builds each snapshot
     // disk from its spool file during the run call.
