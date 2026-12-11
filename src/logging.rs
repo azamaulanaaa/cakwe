@@ -2,8 +2,11 @@
 //!
 //! One subscriber installation serves each process. The server mode
 //! installs a format layer. The format layer writes to standard error.
-//! The layer uses the full format. The layer writes one line per event.
-//! Key and value parsers can read each field from that line.
+//! The text format uses the full format. The text format writes one
+//! line per event. Key and value parsers can read each field from
+//! that line. The env value `CAKWE_LOG_FORMAT=json` selects one JSON
+//! object per event instead. Each other value keeps the text format.
+//! The format value affects the server mode only.
 //! The client mode installs the UI layer. The UI layer renders the
 //! current client lines from tracing events. No format layer exists
 //! on the client. Result lines stay direct standard output writes.
@@ -27,6 +30,11 @@
 //! - `rpc_started`: `rpc`, `target`.
 //! - `rpc_finished`: `rpc`, `target`, `duration_ms`, `outcome`,
 //!   `error_code`, `detail`.
+//! - `snapshot_receive_started`: `snapshot_id`, `target`.
+//! - `snapshot_receive_progress`: `snapshot_id`, `target`,
+//!   `received_bytes`. The level is debug.
+//! - `snapshot_receive_finished`: `snapshot_id`, `target`,
+//!   `received_bytes`.
 //! - `run` span and `run_job` span: `job_id`, `target`, `steps`.
 //!   The client `run` span uses job identifier `0`. The client
 //!   mints no job identifiers. The server `run_job` span uses a
@@ -106,6 +114,27 @@ pub(crate) enum LogMode {
     Client,
 }
 
+/// The output format of the server log layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerFormat {
+    /// One text line per event in the full format.
+    Text,
+    /// One JSON object per event.
+    Json,
+}
+
+/// Resolve the server log format from the env value.
+///
+/// The value `json` selects the JSON format. Each other value
+/// selects the text format. The comparison ignores case and
+/// surrounding whitespace.
+fn resolve_server_format(value: Option<&str>) -> ServerFormat {
+    match value.map(str::trim) {
+        Some(text) if text.eq_ignore_ascii_case("json") => ServerFormat::Json,
+        _ => ServerFormat::Text,
+    }
+}
+
 /// The resolved logging configuration.
 #[derive(Debug)]
 pub(crate) struct Logging {
@@ -115,6 +144,8 @@ pub(crate) struct Logging {
     verbose: bool,
     /// The `RUST_LOG` value. The value is `None` without an env value.
     rust_log: Option<String>,
+    /// The server log format from the `CAKWE_LOG_FORMAT` value.
+    server_format: ServerFormat,
 }
 
 impl Logging {
@@ -135,7 +166,8 @@ impl Logging {
 /// A builder for the logging configuration.
 ///
 /// Set each field with one call. Call [`Self::build`] for the config.
-/// The `build` call reads the `RUST_LOG` variable.
+/// The `build` call reads the `RUST_LOG` variable and the
+/// `CAKWE_LOG_FORMAT` variable.
 #[derive(Debug)]
 pub(crate) struct LoggingBuilder {
     /// The process mode.
@@ -162,10 +194,13 @@ impl LoggingBuilder {
         let rust_log = std::env::var("RUST_LOG")
             .ok()
             .filter(|value| !value.trim().is_empty());
+        let server_format =
+            resolve_server_format(std::env::var("CAKWE_LOG_FORMAT").ok().as_deref());
         Logging {
             mode: self.mode,
             verbose: self.verbose,
             rust_log,
+            server_format,
         }
     }
 }
@@ -261,6 +296,23 @@ where
         .with_filter(filter)
 }
 
+/// Build the server JSON layer for one writer and one filter.
+///
+/// The writer is standard error in production. Tests pass a captured
+/// writer. The layer writes one JSON object per event. ANSI stays
+/// off. Span close events stay off.
+fn server_json_layer<W>(writer: W, filter: EnvFilter) -> impl tracing_subscriber::Layer<Registry>
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NONE)
+        .with_filter(filter)
+}
+
 /// Install the global subscriber from one builder. The call is once-only.
 ///
 /// A second call keeps the first subscriber. The call never panics.
@@ -270,12 +322,19 @@ pub(crate) fn init(builder: LoggingBuilder) {
     let filter = EnvFilter::try_new(logging.directive())
         .unwrap_or_else(|_| EnvFilter::new(fallback_directive(logging.mode)));
     match logging.mode {
-        LogMode::Server => {
-            let ansi = std::io::stderr().is_terminal();
-            let layer = server_fmt_layer(std::io::stderr, ansi, filter);
-            let subscriber = tracing_subscriber::registry().with(layer);
-            let _installed = tracing::subscriber::set_global_default(subscriber);
-        }
+        LogMode::Server => match logging.server_format {
+            ServerFormat::Json => {
+                let layer = server_json_layer(std::io::stderr, filter);
+                let subscriber = tracing_subscriber::registry().with(layer);
+                let _installed = tracing::subscriber::set_global_default(subscriber);
+            }
+            ServerFormat::Text => {
+                let ansi = std::io::stderr().is_terminal();
+                let layer = server_fmt_layer(std::io::stderr, ansi, filter);
+                let subscriber = tracing_subscriber::registry().with(layer);
+                let _installed = tracing::subscriber::set_global_default(subscriber);
+            }
+        },
         LogMode::Client => {
             let renderer = TerminalProgress::from_env(logging.verbose);
             let _recorded = UI_RENDERER.set(renderer.clone());
@@ -398,21 +457,38 @@ pub(crate) fn emit_server_auth_disabled(listen: &std::net::SocketAddr) {
 }
 
 /// Emit one server shutdown event.
+///
+/// The outcome `ok` logs at info level. Each other outcome logs
+/// at error level.
 pub(crate) fn emit_server_shutdown(
     listen: &std::net::SocketAddr,
     started: Instant,
     outcome: &str,
     error_code: &str,
 ) {
-    tracing::info!(
-        name: "server_shutdown",
-        target: SERVER_TARGET,
-        listen = %listen,
-        duration_ms = duration_ms_since(started),
-        outcome = %sanitize(outcome),
-        error_code = %sanitize(error_code),
-        "server_shutdown"
-    );
+    let duration_ms = duration_ms_since(started);
+    let outcome_text = sanitize(outcome);
+    let error_code = sanitize(error_code);
+    match outcome {
+        "ok" => tracing::info!(
+            name: "server_shutdown",
+            target: SERVER_TARGET,
+            listen = %listen,
+            duration_ms = duration_ms,
+            outcome = %outcome_text,
+            error_code = %error_code,
+            "server_shutdown"
+        ),
+        _ => tracing::error!(
+            name: "server_shutdown",
+            target: SERVER_TARGET,
+            listen = %listen,
+            duration_ms = duration_ms,
+            outcome = %outcome_text,
+            error_code = %error_code,
+            "server_shutdown"
+        ),
+    }
 }
 
 /// Emit one auth rejection warning. The event holds no token value.
@@ -441,8 +517,10 @@ pub(crate) fn emit_rpc_started(method: &str, target: Option<&str>, parent: Optio
 
 /// Emit the finish of one RPC call.
 ///
-/// The outcome `ok` logs at info level. The outcome `panicked` logs
-/// at error level. Each other outcome logs at warning level. The
+/// The outcome `ok` logs at info level. A successful
+/// `get_server_info` call logs at debug level. Health polls stay
+/// quiet at the default level. The outcome `panicked` logs at
+/// error level. Each other outcome logs at warning level. The
 /// `error_code` text is empty for a successful call. The `detail`
 /// text holds a sanitized panic detail or empty text.
 pub(crate) fn emit_rpc_finished(
@@ -463,6 +541,18 @@ pub(crate) fn emit_rpc_finished(
     let error_code = sanitize(error_code);
     let detail = sanitize(detail);
     match outcome {
+        "ok" if method == "get_server_info" => tracing::debug!(
+            name: "rpc_finished",
+            target: SERVER_TARGET,
+            parent: parent,
+            rpc = %method,
+            target = %target,
+            duration_ms = duration_ms,
+            outcome = %outcome_text,
+            error_code = %error_code,
+            detail = %detail,
+            "rpc_finished"
+        ),
         "ok" => tracing::info!(
             name: "rpc_finished",
             target: SERVER_TARGET,
@@ -799,22 +889,26 @@ pub(crate) fn emit_job_cleanup_timeout(parent: Option<&Span>, image: &str, grace
     );
 }
 
-/// Emit the start of one snapshot spool receive on the server.
-pub(crate) fn emit_snapshot_spool_started(parent: Option<&Span>, snapshot_id: &str, target: &str) {
+/// Emit the start of one snapshot receive on the server.
+pub(crate) fn emit_snapshot_receive_started(
+    parent: Option<&Span>,
+    snapshot_id: &str,
+    target: &str,
+) {
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     tracing::info!(
-        name: "snapshot_spool_started",
+        name: "snapshot_receive_started",
         target: SERVER_TARGET,
         parent: parent,
         snapshot_id = %sanitize(snapshot_id),
         target = %sanitize(target),
-        "snapshot_spool_started"
+        "snapshot_receive_started"
     );
 }
 
-/// Emit one snapshot spool receive progress report at debug level.
-pub(crate) fn emit_snapshot_spool_progress(
+/// Emit one snapshot receive progress report at debug level.
+pub(crate) fn emit_snapshot_receive_progress(
     parent: Option<&Span>,
     snapshot_id: &str,
     target: &str,
@@ -823,18 +917,18 @@ pub(crate) fn emit_snapshot_spool_progress(
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     tracing::debug!(
-        name: "snapshot_spool_progress",
+        name: "snapshot_receive_progress",
         target: SERVER_TARGET,
         parent: parent,
         snapshot_id = %sanitize(snapshot_id),
         target = %sanitize(target),
         received_bytes = received_bytes,
-        "snapshot_spool_progress"
+        "snapshot_receive_progress"
     );
 }
 
-/// Emit the finish of one snapshot spool receive on the server.
-pub(crate) fn emit_snapshot_spool_finished(
+/// Emit the finish of one snapshot receive on the server.
+pub(crate) fn emit_snapshot_receive_finished(
     parent: Option<&Span>,
     snapshot_id: &str,
     target: &str,
@@ -843,13 +937,13 @@ pub(crate) fn emit_snapshot_spool_finished(
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     tracing::info!(
-        name: "snapshot_spool_finished",
+        name: "snapshot_receive_finished",
         target: SERVER_TARGET,
         parent: parent,
         snapshot_id = %sanitize(snapshot_id),
         target = %sanitize(target),
         received_bytes = received_bytes,
-        "snapshot_spool_finished"
+        "snapshot_receive_finished"
     );
 }
 
@@ -1747,10 +1841,11 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        LogMode, UiLayer, emit_empty_notice, emit_error, emit_export_skipped_warning,
+        LogMode, ServerFormat, UiLayer, emit_empty_notice, emit_error, emit_export_skipped_warning,
         emit_job_queued, emit_job_report, emit_progress, emit_rpc_finished, emit_server_started,
         emit_step_finished, emit_step_report, emit_step_started, emit_step_stderr_header,
-        emit_step_truncated, resolve_directive, server_fmt_layer,
+        emit_step_truncated, resolve_directive, resolve_server_format, server_fmt_layer,
+        server_json_layer,
     };
     use crate::progress::{Mode, TerminalProgress};
 
@@ -1839,6 +1934,63 @@ mod tests {
             resolve_directive(LogMode::Client, false, Some("  ")),
             "warn,cakwe::ui=trace"
         );
+    }
+
+    #[test]
+    fn server_format_selects_json_only_for_the_json_value() {
+        assert_eq!(resolve_server_format(Some("json")), ServerFormat::Json);
+        assert_eq!(resolve_server_format(Some(" JSON ")), ServerFormat::Json);
+        assert_eq!(resolve_server_format(Some("text")), ServerFormat::Text);
+        assert_eq!(resolve_server_format(Some("")), ServerFormat::Text);
+        assert_eq!(resolve_server_format(None), ServerFormat::Text);
+    }
+
+    #[test]
+    fn server_json_layer_writes_one_json_object_per_event() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let listen: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
+        tracing::subscriber::with_default(subscriber, || {
+            emit_server_started(
+                &listen,
+                std::path::Path::new("/tmp/store"),
+                std::path::Path::new("/tmp/cache"),
+                true,
+                false,
+            );
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "one event must write one line: {text:?}");
+        assert!(
+            text.starts_with('{'),
+            "the line must be a JSON object: {text:?}"
+        );
+        assert!(
+            text.contains("\"target\":\"cakwe::server\""),
+            "the object must hold the target: {text:?}"
+        );
+        assert!(
+            text.contains("\"message\":\"server_started\""),
+            "the object must hold the event name: {text:?}"
+        );
+        assert!(
+            text.contains("\"auth\":false"),
+            "the object must hold the auth field: {text:?}"
+        );
+        assert!(
+            !text.contains('\u{1b}'),
+            "the JSON line must hold no ANSI: {text:?}"
+        );
+        Ok(())
     }
 
     #[test]

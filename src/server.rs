@@ -771,7 +771,7 @@ impl CakweService for Service {
                         received_bytes.insert(chunk.snapshot_id.clone(), 0);
                         spool_throttles
                             .insert(chunk.snapshot_id.clone(), SnapshotProgressThrottle::new());
-                        logging::emit_snapshot_spool_started(
+                        logging::emit_snapshot_receive_started(
                             Some(&span),
                             &chunk.snapshot_id,
                             target,
@@ -816,7 +816,7 @@ impl CakweService for Service {
                         .get_mut(&chunk.snapshot_id)
                         .is_some_and(|throttle| throttle.should_report(received));
                     if report_due {
-                        logging::emit_snapshot_spool_progress(
+                        logging::emit_snapshot_receive_progress(
                             Some(&span),
                             &chunk.snapshot_id,
                             target,
@@ -834,7 +834,12 @@ impl CakweService for Service {
                     .get(snapshot_id)
                     .map(String::as_str)
                     .unwrap_or(snapshot_id.as_str());
-                logging::emit_snapshot_spool_finished(Some(&span), snapshot_id, target, *received);
+                logging::emit_snapshot_receive_finished(
+                    Some(&span),
+                    snapshot_id,
+                    target,
+                    *received,
+                );
             }
         }
         let received: BTreeSet<String> = spools.keys().cloned().collect();

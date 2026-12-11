@@ -386,18 +386,20 @@ fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
     assert_eq!(
         count_occurrences(
             &log,
-            "snapshot_spool_started snapshot_id=snapshot-0 target=/data"
+            "snapshot_receive_started snapshot_id=snapshot-0 target=/data"
         ),
         1,
-        "the server log must show the spool start: {log}"
+        "the server log must show the snapshot receive start: {log}"
     );
     assert!(
-        !log.contains("snapshot_spool_progress"),
-        "the server log must hide spool progress at the default level: {log}"
+        !log.contains("snapshot_receive_progress"),
+        "the server log must hide snapshot receive progress at the default level: {log}"
     );
     assert!(
-        log.contains("snapshot_spool_finished snapshot_id=snapshot-0 target=/data received_bytes="),
-        "the server log must show the spool finish: {log}"
+        log.contains(
+            "snapshot_receive_finished snapshot_id=snapshot-0 target=/data received_bytes="
+        ),
+        "the server log must show the snapshot receive finish: {log}"
     );
     assert!(
         log.contains("rpc_finished rpc=run_job") && log.contains("outcome=error"),

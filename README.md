@@ -198,6 +198,8 @@ Admission uses the host CPU and memory budget. A job that exceeds the budget fai
 
 The client shows the wait when admission queues a job. The line names the reason, the elapsed wait, and the queue position. The client prints one final line when the job starts or ends. Local runs show the same queued lines.
 
+The server writes one log line per event to standard error. Each line holds a timestamp, a level, a target, an event name, and `key=value` fields. The event names are stable: `server_started`, `rpc_finished`, `snapshot_receive_finished`, and the progress and step events of each job. No event holds a token value. The default level is `info`. `--verbose` sets the level to `debug`. Byte progress and RPC starts appear at that level. `RUST_LOG` sets the filter as given. `RUST_LOG=warn` keeps warnings and errors only. `RUST_LOG=info,cakwe::ui=warn` keeps server events. The same value drops progress and step lines. Set `CAKWE_LOG_FORMAT=json` to write one JSON object per event instead of the text line.
+
 ## Command reference
 
 Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `--verbose`.
