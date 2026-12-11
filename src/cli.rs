@@ -129,6 +129,11 @@ pub(crate) enum Command {
     /// connect with `--server`.
     Serve(ServeArgs),
 
+    /// Print the embedded payload versions for this binary.
+    ///
+    /// With a server, the command also prints the server versions.
+    Version,
+
     /// Print a shell completion script to standard output.
     Completions {
         /// The shell for the completion script.

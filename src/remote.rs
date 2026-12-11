@@ -104,6 +104,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Stats => stats(&mut client).await,
         Command::Volume { command } => volume(&mut client, command, cli).await,
         Command::Cache { command } => cache(&mut client, command).await,
+        Command::Version => version(&mut client).await,
         Command::Serve(_) | Command::Config { .. } | Command::Completions { .. } => {
             Err(Error::ConflictingServeOptions)
         }
@@ -170,6 +171,93 @@ fn endpoint_text(value: &str) -> String {
 /// Convert a response with a status error to the reply message.
 fn call<T>(result: std::result::Result<tonic::Response<T>, Status>) -> Result<T> {
     Ok(result.map_err(remote_error)?.into_inner())
+}
+
+/// Print the local version block and the server version block.
+///
+/// The function calls `GetServerInfo` on the server. The function prints
+/// the local block first. The function prints the server block after the
+/// local block.
+async fn version(client: &mut Client) -> Result<i32> {
+    for text in crate::version::long_version().lines() {
+        crate::line(text)?;
+    }
+    let reply = call(
+        client
+            .get_server_info(Request::new(pb::GetServerInfoRequest {}))
+            .await,
+    )?;
+    print_server_version(&reply)?;
+    Ok(0)
+}
+
+/// Print the labeled server version block for one server reply.
+///
+/// The function prints the server platform line last. An empty embedded
+/// list prints the not reported line. The function invents no value.
+fn print_server_version(reply: &pb::ServerInfoReply) -> Result<()> {
+    let entries: Vec<crate::version::EmbeddedVersionInfo<'_>> = reply
+        .embedded
+        .iter()
+        .filter_map(embedded_from_proto)
+        .collect();
+    if entries.is_empty() {
+        crate::line(format!("server cakwe {}", reply.version))?;
+        crate::line("server embedded payloads: not reported (update the server)")?;
+    } else {
+        for text in crate::version::format_server_version(&reply.version, &entries).lines() {
+            crate::line(text)?;
+        }
+    }
+    crate::line(server_platform_line(&reply.platform))?;
+    Ok(())
+}
+
+/// Return the server platform line for one platform text.
+///
+/// The function returns the not reported line for an empty text. The empty
+/// text is the old server case. The function invents no platform value.
+fn server_platform_line(platform: &str) -> String {
+    if platform.is_empty() {
+        "server platform: not reported (update the server)".to_owned()
+    } else {
+        format!("server platform {platform}")
+    }
+}
+
+/// Convert one proto payload record to a version record.
+///
+/// The function is the single client print boundary for the kind enum.
+/// The function returns `None` for an unspecified kind. The function
+/// returns `None` for an unknown kind integer. The proto accessor maps an
+/// unknown integer to the unspecified kind. The caller skips an entry with
+/// no record. The function prints no guessed kind, version, or license.
+fn embedded_from_proto(
+    info: &pb::EmbeddedPayloadInfo,
+) -> Option<crate::version::EmbeddedVersionInfo<'_>> {
+    let kind = match info.kind() {
+        pb::EmbeddedKind::Libkrunfw => crate::version::EmbeddedKind::Libkrunfw,
+        pb::EmbeddedKind::Kernel => crate::version::EmbeddedKind::Kernel,
+        pb::EmbeddedKind::QemuUser => crate::version::EmbeddedKind::QemuUser,
+        pb::EmbeddedKind::Gvproxy => crate::version::EmbeddedKind::Gvproxy,
+        pb::EmbeddedKind::Unspecified => return None,
+    };
+    let provenance = if info.version.is_empty() {
+        crate::version::Provenance::Explicit {
+            detail: &info.detail,
+        }
+    } else {
+        crate::version::Provenance::Pinned {
+            version: &info.version,
+            detail: &info.detail,
+        }
+    };
+    Some(crate::version::EmbeddedVersionInfo {
+        kind,
+        target: &info.target,
+        license: &info.license,
+        provenance,
+    })
 }
 
 /// Convert a gRPC status to a CLI error.
@@ -749,9 +837,45 @@ mod tests {
     use cakwe_proto::pb;
     use tracing_subscriber::prelude::*;
 
-    use super::{endpoint_text, job_request_stream, snapshot_label};
+    use super::{
+        embedded_from_proto, endpoint_text, job_request_stream, server_platform_line,
+        snapshot_label,
+    };
     use crate::logging::UiLayer;
     use crate::progress::{Mode, TerminalProgress};
+
+    #[test]
+    fn embedded_from_proto_skips_unspecified_and_unknown_kinds() {
+        let unspecified = pb::EmbeddedPayloadInfo {
+            kind: pb::EmbeddedKind::Unspecified as i32,
+            target: String::new(),
+            version: "1.0.0".to_owned(),
+            detail: String::new(),
+            license: "GPL-2.0-only".to_owned(),
+        };
+        assert!(embedded_from_proto(&unspecified).is_none());
+
+        let unknown = pb::EmbeddedPayloadInfo {
+            kind: 99,
+            target: String::new(),
+            version: "1.0.0".to_owned(),
+            detail: String::new(),
+            license: "GPL-2.0-only".to_owned(),
+        };
+        assert!(embedded_from_proto(&unknown).is_none());
+    }
+
+    #[test]
+    fn server_platform_line_reports_no_platform_for_an_empty_text() {
+        assert_eq!(
+            server_platform_line(""),
+            "server platform: not reported (update the server)"
+        );
+        assert_eq!(
+            server_platform_line("linux/x86_64"),
+            "server platform linux/x86_64"
+        );
+    }
 
     #[test]
     fn endpoint_text_adds_a_missing_scheme() {

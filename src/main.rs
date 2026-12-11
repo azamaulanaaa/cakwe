@@ -109,7 +109,9 @@ fn record_print_error(slot: &std::sync::Arc<std::sync::Mutex<Option<Error>>>, er
 ///
 /// The `serve` command starts a server. The `config` command always
 /// runs in this process. The `completions` command always runs in this
-/// process. Each other command runs on the server when the `--server`
+/// process. The `version` command runs in this process without a server.
+/// With a server, the `version` command prints the local block and the
+/// server block. Each other command runs on the server when the `--server`
 /// option has a value. Each other command runs in this process when the
 /// option has no value.
 async fn dispatch(cli: &Cli) -> Result<i32> {
@@ -192,6 +194,12 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             ConfigCommand::Fmt { check, files } => config_fmt(*check, files).await,
         },
         Command::Serve(args) => server::serve(cli, args).await,
+        Command::Version => {
+            for text in version::long_version().lines() {
+                line(text)?;
+            }
+            Ok(0)
+        }
         Command::Completions { shell } => {
             let mut command = <Cli as clap::CommandFactory>::command();
             let mut script = Vec::new();

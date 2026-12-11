@@ -7,11 +7,12 @@
 //! The generated record uses crate-public fields as a deliberate
 //! generated-data type. The fields cross no crate boundary.
 //!
-//! The formatter stays platform-free. The `clap_long_version` function
-//! appends the host platform line after the formatter output.
+//! The formatter stays platform-free. The `long_version` function appends
+//! the host platform line after the formatter output.
 //!
 //! The conversion between the proto kind enum and this kind enum happens at
-//! the server boundary in the `server` module.
+//! the server boundary in the `server` module. The conversion in the other
+//! direction happens at the client print boundary in the `remote` module.
 
 /// The kind of one embedded payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,39 @@ pub(crate) fn list() -> &'static [EmbeddedVersionInfo<'static>] {
 /// state. The server and the client use this one helper.
 pub(crate) fn format_platform() -> String {
     format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Format the long version block for one cakwe version and payload list.
+///
+/// The block holds no platform line. Each present payload line ends with
+/// the license text for the payload kind. An absent payload line holds no
+/// license text. The function has no error case.
+pub(crate) fn format_long_version(
+    cakwe_version: &str,
+    entries: &[EmbeddedVersionInfo<'_>],
+) -> String {
+    format_block("", &format!("cakwe {cakwe_version}"), entries)
+}
+
+/// Format the server version block for one server version and payload list.
+///
+/// The function prefixes each line with `server `. The block holds no
+/// platform line. The caller prints the server platform line after the
+/// block. The function has no error case.
+pub(crate) fn format_server_version(
+    server_version: &str,
+    entries: &[EmbeddedVersionInfo<'_>],
+) -> String {
+    format_block("server ", &format!("cakwe {server_version}"), entries)
+}
+
+/// Return the long version text for this binary.
+///
+/// The text ends with the host platform line. The host platform line comes
+/// last. The function has no error case.
+pub(crate) fn long_version() -> String {
+    let block = format_long_version(env!("CARGO_PKG_VERSION"), list());
+    format!("{block}\nhost platform {}", format_platform())
 }
 
 /// Return the long version text for clap.
@@ -174,18 +208,182 @@ fn license_suffix(license: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clap_long_version;
+    use super::{EmbeddedKind, EmbeddedVersionInfo, Provenance, format_long_version, long_version};
 
-    #[test]
-    fn clap_long_version_starts_with_the_version_number() {
-        let text = clap_long_version();
-        let first = text.lines().next().unwrap_or_default();
-        assert_eq!(first, env!("CARGO_PKG_VERSION"));
+    /// Return one pinned entry for the tests.
+    fn pinned(
+        kind: EmbeddedKind,
+        target: &'static str,
+        version: &'static str,
+        detail: &'static str,
+        license: &'static str,
+    ) -> EmbeddedVersionInfo<'static> {
+        EmbeddedVersionInfo {
+            kind,
+            target,
+            license,
+            provenance: Provenance::Pinned { version, detail },
+        }
+    }
+
+    /// Return one explicit entry for the tests.
+    fn explicit(
+        kind: EmbeddedKind,
+        target: &'static str,
+        detail: &'static str,
+        license: &'static str,
+    ) -> EmbeddedVersionInfo<'static> {
+        EmbeddedVersionInfo {
+            kind,
+            target,
+            license,
+            provenance: Provenance::Explicit { detail },
+        }
     }
 
     #[test]
-    fn clap_long_version_ends_with_the_host_platform() {
-        let text = clap_long_version();
+    fn pinned_entries_format_the_full_block() {
+        let entries = [
+            pinned(
+                EmbeddedKind::Libkrunfw,
+                "",
+                "6.0.0",
+                "commit 0197bbc",
+                "LGPL-2.1-only",
+            ),
+            pinned(
+                EmbeddedKind::Kernel,
+                "",
+                "7.3.6",
+                "guest, sha256 3d87857ee9cb",
+                "GPL-2.0-only",
+            ),
+            pinned(
+                EmbeddedKind::QemuUser,
+                "aarch64",
+                "7.2+dfsg-7+deb12u18+b3",
+                "",
+                "GPL-2.0 family",
+            ),
+            pinned(
+                EmbeddedKind::Gvproxy,
+                "",
+                "0.9.1",
+                "gvproxy-linux-amd64",
+                "Apache-2.0",
+            ),
+        ];
+        assert_eq!(
+            format_long_version("0.1.0", &entries),
+            "cakwe 0.1.0\nlibkrunfw 6.0.0 (commit 0197bbc) LGPL-2.1-only\nkernel 7.3.6 (guest, sha256 3d87857ee9cb) GPL-2.0-only\nqemu-user aarch64 7.2+dfsg-7+deb12u18+b3 GPL-2.0 family\ngvproxy 0.9.1 (gvproxy-linux-amd64) Apache-2.0"
+        );
+    }
+
+    #[test]
+    fn explicit_libkrunfw_has_no_kernel_line() {
+        let entries = [
+            explicit(
+                EmbeddedKind::Libkrunfw,
+                "",
+                "sha256 0123456789ab",
+                "LGPL-2.1-only",
+            ),
+            pinned(
+                EmbeddedKind::QemuUser,
+                "aarch64",
+                "7.2+dfsg-7+deb12u18+b3",
+                "",
+                "GPL-2.0 family",
+            ),
+            pinned(
+                EmbeddedKind::Gvproxy,
+                "",
+                "0.9.1",
+                "gvproxy-linux-amd64",
+                "Apache-2.0",
+            ),
+        ];
+        let block = format_long_version("0.1.0", &entries);
+        assert!(
+            block.contains("libkrunfw explicit (sha256 0123456789ab) LGPL-2.1-only"),
+            "block: {block}"
+        );
+        assert!(!block.contains("kernel"), "block: {block}");
+    }
+
+    #[test]
+    fn explicit_qemu_line_still_carries_the_license() {
+        let entries = [explicit(
+            EmbeddedKind::QemuUser,
+            "x86_64",
+            "sha256 abcdef012345",
+            "GPL-2.0 family",
+        )];
+        let block = format_long_version("0.1.0", &entries);
+        assert!(
+            block.contains("qemu-user x86_64 explicit (sha256 abcdef012345) GPL-2.0 family"),
+            "block: {block}"
+        );
+    }
+
+    #[test]
+    fn explicit_gvproxy_line_still_carries_the_license() {
+        let entries = [explicit(
+            EmbeddedKind::Gvproxy,
+            "",
+            "sha256 abcdef012345",
+            "Apache-2.0",
+        )];
+        let block = format_long_version("0.1.0", &entries);
+        assert!(
+            block.contains("gvproxy explicit (sha256 abcdef012345) Apache-2.0"),
+            "block: {block}"
+        );
+    }
+
+    #[test]
+    fn empty_list_has_three_not_embedded_lines_without_licenses() {
+        let block = format_long_version("0.1.0", &[]);
+        assert_eq!(
+            block,
+            "cakwe 0.1.0\nlibkrunfw: not embedded\nqemu-user: not embedded\ngvproxy: not embedded"
+        );
+    }
+
+    #[test]
+    fn multiple_qemu_entries_keep_their_order() {
+        let entries = [
+            pinned(
+                EmbeddedKind::QemuUser,
+                "aarch64",
+                "7.2+dfsg-7+deb12u18+b3",
+                "",
+                "GPL-2.0 family",
+            ),
+            pinned(
+                EmbeddedKind::QemuUser,
+                "x86_64",
+                "7.2+dfsg-7+deb12u18+b3",
+                "",
+                "GPL-2.0 family",
+            ),
+        ];
+        let block = format_long_version("0.1.0", &entries);
+        let first = block.find("qemu-user aarch64").unwrap_or(usize::MAX);
+        let second = block.find("qemu-user x86_64").unwrap_or(usize::MAX);
+        assert!(first < second, "block: {block}");
+    }
+
+    #[test]
+    fn long_version_starts_with_the_cakwe_version() {
+        let text = long_version();
+        let first = text.lines().next().unwrap_or_default();
+        assert_eq!(first, format!("cakwe {}", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn long_version_ends_with_the_host_platform() {
+        let text = long_version();
         let last = text.lines().last().unwrap_or_default();
         assert_eq!(
             last,
@@ -198,8 +396,8 @@ mod tests {
     }
 
     #[test]
-    fn clap_long_version_has_no_trailing_spaces() {
-        let text = clap_long_version();
+    fn long_version_has_no_trailing_spaces() {
+        let text = long_version();
         assert!(text.lines().all(|line| line == line.trim_end()));
     }
 }

@@ -291,6 +291,32 @@ fn long_version_flag_prints_the_embedded_payloads() -> TestResult {
 }
 
 #[test]
+fn version_subcommand_prints_the_long_block() -> TestResult {
+    let output = run_cakwe(&["version"], None)?;
+
+    assert!(output.status.success(), "stderr: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let expected_first = format!("cakwe {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(lines.first(), Some(&expected_first.as_str()));
+    let expected_last = format!(
+        "host platform {}/{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    assert_eq!(lines.last(), Some(&expected_last.as_str()));
+    assert!(
+        lines.iter().any(|line| line.starts_with("libkrunfw ")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("gvproxy ")),
+        "stdout: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
 fn short_version_flag_prints_one_line() -> TestResult {
     let output = run_cakwe(&["-V"], None)?;
 
