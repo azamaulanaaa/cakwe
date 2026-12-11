@@ -1,16 +1,16 @@
 # cakwe
 
-Fast, ephemeral CI jobs in lightweight microVMs — from the OCI images you already use.
+Fast, ephemeral CI jobs in lightweight VMs — from the OCI images you already use.
 
-Define a job once in YAML. Cakwe boots a fresh microVM for it, runs your steps in order, and tears the VM down when the job ends. Run it on your laptop with a single binary and no daemon, or run the same binary as a server on your CI machines and submit jobs to it with the same CLI. Cakwe is designed to deploy fast: there is no cluster, daemon-of-daemons, or separate agent to install and operate.
+Define a job once in YAML, or run a single command. Run it on your laptop with one binary and no daemon, or submit the same job to the same binary running as a server on your CI machines. There is no cluster and no separate agent to install and operate.
 
-Every run starts clean. Each job gets its own microVM and guest kernel — stronger isolation than a container — and its writable disk is discarded when the job finishes. Only named volumes (your build caches) carry over, and only after a successful job.
+Every run starts clean, isolated from your host and from the previous run. Only the named volumes you choose — your build caches — carry over, and only after a successful job.
 
 ## Quickstart
 
-Tested platform: `x86_64-unknown-linux-gnu` with KVM — your user needs access to `/dev/kvm`. The `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` hosts are experimental; see [platform support](#build-targets-and-platform-support).
+Tested platform: `x86_64-unknown-linux-gnu` with KVM — your user needs access to `/dev/kvm`. The `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` hosts are experimental; see [Supported platforms](#supported-platforms). The guest OS is always Linux; only the host varies.
 
-Build it (install the prerequisites in Development first, including `mise install`, which provides `cargo-zigbuild`), then run one command or a shell script in an image:
+Build it first (see [Development](#development) for the prerequisites, including `mise install`, which provides `cargo-zigbuild`), then run one command or a shell script in an image:
 
 ```sh
 # cargo-zigbuild: with an explicit --target, Zig (zig cc/lld) is the linker
@@ -25,14 +25,14 @@ Put global options before the subcommand: `cakwe --store-dir ./store --cache-dir
 
 ## Features
 
-- **MicroVM isolation, ephemeral by default.** Each job boots its own lightweight microVM and runs in a fresh guest kernel. When the job ends, the VM and its writable disk are gone — no leftover state from the last run.
+- **A clean run, every time.** Each job starts fresh, and its changes are thrown away when the job ends — leftover files from the last run cannot affect the next one. Only named volumes carry over, and only after a successful job.
 - **CI-shaped jobs.** Run a single command, or a multi-step YAML pipeline whose steps run in order and stop at the first failure. Exit codes propagate (124 after a timeout), and each step can have its own timeout (`300s`, `5m`, `1h`).
-- **Designed to deploy fast.** One binary, no daemon for local runs, no cluster to operate. The same binary is the CLI and the optional job server (`cakwe serve`), so scaling out is just more machines running the same binary.
-- **Fast repeat runs.** Images are pulled and prepared once and reused across jobs, so repeat runs skip straight to booting the VM.
+- **Deploys in minutes.** One binary, no daemon for local runs, no cluster to operate. The same binary is the CLI and the optional job server (`cakwe serve`), so scaling out is just more machines running the same binary.
+- **Fast repeat runs.** Images are pulled and prepared once and reused across jobs, so repeat runs skip straight to starting your job.
 - **Build caches without polluting them.** Named volumes carry caches (Cargo, npm, build directories, …) between jobs. A successful job saves its cache; a failed or timed-out job discards it.
-- **Bring your code, keep your host clean.** A directory snapshot (`--data-dir` or the job's `data:`) is taken as the job starts and mounted writable inside the VM — builds and code generators can write freely, but nothing ever writes back to your host directory.
+- **Bring your code, keep your host clean.** A directory snapshot (`--data-dir` or the job's `data:`) is taken as the job starts and mounted writable inside the job — builds and code generators can write freely, but nothing ever writes back to your host directory.
 - **Works with minimal images.** Distroless and shell-less images work out of the box; only a shell-script step needs `/bin/sh` in the image.
-- **Test on the other architecture.** Run an arm64 image on an x86_64 host to smoke-test multi-arch builds without separate hardware (arm64 hosts are experimental; see platform support in Development). See [Foreign-architecture workloads](#foreign-architecture-workloads).
+- **Test on the other architecture.** Run an arm64 image on an x86_64 host to smoke-test multi-arch builds without separate hardware (arm64 hosts are experimental; see [Supported platforms](#supported-platforms)). See [Foreign-architecture workloads](#foreign-architecture-workloads).
 - **Hermetic when you want it.** Layered environments (image → job → step) plus per-job or per-server `--no-network` for offline, reproducible runs.
 
 ## Jobs and configuration
@@ -131,9 +131,7 @@ The spool step preserves empty directories, dotfiles, file modes (masked to `0o7
 
 ### Base disk cache
 
-Cakwe builds one cached rootfs (base) disk per image manifest digest and injected-layer digest — the agent, plus the qemu-user binary for a foreign platform — under the current planner size policy. The base disk holds the extracted image layers at the planned size, so later jobs do not extract them again. Neither its key nor its size includes a job's `resources.disk_mib`: jobs from the same image share one base disk even when they ask for different writable capacities.
-
-No job boots a qcow2 overlay over the base disk. Each job gets a fresh blank upper disk carrying the injected agent layer and boots it as `vda`. The agent then mounts the base disk read-only as a lower disk, merges it under the upper disk with overlayfs, and pivots to the merged root. Reads fall through to the base disk; new files, edits (copy-up), and deletions (whiteouts) land on the upper disk and are discarded with the job. The upper disk is sized to the larger of the base size and `disk_mib` rounded up to a 128 MiB group (`0` = base size), so a larger `disk_mib` gives the job more writable room without a rootfs rebuild.
+Cakwe prepares each image once and reuses the prepared disk for later jobs, so repeat runs do not extract the image again.
 
 ```sh
 cakwe cache ls        # KEY REFERENCE STORED_SIZE
@@ -142,6 +140,8 @@ cakwe cache prune     # remove disks that no indexed image needs
 ```
 
 `cache rm` refuses a disk that an indexed image uses — remove the image first. `cakwe prune` is the full sweep: orphaned base disks and store objects (the store sweep is skipped while a pull runs). Do not remove a base disk while a job from that image runs: the VM has it attached read-only as its lower root disk.
+
+For how the prepared disk, the per-job writable disk, and volumes fit together, see [How it works](#how-it-works-behind-the-curtain).
 
 ## Foreign-architecture workloads
 
@@ -178,7 +178,7 @@ Limits:
 
 - Expect a slowdown of 5 to 20 times. Use a cross toolchain for pure builds.
 - qemu-user does not emulate every kernel feature: setuid and file capabilities, some `ptrace` and `io_uring` cases, and kernel modules are unreliable.
-- The guest kernel is always Linux. A foreign workload on a macOS host still needs a Linux guest binary, and the macOS guest path is not working yet.
+- The guest is always Linux, on every host — there is no macOS or Windows guest. macOS, Windows, and Linux differ only as hosts (the hypervisor: HVF, WHP, KVM). A job on a macOS host still runs a Linux guest, and that macOS-host runtime path is not tested yet (see [Supported platforms](#supported-platforms)).
 
 ## Server mode
 
@@ -220,9 +220,62 @@ Pull and first-run preparation print progress to standard error: each layer show
 
 Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=value` (repeatable), `--env-file FILE` (repeatable), `--env-unset NAME`, `-w`/`--workdir PATH`, `--timeout DURATION`, `-v`/`--volume NAME:/path`, `--data-dir HOSTDIR:/path` (repeatable), `--platform OS/ARCH`, `--network`/`--no-network` (network is on by default).
 
+## Rust SDK
+
+The workspace crates are libraries too. `cakwe-core` runs a job against one store and one cache:
+
+```rust
+use cakwe_core::{Cakwe, Job, RunOptions, Step};
+
+async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    let manager = Cakwe::builder()
+        .store_dir("./store")
+        .cache_dir("./cache")
+        .build()?;
+    let job = Job::new("alpine:3.22").step(Step::sh("echo hello"));
+
+    // Run with the defaults.
+    let _ = manager.run(&job).await?;
+
+    // Or select callbacks and a progress sink with one options value.
+    let outcome = manager
+        .run_with(
+            &job,
+            RunOptions::new().on_step(|finished| {
+                println!("{} -> {}", finished.result.program, finished.result.code);
+            }),
+        )
+        .await?;
+
+    for step in &outcome.steps {
+        println!("{}: {}", step.result.program, step.result.code);
+    }
+    Ok(())
+}
+```
+
+- `RunOptions` has `image_id` to run an indexed image, plus `on_step_start`, `on_step`, `on_sample`, `on_output`, and `progress`. A new option is one method.
+- `Cakwe::with_progress` returns a manager with another progress sink.
+- `Outcome.steps` holds one `FinishedStep` per step, with the result and the measured report.
+- `Cakwe::boot` returns a blocking `VmSession` for manual control; run its methods on a blocking thread. `VmSession::into_async` wraps it in an `AsyncVmSession`, whose `exec`, `stop`, and `delete` methods each run on a blocking thread; `AsyncVmSession::call` runs any other session method.
+
+Run `cargo-zigbuild doc --open` for the full API.
+
+## Contributing
+
+Contributions are welcome as issues and pull requests on GitHub.
+
+Before you open a pull request:
+
+- Run the checks listed under [Checks](#checks), and make sure they pass.
+- For a configuration change, check the examples with `cakwe config check` and format them with `cakwe config fmt`.
+- If your change touches a build or runtime target, say which target you tested on, and update [Supported platforms](#supported-platforms) if its status changes.
+
+To build cakwe from source, follow [Development](#development) below.
+
 ## Development
 
-Everything below is only for building cakwe from source, embedding a libkrunfw library, or using the Rust libraries.
+Everything below is only for building cakwe from source or embedding a libkrunfw library. For the Rust libraries, see [Rust SDK](#rust-sdk) above.
 
 ### Reference system
 
@@ -266,7 +319,7 @@ That install is for the nested guest builds, not for the outer host target: `cra
 
 Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary to skip the nested agent build, or `KRUN_INIT_BINARY_PATH` to a prebuilt guest-init binary to skip the nested init build. You need Rust 1.89 or newer. No system `protoc` is needed (the build uses a vendored one), and neither is `qemu-img` or `mke2fs`.
 
-Runtime requirements are the same as in the [Quickstart](#quickstart): Linux with KVM, or macOS with HVF. The `cakwe-vm` and `cakwe-core` libraries do not build or embed libkrunfw; they load the system library or a runtime directory the application sets.
+Runtime requirements are the same as in the [Quickstart](#quickstart): Linux with KVM, or macOS with HVF. These name the host hypervisor, not the guest OS — the guest is always Linux. The `cakwe-vm` and `cakwe-core` libraries do not build or embed libkrunfw; they load the system library or a runtime directory the application sets.
 
 ### Build the CLI and embed libkrunfw
 
@@ -295,107 +348,7 @@ CAKWE_LIBKRUNFW_BIN=dist/libkrunfw/lib/libkrunfw-aarch64-linux.so.6.0.0 \
   cargo-zigbuild build --release --target aarch64-unknown-linux-gnu
 ```
 
-Rust triples in root `build.rs`'s libkrunfw source-build list (an acceptance list, not a runtime-support claim) are `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-gnu`, and `aarch64-pc-windows-msvc`. The driver maps the gnu/musl (Linux) and gnu/msvc (Windows) envs onto the same five libkrunfw variants — x86_64 Linux, aarch64 Linux, x86_64 Windows, aarch64 Windows, and aarch64 macOS — and `all` builds all five variants. The short driver names (`linux`, `linux-aarch64`, `windows`, `windows-aarch64`, `macos-aarch64`) still work as aliases. No bash script is part of the build; Kbuild still runs through `make`, whose recipes use `/bin/sh`.
-
-### Build targets and platform support
-
-Here “cross-build” means the `--target` Rust triple differs from the build machine's `HOST` triple; the same command with `--target` equal to `HOST` is a native build (it still uses the Zig wrappers). The exercised build host is the `x86_64-unknown-linux-gnu` reference host; the scripts impose no host gate. Cross-builds use `cargo-zigbuild build` with an explicit `--target` (a Rust target triple). `mise install` provides `cargo-zigbuild` together with Rust and Zig 0.17.1, so both must be on `PATH`. `cargo-zigbuild` generates `zig cc` wrapper scripts for the requested Rust target and uses them as the linker and as `CC`/`CXX`/`AR` for the target — including C code compiled by build scripts. That is the reason for choosing it: one Zig toolchain covers every outer cross-build in this section, with no per-target gcc or sysroot to install. Add the target stdlib first:
-
-```sh
-rustup target add aarch64-unknown-linux-gnu
-cargo-zigbuild build --release --target aarch64-unknown-linux-gnu   # zig cc/lld do the linking (build only; see table below)
-```
-
-For a glibc target, Zig links against the glibc version bundled with that Zig release, not the host's glibc. To require a specific minimum glibc version, append it to the cargo-zigbuild `--target` value (not to the `rustup target` name), for example `--target x86_64-unknown-linux-gnu.2.28`.
-
-Statuses are tracked by Rust target triple. The Build column follows `crates/cakwe-vm/build.rs`, which warns for every non-tested `TARGET` and whose status does not stop that build; the Runtime column records exercised results. (The Zig driver keeps a separate per-variant tracker — its Windows variants are the “blocked” ones there.) The CLI libkrunfw source build (root `build.rs`) accepts the triples in the rows below, and rejects any other Rust target unless `CAKWE_LIBKRUNFW_BIN` is set.
-
-| Rust target | Build | Runtime |
-|---|---|---|
-| `x86_64-unknown-linux-gnu` | Tested | Tested, working (VM boot) |
-| `x86_64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
-| `aarch64-unknown-linux-gnu` | Experimental warning; nested linker below | Guest control server did not answer, cross-built and native alike (600s timeout also failed); workers now surface the early guest boot log (PL011 serial + `loglevel=8`) in the failure tail |
-| `aarch64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
-| `aarch64-apple-darwin` | Experimental warning; the libkrunfw dylib cross-builds on Linux (driver-level, verified), but no full macOS build has run on a Mac | Not tested; no successful runtime test yet |
-| `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` | Experimental warning | Working: boots under WHP and completes the `examples/zig` job (2026-12-11). Guest networking now uses virtio-net through gvproxy. That path is not yet re-verified on a Windows host |
-| `aarch64-pc-windows-gnu`, `aarch64-pc-windows-msvc` | Experimental warning; compiles from a cross-build | Not tested |
-| Any other Rust target | Unsupported warning; no libkrunfw source build | No source build or runtime support |
-
-A successful build is not runtime validation (see the table above). The `aarch64-apple-darwin` dylib cross-builds on Linux at the driver level (verified with a masked clean-cache build), but no full macOS `cakwe` build has run on a Mac yet, so it stays experimental. The untried route is to build it on an `aarch64-apple-darwin` Mac (a Linux host cannot resolve the `Hypervisor` framework that libkrun links), using a dylib cross-built on Linux:
-
-```sh
-zig build --build-file tools/libkrunfw-zig/build.zig \
-  -Dlibkrunfw-target=aarch64-apple-darwin --prefix dist/libkrunfw
-# copy dist/libkrunfw/lib/libkrunfw-aarch64-macos.dylib to the Mac, then:
-CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw-aarch64-macos.dylib \
-  cargo-zigbuild build --release --target aarch64-apple-darwin
-```
-
-In driver terms, that Linux step is still a Linux-target kernel build: every variant compiles the kernel with an `aarch64-linux-musl` Zig `cc` target, and only the final libkrunfw wrapper links as macOS (`aarch64-macos`). Calling the whole dylib “cross-built on Linux” is correct for the driver/library, not component-by-component.
-
-The musl host targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` are in the libkrunfw source-build list and are marked blocked by `crates/cakwe-vm/build.rs` — the build warns and proceeds. They cannot run as the default static musl build: libkrun loads libkrunfw dynamically with `dlopen`, and a fully static musl binary cannot load a shared library that way, so the VM cannot start. That block is about musl for the *host* binary only. Musl is still required for the *guest binaries*: `crates/cakwe-core/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`, and the upstream `krun-init-blob` build script (a `crates/cakwe-vm` dependency) builds the guest init for the same musl target and panics if that stdlib is missing. Both are static guest binaries that never load libkrunfw. Alpine OCI images are unaffected. A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
-
-The Windows libkrunfw artifacts are not published either.
-
-The `aarch64-unknown-linux-gnu` cross-build (exercised from the `x86_64-unknown-linux-gnu` reference host) also triggers nested builds of the static `aarch64-unknown-linux-musl` guest binaries: the guest agent (`crates/cakwe-agent`, spawned by `crates/cakwe-core/build.rs`) and the guest init (the upstream `krun-init-blob` dependency of `crates/cakwe-vm`, spawned by that dependency's build script). Point those nested builds' linker and compiler at the musl wrapper that `cargo-zigbuild` generates (the path is local to the cargo-zigbuild cache and version; rerun the musl wrapper build after upgrading cargo-zigbuild):
-
-```sh
-cargo-zigbuild build --target aarch64-unknown-linux-musl -p cakwe-agent   # generates the wrapper
-w=$(find ~/.cache/cargo-zigbuild -name 'zigcc-aarch64-unknown-linux-musl-*.sh' -print -quit)
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$w \
-  CC_aarch64_unknown_linux_musl=$w \
-  AR_aarch64_unknown_linux_musl="zig ar" \
-  cargo-zigbuild build --target aarch64-unknown-linux-gnu
-```
-
-### How it works
-
-1. Pull the OCI image's manifest, config, and layers into the content-addressed store, skipping layers the store already has.
-2. Build a cached rootfs (base) disk in qcow2 format per image manifest and injected layer, at the planner size only — `resources.disk_mib` is not part of its key or its size. The build uses pure Rust ext4 and qcow2 code; it calls no `qemu-img` and no `mke2fs`.
-3. Spool each snapshot directory to a tar file, create a fresh blank per-job upper disk, attach the base disk read-only as the lower root disk along with the job's volumes, and build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process, with the upper disk as `vda`.
-4. Compose the guest root before the first step: the injected agent mounts the base disk read-only, mounts overlayfs with the upper disk as the writable layer, and pivots to the merged root. It then mounts the job's volumes and snapshots and acts as the idle entrypoint when the job needs one. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. For a foreign platform, the injected layer also carries the embedded qemu binary; the manager registers `binfmt_misc` after composing the root and before the first step.
-5. Stop the VM, keep volume changes only after a successful job, and discard the per-job upper disk.
-
-### Rust SDK
-
-The workspace crates are libraries too. `cakwe-core` runs a job against one store and one cache:
-
-```rust
-use cakwe_core::{Cakwe, Job, RunOptions, Step};
-
-async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    let manager = Cakwe::builder()
-        .store_dir("./store")
-        .cache_dir("./cache")
-        .build()?;
-    let job = Job::new("alpine:3.22").step(Step::sh("echo hello"));
-
-    // Run with the defaults.
-    let _ = manager.run(&job).await?;
-
-    // Or select callbacks and a progress sink with one options value.
-    let outcome = manager
-        .run_with(
-            &job,
-            RunOptions::new().on_step(|finished| {
-                println!("{} -> {}", finished.result.program, finished.result.code);
-            }),
-        )
-        .await?;
-
-    for step in &outcome.steps {
-        println!("{}: {}", step.result.program, step.result.code);
-    }
-    Ok(())
-}
-```
-
-- `RunOptions` has `image_id` to run an indexed image, plus `on_step_start`, `on_step`, `on_sample`, `on_output`, and `progress`. A new option is one method.
-- `Cakwe::with_progress` returns a manager with another progress sink.
-- `Outcome.steps` holds one `FinishedStep` per step, with the result and the measured report.
-- `Cakwe::boot` returns a blocking `VmSession` for manual control; run its methods on a blocking thread. `VmSession::into_async` wraps it in an `AsyncVmSession`, whose `exec`, `stop`, and `delete` methods each run on a blocking thread; `AsyncVmSession::call` runs any other session method.
-
-Run `cargo-zigbuild doc --open` for the full API.
+Rust triples in root `build.rs`'s libkrunfw source-build list (an acceptance list, not a runtime-support claim) are `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-gnu`, and `aarch64-pc-windows-msvc`. The driver maps the gnu/musl (Linux) and gnu/msvc (Windows) envs onto the same five libkrunfw host variants — x86_64 Linux host, aarch64 Linux host, x86_64 Windows host, aarch64 Windows host, and aarch64 macOS host — and `all` builds all five variants. Every variant compiles the same Linux guest kernel; the variant only changes which host the libkrunfw wrapper links for. The Windows variants always link as `windows-gnu` (`x86_64-windows-gnu` / `aarch64-windows-gnu`): both `*-pc-windows-gnu` and `*-pc-windows-msvc` Rust triples map to them. The msvc triples are on the acceptance list only — they have never been built, and it is unknown whether the Zig-built `windows-gnu` libkrunfw can be used from an MSVC target (different C runtime and ABI). The short driver names (`linux`, `linux-aarch64`, `windows`, `windows-aarch64`, `macos-aarch64`) still work as aliases. No bash script is part of the build; Kbuild still runs through `make`, whose recipes use `/bin/sh`.
 
 ### Workspace layout
 
@@ -421,6 +374,75 @@ cargo deny check                  # advisories, bans, licenses, and sources with
 ```
 
 The first `x86_64-*` or `aarch64-*` Rust build downloads the pinned qemu package unless `CAKWE_QEMU_<TARGET>_BIN` (where `<TARGET>` is the qemu architecture, `X86_64` or `AARCH64`), `CAKWE_QEMU_DIR`, or the matching `target/qemu-cache` entry is present; the build fails when it cannot obtain qemu. The first build for a mapped target likewise downloads the pinned gvproxy binary unless `CAKWE_GVPROXY_BIN` or the matching `target/gvproxy-cache` entry is present. The build fails when it cannot obtain gvproxy.
+
+### How it works (behind the curtain)
+
+Everything in this section is implementation detail. You do not need it to use cakwe.
+
+1. Pull the OCI image's manifest, config, and layers into the content-addressed store, skipping layers the store already has.
+2. Build a cached rootfs (base) disk in qcow2 format per image manifest and injected layer, at the planner size only — `resources.disk_mib` is not part of its key or its size. The build uses pure Rust ext4 and qcow2 code; it calls no `qemu-img` and no `mke2fs`.
+3. Spool each snapshot directory to a tar file, create a fresh blank per-job upper disk, attach the base disk read-only as the lower root disk along with the job's volumes, and build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process, with the upper disk as `vda`.
+4. Compose the guest root before the first step: the injected agent mounts the base disk read-only, mounts overlayfs with the upper disk as the writable layer, and pivots to the merged root. It then mounts the job's volumes and snapshots and acts as the idle entrypoint when the job needs one. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. For a foreign platform, the injected layer also carries the embedded qemu binary; the manager registers `binfmt_misc` after composing the root and before the first step.
+5. Stop the VM, keep volume changes only after a successful job, and discard the per-job upper disk.
+
+Cakwe builds one cached rootfs (base) disk per image manifest digest and injected-layer digest — the agent, plus the qemu-user binary for a foreign platform — under the current planner size policy. The base disk holds the extracted image layers at the planned size, so later jobs do not extract them again. Neither its key nor its size includes a job's `resources.disk_mib`: jobs from the same image share one base disk even when they ask for different writable capacities.
+
+No job boots a qcow2 overlay over the base disk. Each job gets a fresh blank upper disk carrying the injected agent layer and boots it as `vda`. The agent then mounts the base disk read-only as a lower disk, merges it under the upper disk with overlayfs, and pivots to the merged root. Reads fall through to the base disk; new files, edits (copy-up), and deletions (whiteouts) land on the upper disk and are discarded with the job. The upper disk is sized to the larger of the base size and `disk_mib` rounded up to a 128 MiB group (`0` = base size), so a larger `disk_mib` gives the job more writable room without a rootfs rebuild.
+
+## Supported platforms
+
+> **Tested today:** `x86_64-unknown-linux-gnu` with KVM. Windows `x86_64` (gnu target) also boots and completes the `examples/zig` job. Everything else below is experimental or blocked — a successful build is not a tested runtime. **The guest is always Linux**, whichever host you run on: macOS, Windows, and Linux in the table below are host targets, never guests.
+
+Here “cross-build” means the `--target` Rust triple differs from the build machine's `HOST` triple; the same command with `--target` equal to `HOST` is a native build (it still uses the Zig wrappers). The exercised build host is the `x86_64-unknown-linux-gnu` reference host; the scripts impose no host gate. Cross-builds use `cargo-zigbuild build` with an explicit `--target` (a Rust target triple). `mise install` provides `cargo-zigbuild` together with Rust and Zig 0.17.1, so both must be on `PATH`. `cargo-zigbuild` generates `zig cc` wrapper scripts for the requested Rust target and uses them as the linker and as `CC`/`CXX`/`AR` for the target — including C code compiled by build scripts. That is the reason for choosing it: one Zig toolchain covers every outer cross-build in this section, with no per-target gcc or sysroot to install. Add the target stdlib first:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+cargo-zigbuild build --release --target aarch64-unknown-linux-gnu   # zig cc/lld do the linking (build only; see table below)
+```
+
+For a glibc target, Zig links against the glibc version bundled with that Zig release, not the host's glibc. To require a specific minimum glibc version, append it to the cargo-zigbuild `--target` value (not to the `rustup target` name), for example `--target x86_64-unknown-linux-gnu.2.28`.
+
+Statuses are tracked by Rust target triple. The Build column follows `crates/cakwe-vm/build.rs`, which warns for every non-tested `TARGET` and whose status does not stop that build; the Runtime column records exercised results. (The Zig driver keeps a separate per-variant tracker — its Windows variants are the “blocked” ones there.) The CLI libkrunfw source build (root `build.rs`) accepts the triples in the rows below, and rejects any other Rust target unless `CAKWE_LIBKRUNFW_BIN` is set.
+
+| Rust target | Build | Runtime |
+|---|---|---|
+| `x86_64-unknown-linux-gnu` | Tested | Tested, working (VM boot) |
+| `x86_64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
+| `aarch64-unknown-linux-gnu` | Experimental warning; nested linker below | Guest control server did not answer, cross-built and native alike (600s timeout also failed); workers now surface the early guest boot log (PL011 serial + `loglevel=8`) in the failure tail |
+| `aarch64-unknown-linux-musl` | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot `dlopen` |
+| `aarch64-apple-darwin` | Experimental warning; the libkrunfw dylib cross-builds on Linux (driver-level, verified), but no full macOS-host build has run on a Mac | Not tested; no successful macOS-host runtime test yet — the guest would still be Linux |
+| `x86_64-pc-windows-gnu` | Experimental warning | Working: boots under WHP and completes the `examples/zig` job (2026-12-11). Guest networking now uses virtio-net through gvproxy. That path is not yet re-verified on a Windows host |
+| `x86_64-pc-windows-msvc` | Unsupported warning (`cakwe-vm`); on the CLI source-build acceptance list, but never built | Unknown; never tested. The driver builds an `x86_64-windows-gnu` DLL — whether libkrunfw can be used from an MSVC target (different C runtime and ABI) is unproven |
+| `aarch64-pc-windows-gnu` | Experimental warning; compiles from a cross-build | Not tested |
+| `aarch64-pc-windows-msvc` | Unsupported warning (`cakwe-vm`); on the CLI source-build acceptance list, but never built | Unknown; never tested — same MSVC/libkrunfw question as x86_64 above |
+| Any other Rust target | Unsupported warning; no libkrunfw source build | No source build or runtime support |
+
+A successful build is not runtime validation (see the table above). The `aarch64-apple-darwin` dylib cross-builds on Linux at the driver level (verified with a masked clean-cache build), but no full macOS-host `cakwe` build has run on a Mac yet, so it stays experimental. The untried route is to build it on an `aarch64-apple-darwin` Mac (a Linux host cannot resolve the `Hypervisor` framework that libkrun links), using a dylib cross-built on Linux:
+
+```sh
+zig build --build-file tools/libkrunfw-zig/build.zig \
+  -Dlibkrunfw-target=aarch64-apple-darwin --prefix dist/libkrunfw
+# copy dist/libkrunfw/lib/libkrunfw-aarch64-macos.dylib to the Mac, then:
+CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw-aarch64-macos.dylib \
+  cargo-zigbuild build --release --target aarch64-apple-darwin
+```
+
+In driver terms, that Linux step is still a Linux-target kernel build: every variant compiles the kernel with an `aarch64-linux-musl` Zig `cc` target, and only the final libkrunfw wrapper links for a macOS host (`aarch64-macos`). Calling the whole dylib “cross-built on Linux” is correct for the driver/library, not component-by-component.
+
+The musl host targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` are in the libkrunfw source-build list and are marked blocked by `crates/cakwe-vm/build.rs` — the build warns and proceeds. They cannot run as the default static musl build: libkrun loads libkrunfw dynamically with `dlopen`, and a fully static musl binary cannot load a shared library that way, so the VM cannot start. That block is about musl for the *host* binary only. Musl is still required for the *guest binaries*: `crates/cakwe-core/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`, and the upstream `krun-init-blob` build script (a `crates/cakwe-vm` dependency) builds the guest init for the same musl target and panics if that stdlib is missing. Both are static guest binaries that never load libkrunfw. Alpine OCI images are unaffected. A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
+
+The Windows libkrunfw artifacts are not published either.
+
+The `aarch64-unknown-linux-gnu` cross-build (exercised from the `x86_64-unknown-linux-gnu` reference host) also triggers nested builds of the static `aarch64-unknown-linux-musl` guest binaries: the guest agent (`crates/cakwe-agent`, spawned by `crates/cakwe-core/build.rs`) and the guest init (the upstream `krun-init-blob` dependency of `crates/cakwe-vm`, spawned by that dependency's build script). Point those nested builds' linker and compiler at the musl wrapper that `cargo-zigbuild` generates (the path is local to the cargo-zigbuild cache and version; rerun the musl wrapper build after upgrading cargo-zigbuild):
+
+```sh
+cargo-zigbuild build --target aarch64-unknown-linux-musl -p cakwe-agent   # generates the wrapper
+w=$(find ~/.cache/cargo-zigbuild -name 'zigcc-aarch64-unknown-linux-musl-*.sh' -print -quit)
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$w \
+  CC_aarch64_unknown_linux_musl=$w \
+  AR_aarch64_unknown_linux_musl="zig ar" \
+  cargo-zigbuild build --target aarch64-unknown-linux-gnu
+```
 
 ## License
 

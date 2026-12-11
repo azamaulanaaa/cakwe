@@ -2,11 +2,14 @@
 //!
 //! The supported hosts are Unix: KVM on Linux and HVF on macOS. Windows builds
 //! with a warning. Windows support is experimental. The VM boots under WHP on
-//! x86_64 and runs steps. Musl hosts build with
+//! x86_64 with the `windows-gnu` target and runs steps. The `windows-msvc`
+//! targets are unsupported. They have never been built. Whether libkrunfw
+//! works there is unknown.
+//! Musl hosts build with
 //! a warning: the default musl target is static, and static musl cannot load
-//! libkrunfw with `dlopen`. AArch64 Linux builds with a warning: the VM starts,
-//! but the guest control server never answers. No platform state stops the
-//! build; every non-tested state warns and proceeds.
+//! libkrunfw with `dlopen`. AArch64 Linux builds with a warning. The VM starts.
+//! The guest control server never answers. No platform state stops the build.
+//! Every non-tested state warns and proceeds.
 //!
 //! libkrunfw itself is not built or embedded here. The `cakwe` CLI owns the
 //! libkrunfw build and embedding. This crate loads the system library by
@@ -22,7 +25,7 @@ enum PlatformState {
     Tested,
     /// A library exists, but runtime support is not validated.
     Experimental,
-    /// A known runtime limitation; the build warns and proceeds.
+    /// A known runtime limitation. The build warns and proceeds.
     Blocked,
     /// No source build or runtime support is defined.
     Unsupported,
@@ -44,6 +47,8 @@ impl PlatformState {
 fn platform_state(target: &str) -> PlatformState {
     if target.contains("musl") {
         PlatformState::Blocked
+    } else if target.contains("windows") && target.contains("msvc") {
+        PlatformState::Unsupported
     } else if target.starts_with("x86_64-unknown-linux") {
         PlatformState::Tested
     } else if target.starts_with("aarch64-unknown-linux")
@@ -62,17 +67,25 @@ fn platform_note(state: PlatformState, target: &str) -> &'static str {
         PlatformState::Tested => "VM boot verified",
         PlatformState::Experimental => {
             if target.starts_with("aarch64-unknown-linux") {
-                "guest control server does not answer; build allowed for testing"
+                "guest control server does not answer"
             } else if target == "aarch64-apple-darwin" {
                 "no successful build or runtime test yet"
+            } else if target == "x86_64-pc-windows-gnu" {
+                "VM boots under WHP on x86_64 and runs steps (gnu target)"
             } else if target.contains("windows") {
-                "VM boots under WHP on x86_64 and runs steps"
+                "runtime untested"
             } else {
-                "Zig cross-build; runtime untested"
+                "runtime untested"
             }
         }
         PlatformState::Blocked => "static musl cannot load libkrunfw at runtime",
-        PlatformState::Unsupported => "no source build or runtime support",
+        PlatformState::Unsupported => {
+            if target.contains("msvc") {
+                "libkrunfw use on windows-msvc is unproven"
+            } else {
+                "no source build or runtime support"
+            }
+        }
     }
 }
 
