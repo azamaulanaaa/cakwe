@@ -833,8 +833,10 @@ impl MonitorAccumulator {
 
     /// Build and store the report for one step.
     ///
-    /// A missing before or after snapshot gives zero deltas for that side.
-    /// The peak values then keep the last known step peaks.
+    /// The report uses the before and after snapshots when both exist.
+    /// The report uses the first and last samples of the step when one snapshot does not exist.
+    /// The report gives zero deltas without step samples.
+    /// The peak values keep the last known step peaks.
     pub(crate) fn finish_step(
         &mut self,
         step_name: &str,
@@ -862,6 +864,96 @@ impl MonitorAccumulator {
             ),
             _ => (0, 0, 0),
         };
+        let paired_snapshots = before.is_some() && after.is_some();
+
+        // The fallback range reads the samples that the step recorded.
+        // The sampler samples join the main samples at the merge.
+        // The range starts at the step start time.
+        // The range ends at the last sample of the step.
+        let step_samples: Vec<&VmMonitorSample> = if paired_snapshots {
+            Vec::new()
+        } else {
+            self.samples
+                .iter()
+                .filter(|sample| {
+                    sample.step_name.as_deref() == Some(step_name)
+                        && self
+                            .current_step_started_at
+                            .is_none_or(|started_at| sample.received_at >= started_at)
+                })
+                .collect()
+        };
+        let mut fallback_cpu_seconds = Duration::ZERO;
+        let mut fallback_cpu_elapsed = Duration::ZERO;
+        for pair in step_samples.windows(2) {
+            let elapsed = pair[1]
+                .received_at
+                .saturating_duration_since(pair[0].received_at);
+            fallback_cpu_elapsed += elapsed;
+            let percent = pair[1].cpu_percent;
+            if percent.is_finite() && percent > 0.0 {
+                let busy_seconds = elapsed.as_secs_f64() * percent / 100.0;
+                if let Ok(busy) = Duration::try_from_secs_f64(busy_seconds) {
+                    fallback_cpu_seconds += busy;
+                }
+            }
+        }
+        let fallback_cpu_percent = if fallback_cpu_elapsed.is_zero() {
+            0.0
+        } else {
+            fallback_cpu_seconds.as_secs_f64() / fallback_cpu_elapsed.as_secs_f64() * 100.0
+        };
+        let (fallback_net_rx, fallback_net_tx, fallback_disk_read, fallback_disk_written) =
+            match (step_samples.first(), step_samples.last()) {
+                (Some(first), Some(last)) => (
+                    last.net_rx_total_bytes
+                        .saturating_sub(first.net_rx_total_bytes),
+                    last.net_tx_total_bytes
+                        .saturating_sub(first.net_tx_total_bytes),
+                    last.disk_read_total_bytes
+                        .saturating_sub(first.disk_read_total_bytes),
+                    last.disk_written_total_bytes
+                        .saturating_sub(first.disk_written_total_bytes),
+                ),
+                _ => (0, 0, 0, 0),
+            };
+        let fallback_mounts: Vec<MountStepReport> = if paired_snapshots {
+            Vec::new()
+        } else {
+            match (step_samples.first(), step_samples.last()) {
+                (Some(first), Some(last)) => last
+                    .mounts
+                    .iter()
+                    .map(|mount| {
+                        let first_used = first
+                            .mounts
+                            .iter()
+                            .find(|candidate| candidate.path == mount.path)
+                            .map_or(0, |candidate| candidate.used_bytes);
+                        let peak = self
+                            .step_mount_peaks
+                            .get(&mount.path)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(mount.used_bytes)
+                            .max(first_used);
+                        MountStepReport {
+                            path: mount.path.clone(),
+                            used_bytes: mount.used_bytes,
+                            peak_used_bytes: peak,
+                            delta_used_bytes: if step_samples.len() >= 2 {
+                                mount.used_bytes.saturating_sub(first_used)
+                            } else {
+                                0
+                            },
+                            total_bytes: mount.total_bytes,
+                            available_bytes: mount.available_bytes,
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
 
         let mut ram_peak = self.step_ram_peak_bytes;
         if let Some(taken) = before {
@@ -878,8 +970,18 @@ impl MonitorAccumulator {
                 None => &[],
             },
         };
-        let mut mounts = Vec::with_capacity(base_mounts.len());
+        // The sample fallback mounts replace the mounts from a single snapshot.
+        // One snapshot gives no mount delta.
+        // The samples give an approximate mount delta.
+        let mut mounts = if fallback_mounts.is_empty() {
+            Vec::with_capacity(base_mounts.len())
+        } else {
+            fallback_mounts
+        };
         for mount in base_mounts {
+            if !mounts.is_empty() {
+                break;
+            }
             let used = mount.total_bytes.saturating_sub(mount.free_bytes);
             let before_used = before.map_or(0, |taken| mount_used(&taken.snapshot, &mount.path));
             let peak = self
@@ -906,8 +1008,16 @@ impl MonitorAccumulator {
         let report = StepReport {
             step_name: step_name.to_owned(),
             time_taken,
-            cpu_seconds: ticks_to_duration(busy_delta, rate),
-            cpu_percent_avg: percent_from_deltas(busy_delta, total_delta),
+            cpu_seconds: if paired_snapshots {
+                ticks_to_duration(busy_delta, rate)
+            } else {
+                fallback_cpu_seconds
+            },
+            cpu_percent_avg: if paired_snapshots {
+                percent_from_deltas(busy_delta, total_delta)
+            } else {
+                fallback_cpu_percent
+            },
             cpu_peak_percent: self.step_cpu_peak_percent,
             ram_peak_bytes: ram_peak,
             net_rx_bytes: match (before, after) {
@@ -915,28 +1025,28 @@ impl MonitorAccumulator {
                     .snapshot
                     .net_rx_total_bytes()
                     .saturating_sub(before.snapshot.net_rx_total_bytes()),
-                _ => 0,
+                _ => fallback_net_rx,
             },
             net_tx_bytes: match (before, after) {
                 (Some(before), Some(after)) => after
                     .snapshot
                     .net_tx_total_bytes()
                     .saturating_sub(before.snapshot.net_tx_total_bytes()),
-                _ => 0,
+                _ => fallback_net_tx,
             },
             disk_read_bytes: match (before, after) {
                 (Some(before), Some(after)) => after
                     .snapshot
                     .disk_read_total_bytes()
                     .saturating_sub(before.snapshot.disk_read_total_bytes()),
-                _ => 0,
+                _ => fallback_disk_read,
             },
             disk_written_bytes: match (before, after) {
                 (Some(before), Some(after)) => after
                     .snapshot
                     .disk_written_total_bytes()
                     .saturating_sub(before.snapshot.disk_written_total_bytes()),
-                _ => 0,
+                _ => fallback_disk_written,
             },
             mounts,
         };
@@ -1297,6 +1407,43 @@ mod tests {
         assert_eq!(report.mounts.len(), 1);
         assert_eq!(report.mounts[0].delta_used_bytes, 4096 * 15);
         assert_eq!(report.mounts[0].peak_used_bytes, 4096 * 90);
+    }
+
+    #[test]
+    fn step_report_falls_back_to_step_samples() {
+        let start = base_time();
+        let mut monitor = MonitorAccumulator::new(start, allocation());
+        monitor.begin_step("build".to_owned(), start, vec!["/".to_owned()]);
+        monitor.record(snapshot(), start + Duration::from_secs(1));
+
+        let mut after_snap = snapshot();
+        after_snap.cpu.total_ticks = 2000;
+        after_snap.cpu.busy_ticks = 400;
+        after_snap.net[0].rx_bytes = 3000;
+        after_snap.net[0].tx_bytes = 5000;
+        after_snap.disks[0].sectors_read = 30;
+        after_snap.disks[0].sectors_written = 50;
+        after_snap.mounts[0].free_bytes = 4096 * 10;
+        monitor.record(after_snap, start + Duration::from_secs(3));
+
+        let report = monitor.finish_step("build", None, None, Duration::from_secs(4));
+
+        assert_eq!(report.disk_read_bytes, 20 * 512);
+        assert_eq!(report.disk_written_bytes, 30 * 512);
+        assert_eq!(report.net_rx_bytes, 2000);
+        assert_eq!(report.net_tx_bytes, 3000);
+        assert!(
+            report.cpu_seconds.abs_diff(Duration::from_millis(400)) < Duration::from_millis(1),
+            "cpu_seconds must cover the busy sample interval: {:?}",
+            report.cpu_seconds
+        );
+        assert!(
+            report.cpu_percent_avg > 19.9 && report.cpu_percent_avg < 20.1,
+            "cpu_percent_avg must match the busy sample: {}",
+            report.cpu_percent_avg
+        );
+        assert_eq!(report.mounts.len(), 1);
+        assert_eq!(report.mounts[0].delta_used_bytes, 4096 * 15);
     }
 
     #[test]

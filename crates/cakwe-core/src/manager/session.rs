@@ -476,7 +476,8 @@ impl VmSession {
     /// A sampler polls guest stats during the step run on a second control handle.
     /// The sampler stops and joins before the call returns.
     /// A failed snapshot never changes the step result.
-    /// The report keeps the last known values or zero values for a failed snapshot.
+    /// The report uses the step samples after a failed snapshot.
+    /// The report keeps zero values without step samples.
     /// # Errors
     ///
     /// Returns [`crate::Error::SessionStopped`] when the session has stopped.
@@ -763,6 +764,9 @@ fn reset_peaks_step() -> Step {
 ///
 /// The agent prints one JSON object to standard output.
 /// The host parses that byte stream as internal data transport.
+/// The fetch tries the primary controller first.
+/// The fetch retries on a fresh additional controller after a primary failure.
+/// The fetch does not retry on an additional controller when the caller cancelled the job.
 /// # Errors
 ///
 /// Returns [`crate::Error`] when the guest does not start the agent.
@@ -775,6 +779,35 @@ fn fetch_snapshot(
     paths: &[String],
     cancel: Option<&CancelToken>,
 ) -> Result<GuestSnapshot> {
+    match fetch_snapshot_with_primary_controller(vm, paths, cancel) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => {
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                Err(error)
+            } else {
+                match fetch_snapshot_with_additional_controller(vm, paths) {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(_) => Err(error),
+                }
+            }
+        }
+    }
+}
+
+/// Fetch one guest snapshot on the primary controller.
+///
+/// The caller uses an additional controller after a failure.
+/// # Errors
+///
+/// Returns [`crate::Error`] when the guest does not start the agent.
+/// Returns [`crate::Error`] when the agent output is not one JSON object.
+/// Returns [`crate::Error`] when the agent exits with an error code.
+/// Returns [`crate::Error`] when the VM stage fails.
+fn fetch_snapshot_with_primary_controller(
+    vm: &Vm,
+    paths: &[String],
+    cancel: Option<&CancelToken>,
+) -> Result<GuestSnapshot> {
     let result = agent_step(vm, &stats_step(paths), "monitor", cancel)?;
     if result.code != 0 || result.timed_out {
         return Err(Error::Guest(GuestError::MonitorSnapshotExit {
@@ -783,6 +816,30 @@ fn fetch_snapshot(
         }));
     }
     serde_json::from_slice(&result.stdout)
+        .map_err(|error| Error::Guest(GuestError::MonitorSnapshot(error)))
+}
+
+/// Fetch one guest snapshot on a fresh additional controller.
+///
+/// The sampler uses the same controller path during a step.
+/// The path works when the primary controller fetch fails.
+/// # Errors
+///
+/// Returns [`crate::Error`] when the additional controller cannot open.
+/// Returns [`crate::Error`] when the agent output is not one JSON object.
+/// Returns [`crate::Error`] when the agent exits with an error code.
+/// Returns [`crate::Error`] when the VM stage fails.
+fn fetch_snapshot_with_additional_controller(vm: &Vm, paths: &[String]) -> Result<GuestSnapshot> {
+    let controller = vm.open_additional_controller()?;
+    let exec_request = request(&command(&SessionEnv::default(), &stats_step(paths))?);
+    let capture = exec_capture_with(&controller, &exec_request, SAMPLE_TIMEOUT)?;
+    if capture.code != 0 || capture.timed_out {
+        return Err(Error::Guest(GuestError::MonitorSnapshotExit {
+            code: capture.code,
+            detail: detail(&capture.stderr),
+        }));
+    }
+    serde_json::from_slice(&capture.stdout)
         .map_err(|error| Error::Guest(GuestError::MonitorSnapshot(error)))
 }
 
