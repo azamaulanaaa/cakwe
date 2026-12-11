@@ -50,7 +50,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                     Some(pb::pull_image_event::Event::Completed(reply)) => {
                         let image = reply.image.ok_or_else(|| remote_missing("image"))?;
                         crate::line(format!(
-                            "pulled {} {} {} {}",
+                            "pulled image {} {} {} {}",
                             image.id,
                             image.reference,
                             image.platform,
@@ -577,7 +577,7 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
             )?;
             let volume = reply.volume.ok_or_else(|| remote_missing("volume"))?;
             crate::line(format!(
-                "created volume {name} ({} stored)",
+                "created volume {name} ({})",
                 crate::table::human_bytes(volume.stored_bytes)
             ))?;
             Ok(0)
@@ -643,15 +643,15 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
                         let extracted =
                             cakwe_disk::extract_tar_to_dir(std::fs::File::open(&tar_path)?, dir)?;
                         logging::emit_progress_finish(None);
+                        if done.skipped > 0 {
+                            logging::emit_export_skipped_warning(None, done.skipped);
+                        }
                         crate::line(format!(
                             "exported volume {name} to {} ({} entries, {})",
                             dir.display(),
                             extracted.entries(),
                             crate::table::human_bytes(extracted.bytes())
                         ))?;
-                        if done.skipped > 0 {
-                            logging::emit_export_skipped_warning(None, done.skipped);
-                        }
                         return Ok(0);
                     }
                     Some(pb::export_volume_event::Event::Error(info)) => {

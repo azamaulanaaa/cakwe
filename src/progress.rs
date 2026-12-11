@@ -76,6 +76,10 @@ struct State {
     queued: Option<QueuedState>,
     /// The queued display finished flag for this run.
     queued_done: bool,
+    /// The disk conversion start line was printed in a plain log.
+    disk_convert_announced: bool,
+    /// The export start line was printed in a plain log.
+    export_announced: bool,
 }
 
 /// The state of one queued admission wait.
@@ -1304,7 +1308,9 @@ fn event_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Stri
 /// Format the finished lines for one event.
 ///
 /// The function updates the base layer count for agent detection.
-/// It returns no lines for byte progress events.
+/// Snapshot byte progress returns a line. Disk convert and export
+/// return a line on the first event only. Layer byte progress
+/// returns no lines.
 fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<String> {
     match event {
         UiProgress::PullStarted { reference } => vec![format!(
@@ -1380,8 +1386,34 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 vec![layer_line(digest, "extract complete")]
             }
         }
-        UiProgress::DiskConvertProgress { .. } => Vec::new(),
-        UiProgress::ExportProgress { .. } => Vec::new(),
+        UiProgress::DiskConvertProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            if state.disk_convert_announced {
+                Vec::new()
+            } else {
+                state.disk_convert_announced = true;
+                vec![format!(
+                    "[cakwe] disk: converting {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            }
+        }
+        UiProgress::ExportProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            if state.export_announced {
+                Vec::new()
+            } else {
+                state.export_announced = true;
+                vec![format!(
+                    "[cakwe] export: exporting {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            }
+        }
         UiProgress::DiskStored {
             virtual_bytes,
             stored_bytes,
@@ -2079,6 +2111,36 @@ mod tests {
         assert!(
             renderer.captured_lines().is_empty(),
             "plain download progress must pin no line"
+        );
+    }
+
+    #[test]
+    fn the_first_convert_and_export_events_announce_in_plain_logs() {
+        let mut state = State::default();
+        let convert = UiProgress::DiskConvertProgress {
+            done_bytes: 50,
+            total_bytes: 100,
+        };
+        assert_eq!(
+            event_lines(&convert, &mut state, false),
+            ["[cakwe] disk: converting 50% 50B/100B"]
+        );
+        assert!(
+            event_lines(&convert, &mut state, false).is_empty(),
+            "the convert start line must print once"
+        );
+
+        let export = UiProgress::ExportProgress {
+            done_bytes: 1024,
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(&export, &mut state, false),
+            ["[cakwe] export: exporting 50% 1.00KiB/2.00KiB"]
+        );
+        assert!(
+            event_lines(&export, &mut state, false).is_empty(),
+            "the export start line must print once"
         );
     }
 

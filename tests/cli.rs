@@ -69,7 +69,7 @@ fn config_check_reads_a_configuration_from_stdin() -> TestResult {
     assert!(output.status.success(), "stderr: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("is a valid cakwe configuration."),
+        stdout.contains(": valid cakwe configuration"),
         "stdout: {stdout}"
     );
     Ok(())

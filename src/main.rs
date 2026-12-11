@@ -124,7 +124,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
                 None => cakwe.pull(image).await?,
             };
             line(format!(
-                "pulled {} {} {} {}",
+                "pulled image {} {} {} {}",
                 image.id,
                 image.reference,
                 image.platform,
@@ -175,10 +175,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Config { command } => match command {
             ConfigCommand::Check { file } => {
                 let _config = read_config(file).await?;
-                line(format!(
-                    "{} is a valid cakwe configuration.",
-                    file.display()
-                ))?;
+                line(format!("{}: valid cakwe configuration", file.display()))?;
                 Ok(0)
             }
             ConfigCommand::Fmt { check, files } => config_fmt(*check, files).await,
@@ -559,7 +556,7 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             };
             let volume = cakwe(cli)?.create_volume(&name, size).await?;
             line(format!(
-                "created volume {name} ({} stored)",
+                "created volume {name} ({})",
                 table::human_bytes(volume.stored_bytes)
             ))?;
             Ok(0)
@@ -586,15 +583,15 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             let manager = build_cakwe_with_progress(cli, true, logging::progress_sink(None))?;
             let exported = manager.export_volume(&name, dir).await?;
             logging::emit_progress_finish(None);
+            if exported.skipped > 0 {
+                logging::emit_export_skipped_warning(None, exported.skipped);
+            }
             line(format!(
                 "exported volume {name} to {} ({} entries, {})",
                 dir.display(),
                 exported.entries,
                 table::human_bytes(exported.bytes)
             ))?;
-            if exported.skipped > 0 {
-                logging::emit_export_skipped_warning(None, exported.skipped);
-            }
             Ok(0)
         }
     }
