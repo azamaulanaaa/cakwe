@@ -28,7 +28,7 @@ use object_store::local::LocalFileSystem;
 
 use crate::admission::{
     AdmissionMode, AdmissionPermit, AdmissionPolicy, AdmissionRequest, AdmissionScheduler,
-    QueuedSink, host_pressure_low,
+    CancelToken, QueuedSink, host_pressure_low,
 };
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
@@ -803,6 +803,7 @@ impl Cakwe {
                 Resources::default(),
                 first_index,
                 None,
+                None,
             )
             .await?;
         let attached_snapshots = snapshot::attach(
@@ -826,6 +827,7 @@ impl Cakwe {
                 resources: Resources::default(),
                 env: SessionEnv::default(),
                 admission: permit,
+                cancel: None,
             })
         })
         .await
@@ -871,12 +873,16 @@ impl Cakwe {
         resources: Resources,
         first_index: usize,
         on_queued: Option<QueuedSink>,
+        cancel: Option<&CancelToken>,
     ) -> Result<(
         AdmissionPermit,
         tempfile::TempDir,
         Vec<volume::AttachedVolume>,
     )> {
         loop {
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                return Err(Error::Cancelled);
+            }
             match self.prepare_volumes(requests, first_index).await {
                 Ok((directory, attached)) => return Ok((permit, directory, attached)),
                 Err(Error::Resource(ResourceError::VolumeBusy(_)))
@@ -890,7 +896,11 @@ impl Cakwe {
                         .collect();
                     permit = self
                         .admission
-                        .acquire(admission_request(resources, names), on_queued.clone())
+                        .acquire_cancellable(
+                            admission_request(resources, names),
+                            on_queued.clone(),
+                            cancel,
+                        )
                         .await?;
                 }
                 Err(error) => return Err(error),
@@ -910,6 +920,7 @@ impl Cakwe {
             resources,
             env,
             admission,
+            cancel,
         } = start;
         let upper = directory.path().join("upper.qcow2");
         let root = build_root(prepared, resources.disk_mib, &upper)?;
@@ -954,6 +965,7 @@ impl Cakwe {
                 snapshots,
                 lower_devices,
                 admission,
+                cancel,
             },
             env,
             prepared.workload.clone(),
@@ -1038,6 +1050,7 @@ impl Cakwe {
             on_output,
             on_queued,
             progress,
+            cancel,
         } = options;
         let progress = progress.unwrap_or_else(|| self.progress.clone());
 
@@ -1056,11 +1069,13 @@ impl Cakwe {
         });
         let permit = self
             .admission
-            .acquire(
+            .acquire_cancellable(
                 admission_request(job.resources, volume_names),
                 on_queued_sink.clone(),
+                cancel.as_ref(),
             )
             .await?;
+        check_cancelled(cancel.as_ref())?;
 
         let record = match image_id {
             Some(id) => image::load(&self.store, &id).await?,
@@ -1074,6 +1089,7 @@ impl Cakwe {
             }
         };
         let prepared = self.prepare_record(&record, &progress).await?;
+        check_cancelled(cancel.as_ref())?;
         let env = SessionEnv {
             image_env: Vec::new(),
             env: job.env.clone(),
@@ -1096,6 +1112,7 @@ impl Cakwe {
                 resources: job.resources,
                 permit,
                 requests,
+                cancel,
                 on_queued: on_queued_sink,
                 sinks: JobSinks {
                     on_step,
@@ -1130,6 +1147,7 @@ impl Cakwe {
             resources,
             permit,
             requests,
+            cancel,
             on_queued,
             sinks,
         } = request;
@@ -1138,8 +1156,16 @@ impl Cakwe {
         // against the free space on the cache filesystem here.
         // The check needs a safe statvfs call on each platform.
         let (permit, directory, attached) = self
-            .prepare_volumes_with_admission(permit, &requests, resources, first_index, on_queued)
+            .prepare_volumes_with_admission(
+                permit,
+                &requests,
+                resources,
+                first_index,
+                on_queued,
+                cancel.as_ref(),
+            )
             .await?;
+        check_cancelled(cancel.as_ref())?;
         let attached_snapshots = snapshot::attach(
             directory.path(),
             &snapshots,
@@ -1147,6 +1173,7 @@ impl Cakwe {
             &sinks.progress,
         )
         .await?;
+        check_cancelled(cancel.as_ref())?;
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -1161,6 +1188,7 @@ impl Cakwe {
                     resources,
                     env,
                     admission: permit,
+                    cancel,
                 },
                 &steps,
                 sinks,
@@ -1204,6 +1232,9 @@ impl Cakwe {
         let mut failed = false;
 
         for (position, step) in steps.iter().enumerate() {
+            if session.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
             current_step.store(index, Ordering::Relaxed);
             if let Some(on_step_start) = sinks.on_step_start.as_mut() {
@@ -1227,6 +1258,9 @@ impl Cakwe {
         let job_report = session.job_report();
 
         session.stop()?;
+        if session.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         if !failed {
             session.save_volumes()?;
         }
@@ -1243,6 +1277,18 @@ fn known_budget(budget: u32) -> Option<u32> {
         None
     } else {
         Some(budget)
+    }
+}
+
+/// Return [`Error::Cancelled`] when a cancel token is cancelled.
+///
+/// # Errors
+///
+/// Returns [`Error::Cancelled`] when `cancel` holds a cancelled token.
+fn check_cancelled(cancel: Option<&CancelToken>) -> Result<()> {
+    match cancel {
+        Some(token) if token.is_cancelled() => Err(Error::Cancelled),
+        _ => Ok(()),
     }
 }
 
@@ -1293,6 +1339,7 @@ pub struct RunOptions {
     on_output: Option<Box<dyn FnMut(StepOutputChunk) + Send>>,
     on_queued: Option<Box<dyn FnMut(String) + Send>>,
     progress: Option<Progress>,
+    cancel: Option<CancelToken>,
 }
 
 impl RunOptions {
@@ -1364,6 +1411,18 @@ impl RunOptions {
         self.on_queued = Some(Box::new(callback));
         self
     }
+
+    /// Cancel the run cooperatively when a holder cancels `token`.
+    ///
+    /// The run checks the token while admission waits, between
+    /// the setup phases, between steps, and during each guest
+    /// step. Cancellation kills the running guest step, stops
+    /// the session, and discards volume changes. The run then
+    /// returns [`crate::Error::Cancelled`]. The last call wins.
+    pub fn cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -1377,6 +1436,7 @@ impl std::fmt::Debug for RunOptions {
             .field("on_output", &self.on_output.is_some())
             .field("on_queued", &self.on_queued.is_some())
             .field("progress", &self.progress.is_some())
+            .field("cancel", &self.cancel.is_some())
             .finish()
     }
 }
@@ -1549,6 +1609,7 @@ struct ExecuteRequest {
     resources: Resources,
     permit: AdmissionPermit,
     requests: Vec<volume::VolumeRequest>,
+    cancel: Option<CancelToken>,
     on_queued: Option<QueuedSink>,
     sinks: JobSinks,
 }
@@ -1568,6 +1629,8 @@ struct SessionStart<'a> {
     env: SessionEnv,
     /// The admission permit for the session.
     admission: AdmissionPermit,
+    /// The cancel token for the session steps, when the caller set one.
+    cancel: Option<CancelToken>,
 }
 
 /// A builder for [`Cakwe`].
@@ -2071,6 +2134,31 @@ mod tests {
             result,
             Err(Error::Input(InputError::MissingImage))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_with_rejects_a_preset_cancel_token() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = Cakwe::builder()
+            .store_dir(root.path().join("objects"))
+            .cache_dir(root.path().join("cache"))
+            .build()?;
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let result = manager
+            .run_with(
+                &Job::new("alpine:3.22"),
+                RunOptions::new().cancel_token(cancel),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "a preset cancel flag must reject the run: {result:?}"
+        );
+        assert_eq!(manager.running_jobs(), 0);
         Ok(())
     }
 

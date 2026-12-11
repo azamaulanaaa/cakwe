@@ -8,12 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use cakwe_core::{AdmissionPolicy, Cakwe as CoreCakwe, ImageId, Progress, RunOptions, VolumeName};
+use cakwe_core::{
+    AdmissionPolicy, Cakwe as CoreCakwe, CancelToken, ImageId, Progress, RunOptions, VolumeName,
+};
 use cakwe_progress::SnapshotProgressThrottle;
 use cakwe_proto::pb;
 use cakwe_proto::{Cakwe as CakweService, CakweServer};
@@ -292,15 +294,23 @@ fn spawn_job_supervisor(
     image: String,
     parent: Span,
     started: Instant,
+    done: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let instrument_span = parent.clone();
     tokio::spawn(
         async move {
             let panic = match job.await {
-                Ok(()) => return,
-                Err(error) if error.is_cancelled() => return,
+                Ok(()) => {
+                    done.store(true, Ordering::SeqCst);
+                    return;
+                }
+                Err(error) if error.is_cancelled() => {
+                    done.store(true, Ordering::SeqCst);
+                    return;
+                }
                 Err(error) => error,
             };
+            done.store(true, Ordering::SeqCst);
             let detail = panic_detail(panic);
             logging::emit_rpc_finished(
                 "run_job",
@@ -358,15 +368,48 @@ impl Drop for LiveSlotGuard {
     }
 }
 
+/// How long a disconnected job may take to unwind on its own.
+///
+/// The cancel flag stops the guest step at once. The session then
+/// unmounts under the agent timeout and stops the VM under the
+/// shutdown timeout. One minute covers that cleanup with margin.
+/// Past the bound the grace watcher aborts the job task.
+const CANCEL_GRACE: Duration = Duration::from_secs(60);
+
+/// Abort one job task when its cleanup outlives [`CANCEL_GRACE`].
+///
+/// The watcher does nothing when the supervisor marked the job
+/// done within the grace bound.
+fn spawn_cancel_grace(abort: AbortHandle, done: Arc<AtomicBool>, span: Span, image: String) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        tokio::time::sleep(CANCEL_GRACE).await;
+        if done.load(Ordering::SeqCst) {
+            return;
+        }
+        logging::emit_job_cleanup_timeout(Some(&span), &image, CANCEL_GRACE.as_secs());
+        abort.abort();
+    });
+}
+
 /// The response stream for one run job.
 ///
-/// Drop aborts the job task when the client disconnects before a
-/// terminal event. The drop handler emits one cancelled RPC event.
+/// Drop sets the job cancel flag when the client disconnects
+/// before a terminal event, so the blocking session kills the
+/// guest step and unwinds on its own thread. The drop handler
+/// emits one cancelled RPC event. A grace watcher aborts the
+/// job task when the unwind outlives [`CANCEL_GRACE`].
 struct RunJobEventStream {
     /// The inner event stream from the job task channel.
     inner: ReceiverStream<std::result::Result<pb::RunJobEvent, Status>>,
-    /// The abort handle of the job task.
+    /// The abort handle of the job task, for the grace watcher.
     job_abort: AbortHandle,
+    /// The cancel token of the job task, shared with the run options.
+    cancel: CancelToken,
+    /// The done flag the supervisor sets when the job task ends.
+    job_done: Arc<AtomicBool>,
     /// The job image reference for the disconnect event.
     image: String,
     /// The stream delivered one terminal event or ended.
@@ -405,7 +448,6 @@ impl Drop for RunJobEventStream {
         if self.finished {
             return;
         }
-        self.job_abort.abort();
         logging::emit_rpc_finished(
             "run_job",
             Some(&self.image),
@@ -414,6 +456,13 @@ impl Drop for RunJobEventStream {
             "cancelled",
             "",
             "",
+        );
+        self.cancel.cancel();
+        spawn_cancel_grace(
+            self.job_abort.clone(),
+            self.job_done.clone(),
+            self.span.clone(),
+            self.image.clone(),
         );
     }
 }
@@ -792,6 +841,9 @@ impl CakweService for Service {
         let task_image = job_image.clone();
         let task_started = started;
         let progress_log_state = Arc::new(Mutex::new(logging::ProgressLogState::new()));
+        let cancel = CancelToken::new();
+        let job_cancel = cancel.clone();
+        let job_done = Arc::new(AtomicBool::new(false));
         let job_task = tokio::spawn(
             async move {
                 let _spool_dir = spool_dir;
@@ -947,6 +999,7 @@ impl CakweService for Service {
                                 };
                                 let _sent = queued_events.try_send(Ok(event));
                             })
+                            .cancel_token(job_cancel)
                             .progress(progress),
                     )
                     .await;
@@ -986,6 +1039,16 @@ impl CakweService for Service {
                             })),
                         }
                     }
+                    Err(cakwe_core::Error::Cancelled) => {
+                        // The stream drop handler already emitted the
+                        // cancelled RPC finish. This line records that
+                        // the session cleanup after it completed.
+                        logging::emit_job_cleanup_finished(Some(&inner_span));
+                        let error = Error::Core(cakwe_core::Error::Cancelled);
+                        pb::RunJobEvent {
+                            event: Some(pb::run_job_event::Event::Error(error_info(&error))),
+                        }
+                    }
                     Err(error) => {
                         let error = Error::Core(error);
                         logging::emit_rpc_finished(
@@ -1010,8 +1073,9 @@ impl CakweService for Service {
 
         // The supervisor observes the job task handle. The supervisor
         // emits a panic event and sends one coded error event.
-        // The stream drop handler aborts the job task and emits a
-        // cancelled event before one terminal event.
+        // The stream drop handler sets the cancel flag and emits a
+        // cancelled event. The grace watcher aborts the job task
+        // when its cleanup outlives the grace bound.
         let job_abort = job_task.abort_handle();
         let _supervisor = spawn_job_supervisor(
             job_task,
@@ -1019,11 +1083,14 @@ impl CakweService for Service {
             job_image.clone(),
             span.clone(),
             started,
+            job_done.clone(),
         );
 
         Ok(Response::new(RunJobEventStream {
             inner: ReceiverStream::new(receiver),
             job_abort,
+            cancel,
+            job_done,
             image: job_image,
             finished: false,
             span,
@@ -1749,7 +1816,10 @@ impl CakweService for Service {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    use cakwe_core::CancelToken;
 
     use cakwe_proto::pb;
     use tokio_stream::StreamExt as _;
@@ -1915,7 +1985,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_drop_aborts_the_job_task_before_a_terminal_event() {
+    fn stream_drop_sets_the_cancel_flag_before_a_terminal_event() {
         let runtime = test_runtime();
         assert!(runtime.is_some(), "the test runtime must build");
         let Some(runtime) = runtime else { return };
@@ -1923,12 +1993,18 @@ mod tests {
             let (sender, receiver) = tokio::sync::mpsc::channel::<
                 std::result::Result<pb::RunJobEvent, tonic::Status>,
             >(64);
-            let job = tokio::spawn(async {
-                std::future::pending::<()>().await;
+            let cancel = CancelToken::new();
+            let job_cancel = cancel.clone();
+            let job = tokio::spawn(async move {
+                while !job_cancel.is_cancelled() {
+                    tokio::task::yield_now().await;
+                }
             });
             let stream = RunJobEventStream {
                 inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
                 job_abort: job.abort_handle(),
+                cancel: cancel.clone(),
+                job_done: Arc::new(AtomicBool::new(false)),
                 image: "alpine".to_owned(),
                 finished: false,
                 span: tracing::Span::none(),
@@ -1936,12 +2012,16 @@ mod tests {
             };
             drop(stream);
             assert!(
+                cancel.is_cancelled(),
+                "the stream drop must cancel the token"
+            );
+            assert!(
                 wait_until_finished(&job).await,
                 "the job task must finish after the stream drops"
             );
             assert!(
-                matches!(job.await, Err(error) if error.is_cancelled()),
-                "the job task must be cancelled"
+                matches!(job.await, Ok(())),
+                "the job task must end by observing the flag, not by abort"
             );
             drop(sender);
         });
@@ -1959,9 +2039,12 @@ mod tests {
             let job = tokio::spawn(async {
                 std::future::pending::<()>().await;
             });
+            let cancel = CancelToken::new();
             let mut stream = RunJobEventStream {
                 inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
                 job_abort: job.abort_handle(),
+                cancel: cancel.clone(),
+                job_done: Arc::new(AtomicBool::new(false)),
                 image: "alpine".to_owned(),
                 finished: false,
                 span: tracing::Span::none(),
@@ -1985,6 +2068,10 @@ mod tests {
             assert!(
                 !job.is_finished(),
                 "the job task must keep the run after a terminal event"
+            );
+            assert!(
+                !cancel.is_cancelled(),
+                "a drop after a terminal event must not cancel the token"
             );
             job.abort();
             let _joined = job.await;
@@ -2011,6 +2098,7 @@ mod tests {
                 "alpine".to_owned(),
                 tracing::Span::none(),
                 std::time::Instant::now(),
+                Arc::new(AtomicBool::new(false)),
             );
             assert!(
                 wait_until_finished(&supervisor).await,

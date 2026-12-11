@@ -750,6 +750,42 @@ pub(crate) fn emit_job_queued(parent: Option<&Span>, reason: &str) {
     );
 }
 
+/// Emit one job cleanup finish notice.
+///
+/// The server emits the event when a job task ends after the
+/// client cancel flag stopped the run. The cancelled RPC finish
+/// line comes first; this event records that the session cleanup
+/// completed and its volume locks are released.
+pub(crate) fn emit_job_cleanup_finished(parent: Option<&Span>) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "job_cleanup_finished",
+        target: SERVER_TARGET,
+        parent: parent,
+        "job_cleanup_finished"
+    );
+}
+
+/// Emit one job cleanup timeout warning.
+///
+/// The server emits the event when the grace watcher aborts a
+/// job task that did not finish after the client disconnected.
+/// The blocking session may still unwind on its own thread; the
+/// event records that the server stopped waiting for it.
+pub(crate) fn emit_job_cleanup_timeout(parent: Option<&Span>, image: &str, grace_secs: u64) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::warn!(
+        name: "job_cleanup_timeout",
+        target: SERVER_TARGET,
+        parent: parent,
+        image = %sanitize(image),
+        grace_secs = grace_secs,
+        "job_cleanup_timeout"
+    );
+}
+
 /// Emit the start of one snapshot spool receive on the server.
 pub(crate) fn emit_snapshot_spool_started(parent: Option<&Span>, snapshot_id: &str, target: &str) {
     let none = Span::none();

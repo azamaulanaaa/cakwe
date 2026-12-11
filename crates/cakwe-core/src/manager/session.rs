@@ -9,7 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cakwe_vm::{
-    ExecCapture, ExecRequest, OutputStream as VmOutputStream, Vm, VmState, exec_capture_with,
+    CaptureOptions, ExecCapture, ExecRequest, OutputStream as VmOutputStream, Vm, VmState,
+    exec_capture_with,
 };
 
 use super::Workload;
@@ -17,6 +18,7 @@ use super::agent;
 use super::emulator::BinfmtRegistration;
 use super::snapshot::{self, AttachedSnapshot};
 use super::volume::{self, AttachedVolume};
+use crate::admission::CancelToken;
 use crate::error::{Error, GuestError, HostError, InputError, Result};
 use crate::job::{OutputStream, Step, StepResult, VolumeMount};
 use crate::monitoring::{
@@ -114,6 +116,8 @@ pub struct VmSession {
     last_emitted_key: Option<SampleLineKey>,
     _directory: tempfile::TempDir,
     _admission: crate::admission::AdmissionPermit,
+    /// The cancel token for the steps of this session, when set.
+    cancel: Option<CancelToken>,
 }
 
 /// The disks attached to one session.
@@ -131,6 +135,8 @@ pub(crate) struct SessionDisks {
     pub(crate) lower_devices: Vec<String>,
     /// The admission permit for the session.
     pub(crate) admission: crate::admission::AdmissionPermit,
+    /// The cancel token for the session steps, when the caller set one.
+    pub(crate) cancel: Option<CancelToken>,
 }
 
 impl VmSession {
@@ -155,6 +161,7 @@ impl VmSession {
             snapshots,
             lower_devices,
             admission,
+            cancel,
         } = disks;
         // Check the image and session layers here. A job with no steps
         // then still reports an invalid name or value instead of a silent
@@ -202,19 +209,20 @@ impl VmSession {
             last_emitted_key: None,
             _directory: directory,
             _admission: admission,
+            cancel,
         };
         session.monitor.set_host_disks(host_starts);
         // Compose the root first. The guest boots the blank upper disk.
         // The lower disks are not visible until the agent pivots to the
         // merged root. Every later agent command runs in the merge.
         if let Some(vm) = session.vm.as_ref() {
-            compose_root(vm, &lower_devices)?;
+            compose_root(vm, &lower_devices, session.cancel.as_ref())?;
         }
         if let (Workload::Emulated(registration), Some(vm)) = (&workload, session.vm.as_ref()) {
-            register_binfmt(vm, registration)?;
+            register_binfmt(vm, registration, session.cancel.as_ref())?;
         }
         if let Some(vm) = session.vm.as_ref() {
-            let _ = agent_step(vm, &reset_peaks_step(), "monitor");
+            let _ = agent_step(vm, &reset_peaks_step(), "monitor", session.cancel.as_ref());
         }
         session.mount_snapshots()?;
         session.mount_job_volumes()?;
@@ -245,15 +253,16 @@ impl VmSession {
                 vm,
                 &volume::mount_step(attached, mount),
                 mount.volume.as_str(),
+                self.cancel.as_ref(),
             ) {
                 Ok(result) => result,
                 Err(error) => {
-                    let _ = unmount_all(vm, &mounted);
+                    let _ = unmount_all(vm, &mounted, self.cancel.as_ref());
                     return Err(error);
                 }
             };
             if result.code != 0 {
-                let _ = unmount_all(vm, &mounted);
+                let _ = unmount_all(vm, &mounted, self.cancel.as_ref());
                 return Err(mount_error(mount, &result));
             }
             mounted.push(mount);
@@ -275,7 +284,7 @@ impl VmSession {
         };
 
         let mounted: Vec<&VolumeMount> = self.job_volumes.iter().collect();
-        unmount_all(vm, &mounted)
+        unmount_all(vm, &mounted, self.cancel.as_ref())
     }
 
     /// Mount every attached snapshot for the session.
@@ -288,18 +297,22 @@ impl VmSession {
 
         let mut mounted: Vec<&AttachedSnapshot> = Vec::with_capacity(self.snapshots.len());
         for entry in &self.snapshots {
-            let result =
-                match agent_step(vm, &snapshot::mount_step(entry), entry.mount.path.as_str()) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        // Keep the mount error. Cleanup is best effort here.
-                        let _ = unmount_snapshots_all(vm, &mounted);
-                        return Err(error);
-                    }
-                };
+            let result = match agent_step(
+                vm,
+                &snapshot::mount_step(entry),
+                entry.mount.path.as_str(),
+                self.cancel.as_ref(),
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    // Keep the mount error. Cleanup is best effort here.
+                    let _ = unmount_snapshots_all(vm, &mounted, self.cancel.as_ref());
+                    return Err(error);
+                }
+            };
 
             if result.code != 0 {
-                let _ = unmount_snapshots_all(vm, &mounted);
+                let _ = unmount_snapshots_all(vm, &mounted, self.cancel.as_ref());
                 return Err(snapshot_mount_error(entry, &result));
             }
             mounted.push(entry);
@@ -326,6 +339,7 @@ impl VmSession {
                 vm,
                 &snapshot::unmount_step(entry),
                 entry.mount.path.as_str(),
+                self.cancel.as_ref(),
             ) {
                 Ok(result) if result.code == 0 => {}
                 Ok(result) => {
@@ -355,6 +369,13 @@ impl VmSession {
     /// Return the image that the VM booted.
     pub fn image_id(&self) -> &ImageId {
         &self.image
+    }
+
+    /// Return `true` when a holder cancelled the token.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
     }
 
     /// Return the current state.
@@ -397,7 +418,7 @@ impl VmSession {
                 paths.push(path.clone());
             }
         }
-        let snapshot = fetch_snapshot(vm, &paths)?;
+        let snapshot = fetch_snapshot(vm, &paths, self.cancel.as_ref())?;
         let sample = self.monitor.record(snapshot, Instant::now());
         emit_sample(&self.sample_sink, &mut self.last_emitted_key, &sample);
         Ok(sample)
@@ -468,12 +489,16 @@ impl VmSession {
     /// Returns [`crate::Error`] when the guest does not start the agent.
     /// Returns [`crate::Error`] when the guest cannot mount a volume.
     /// Returns [`crate::Error`] when the guest cannot unmount a volume.
+    /// Returns [`crate::Error::Cancelled`] when a holder cancelled the token.
     /// Returns [`crate::Error`] when a file operation fails.
     /// Returns [`crate::Error`] when the VM stage fails.
     /// Returns [`crate::Error`] when an output reader thread stops early.
     pub fn exec(&mut self, step: &Step) -> Result<StepResult> {
         let step_started_at = Instant::now();
         let vm = self.vm.as_ref().ok_or(Error::SessionStopped)?;
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
 
         // Build the command before the mounts. An invalid variable name or
         // value then fails the step without a mount or unmount cycle.
@@ -518,7 +543,7 @@ impl VmSession {
         }
         self.monitor
             .begin_step(step.label().to_owned(), step_started_at, paths.clone());
-        let before = match fetch_snapshot(vm, &paths) {
+        let before = match fetch_snapshot(vm, &paths, self.cancel.as_ref()) {
             Ok(snapshot) => {
                 let taken = TakenSnapshot {
                     snapshot,
@@ -538,16 +563,17 @@ impl VmSession {
                 vm,
                 &volume::mount_step(attached, mount),
                 mount.volume.as_str(),
+                self.cancel.as_ref(),
             ) {
                 Ok(result) => result,
                 Err(error) => {
-                    let _ = unmount_all(vm, &mounted);
+                    let _ = unmount_all(vm, &mounted, self.cancel.as_ref());
                     self.monitor.clear_current_step();
                     return Err(error);
                 }
             };
             if result.code != 0 {
-                let _ = unmount_all(vm, &mounted);
+                let _ = unmount_all(vm, &mounted, self.cancel.as_ref());
                 self.monitor.clear_current_step();
                 return Err(mount_error(mount, &result));
             }
@@ -563,14 +589,20 @@ impl VmSession {
             step.label().to_owned(),
             step_started_at,
         );
-        let result = run_step(vm, step, &command, self.output_sink.as_ref());
+        let result = run_step(
+            vm,
+            step,
+            &command,
+            self.output_sink.as_ref(),
+            self.cancel.as_ref(),
+        );
         stop_sampler(sampler, &mut self.monitor);
         self.last_emitted_key = self.monitor.samples().last().map(sample_line_key);
 
         // The after snapshot runs while the step mounts stay mounted.
         // A failed after snapshot keeps the step result.
         let after = if result.is_ok() {
-            match fetch_snapshot(vm, &paths) {
+            match fetch_snapshot(vm, &paths, self.cancel.as_ref()) {
                 Ok(snapshot) => {
                     let taken = TakenSnapshot {
                         snapshot,
@@ -587,7 +619,7 @@ impl VmSession {
             None
         };
 
-        let unmounted = unmount_all(vm, &mounted);
+        let unmounted = unmount_all(vm, &mounted, self.cancel.as_ref());
 
         if matches!((&result, &unmounted), (Ok(_), Ok(()))) {
             let time_taken = step_started_at.elapsed();
@@ -681,11 +713,16 @@ impl VmSession {
 }
 
 /// Unmount every volume in reverse order, returning the first failure.
-fn unmount_all(vm: &Vm, mounted: &[&VolumeMount]) -> Result<()> {
+fn unmount_all(vm: &Vm, mounted: &[&VolumeMount], cancel: Option<&CancelToken>) -> Result<()> {
     let mut failure = None;
 
     for mount in mounted.iter().rev().copied() {
-        match agent_step(vm, &volume::unmount_step(mount), mount.volume.as_str()) {
+        match agent_step(
+            vm,
+            &volume::unmount_step(mount),
+            mount.volume.as_str(),
+            cancel,
+        ) {
             Ok(result) if result.code == 0 => {}
             Ok(result) => {
                 if failure.is_none() {
@@ -733,8 +770,12 @@ fn reset_peaks_step() -> Step {
 /// Returns [`crate::Error`] when the agent exits with an error code.
 /// Returns [`crate::Error`] when the VM stage fails.
 /// Returns [`crate::Error`] when an output reader thread stops early.
-fn fetch_snapshot(vm: &Vm, paths: &[String]) -> Result<GuestSnapshot> {
-    let result = agent_step(vm, &stats_step(paths), "monitor")?;
+fn fetch_snapshot(
+    vm: &Vm,
+    paths: &[String],
+    cancel: Option<&CancelToken>,
+) -> Result<GuestSnapshot> {
+    let result = agent_step(vm, &stats_step(paths), "monitor", cancel)?;
     if result.code != 0 || result.timed_out {
         return Err(Error::Guest(GuestError::MonitorSnapshotExit {
             code: result.code,
@@ -878,7 +919,11 @@ fn stop_sampler(sampler: Option<Sampler>, monitor: &mut MonitorAccumulator) {
 /// The agent mounts `binfmt_misc` when it is missing and writes the entry for
 /// the target. The entry pins the interpreter, so the guest keeps the exact
 /// binary that the base disk injected.
-fn register_binfmt(vm: &Vm, registration: &BinfmtRegistration) -> Result<()> {
+fn register_binfmt(
+    vm: &Vm,
+    registration: &BinfmtRegistration,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     let step = Step::new(agent::PATH)
         .arg("binfmt")
         .arg("register")
@@ -886,7 +931,7 @@ fn register_binfmt(vm: &Vm, registration: &BinfmtRegistration) -> Result<()> {
         .arg(registration.magic.as_str())
         .arg(registration.mask.as_str())
         .arg(registration.guest_path.as_str());
-    let result = agent_step(vm, &step, "emulation")?;
+    let result = agent_step(vm, &step, "emulation", cancel)?;
     if result.code == 0 {
         return Ok(());
     }
@@ -901,17 +946,25 @@ fn register_binfmt(vm: &Vm, registration: &BinfmtRegistration) -> Result<()> {
 ///
 /// A timeout is a [`StepResult`] with `timed_out` set, not an error. An error
 /// here means the guest did not start the process.
-fn agent_step(vm: &Vm, step: &Step, disk: &str) -> Result<StepResult> {
+fn agent_step(
+    vm: &Vm,
+    step: &Step,
+    disk: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<StepResult> {
     // Agent steps carry no variables of their own. The empty session layer
     // keeps this path identical to a step with no job variables: the agent
     // receives only the default `PATH`.
     let command = command(&SessionEnv::default(), step)?;
-    run_step(vm, step, &command, None).map_err(|error| {
-        Error::Guest(GuestError::AgentNotStarted {
+    run_step(vm, step, &command, None, cancel).map_err(|error| match error {
+        // Cancellation is not an agent start failure. Keep it so the
+        // caller can tell a stopped job from a failed agent command.
+        Error::Cancelled => Error::Cancelled,
+        error => Error::Guest(GuestError::AgentNotStarted {
             disk: disk.to_owned(),
             program: step.program.clone(),
             source: vm_error_source(error),
-        })
+        }),
     })
 }
 
@@ -933,14 +986,14 @@ fn vm_error_source(error: Error) -> cakwe_vm::Error {
 /// mounts overlayfs with the boot root as the upper filesystem. Then
 /// the agent pivots to the merged root. The call runs before every
 /// other agent command of the session.
-fn compose_root(vm: &Vm, lower_devices: &[String]) -> Result<()> {
+fn compose_root(vm: &Vm, lower_devices: &[String], cancel: Option<&CancelToken>) -> Result<()> {
     let mut step = Step::new(agent::PATH).arg("compose-root");
     for device in lower_devices {
         step = step.arg("--lower").arg(device);
     }
     let step = step.timeout(volume::TOOL_TIMEOUT);
 
-    let result = agent_step(vm, &step, "root")?;
+    let result = agent_step(vm, &step, "root", cancel)?;
     if result.code == 0 {
         Ok(())
     } else {
@@ -972,7 +1025,11 @@ fn unmount_error(mount: &VolumeMount, result: &StepResult) -> Error {
 }
 
 /// Unmount every snapshot in reverse order, returning the first failure.
-fn unmount_snapshots_all(vm: &Vm, mounted: &[&AttachedSnapshot]) -> Result<()> {
+fn unmount_snapshots_all(
+    vm: &Vm,
+    mounted: &[&AttachedSnapshot],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     let mut failure = None;
 
     for entry in mounted.iter().rev().copied() {
@@ -980,6 +1037,7 @@ fn unmount_snapshots_all(vm: &Vm, mounted: &[&AttachedSnapshot]) -> Result<()> {
             vm,
             &snapshot::unmount_step(entry),
             entry.mount.path.as_str(),
+            cancel,
         ) {
             Ok(result) if result.code == 0 => {}
             Ok(result) => {
@@ -1067,12 +1125,23 @@ fn run_step(
     step: &Step,
     command: &Command,
     sink: Option<&OutputSink>,
+    cancel: Option<&CancelToken>,
 ) -> Result<StepResult> {
     let request = request(command);
+    let mut options = CaptureOptions::new();
+    if let Some(timeout) = step.timeout {
+        options = options.timeout(timeout);
+    }
+    if let Some(token) = cancel {
+        options = options.cancel(token.atomic());
+    }
     let capture = match sink {
-        Some(sink) => run_step_streaming(vm, &request, step.timeout, sink)?,
-        None => vm.exec_capture_with_output(&request, step.timeout, None)?,
+        Some(sink) => run_step_streaming(vm, &request, options, sink)?,
+        None => vm.exec_capture_with_output(&request, options)?,
     };
+    if capture.cancelled {
+        return Err(Error::Cancelled);
+    }
 
     Ok(StepResult {
         program: step.program.clone(),
@@ -1096,7 +1165,7 @@ fn run_step(
 fn run_step_streaming(
     vm: &Vm,
     request: &ExecRequest,
-    timeout: Option<Duration>,
+    options: CaptureOptions<'_>,
     sink: &OutputSink,
 ) -> Result<ExecCapture> {
     let (sender, receiver) =
@@ -1110,8 +1179,9 @@ fn run_step_streaming(
     };
     drop(sender);
 
+    let options = options.sink(vm_sink);
     std::thread::scope(|scope| -> Result<ExecCapture> {
-        let handle = scope.spawn(|| vm.exec_capture_with_output(request, timeout, Some(vm_sink)));
+        let handle = scope.spawn(|| vm.exec_capture_with_output(request, options));
         forward_output_chunks(receiver, || handle.is_finished(), sink);
         match handle.join() {
             Ok(result) => Ok(result?),

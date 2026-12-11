@@ -6,6 +6,7 @@
 //! A holder releases all resources on drop.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -20,6 +21,43 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The sink that receives one queued reason for one job.
 pub(crate) type QueuedSink = Arc<Mutex<Option<Box<dyn FnMut(String) + Send>>>>;
+
+/// A shared flag that cancels one job run cooperatively.
+///
+/// The caller clones the token into the run. Any holder calls
+/// [`cancel`](CancelToken::cancel) to stop the run: admission
+/// waits end, the running guest step is killed, and the run
+/// returns [`Error::Cancelled`]. Clones share one flag.
+#[derive(Clone, Debug)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    /// Create a token with the flag cleared.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Set the flag. Every clone observes the cancellation.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Return `true` when a holder set the flag.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Return the shared flag for the guest exec wait.
+    pub(crate) fn atomic(&self) -> &AtomicBool {
+        &self.0
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// How admission treats a job that does not fit now.
 ///
@@ -335,6 +373,30 @@ impl AdmissionScheduler {
         request: AdmissionRequest,
         on_wait: Option<QueuedSink>,
     ) -> Result<AdmissionPermit> {
+        self.acquire_cancellable(request, on_wait, None).await
+    }
+
+    /// Acquire one permit like [`acquire`](Self::acquire), unless
+    /// `cancel` is set first.
+    ///
+    /// A set flag returns [`Error::Cancelled`] at once in FailFast
+    /// mode, and at the next poll in Wait mode. The queued waiter
+    /// leaves the queue when the call returns the error.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] when the job exceeds the host budget.
+    /// Returns [`crate::Error`] when the queue is full.
+    /// Returns [`crate::Error`] in FailFast mode when the job does not fit.
+    /// Returns [`Error::Cancelled`] when `cancel` is set.
+    pub(crate) async fn acquire_cancellable(
+        self: &Arc<Self>,
+        request: AdmissionRequest,
+        on_wait: Option<QueuedSink>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<AdmissionPermit> {
+        if cancel.is_some_and(|token| token.is_cancelled()) {
+            return Err(Error::Cancelled);
+        }
         if self.policy.mode == AdmissionMode::Unlimited {
             return Ok(AdmissionPermit::empty());
         }
@@ -347,7 +409,7 @@ impl AdmissionScheduler {
             }));
         }
         match self.policy.mode {
-            AdmissionMode::Wait => self.acquire_wait(request, on_wait).await,
+            AdmissionMode::Wait => self.acquire_wait(request, on_wait, cancel).await,
             AdmissionMode::FailFast => self.acquire_fail_fast(&request),
             AdmissionMode::Unlimited => Ok(AdmissionPermit::empty()),
         }
@@ -395,12 +457,18 @@ impl AdmissionScheduler {
         self: &Arc<Self>,
         request: AdmissionRequest,
         on_wait: Option<QueuedSink>,
+        cancel: Option<&CancelToken>,
     ) -> Result<AdmissionPermit> {
         let mut guard: Option<WaiterGuard> = None;
         let mut waited = false;
         let mut reported = false;
 
         loop {
+            // Dropping the guard on this return removes the waiter
+            // and releases a granted reservation.
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                return Err(Error::Cancelled);
+            }
             let notified = self.notify.notified();
             tokio::pin!(notified);
             let low_pressure = waited && self.pressure_low(&request);
@@ -793,7 +861,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use super::{AdmissionMode, AdmissionPolicy, AdmissionRequest, AdmissionScheduler, HostInfo};
+    use super::{
+        AdmissionMode, AdmissionPolicy, AdmissionRequest, AdmissionScheduler, CancelToken, HostInfo,
+    };
     use crate::error::{Error, ResourceError};
     use crate::resource::VolumeName;
 
@@ -935,6 +1005,45 @@ mod tests {
         drop(holder);
         let permit = tokio::time::timeout(Duration::from_secs(5), waiter).await???;
         assert_eq!(scheduler.counts(), (1, 0));
+        drop(permit);
+        assert_eq!(scheduler.counts(), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_leaves_the_queue() -> Result<(), Box<dyn std::error::Error>> {
+        let scheduler = scheduler(AdmissionPolicy::new());
+        let holder = scheduler
+            .acquire(request(1, 1024, &["cache"]), None)
+            .await?;
+
+        let cancel = CancelToken::new();
+        let waiting = Arc::clone(&scheduler);
+        let waiter_cancel = cancel.clone();
+        let waiter = tokio::spawn(async move {
+            waiting
+                .acquire_cancellable(request(1, 1024, &["cache"]), None, Some(&waiter_cancel))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(scheduler.counts(), (1, 1));
+
+        cancel.cancel();
+        let permit_result = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the cancelled waiter must end")
+            .expect("the waiter task must not panic");
+        assert!(
+            matches!(permit_result, Err(Error::Cancelled)),
+            "the cancelled waiter must fail as cancelled: {permit_result:?}"
+        );
+        assert_eq!(scheduler.counts(), (1, 0));
+
+        drop(holder);
+        assert_eq!(scheduler.counts(), (0, 0));
+        let permit = scheduler
+            .acquire(request(1, 1024, &["cache"]), None)
+            .await?;
         drop(permit);
         assert_eq!(scheduler.counts(), (0, 0));
         Ok(())

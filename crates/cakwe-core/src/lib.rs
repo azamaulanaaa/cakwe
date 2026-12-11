@@ -192,7 +192,7 @@ mod manager;
 mod monitoring;
 mod resource;
 
-pub use admission::{AdmissionMode, AdmissionPolicy};
+pub use admission::{AdmissionMode, AdmissionPolicy, CancelToken};
 pub use cakwe_disk::GROUP_ALIGN;
 pub use cakwe_image::{Platform, WorkloadError};
 pub use cakwe_progress::{Progress, ProgressEvent};

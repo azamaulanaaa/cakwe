@@ -161,8 +161,8 @@ pub use krun_init_blob::ControlError as ControllerError;
 pub use krun_init_blob::Controller;
 pub use state::VmState;
 pub use vm::{
-    ExecCapture, GuestExit, GuestProcess, Signaler, Vm, exec_capture_with,
-    exec_capture_with_output, run,
+    CaptureOptions, ExecCapture, GuestExit, GuestProcess, Signaler, Vm, WaitOptions,
+    exec_capture_with, exec_capture_with_output, run,
 };
 #[cfg(windows)]
 pub use winclient::ControlError as ControllerError;

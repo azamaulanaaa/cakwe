@@ -32,6 +32,13 @@ pub enum Error {
     /// The VM session stopped.
     #[error("the VM session stopped")]
     SessionStopped,
+    /// The caller cancelled the job before it finished.
+    ///
+    /// The job stops at the next cancellation check. A running
+    /// guest step is killed, the session is torn down, and volume
+    /// changes are discarded.
+    #[error("the caller cancelled the job")]
+    Cancelled,
 }
 
 /// Invalid caller input.
@@ -403,6 +410,7 @@ impl Error {
             Self::Host(error) => error.code(),
             Self::Guest(error) => error.code(),
             Self::SessionStopped => "core.session_stopped",
+            Self::Cancelled => "core.cancelled",
         }
     }
 }

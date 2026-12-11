@@ -34,6 +34,11 @@ pub(crate) const SIGTERM: i32 = 15;
 /// How long to wait between startup status checks.
 const STARTUP_POLL: Duration = Duration::from_millis(2);
 
+/// How long one cancellable wait sleeps before it rechecks the
+/// deadline and the cancel flag. Short sleeps keep cancellation
+/// prompt without busy-waiting on the completion channel.
+const WAIT_POLL: Duration = Duration::from_millis(50);
+
 /// A running job VM.
 ///
 /// The VM runs in a supervised worker process. The parent owns the worker's
@@ -263,9 +268,13 @@ impl Vm {
 
     /// Run `request` and capture the exit code and the stdio.
     ///
-    /// The sink in `sink` receives each kept chunk during the run.
-    /// A value of `None` disables the sink. The timeout in `timeout`
-    /// bounds the wait. A value of `None` waits without a deadline.
+    /// The options bound the wait and select the output sink. A
+    /// deadline expiry or a set cancel flag kills the guest
+    /// process with `SIGKILL`; the capture then reports
+    /// [`ExecCapture::timed_out`] or [`ExecCapture::cancelled`].
+    /// Descendants of a killed process are not signalled, so a
+    /// shell that already forked a child can leave that child
+    /// running; the VM remains the backstop for cleanup.
     /// # Errors
     ///
     /// Returns [`crate::Error::InvalidState`] when the VM is not running.
@@ -275,11 +284,10 @@ impl Vm {
     pub fn exec_capture_with_output(
         &self,
         request: &ExecRequest,
-        timeout: Option<Duration>,
-        sink: Option<OutputSink>,
+        options: CaptureOptions<'_>,
     ) -> Result<ExecCapture> {
         self.ensure(VmState::Running, "running")?;
-        exec_capture_with_output(&self.controller, request, timeout, sink)
+        exec_capture_with_output(&self.controller, request, options)
     }
 
     /// Deliver `signal` to the guest's idle workload.
@@ -708,6 +716,27 @@ impl GuestProcess {
     /// Returns [`crate::Error::Control`] when the guest control channel fails.
     /// Returns [`crate::Error::WaitTaskEnded`] when the wait task ends without a status.
     pub fn wait_timeout(self, timeout: Duration) -> Result<GuestExit> {
+        self.wait_with_options(WaitOptions::new().timeout(timeout))
+    }
+
+    /// Relay stdio and wait for the process under `options`.
+    ///
+    /// The process receives `SIGKILL` when the deadline in
+    /// `options` expires or when the caller sets the cancel flag
+    /// in `options`. Its descendants are not signalled, so a
+    /// shell that already forked a child can leave that child
+    /// running; the VM remains the backstop for cleanup.
+    ///
+    /// The function consumes the process: after a kill the guest
+    /// process is gone and cannot be waited for again.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::Error::InvalidSignal`] when the kill signal is outside 0 to 255.
+    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// Returns [`crate::Error::WaitTaskEnded`] when the wait task ends without a status.
+    pub fn wait_with_options(self, options: WaitOptions<'_>) -> Result<GuestExit> {
         if self.waited {
             return Err(Error::AlreadyWaited);
         }
@@ -738,22 +767,36 @@ impl GuestProcess {
             let _ = sender.send(result);
         });
 
-        match receiver.recv_timeout(timeout) {
-            Ok(result) => Ok(GuestExit::Exited(result?)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // The process may have exited between the deadline and the
-                // kill. Prefer its real exit code over an ESRCH failure.
-                if let Ok(result) = receiver.try_recv() {
-                    return Ok(GuestExit::Exited(result?));
+        let started = Instant::now();
+        loop {
+            match receiver.recv_timeout(options.slice(started)) {
+                Ok(result) => return Ok(GuestExit::Exited(result?)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // The process may have exited between the check and
+                    // the kill. Prefer its real exit code over an ESRCH
+                    // failure.
+                    if let Ok(result) = receiver.try_recv() {
+                        return Ok(GuestExit::Exited(result?));
+                    }
+                    let cancelled = options.is_cancelled();
+                    let expired = options.is_expired(started);
+                    if cancelled || expired {
+                        signaler.kill()?;
+                        let result = receiver.recv().map_err(Error::WaitTaskEnded)?;
+                        return Ok(if cancelled {
+                            GuestExit::Cancelled(result?)
+                        } else {
+                            GuestExit::TimedOut(result?)
+                        });
+                    }
                 }
-                signaler.kill()?;
-                let result = receiver.recv().map_err(Error::WaitTaskEnded)?;
-                Ok(GuestExit::TimedOut(result?))
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return match receiver.recv() {
+                        Err(source) => Err(Error::WaitTaskEnded(source)),
+                        Ok(result) => Ok(GuestExit::Exited(result?)),
+                    };
+                }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match receiver.recv() {
-                Err(source) => Err(Error::WaitTaskEnded(source)),
-                Ok(result) => Ok(GuestExit::Exited(result?)),
-            },
         }
     }
 }
@@ -766,6 +809,11 @@ pub struct ExecCapture {
     pub code: i32,
     /// Return `true` when the deadline expired.
     pub timed_out: bool,
+    /// Return `true` when the caller cancelled the wait.
+    ///
+    /// The capture holds the output produced before the kill. The
+    /// code is the killed process exit code.
+    pub cancelled: bool,
     /// The captured standard output.
     pub stdout: Vec<u8>,
     /// The captured standard error.
@@ -774,6 +822,99 @@ pub struct ExecCapture {
     pub stdout_truncated: bool,
     /// The run dropped standard error past the capture cap.
     pub stderr_truncated: bool,
+}
+
+/// Bounds for one guest process wait.
+///
+/// Start with [`WaitOptions::new`] and chain the setters. The
+/// default waits with no deadline and no cancel flag.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaitOptions<'a> {
+    timeout: Option<Duration>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a> WaitOptions<'a> {
+    /// Create the default options: no deadline and no cancel flag.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Kill the process when `timeout` expires.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Kill the process when the caller sets `flag`.
+    pub fn cancel(mut self, flag: &'a AtomicBool) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    /// Return `true` when the caller set the cancel flag.
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    /// Return `true` when the deadline from `started` expired.
+    fn is_expired(&self, started: Instant) -> bool {
+        self.timeout.is_some_and(|limit| started.elapsed() >= limit)
+    }
+
+    /// Return the next sleep slice before the deadline check.
+    fn slice(&self, started: Instant) -> Duration {
+        match self.timeout {
+            Some(limit) => WAIT_POLL.min(limit.saturating_sub(started.elapsed())),
+            None => WAIT_POLL,
+        }
+    }
+}
+
+/// Options for one captured guest run.
+///
+/// Start with [`CaptureOptions::new`] and chain the setters. The
+/// default waits with no deadline and no cancel flag, and
+/// captures with no output sink.
+#[derive(Clone, Default)]
+pub struct CaptureOptions<'a> {
+    wait: WaitOptions<'a>,
+    sink: Option<OutputSink>,
+}
+
+impl<'a> CaptureOptions<'a> {
+    /// Create the default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Kill the process when `timeout` expires.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.wait.timeout = Some(timeout);
+        self
+    }
+
+    /// Kill the process when the caller sets `flag`.
+    pub fn cancel(mut self, flag: &'a AtomicBool) -> Self {
+        self.wait.cancel = Some(flag);
+        self
+    }
+
+    /// Send each kept output chunk to `sink` during the run.
+    pub fn sink(mut self, sink: OutputSink) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+}
+
+impl std::fmt::Debug for CaptureOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CaptureOptions")
+            .field("wait", &self.wait)
+            .field("sink", &self.sink.is_some())
+            .finish()
+    }
 }
 
 /// The maximum captured bytes for one stream in one capture run.
@@ -794,14 +935,15 @@ pub fn exec_capture_with(
     request: &ExecRequest,
     timeout: Duration,
 ) -> Result<ExecCapture> {
-    exec_capture_with_output(controller, request, Some(timeout), None)
+    exec_capture_with_output(controller, request, CaptureOptions::new().timeout(timeout))
 }
 
 /// Run `request` on `controller` and capture the exit code and the stdio.
 ///
-/// The sink in `sink` receives each kept chunk during the run.
-/// A value of `None` disables the sink. The timeout in `timeout`
-/// bounds the wait. A value of `None` waits without a deadline.
+/// The options bound the wait and select the output sink. A
+/// deadline expiry or a set cancel flag kills the guest process
+/// with `SIGKILL`; the capture then reports
+/// [`ExecCapture::timed_out`] or [`ExecCapture::cancelled`].
 /// The function uses the given controller handle only.
 /// The caller can run the function on a thread that owns a second handle.
 /// Each exec operation opens a new guest connection.
@@ -813,21 +955,21 @@ pub fn exec_capture_with(
 pub fn exec_capture_with_output(
     controller: &crate::Controller,
     request: &ExecRequest,
-    timeout: Option<Duration>,
-    sink: Option<OutputSink>,
+    options: CaptureOptions<'_>,
 ) -> Result<ExecCapture> {
+    let CaptureOptions { wait, sink } = options;
     let (stdout_reader, stdout_writer) = std::io::pipe()?;
     let (stderr_reader, stderr_writer) = std::io::pipe()?;
 
     #[cfg(unix)]
-    let mut process = start_with_controller(
+    let process = start_with_controller(
         controller,
         request,
         stdout_writer.as_fd(),
         stderr_writer.as_fd(),
     )?;
     #[cfg(windows)]
-    let mut process = start_with_controller(
+    let process = start_with_controller(
         controller,
         request,
         Box::new(stdout_writer),
@@ -852,11 +994,8 @@ pub fn exec_capture_with_output(
         move || read_capture(stderr_reader, capture, OutputStream::Stderr, sink)
     });
 
-    let exit = match timeout {
-        Some(timeout) => process.wait_timeout(timeout)?,
-        None => GuestExit::Exited(process.wait()?),
-    };
-    if exit.timed_out() {
+    let exit = process.wait_with_options(wait)?;
+    if exit.timed_out() || exit.cancelled() {
         // A killed process can leave descendants that hold the pipes open.
         // The readers stop at the next chunk. The call returns the prefix.
         stdout.stop();
@@ -869,6 +1008,7 @@ pub fn exec_capture_with_output(
     Ok(ExecCapture {
         code: exit.code(),
         timed_out: exit.timed_out(),
+        cancelled: exit.cancelled(),
         stdout: stdout.snapshot()?,
         stderr: stderr.snapshot()?,
         stdout_truncated: stdout.truncated(),
@@ -1008,19 +1148,26 @@ pub enum GuestExit {
     Exited(i32),
     /// The deadline expired and the process was killed.
     TimedOut(i32),
+    /// The cancel flag ended the wait and the process was killed.
+    Cancelled(i32),
 }
 
 impl GuestExit {
     /// Return the shell-style exit code.
     pub fn code(self) -> i32 {
         match self {
-            Self::Exited(code) | Self::TimedOut(code) => code,
+            Self::Exited(code) | Self::TimedOut(code) | Self::Cancelled(code) => code,
         }
     }
 
     /// Return `true` when the deadline expired.
     pub fn timed_out(self) -> bool {
         matches!(self, Self::TimedOut(_))
+    }
+
+    /// Return `true` when the cancel flag ended the wait.
+    pub fn cancelled(self) -> bool {
+        matches!(self, Self::Cancelled(_))
     }
 }
 
@@ -1156,6 +1303,25 @@ mod tests {
     #[test]
     fn accepts_the_ready_status() {
         assert!(parse_ready("ready").is_ok());
+    }
+
+    #[test]
+    fn guest_exit_cancelled_reports_code_and_kind() {
+        let exit = GuestExit::Cancelled(137);
+        assert_eq!(exit.code(), 137);
+        assert!(exit.cancelled(), "a cancelled exit must report cancelled");
+        assert!(
+            !exit.timed_out(),
+            "a cancelled exit must not report timed out"
+        );
+        assert!(
+            !GuestExit::TimedOut(137).cancelled(),
+            "a timed out exit must not report cancelled"
+        );
+        assert!(
+            !GuestExit::Exited(0).cancelled(),
+            "an exited process must not report cancelled"
+        );
     }
 
     #[test]
