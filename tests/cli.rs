@@ -257,6 +257,86 @@ fn config_fmt_rejects_a_dash_mixed_with_a_file() -> TestResult {
 }
 
 #[test]
+fn long_version_flag_prints_the_embedded_payloads() -> TestResult {
+    let output = run_cakwe(&["--version"], None)?;
+
+    assert!(output.status.success(), "stderr: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let expected_first = format!("cakwe {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(lines.first(), Some(&expected_first.as_str()));
+    assert!(
+        lines.iter().any(|line| line.starts_with("libkrunfw ")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("kernel ")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("qemu-user ")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("gvproxy ")),
+        "stdout: {stdout}"
+    );
+    let expected_last = format!(
+        "host platform {}/{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    assert_eq!(lines.last(), Some(&expected_last.as_str()));
+    Ok(())
+}
+
+#[test]
+fn short_version_flag_prints_one_line() -> TestResult {
+    let output = run_cakwe(&["-V"], None)?;
+
+    assert!(output.status.success(), "stderr: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let expected = format!("cakwe {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(lines, [expected.as_str()]);
+    Ok(())
+}
+
+#[test]
+fn long_version_flag_creates_no_store_cache_or_extraction_directory() -> TestResult {
+    let dir = test_dir("version-no-side-effects")?;
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let store = dir.join("store");
+    let cache = dir.join("cache");
+    let output = Command::new(env!("CARGO_BIN_EXE_cakwe"))
+        .arg("--store-dir")
+        .arg(&store)
+        .arg("--cache-dir")
+        .arg(&cache)
+        .arg("--version")
+        .env("TMPDIR", &tmp)
+        .env_remove("CAKWE_VM_WORKER")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    let store_exists = store.exists();
+    let cache_exists = cache.exists();
+    let extraction_exists = tmp.join("cakwe-libkrunfw").exists();
+    let _removed = std::fs::remove_dir_all(&dir);
+
+    assert!(output.status.success(), "stderr: {output:?}");
+    assert!(!store_exists, "the store directory must not exist");
+    assert!(!cache_exists, "the cache directory must not exist");
+    assert!(
+        !extraction_exists,
+        "the payload extraction directory must not exist"
+    );
+    Ok(())
+}
+
+#[test]
 fn run_rejects_a_file_mode_with_adhoc_options() -> TestResult {
     let output = run_cakwe(
         &[

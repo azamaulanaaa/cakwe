@@ -14,6 +14,7 @@ mod progress;
 mod remote;
 mod server;
 mod table;
+mod version;
 mod wire;
 
 use std::io::Write;
@@ -22,7 +23,7 @@ use std::process::ExitCode;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
 use cakwe_core::{Cakwe, ImageId, Network, PullOptions, RunOptions, VolumeName};
-use clap::Parser;
+use clap::FromArgMatches as _;
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
@@ -38,7 +39,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let cli = Cli::parse();
+    // Clap prints the program name before the long version text.
+    // The clap text holds the version number on the first line.
+    let command =
+        <Cli as clap::CommandFactory>::command().long_version(version::clap_long_version());
+    let matches = command.get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
     let mode = if matches!(cli.command, Command::Serve(_)) {
         logging::LogMode::Server
     } else {
