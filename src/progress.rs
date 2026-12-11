@@ -25,12 +25,6 @@ use std::time::{Duration, Instant};
 use cakwe_progress::ProgressEvent;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-/// The byte count in one GiB for display conversion.
-const GIB_BYTES: f64 = 1_073_741_824.0;
-/// The byte count in one MiB for display conversion.
-const MIB_BYTES: f64 = 1_048_576.0;
-/// The byte count in one KiB for display conversion.
-const KIB_BYTES: f64 = 1_024.0;
 /// The layer label column width. Each layer colon sits after this
 /// many cells. The layer lines form one table. Other lines do not
 /// take part in the table and keep their natural form.
@@ -324,7 +318,7 @@ pub(crate) enum UiProgress {
     SnapshotSpoolProgress {
         /// The name of the snapshot.
         label: String,
-        /// The regular file bytes spooled so far.
+        /// The regular file bytes copied so far.
         done_bytes: u64,
         /// The total regular file bytes in the snapshot directory.
         total_bytes: u64,
@@ -333,7 +327,7 @@ pub(crate) enum UiProgress {
     SnapshotSpoolFinished {
         /// The name of the snapshot.
         label: String,
-        /// The regular file bytes spooled.
+        /// The regular file bytes copied.
         done_bytes: u64,
         /// The total regular file bytes in the snapshot directory.
         total_bytes: u64,
@@ -657,6 +651,7 @@ pub(crate) fn format_queued_elapsed(elapsed: Duration) -> String {
 
 /// Format one queued wait line.
 ///
+/// The line starts with the `[cakwe]` prefix.
 /// An empty reason names the resources.
 /// An unknown position omits the position part.
 pub(crate) fn format_queued_line(reason: &str, elapsed: Duration, position: Option<u32>) -> String {
@@ -667,13 +662,16 @@ pub(crate) fn format_queued_line(reason: &str, elapsed: Duration, position: Opti
     };
     let elapsed = format_queued_elapsed(elapsed);
     match position {
-        Some(position) => format!("queued: waiting for {reason} ({elapsed}, position {position})"),
-        None => format!("queued: waiting for {reason} ({elapsed})"),
+        Some(position) => {
+            format!("[cakwe] queued: waiting for {reason} ({elapsed}, position {position})")
+        }
+        None => format!("[cakwe] queued: waiting for {reason} ({elapsed})"),
     }
 }
 
 /// Format the final queued line for one finished wait.
 ///
+/// The line starts with the `[cakwe]` prefix.
 /// An empty reason names the resources.
 pub(crate) fn format_queued_final_line(reason: &str, elapsed: Duration) -> String {
     let reason = if reason.is_empty() {
@@ -682,7 +680,7 @@ pub(crate) fn format_queued_final_line(reason: &str, elapsed: Duration) -> Strin
         reason
     };
     format!(
-        "queued for {}: waiting for {reason}",
+        "[cakwe] queued for {}: waiting for {reason}",
         format_queued_elapsed(elapsed)
     )
 }
@@ -961,6 +959,28 @@ impl TerminalProgress {
                 self.upsert_bar(state, key, layer_line(digest, "extracting"), 0, 0);
                 return;
             }
+            if let UiProgress::SnapshotSpoolStarted { label, total_bytes } = progress {
+                let key = BarKey::SnapshotSpool(label.clone());
+                self.upsert_bar(
+                    state,
+                    key,
+                    snapshot_prefix(label, "copying"),
+                    0,
+                    *total_bytes,
+                );
+                return;
+            }
+            if let UiProgress::SnapshotUploadStarted { label, total_bytes } = progress {
+                let key = BarKey::SnapshotUpload(label.clone());
+                self.upsert_bar(
+                    state,
+                    key,
+                    snapshot_prefix(label, "uploading"),
+                    0,
+                    *total_bytes,
+                );
+                return;
+            }
         }
         let lines = pinned_lines(progress, state, self.verbose);
         if lines.is_empty() {
@@ -1136,7 +1156,7 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             total_bytes,
         } => Some((
             BarKey::DiskConvert,
-            "[cakwe] converting".to_owned(),
+            "[cakwe] disk: converting".to_owned(),
             *done_bytes,
             *total_bytes,
         )),
@@ -1145,7 +1165,7 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             total_bytes,
         } => Some((
             BarKey::Export,
-            "[cakwe] exporting".to_owned(),
+            "[cakwe] export: exporting".to_owned(),
             *done_bytes,
             *total_bytes,
         )),
@@ -1155,7 +1175,7 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             total_bytes,
         } => Some((
             BarKey::SnapshotSpool(label.clone()),
-            format!("[cakwe] spooling snapshot {label}"),
+            snapshot_prefix(label, "copying"),
             *done_bytes,
             *total_bytes,
         )),
@@ -1165,7 +1185,7 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             total_bytes,
         } => Some((
             BarKey::SnapshotUpload(label.clone()),
-            format!("[cakwe] uploading snapshot {label}"),
+            snapshot_prefix(label, "uploading"),
             *done_bytes,
             *total_bytes,
         )),
@@ -1230,20 +1250,6 @@ fn repository(reference: &str) -> String {
     }
 }
 
-/// Format a byte count with two decimal places.
-fn human(bytes: u64) -> String {
-    let value = bytes as f64;
-    if bytes >= 1_073_741_824 {
-        format!("{:.2}GiB", value / GIB_BYTES)
-    } else if bytes >= 1_048_576 {
-        format!("{:.2}MiB", value / MIB_BYTES)
-    } else if bytes >= 1_024 {
-        format!("{:.2}KiB", value / KIB_BYTES)
-    } else {
-        format!("{bytes}B")
-    }
-}
-
 /// Return the percent done. The result caps at 100.
 fn percent(done: u64, total: u64) -> u64 {
     if total == 0 {
@@ -1255,7 +1261,12 @@ fn percent(done: u64, total: u64) -> u64 {
 
 /// Format one progress value as percent and done over total.
 fn progress_value(done: u64, total: u64) -> String {
-    format!("{}% {}/{}", percent(done, total), human(done), human(total))
+    format!(
+        "{}% {}/{}",
+        percent(done, total),
+        crate::table::human_bytes(done),
+        crate::table::human_bytes(total)
+    )
 }
 
 /// Return `true` when the event index is past the image layers.
@@ -1263,13 +1274,20 @@ fn is_internal_layer(state: &State, index: usize) -> bool {
     state.base_layers.is_some_and(|layers| index >= layers)
 }
 
+/// Format the bar prefix of one snapshot stage.
+///
+/// `verb` is `copying` or `uploading`.
+fn snapshot_prefix(label: &str, verb: &str) -> String {
+    format!("[cakwe] snapshot {label}: {verb}")
+}
+
 /// Format one finished snapshot progress line for a plain log.
 ///
-/// `verb` is `spooling` or `uploading`. The line shows the snapshot
+/// `verb` is `copying` or `uploading`. The line shows the snapshot
 /// label, the percent, and the byte counts.
 fn snapshot_progress_line(verb: &str, label: &str, done_bytes: u64, total_bytes: u64) -> String {
     format!(
-        "[cakwe] {verb} snapshot {label}: {}",
+        "[cakwe] snapshot {label}: {verb} {}",
         progress_value(done_bytes, total_bytes)
     )
 }
@@ -1295,6 +1313,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             repository(reference)
         )],
         UiProgress::ManifestResolved {
+            manifest_digest,
             layers,
             total_layer_bytes,
             ..
@@ -1302,8 +1321,9 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             if verbose {
                 let noun = if *layers == 1 { "layer" } else { "layers" };
                 vec![format!(
-                    "[cakwe] pull resolved {layers} {noun} ({})",
-                    human(*total_layer_bytes)
+                    "[cakwe] pull {}: resolved {layers} {noun} ({})",
+                    short_digest(manifest_digest),
+                    crate::table::human_bytes(*total_layer_bytes)
                 )]
             } else {
                 Vec::new()
@@ -1317,7 +1337,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             vec![layer_line(digest, "download complete")]
         }
         UiProgress::LayerCached { digest, .. } => {
-            vec![layer_line(digest, "already exists")]
+            vec![layer_line(digest, "cached")]
         }
         UiProgress::PullFinished {
             reference,
@@ -1326,24 +1346,24 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             ..
         } => {
             let status = if *image_existed {
-                format!(
-                    "[cakwe] pull status: image is up to date for {}",
-                    display_reference(reference)
-                )
+                "cached"
             } else {
-                format!(
-                    "[cakwe] pull status: downloaded newer image for {}",
-                    display_reference(reference)
-                )
+                "downloaded newer image"
             };
-            vec![format!("[cakwe] pull digest: {manifest_digest}"), status]
+            vec![
+                format!(
+                    "[cakwe] pull {}: digest {manifest_digest}",
+                    display_reference(reference)
+                ),
+                format!("[cakwe] pull {}: {status}", display_reference(reference)),
+            ]
         }
         UiProgress::BaseDiskBuildStarted {
             reference, layers, ..
         } => {
             state.base_layers = Some(*layers);
             vec![format!(
-                "[cakwe] building rootfs for {}",
+                "[cakwe] rootfs {}: building",
                 display_reference(reference)
             )]
         }
@@ -1352,12 +1372,12 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         UiProgress::LayerExtracted { index, digest, .. } => {
             if is_internal_layer(state, *index) {
                 if verbose {
-                    vec!["[cakwe] added agent layer".to_owned()]
+                    vec![layer_line(digest, "extract complete")]
                 } else {
                     Vec::new()
                 }
             } else {
-                vec![layer_line(digest, "pull complete")]
+                vec![layer_line(digest, "extract complete")]
             }
         }
         UiProgress::DiskConvertProgress { .. } => Vec::new(),
@@ -1368,19 +1388,27 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         } => {
             if verbose {
                 vec![format!(
-                    "[cakwe] stored {} ({} virtual)",
-                    human(*stored_bytes),
-                    human(*virtual_bytes)
+                    "[cakwe] disk: stored {} ({} virtual)",
+                    crate::table::human_bytes(*stored_bytes),
+                    crate::table::human_bytes(*virtual_bytes)
                 )]
             } else {
                 Vec::new()
             }
         }
-        UiProgress::BaseDiskReady { .. } => vec!["[cakwe] base disk ready".to_owned()],
-        UiProgress::BaseDiskCached { .. } => vec!["[cakwe] base disk cached".to_owned()],
+        UiProgress::BaseDiskReady {
+            manifest_digest, ..
+        } => vec![format!(
+            "[cakwe] base disk {}: ready",
+            short_digest(manifest_digest)
+        )],
+        UiProgress::BaseDiskCached { manifest_digest } => vec![format!(
+            "[cakwe] base disk {}: ready (cached)",
+            short_digest(manifest_digest)
+        )],
         UiProgress::SnapshotSpoolStarted { label, total_bytes } => vec![format!(
-            "[cakwe] spooling snapshot {label}: {}",
-            human(*total_bytes)
+            "[cakwe] snapshot {label}: copying {}",
+            crate::table::human_bytes(*total_bytes)
         )],
         UiProgress::SnapshotSpoolProgress {
             label,
@@ -1391,7 +1419,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 Vec::new()
             } else {
                 vec![snapshot_progress_line(
-                    "spooling",
+                    "copying",
                     label,
                     *done_bytes,
                     *total_bytes,
@@ -1401,12 +1429,12 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         UiProgress::SnapshotSpoolFinished {
             label, done_bytes, ..
         } => vec![format!(
-            "[cakwe] spooled snapshot {label}: {}",
-            human(*done_bytes)
+            "[cakwe] snapshot {label}: copied {}",
+            crate::table::human_bytes(*done_bytes)
         )],
         UiProgress::SnapshotUploadStarted { label, total_bytes } => vec![format!(
-            "[cakwe] uploading snapshot {label}: {}",
-            human(*total_bytes)
+            "[cakwe] snapshot {label}: uploading {}",
+            crate::table::human_bytes(*total_bytes)
         )],
         UiProgress::SnapshotUploadProgress {
             label,
@@ -1427,8 +1455,8 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         UiProgress::SnapshotUploadFinished {
             label, done_bytes, ..
         } => vec![format!(
-            "[cakwe] uploaded snapshot {label}: {}",
-            human(*done_bytes)
+            "[cakwe] snapshot {label}: uploaded {}",
+            crate::table::human_bytes(*done_bytes)
         )],
     }
 }
@@ -1486,11 +1514,11 @@ mod tests {
     fn queued_line_format_includes_elapsed_and_position() {
         assert_eq!(
             format_queued_line("volume cache", Duration::from_secs(65), Some(2)),
-            "queued: waiting for volume cache (1m05s, position 2)"
+            "[cakwe] queued: waiting for volume cache (1m05s, position 2)"
         );
         assert_eq!(
             format_queued_line("resources", Duration::from_secs(12), Some(1)),
-            "queued: waiting for resources (12s, position 1)"
+            "[cakwe] queued: waiting for resources (12s, position 1)"
         );
     }
 
@@ -1498,11 +1526,11 @@ mod tests {
     fn queued_line_format_omits_an_unknown_position() {
         assert_eq!(
             format_queued_line("resources", Duration::from_secs(12), None),
-            "queued: waiting for resources (12s)"
+            "[cakwe] queued: waiting for resources (12s)"
         );
         assert_eq!(
             format_queued_line("", Duration::ZERO, None),
-            "queued: waiting for resources (0s)"
+            "[cakwe] queued: waiting for resources (0s)"
         );
     }
 
@@ -1510,11 +1538,11 @@ mod tests {
     fn queued_final_line_format_names_elapsed_and_reason() {
         assert_eq!(
             format_queued_final_line("volume cache", Duration::from_secs(61)),
-            "queued for 1m01s: waiting for volume cache"
+            "[cakwe] queued for 1m01s: waiting for volume cache"
         );
         assert_eq!(
             format_queued_final_line("", Duration::ZERO),
-            "queued for 0s: waiting for resources"
+            "[cakwe] queued for 0s: waiting for resources"
         );
     }
 
@@ -1526,7 +1554,7 @@ mod tests {
 
         assert_eq!(
             renderer.captured_lines(),
-            ["queued: waiting for volume cache (0s, position 2)"]
+            ["[cakwe] queued: waiting for volume cache (0s, position 2)"]
         );
         assert!(renderer.queued_active(), "the wait must stay active");
     }
@@ -1539,7 +1567,7 @@ mod tests {
 
         assert_eq!(
             renderer.captured_lines(),
-            ["queued: waiting for resources (0s)"]
+            ["[cakwe] queued: waiting for resources (0s)"]
         );
     }
 
@@ -1560,8 +1588,8 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [
-                "queued: waiting for resources (0s, position 1)",
-                "queued: waiting for resources (0s, position 1)",
+                "[cakwe] queued: waiting for resources (0s, position 1)",
+                "[cakwe] queued: waiting for resources (0s, position 1)",
             ]
         );
     }
@@ -1577,8 +1605,8 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [
-                "queued: waiting for volume cache (0s, position 3)",
-                "queued for 0s: waiting for volume cache",
+                "[cakwe] queued: waiting for volume cache (0s, position 3)",
+                "[cakwe] queued for 0s: waiting for volume cache",
             ]
         );
         assert!(!renderer.queued_active(), "the wait must end");
@@ -1601,7 +1629,7 @@ mod tests {
         assert_eq!(bar_count(&renderer), 0, "the queued bar must clear");
         assert_eq!(
             renderer.captured_lines().last().map(String::as_str),
-            Some("queued for 0s: waiting for resources")
+            Some("[cakwe] queued for 0s: waiting for resources")
         );
     }
 
@@ -1672,14 +1700,14 @@ mod tests {
         assert_eq!(
             finished,
             [
-                "[cakwe] pull digest: sha256:abc",
-                "[cakwe] pull status: downloaded newer image for alpine:3.20"
+                "[cakwe] pull alpine:3.20: digest sha256:abc",
+                "[cakwe] pull alpine:3.20: downloaded newer image"
             ]
         );
     }
 
     #[test]
-    fn pull_finished_says_up_to_date_for_a_known_manifest() {
+    fn pull_finished_says_cached_for_a_known_manifest() {
         let mut state = State::default();
         let lines = pinned_lines(
             &UiProgress::PullFinished {
@@ -1692,14 +1720,11 @@ mod tests {
             &mut state,
             false,
         );
-        assert_eq!(
-            lines[1],
-            "[cakwe] pull status: image is up to date for alpine:3.20"
-        );
+        assert_eq!(lines[1], "[cakwe] pull alpine:3.20: cached");
     }
 
     #[test]
-    fn the_agent_layer_stays_out_of_docker_lines() {
+    fn the_agent_layer_stays_hidden_without_verbose() {
         let mut state = State::default();
         let _lines = pinned_lines(
             &UiProgress::BaseDiskBuildStarted {
@@ -1722,7 +1747,7 @@ mod tests {
         );
         assert_eq!(
             pinned_lines(&agent, &mut state, true),
-            ["[cakwe] added agent layer"]
+            [layer_line(AGENT, "extract complete")]
         );
         let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
         renderer.report_progress(&UiProgress::BaseDiskBuildStarted {
@@ -1749,7 +1774,7 @@ mod tests {
             stored_bytes: 5,
         };
         let lines = event_lines(&ready, &mut state, false);
-        assert_eq!(lines, ["[cakwe] base disk ready"]);
+        assert_eq!(lines, ["[cakwe] base disk abc: ready"]);
         assert!(
             !lines.iter().any(|line| line.contains("cached")),
             "a fresh build must not claim a cache hit: {lines:?}"
@@ -1763,7 +1788,7 @@ mod tests {
             manifest_digest: "sha256:abc".to_owned(),
         };
         let lines = event_lines(&cached, &mut state, false);
-        assert_eq!(lines, ["[cakwe] base disk cached"]);
+        assert_eq!(lines, ["[cakwe] base disk abc: ready (cached)"]);
     }
 
     #[test]
@@ -1779,11 +1804,11 @@ mod tests {
         };
         assert_eq!(
             event_lines(&ready, &mut state, true),
-            ["[cakwe] base disk ready"]
+            ["[cakwe] base disk abc: ready"]
         );
         assert_eq!(
             event_lines(&cached, &mut state, true),
-            ["[cakwe] base disk cached"]
+            ["[cakwe] base disk abc: ready (cached)"]
         );
     }
 
@@ -1796,7 +1821,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&started, &mut state, false),
-            ["[cakwe] spooling snapshot /data: 2.00KiB"]
+            ["[cakwe] snapshot /data: copying 2.00KiB"]
         );
 
         let progress = UiProgress::SnapshotSpoolProgress {
@@ -1806,11 +1831,11 @@ mod tests {
         };
         assert_eq!(
             event_lines(&progress, &mut state, false),
-            ["[cakwe] spooling snapshot /data: 50% 1.00KiB/2.00KiB"]
+            ["[cakwe] snapshot /data: copying 50% 1.00KiB/2.00KiB"]
         );
         assert_eq!(
-            snapshot_progress_line("spooling", "/data", 1024, 2048),
-            "[cakwe] spooling snapshot /data: 50% 1.00KiB/2.00KiB"
+            snapshot_progress_line("copying", "/data", 1024, 2048),
+            "[cakwe] snapshot /data: copying 50% 1.00KiB/2.00KiB"
         );
 
         let finished = UiProgress::SnapshotSpoolFinished {
@@ -1820,7 +1845,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&finished, &mut state, false),
-            ["[cakwe] spooled snapshot /data: 2.00KiB"]
+            ["[cakwe] snapshot /data: copied 2.00KiB"]
         );
     }
 
@@ -1833,7 +1858,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&started, &mut state, false),
-            ["[cakwe] uploading snapshot /data: 2.00KiB"]
+            ["[cakwe] snapshot /data: uploading 2.00KiB"]
         );
 
         let progress = UiProgress::SnapshotUploadProgress {
@@ -1843,7 +1868,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&progress, &mut state, false),
-            ["[cakwe] uploading snapshot /data: 50% 1.00KiB/2.00KiB"]
+            ["[cakwe] snapshot /data: uploading 50% 1.00KiB/2.00KiB"]
         );
 
         let finished = UiProgress::SnapshotUploadFinished {
@@ -1853,7 +1878,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&finished, &mut state, false),
-            ["[cakwe] uploaded snapshot /data: 2.00KiB"]
+            ["[cakwe] snapshot /data: uploaded 2.00KiB"]
         );
     }
 
@@ -1887,7 +1912,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&started, &mut state, true),
-            ["[cakwe] uploading snapshot /data: 2.00KiB"]
+            ["[cakwe] snapshot /data: uploading 2.00KiB"]
         );
     }
 
@@ -1943,7 +1968,7 @@ mod tests {
         let digest_colon = digest_lines[0]
             .find(": ")
             .ok_or("digest line must have a colon")?;
-        assert_eq!(digest_colon, 19, "summary lines keep the natural column");
+        assert_eq!(digest_colon, 24, "summary lines name the reference");
         Ok(())
     }
 
@@ -2054,6 +2079,43 @@ mod tests {
         assert!(
             renderer.captured_lines().is_empty(),
             "plain download progress must pin no line"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_start_creates_the_bar_in_animated_mode() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::SnapshotSpoolStarted {
+            label: "/data".to_owned(),
+            total_bytes: 2048,
+        });
+        let key = BarKey::SnapshotSpool("/data".to_owned());
+        let bar = bar(&renderer, &key);
+        assert!(bar.is_some(), "the copying bar must exist");
+        if let Some(bar) = bar {
+            assert_eq!(bar.position(), 0, "the bar must start at zero");
+            assert_eq!(bar.length(), Some(2048), "the bar must carry the total");
+            assert_eq!(
+                bar.prefix().as_str(),
+                "[cakwe] snapshot /data: copying",
+                "the bar must name the stage and the snapshot"
+            );
+        }
+        assert!(
+            renderer.captured_lines().is_empty(),
+            "an animated start must pin no line"
+        );
+
+        renderer.report_progress(&UiProgress::SnapshotSpoolFinished {
+            label: "/data".to_owned(),
+            done_bytes: 2048,
+            total_bytes: 2048,
+        });
+        assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] snapshot /data: copied 2.00KiB"],
+            "the finished bar must carry the pinned line"
         );
     }
 }

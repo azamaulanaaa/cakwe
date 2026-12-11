@@ -51,7 +51,10 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                         let image = reply.image.ok_or_else(|| remote_missing("image"))?;
                         crate::line(format!(
                             "pulled {} {} {} {}",
-                            image.id, image.reference, image.platform, image.layer_bytes
+                            image.id,
+                            image.reference,
+                            image.platform,
+                            crate::table::human_bytes(image.layer_bytes)
                         ))?;
                         return Ok(0);
                     }
@@ -87,12 +90,14 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Prune => {
             let reply = call(client.prune(Request::new(pb::PruneRequest {})).await)?;
             crate::line(format!(
-                "removed {} base disks ({} bytes)",
-                reply.base_disks, reply.base_bytes
+                "removed {} base disks ({})",
+                reply.base_disks,
+                crate::table::human_bytes(reply.base_bytes)
             ))?;
             crate::line(format!(
-                "removed {} store objects ({} bytes)",
-                reply.objects, reply.object_bytes
+                "removed {} store objects ({})",
+                reply.objects,
+                crate::table::human_bytes(reply.object_bytes)
             ))?;
             Ok(0)
         }
@@ -547,7 +552,10 @@ fn print_image(image: Option<pb::Image>) -> Result<()> {
     crate::line(format!("id: {}", image.id))?;
     crate::line(format!("reference: {}", image.reference))?;
     crate::line(format!("platform: {}", image.platform))?;
-    crate::line(format!("layer_bytes: {}", image.layer_bytes))?;
+    crate::line(format!(
+        "layer_bytes: {}",
+        crate::table::human_bytes(image.layer_bytes)
+    ))?;
     Ok(())
 }
 
@@ -569,8 +577,8 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
             )?;
             let volume = reply.volume.ok_or_else(|| remote_missing("volume"))?;
             crate::line(format!(
-                "created volume {name} ({} bytes stored)",
-                volume.stored_bytes
+                "created volume {name} ({} stored)",
+                crate::table::human_bytes(volume.stored_bytes)
             ))?;
             Ok(0)
         }
@@ -583,7 +591,10 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
             )?;
             let volume = reply.volume.ok_or_else(|| remote_missing("volume"))?;
             crate::line(format!("name: {}", volume.name))?;
-            crate::line(format!("stored_bytes: {}", volume.stored_bytes))?;
+            crate::line(format!(
+                "stored_bytes: {}",
+                crate::table::human_bytes(volume.stored_bytes)
+            ))?;
             Ok(0)
         }
         VolumeCommand::Rm { name } => {
@@ -633,10 +644,10 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
                             cakwe_disk::extract_tar_to_dir(std::fs::File::open(&tar_path)?, dir)?;
                         logging::emit_progress_finish(None);
                         crate::line(format!(
-                            "exported volume {name} to {} ({} entries, {} bytes)",
+                            "exported volume {name} to {} ({} entries, {})",
                             dir.display(),
                             extracted.entries(),
-                            extracted.bytes()
+                            crate::table::human_bytes(extracted.bytes())
                         ))?;
                         if done.skipped > 0 {
                             logging::emit_export_skipped_warning(None, done.skipped);
@@ -675,8 +686,9 @@ async fn cache(client: &mut Client, command: &CacheCommand) -> Result<i32> {
                     .await,
             )?;
             crate::line(format!(
-                "removed {} base disks ({} bytes)",
-                reply.base_disks, reply.base_bytes
+                "removed {} base disks ({})",
+                reply.base_disks,
+                crate::table::human_bytes(reply.base_bytes)
             ))?;
             Ok(0)
         }
@@ -820,12 +832,12 @@ mod tests {
         let lines = captured_renderer.captured_lines();
         assert_eq!(
             lines.first().map(String::as_str),
-            Some("[cakwe] uploading snapshot /data: 20.00MiB"),
+            Some("[cakwe] snapshot /data: uploading 20.00MiB"),
             "the first line must start the upload: {lines:?}"
         );
         assert!(
             lines.iter().any(|line| {
-                line.starts_with("[cakwe] uploading snapshot /data: ")
+                line.starts_with("[cakwe] snapshot /data: uploading ")
                     && line.contains("80%")
                     && line.contains("16.00MiB/20.00MiB")
             }),
@@ -833,7 +845,7 @@ mod tests {
         );
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("[cakwe] uploaded snapshot /data: 20.00MiB"),
+            Some("[cakwe] snapshot /data: uploaded 20.00MiB"),
             "the last line must finish the upload: {lines:?}"
         );
         drop(directory);

@@ -60,8 +60,8 @@
 //!   `host_delta_present`, and `host_delta_bytes`.
 //! - `export_skipped_warning`: `skipped`.
 //! - `error`: `error_code`, `message`, and `source`. The client
-//!   renders the text `source: error_code: message` to standard error.
-//!   The source is `cakwe` or `cakwe-vm`.
+//!   renders the text `[cakwe] error: error_code: message` to
+//!   standard error. The source stays in the event fields.
 //!
 //! UI events use the target `cakwe::ui`. Server events use the target
 //! `cakwe::server`. Progress boundaries log at info level. Periodic
@@ -489,8 +489,8 @@ pub(crate) fn emit_rpc_finished(
 
 /// Emit one error boundary event for the client.
 ///
-/// The UI layer renders `source: error_code: message` to standard
-/// error. The server format layer logs the fields on one line.
+/// The UI layer renders `[cakwe] error: error_code: message` to
+/// standard error. The server format layer logs the fields on one line.
 pub(crate) fn emit_error(source: &str, error_code: &str, message: &str) {
     tracing::error!(
         name: "error",
@@ -1568,8 +1568,9 @@ impl UiLayer {
 
     /// Render one event with no known UI form as one fallback line.
     ///
-    /// The line holds the level, the target, and the fields. The
-    /// client filter gates each non-UI event.
+    /// The line starts with the `[cakwe]` prefix. The line holds
+    /// the level, the target, and the fields. The client filter
+    /// gates each non-UI event.
     fn render_fallback(&self, metadata: &tracing::Metadata<'_>, fields: &Fields) {
         let message = fields.text("message");
         let message = if message.is_empty() {
@@ -1580,7 +1581,7 @@ impl UiLayer {
         let mut keys: Vec<&String> = fields.values.keys().collect();
         keys.sort();
         let mut line = format!(
-            "{} {}: {}",
+            "[cakwe] {} {}: {}",
             metadata.level(),
             sanitize(metadata.target()),
             sanitize(&message)
@@ -1618,15 +1619,8 @@ where
             return;
         }
         if fields.has("error_code") && fields.has("source") {
-            let source = fields.text("source");
-            let prefix = if source.is_empty() {
-                "cakwe".to_owned()
-            } else {
-                source
-            };
             self.renderer.print_line(&format!(
-                "{}: {}: {}",
-                prefix,
+                "[cakwe] error: {}: {}",
                 fields.text("error_code"),
                 fields.text("message")
             ));
@@ -1696,7 +1690,7 @@ where
             "job_finished" | "step_output" => {}
             "export_skipped_warning" => {
                 self.renderer.print_line(&format!(
-                    "warning: skipped {} special files in the volume. \
+                    "[cakwe] warning: skipped {} special files in the volume. \
                      The directory export does not recreate special files.",
                     fields.unsigned("skipped")
                 ));
@@ -1926,9 +1920,9 @@ mod tests {
         assert_eq!(
             captured_renderer.captured_lines(),
             [
-                "cakwe: cli.missing_image: the run command has no image",
-                "cakwe-vm: vm.krun: the worker stopped",
-                "warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
+                "[cakwe] error: cli.missing_image: the run command has no image",
+                "[cakwe] error: vm.krun: the worker stopped",
+                "[cakwe] warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
             ]
         );
     }
@@ -1945,9 +1939,9 @@ mod tests {
         assert_eq!(
             captured_renderer.captured_lines(),
             [
-                "queued: waiting for resources (0s, position 1)",
-                "queued: waiting for volume cache (1m05s, position 2)",
-                "queued: waiting for resources (0s)",
+                "[cakwe] queued: waiting for resources (0s, position 1)",
+                "[cakwe] queued: waiting for volume cache (1m05s, position 2)",
+                "[cakwe] queued: waiting for resources (0s)",
             ]
         );
     }
@@ -1989,7 +1983,7 @@ mod tests {
             [
                 "[cakwe] pull alpine:3.20: pulling from library/alpine",
                 "[cakwe] pull 59e85b249bc5: download complete",
-                "[cakwe] spooling snapshot /data: 50% 1.00KiB/2.00KiB",
+                "[cakwe] snapshot /data: copying 50% 1.00KiB/2.00KiB",
             ]
         );
     }

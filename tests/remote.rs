@@ -322,19 +322,19 @@ fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
     );
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
-        count_occurrences(&stderr, "[cakwe] spooling snapshot /data:") >= 2,
+        count_occurrences(&stderr, "[cakwe] snapshot /data: copying") >= 2,
         "stderr must show spool start and progress: {stderr}"
     );
     assert!(
-        stderr.contains("[cakwe] spooled snapshot /data:"),
+        stderr.contains("[cakwe] snapshot /data: copied"),
         "stderr must show the spool finish: {stderr}"
     );
     assert!(
-        count_occurrences(&stderr, "[cakwe] uploading snapshot /data:") >= 2,
+        count_occurrences(&stderr, "[cakwe] snapshot /data: uploading") >= 2,
         "stderr must show upload start and progress: {stderr}"
     );
     assert!(
-        stderr.contains("[cakwe] uploaded snapshot /data:"),
+        stderr.contains("[cakwe] snapshot /data: uploaded"),
         "stderr must show the upload finish: {stderr}"
     );
 

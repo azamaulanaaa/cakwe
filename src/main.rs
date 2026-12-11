@@ -125,7 +125,10 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             };
             line(format!(
                 "pulled {} {} {} {}",
-                image.id, image.reference, image.platform, image.layer_bytes
+                image.id,
+                image.reference,
+                image.platform,
+                table::human_bytes(image.layer_bytes)
             ))?;
             Ok(0)
         }
@@ -137,7 +140,10 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
                 line(format!("id: {}", image.id))?;
                 line(format!("reference: {}", image.reference))?;
                 line(format!("platform: {}", image.platform))?;
-                line(format!("layer_bytes: {}", image.layer_bytes))?;
+                line(format!(
+                    "layer_bytes: {}",
+                    table::human_bytes(image.layer_bytes)
+                ))?;
                 Ok(0)
             }
             ImageCommand::Rm { id } => {
@@ -152,12 +158,14 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             let cakwe = cakwe(cli)?;
             let pruned = cakwe.prune().await?;
             line(format!(
-                "removed {} base disks ({} bytes)",
-                pruned.base_disks, pruned.base_bytes
+                "removed {} base disks ({})",
+                pruned.base_disks,
+                table::human_bytes(pruned.base_bytes)
             ))?;
             line(format!(
-                "removed {} store objects ({} bytes)",
-                pruned.objects, pruned.object_bytes
+                "removed {} store objects ({})",
+                pruned.objects,
+                table::human_bytes(pruned.object_bytes)
             ))?;
             Ok(0)
         }
@@ -551,8 +559,8 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             };
             let volume = cakwe(cli)?.create_volume(&name, size).await?;
             line(format!(
-                "created volume {name} ({} bytes stored)",
-                volume.stored_bytes
+                "created volume {name} ({} stored)",
+                table::human_bytes(volume.stored_bytes)
             ))?;
             Ok(0)
         }
@@ -561,7 +569,10 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             let name: VolumeName = name.parse()?;
             let volume = cakwe(cli)?.volume(&name).await?;
             line(format!("name: {}", volume.name))?;
-            line(format!("stored_bytes: {}", volume.stored_bytes))?;
+            line(format!(
+                "stored_bytes: {}",
+                table::human_bytes(volume.stored_bytes)
+            ))?;
             Ok(0)
         }
         VolumeCommand::Rm { name } => {
@@ -576,10 +587,10 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             let exported = manager.export_volume(&name, dir).await?;
             logging::emit_progress_finish(None);
             line(format!(
-                "exported volume {name} to {} ({} entries, {} bytes)",
+                "exported volume {name} to {} ({} entries, {})",
                 dir.display(),
                 exported.entries,
-                exported.bytes
+                table::human_bytes(exported.bytes)
             ))?;
             if exported.skipped > 0 {
                 logging::emit_export_skipped_warning(None, exported.skipped);
@@ -616,8 +627,9 @@ async fn cache(cli: &Cli, command: &CacheCommand) -> Result<i32> {
         CacheCommand::Prune => {
             let pruned = cakwe.prune_base_disks().await?;
             line(format!(
-                "removed {} base disks ({} bytes)",
-                pruned.base_disks, pruned.base_bytes
+                "removed {} base disks ({})",
+                pruned.base_disks,
+                table::human_bytes(pruned.base_bytes)
             ))?;
         }
     }
