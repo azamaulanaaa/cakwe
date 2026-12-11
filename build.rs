@@ -37,10 +37,6 @@
 //!
 //! The pinned versions and the licenses live in
 //! `tools/libkrunfw-zig/versions.toml`. The Zig driver reads the same file.
-//!
-//! The shared pin rule lives in the pin file parser module docs. The file
-//! `src/pinfile.rs` holds the canonical rule. The Zig parser module follows
-//! the same rule.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -52,7 +48,7 @@ mod payload;
 #[path = "src/pinfile.rs"]
 mod pinfile;
 
-use pinfile::{VersionsFile, read_versions_file};
+use pinfile::{VersionsFile, read_kernel_version, read_versions_file};
 
 /// The URL prefix for the Debian qemu-user-static packages.
 const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
@@ -88,6 +84,7 @@ fn try_main() -> Result<(), BuildError> {
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
     let mut payloads = Vec::new();
+    let mut version_infos: Vec<VersionInfo> = Vec::new();
     if !docs_build {
         let source = Source::from_env(&target)?;
         let data = source.load(&target)?;
@@ -95,6 +92,47 @@ fn try_main() -> Result<(), BuildError> {
             return Err(BuildError::EmptyArtifact {
                 origin: source.origin().to_owned(),
             });
+        }
+        match &source {
+            Source::Explicit(_) => {
+                version_infos.push(VersionInfo {
+                    kind: EmbeddedKind::Libkrunfw,
+                    target: String::new(),
+                    provenance: Provenance::Explicit {
+                        detail: format!("sha256 {}", short_sha256(&data)),
+                    },
+                    license: versions.libkrunfw_license.clone(),
+                });
+            }
+            Source::Build { prefix, .. } => {
+                let version = versions
+                    .libkrunfw_ref
+                    .strip_prefix('v')
+                    .unwrap_or(&versions.libkrunfw_ref)
+                    .to_owned();
+                version_infos.push(VersionInfo {
+                    kind: EmbeddedKind::Libkrunfw,
+                    target: String::new(),
+                    provenance: Provenance::Pinned {
+                        detail: format!("commit {}", prefix_text(&versions.libkrunfw_commit, 7)),
+                        version,
+                    },
+                    license: versions.libkrunfw_license.clone(),
+                });
+                let kernel_version = read_kernel_version(&prefix.join("kernel-version.txt"))?;
+                version_infos.push(VersionInfo {
+                    kind: EmbeddedKind::Kernel,
+                    target: String::new(),
+                    provenance: Provenance::Pinned {
+                        detail: format!(
+                            "guest, sha256 {}",
+                            prefix_text(&versions.kernel_sha256, 12)
+                        ),
+                        version: kernel_version,
+                    },
+                    license: versions.kernel_license.clone(),
+                });
+            }
         }
         payloads.push(
             payload::build::BuildPayloadBuilder::new(
@@ -104,15 +142,17 @@ fn try_main() -> Result<(), BuildError> {
             .bytes(data)
             .build()?,
         );
-        if let Some(payload) = qemu_payload(&target, &manifest, &versions)? {
+        if let Some((payload, version_info)) = qemu_payload(&target, &manifest, &versions)? {
             payloads.push(payload);
+            version_infos.push(version_info);
         }
-        if let Some(payload) = gvproxy_payload(&target, &manifest, &versions)? {
+        if let Some((payload, version_info)) = gvproxy_payload(&target, &manifest, &versions)? {
             payloads.push(payload);
+            version_infos.push(version_info);
         }
     }
 
-    write_payload_data(&out_dir, &payloads)
+    write_payload_data(&out_dir, &payloads, &version_infos)
 }
 
 /// Return the libkrunfw file name for the target.
@@ -126,10 +166,69 @@ fn libkrunfw_file_name(target: &str) -> &'static str {
     }
 }
 
+/// The kind of one embedded payload.
+#[derive(Clone, Copy)]
+enum EmbeddedKind {
+    /// The libkrunfw shared library.
+    Libkrunfw,
+    /// The guest kernel inside the Zig-built libkrunfw.
+    Kernel,
+    /// One qemu-user binary for the opposite architecture.
+    QemuUser,
+    /// The gvproxy network proxy.
+    Gvproxy,
+}
+
+/// The source of one embedded payload.
+enum Provenance {
+    /// The build pinned the payload version.
+    Pinned {
+        /// The pinned version text.
+        version: String,
+        /// The extra pinned detail text.
+        detail: String,
+    },
+    /// The build read the payload from an explicit file.
+    Explicit {
+        /// The explicit source detail text.
+        detail: String,
+    },
+}
+
+/// The version record for one embedded payload.
+struct VersionInfo {
+    /// The payload kind.
+    kind: EmbeddedKind,
+    /// The emulated architecture for qemu-user. Empty for other kinds.
+    target: String,
+    /// The payload source.
+    provenance: Provenance,
+    /// The license text for the payload kind.
+    license: String,
+}
+
+/// Return the first `count` characters of `text`.
+fn prefix_text(text: &str, count: usize) -> String {
+    text.chars().take(count).collect()
+}
+
+/// Return the first 12 hex characters of the SHA-256 of `bytes`.
+fn short_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    let mut text = String::with_capacity(12);
+    for byte in digest.iter().take(6) {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
 /// Write the embedded payload data and the generated manifest.
 fn write_payload_data(
     out_dir: &Path,
     payloads: &[payload::build::BuildPayload],
+    versions: &[VersionInfo],
 ) -> Result<(), BuildError> {
     let mut body = String::from("pub(crate) static EMBEDDED_PAYLOADS: &[EmbeddedPayload] = &[\n");
     for (index, payload) in payloads.iter().enumerate() {
@@ -144,6 +243,33 @@ fn write_payload_data(
     }
     body.push_str("];\n");
     std::fs::write(out_dir.join("payload_data.rs"), body)
+        .map_err(|source| BuildError::WriteGenerated { source })?;
+
+    let mut versions_body =
+        String::from("pub(crate) static EMBEDDED_VERSIONS: &[EmbeddedVersionInfo] = &[\n");
+    for version in versions {
+        let kind = match version.kind {
+            EmbeddedKind::Libkrunfw => "Libkrunfw",
+            EmbeddedKind::Kernel => "Kernel",
+            EmbeddedKind::QemuUser => "QemuUser",
+            EmbeddedKind::Gvproxy => "Gvproxy",
+        };
+        let provenance = match &version.provenance {
+            Provenance::Pinned { version, detail } => {
+                format!("Provenance::Pinned {{ version: {version:?}, detail: {detail:?} }}")
+            }
+            Provenance::Explicit { detail } => {
+                format!("Provenance::Explicit {{ detail: {detail:?} }}")
+            }
+        };
+        let _ = writeln!(
+            versions_body,
+            "    EmbeddedVersionInfo {{ kind: EmbeddedKind::{kind}, target: {:?}, license: {:?}, provenance: {provenance} }},",
+            version.target, version.license
+        );
+    }
+    versions_body.push_str("];\n");
+    std::fs::write(out_dir.join("versions_data.rs"), versions_body)
         .map_err(|source| BuildError::WriteGenerated { source })
 }
 
@@ -152,15 +278,16 @@ fn qemu_payload(
     target: &str,
     manifest: &Path,
     versions: &VersionsFile,
-) -> Result<Option<payload::build::BuildPayload>, BuildError> {
+) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
     let Some(qemu_target) = foreign_target(target) else {
         return Ok(None);
     };
     let file_name = format!("qemu-{qemu_target}-static");
     let mut builder = payload::build::BuildPayloadBuilder::new("cakwe-qemu", file_name.clone())
         .cache_root(qemu_cache_dir(manifest));
-    builder = match explicit_qemu(qemu_target, &file_name) {
-        Some(path) => builder.file(path),
+    let explicit = explicit_qemu(qemu_target, &file_name);
+    builder = match &explicit {
+        Some(path) => builder.file(path.clone()),
         None => {
             let package = qemu_package(target, versions);
             let deb_name = format!(
@@ -173,7 +300,21 @@ fn qemu_payload(
     };
     let payload = builder.build()?;
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
-    Ok(Some(payload))
+    let version_info = VersionInfo {
+        kind: EmbeddedKind::QemuUser,
+        target: qemu_target.to_owned(),
+        provenance: match &explicit {
+            Some(_) => Provenance::Explicit {
+                detail: format!("sha256 {}", short_sha256(&payload.bytes)),
+            },
+            None => Provenance::Pinned {
+                version: versions.qemu_version.clone(),
+                detail: String::new(),
+            },
+        },
+        license: versions.qemu_license.clone(),
+    };
+    Ok(Some((payload, version_info)))
 }
 
 /// One gvproxy release binary for a build target.
@@ -232,14 +373,15 @@ fn gvproxy_payload(
     target: &str,
     manifest: &Path,
     versions: &VersionsFile,
-) -> Result<Option<payload::build::BuildPayload>, BuildError> {
+) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
     let Some(asset) = gvproxy_asset(target, versions) else {
         return Ok(None);
     };
     let mut builder = payload::build::BuildPayloadBuilder::new("cakwe-gvproxy", asset.file_name)
         .cache_root(gvproxy_cache_dir(manifest));
-    builder = match env::var_os("CAKWE_GVPROXY_BIN") {
-        Some(path) => builder.file(PathBuf::from(path)),
+    let explicit = env::var_os("CAKWE_GVPROXY_BIN").map(PathBuf::from);
+    builder = match &explicit {
+        Some(path) => builder.file(path.clone()),
         None => {
             let url = format!(
                 "{GVPROXY_URL_PREFIX}/v{}/{}",
@@ -250,7 +392,21 @@ fn gvproxy_payload(
     };
     let payload = builder.build()?;
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
-    Ok(Some(payload))
+    let version_info = VersionInfo {
+        kind: EmbeddedKind::Gvproxy,
+        target: String::new(),
+        provenance: match &explicit {
+            Some(_) => Provenance::Explicit {
+                detail: format!("sha256 {}", short_sha256(&payload.bytes)),
+            },
+            None => Provenance::Pinned {
+                version: versions.gvproxy_version.clone(),
+                detail: asset.asset.to_owned(),
+            },
+        },
+        license: versions.gvproxy_license.clone(),
+    };
+    Ok(Some((payload, version_info)))
 }
 
 /// Return the build cache directory for downloaded gvproxy binaries.
@@ -799,6 +955,13 @@ enum BuildError {
     MissingVersionValue(String),
     /// One line in the shared pin file is outside the subset.
     InvalidVersionLine(usize),
+    /// The Zig driver build wrote no kernel version.
+    MissingKernelVersion {
+        /// The kernel version file.
+        path: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
+    },
 }
 
 impl From<payload::build::BuildError> for BuildError {
@@ -813,6 +976,9 @@ impl From<pinfile::PinFileError> for BuildError {
             pinfile::PinFileError::MissingValue(name) => Self::MissingVersionValue(name),
             pinfile::PinFileError::InvalidLine(line) => Self::InvalidVersionLine(line),
             pinfile::PinFileError::Read { path, source } => Self::ReadArtifact { path, source },
+            pinfile::PinFileError::MissingKernelVersion { path, source } => {
+                Self::MissingKernelVersion { path, source }
+            }
         }
     }
 }
@@ -910,6 +1076,9 @@ impl fmt::Display for BuildError {
                 pinfile::write_missing_value_message(formatter, name)
             }
             Self::InvalidVersionLine(line) => pinfile::write_invalid_line_message(formatter, *line),
+            Self::MissingKernelVersion { path, source } => {
+                pinfile::write_missing_kernel_message(formatter, path, source)
+            }
         }
     }
 }
@@ -920,7 +1089,8 @@ impl std::error::Error for BuildError {
             Self::ReadArtifact { source, .. }
             | Self::RunZig { source, .. }
             | Self::CopyToOutDir { source }
-            | Self::WriteGenerated { source } => Some(source),
+            | Self::WriteGenerated { source }
+            | Self::MissingKernelVersion { source, .. } => Some(source),
             Self::Payload(error) => Some(error.as_ref()),
             _ => None,
         }

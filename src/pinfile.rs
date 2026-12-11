@@ -87,6 +87,13 @@ pub(crate) enum PinFileError {
         /// The OS error.
         source: std::io::Error,
     },
+    /// The driver output holds no kernel version.
+    MissingKernelVersion {
+        /// The kernel version file.
+        path: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
+    },
 }
 
 /// Write the missing value message for `name`.
@@ -118,6 +125,23 @@ pub(crate) fn write_invalid_line_message(
     )
 }
 
+/// Write the missing kernel version message for one file and one OS error.
+///
+/// The message states one problem and one fix. The message ends with a
+/// period. The message holds no semicolon.
+pub(crate) fn write_missing_kernel_message(
+    formatter: &mut fmt::Formatter<'_>,
+    path: &Path,
+    source: &std::io::Error,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "the libkrunfw source build did not write `{}`: {source}. \
+         Run the Zig driver build again.",
+        path.display()
+    )
+}
+
 impl fmt::Display for PinFileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -130,6 +154,9 @@ impl fmt::Display for PinFileError {
                     path.display()
                 )
             }
+            Self::MissingKernelVersion { path, source } => {
+                write_missing_kernel_message(formatter, path, source)
+            }
         }
     }
 }
@@ -137,7 +164,7 @@ impl fmt::Display for PinFileError {
 impl std::error::Error for PinFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Read { source, .. } => Some(source),
+            Self::Read { source, .. } | Self::MissingKernelVersion { source, .. } => Some(source),
             Self::MissingValue(_) | Self::InvalidLine(_) => None,
         }
     }
@@ -155,6 +182,29 @@ pub(crate) fn read_versions_file(path: &Path) -> Result<VersionsFile, PinFileErr
         source,
     })?;
     parse_versions_text(&text)
+}
+
+/// Read the guest kernel version from the driver output file.
+///
+/// The function reads the file at `path`. The function returns
+/// `MissingKernelVersion` when the file is missing or empty.
+pub(crate) fn read_kernel_version(path: &Path) -> Result<String, PinFileError> {
+    let text =
+        std::fs::read_to_string(path).map_err(|source| PinFileError::MissingKernelVersion {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let version = text.trim().to_owned();
+    if version.is_empty() {
+        return Err(PinFileError::MissingKernelVersion {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the kernel version file is empty",
+            ),
+        });
+    }
+    Ok(version)
 }
 
 /// Parse the shared pin file text.
@@ -389,6 +439,46 @@ license = "Apache-2.0"
         .err()
         .unwrap_or(PinFileError::InvalidLine(0));
         assert!(matches!(error, PinFileError::Read { .. }), "error: {error}");
+    }
+
+    #[test]
+    fn read_kernel_version_reads_the_version_text() -> Result<(), Box<dyn std::error::Error>> {
+        let path =
+            std::env::temp_dir().join(format!("cakwe-kernel-version-test-{}", std::process::id()));
+        std::fs::write(&path, "7.3.6\n")?;
+        let version = super::read_kernel_version(&path)?;
+        let _removed = std::fs::remove_file(&path);
+        assert_eq!(version, "7.3.6");
+        Ok(())
+    }
+
+    #[test]
+    fn read_kernel_version_reports_a_missing_file() {
+        let error = super::read_kernel_version(std::path::Path::new(
+            "/tmp/cakwe-pinfile-missing/kernel-version.txt",
+        ))
+        .err()
+        .unwrap_or(PinFileError::InvalidLine(0));
+        assert!(
+            matches!(error, PinFileError::MissingKernelVersion { .. }),
+            "error: {error}"
+        );
+    }
+
+    #[test]
+    fn missing_kernel_version_message_is_exact() {
+        let error = PinFileError::MissingKernelVersion {
+            path: std::path::PathBuf::from("/tmp/kernel-version.txt"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the kernel version file is empty",
+            ),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the libkrunfw source build did not write `/tmp/kernel-version.txt`: \
+             the kernel version file is empty. Run the Zig driver build again."
+        );
     }
 
     #[test]
