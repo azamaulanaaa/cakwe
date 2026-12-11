@@ -37,8 +37,8 @@ pub enum ControlError {
     /// I/O error talking to the control socket.
     #[error("{0}")]
     Io(Box<str>),
-    /// The guest did not answer before the timeout expired.
-    #[error("the guest control server did not answer in time")]
+    /// The guest control server did not reply before the deadline.
+    #[error("the guest control server did not reply before the deadline")]
     Timeout(),
     /// The guest answered something unexpected.
     #[error("control protocol error: {0}")]
@@ -53,10 +53,10 @@ pub enum ControlError {
     #[error("{0}")]
     Rejected(Box<str>),
     /// The connection ended before the process did.
-    #[error("connection to the guest lost")]
+    #[error("the connection to the guest control server was lost")]
     Disconnected(),
-    /// The process was already waited for.
-    #[error("the process has already been waited for")]
+    /// The caller already waited for the guest process.
+    #[error("the caller already waited for the guest process")]
     AlreadyWaited(),
 }
 
@@ -104,7 +104,7 @@ impl Controller {
             Response::Ok => Ok(()),
             Response::Failed(failure) => Err(failure.into()),
             _ => Err(ControlError::Protocol(
-                "unexpected reply to signal request".into(),
+                "the guest sent an unexpected reply to the signal request".into(),
             )),
         }
     }
@@ -130,7 +130,7 @@ impl Controller {
             Response::Failed(failure) => return Err(failure.into()),
             _ => {
                 return Err(ControlError::Protocol(
-                    "unexpected reply to exec request".into(),
+                    "the guest sent an unexpected reply to the exec request".into(),
                 ));
             }
         };
@@ -146,57 +146,87 @@ impl Controller {
     }
 
     /// Connect to the guest control server and complete the Hello exchange.
+    ///
+    /// The whole attempt (AF_UNIX connect plus Hello) retries until the
+    /// deadline while the guest is still booting: the VMM accepts the
+    /// AF_UNIX connection at once, so until the guest listens the reset
+    /// surfaces during Hello, not during connect. Mirrors upstream
+    /// `Connection::open`.
     fn connect(&self) -> Result<Socket, ControlError> {
         let deadline = Instant::now() + self.timeout;
-        let mut stream = connect_with_retry(&self.socket_path, deadline)?;
+        loop {
+            match self.try_connect(deadline) {
+                Ok(stream) => return Ok(stream),
+                Err(TryConnectError::Io(error)) if not_ready_yet(&error) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ControlError::Timeout());
+                    }
+                    std::thread::sleep(remaining.min(RETRY_INTERVAL));
+                }
+                Err(TryConnectError::Io(error)) => return Err(error.into()),
+                Err(TryConnectError::Control(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// One connect attempt: AF_UNIX connect plus the Hello exchange.
+    fn try_connect(&self, deadline: Instant) -> std::result::Result<Socket, TryConnectError> {
+        if Instant::now() >= deadline {
+            return Err(ControlError::Timeout().into());
+        }
+        let mut stream = connect_once(&self.socket_path, deadline).map_err(TryConnectError::Io)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(ControlError::Timeout());
+            return Err(ControlError::Timeout().into());
         }
-        stream.set_read_timeout(Some(remaining))?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(TryConnectError::Io)?;
         hello(&mut stream)?;
-        stream.set_read_timeout(None)?;
+        stream.set_read_timeout(None).map_err(TryConnectError::Io)?;
         Ok(stream)
     }
 }
 
+/// Why one connect attempt failed.
+///
+/// `Io` keeps the raw `io::Error` so the caller can classify it
+/// before `ControlError::Io` flattens it to a message. `Control`
+/// holds a complete control error (deadline, protocol reply, guest
+/// refusal) that a retry cannot fix.
+#[derive(Debug)]
+enum TryConnectError {
+    Io(std::io::Error),
+    Control(ControlError),
+}
+
+impl From<ControlError> for TryConnectError {
+    fn from(error: ControlError) -> Self {
+        Self::Control(error)
+    }
+}
+
 /// Complete the Hello exchange on an already connected stream.
-fn hello(stream: &mut Socket) -> Result<(), ControlError> {
+fn hello(stream: &mut Socket) -> std::result::Result<(), TryConnectError> {
     control::write(
         stream,
         &Request::Hello {
             version: control::PROTOCOL_VERSION,
         },
-    )?;
-    match control::read::<Response>(stream)? {
+    )
+    .map_err(TryConnectError::Io)?;
+    match control::read::<Response>(stream).map_err(TryConnectError::Io)? {
         Response::Hello { version } if version == control::PROTOCOL_VERSION => Ok(()),
         Response::Hello { version } => Err(ControlError::Protocol(
-            format!("guest speaks control protocol {version}").into(),
-        )),
-        Response::Failed(failure) => Err(failure.into()),
-        _ => Err(ControlError::Protocol("unexpected reply to hello".into())),
-    }
-}
-
-/// Connect to the AF_UNIX socket at `path`, retrying absent-socket errors
-/// until `deadline` (the VMM accepts the connection and resets it until
-/// the guest listens, mirroring upstream's `not_ready_yet` set).
-fn connect_with_retry(path: &Path, deadline: Instant) -> Result<Socket, ControlError> {
-    loop {
-        if Instant::now() >= deadline {
-            return Err(ControlError::Timeout());
-        }
-        match connect_once(path, deadline) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if is_absent(&error) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(ControlError::Timeout());
-                }
-                std::thread::sleep(remaining.min(RETRY_INTERVAL));
-            }
-            Err(error) => return Err(error.into()),
-        }
+            format!("the guest uses control protocol version {version}").into(),
+        )
+        .into()),
+        Response::Failed(failure) => Err(ControlError::from(failure).into()),
+        _ => Err(ControlError::Protocol(
+            "the guest sent an unexpected reply to the hello request".into(),
+        )
+        .into()),
     }
 }
 
@@ -210,16 +240,24 @@ fn connect_once(path: &Path, deadline: Instant) -> std::io::Result<Socket> {
 }
 
 /// WSA `ECONNRESET`: the VMM accepted the connection and reset it
-/// because the guest control server is not listening yet. WinSock
-/// reports it as a raw OS error, unlike the `ErrorKind` values above.
+/// because the guest control server is not listening yet.
 const WSAECONNRESET: i32 = 10054;
 
 /// Return `true` when the error means the guest is not listening yet.
-fn is_absent(error: &std::io::Error) -> bool {
+///
+/// Mirrors upstream's `not_ready_yet` set, plus the absent-socket kinds
+/// a failed AF_UNIX connect reports. `WSAECONNRESET` is also checked as
+/// a raw OS error because a reset during Hello can arrive with a kind
+/// the set above does not cover on every WinSock version.
+fn not_ready_yet(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::NotFound
             | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
             | std::io::ErrorKind::TimedOut
             | std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::Interrupted
@@ -354,10 +392,7 @@ impl Session {
                 let stdin_tx = writer_tx.clone();
                 std::thread::spawn(move || {
                     let mut buffer = vec![0_u8; IO_CHUNK_LEN];
-                    loop {
-                        let Some(limit) = stdin_credit.reserve(buffer.len()) else {
-                            break;
-                        };
+                    while let Some(limit) = stdin_credit.reserve(buffer.len()) {
                         match stdin.read(&mut buffer[..limit]) {
                             Ok(0) => {
                                 let _ = stdin_tx.send(control::encode(&Request::StdinEof));
@@ -457,10 +492,20 @@ mod tests {
     }
 
     #[test]
-    fn absent_errors_cover_a_missing_socket() {
+    fn not_ready_yet_covers_absent_socket_and_hello_reset() {
+        // AF_UNIX connect failures while the VMM socket does not exist yet.
         let error = std::io::Error::from(std::io::ErrorKind::NotFound);
-        assert!(is_absent(&error));
+        assert!(not_ready_yet(&error), "missing socket must be retryable");
+        // Hello failures after the VMM accepted and reset the connection.
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let error = std::io::Error::from(kind);
+            assert!(not_ready_yet(&error), "{kind:?} must be retryable");
+        }
         let other = std::io::Error::other("boom");
-        assert!(!is_absent(&other));
+        assert!(!not_ready_yet(&other), "unrelated errors must stay fatal");
     }
 }

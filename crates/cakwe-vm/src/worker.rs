@@ -147,6 +147,20 @@ fn install_panic_capture() {
 fn run(config: VmConfig) -> Result<()> {
     config.validate()?;
 
+    // Windows worker logging. Libkrun writes log records to stderr.
+    // The parent sends the worker stderr to the guest console file.
+    // The default level is Error. A caller sets `RUST_LOG=debug` in
+    // the environment to get libkrun debug records (for example vCPU
+    // exit handling) in that file when a boot fails. The guest boot
+    // log is enabled with `loglevel=8` in `apply_init_windows`.
+    #[cfg(windows)]
+    let _ = krun::init_log(
+        None,
+        krun::LogLevel::Error,
+        krun::LogStyle::Never,
+        krun::LogOptions::empty(),
+    );
+
     let root_disk = path_str(&config.root_disk)?;
     let socket = match &config.control {
         Control::UnixSocket(path) => path_str(path)?,
@@ -337,6 +351,10 @@ fn apply_init_windows<'a>(
     )?;
     overlay.add_file("/.krun_config.json", guest_config, 0o644, true)?;
     payload.append_cmdline(krun_init_blob::KERNEL_INIT_ARG);
+    // Show the guest boot log. The default `quiet` cmdline hides early
+    // boot failures and leaves an empty console tail. This setting
+    // mirrors the aarch64 Linux `loglevel=8` in `run`.
+    payload.append_cmdline("loglevel=8");
     Ok(())
 }
 
@@ -498,7 +516,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_guest_config_carries_idle_root_and_control() -> Result<()> {
-        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"])?;
+        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"], &[])?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             value["process"]["args"][0], "/bin/sh",
