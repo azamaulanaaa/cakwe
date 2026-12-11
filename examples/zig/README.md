@@ -79,8 +79,9 @@ directory. It does not write a tar archive:
 cakwe volume export zig-cache ./zig-cache-out
 ```
 
-The guest agent writes `/etc/resolv.conf` at boot. It uses the
-host DNS servers passed by cakwe. The default per-job upper disk is
+The guest agent writes `/etc/resolv.conf` at boot. It uses fixed
+public resolvers (1.1.1.1, then 1.0.0.1), identical on every host:
+guest DNS is isolated from the host resolver by design. The default per-job upper disk is
 sized from the planned rootfs base disk, which adds at least 512MiB
 of slack. Guest package installs such as Zig plus LLVM therefore fit
 on the upper disk.

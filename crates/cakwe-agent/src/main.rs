@@ -944,7 +944,7 @@ fn idle() -> ExitCode {
 
 /// Write the DNS servers from the environment to the resolver file.
 ///
-/// The manager passes the host servers in `CAKWE_DNS_SERVERS`.
+/// The manager passes the fixed guest servers in `CAKWE_DNS_SERVERS`.
 /// A file with content stays unchanged. A missing file gets the
 /// servers. A failure to write stays silent. The idle loop still
 /// keeps the VM alive.

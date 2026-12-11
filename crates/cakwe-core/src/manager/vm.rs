@@ -67,7 +67,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Err
         .network(network)
         .vcpus(resources.vcpus)
         .memory_mib(resources.memory_mib)
-        .dns_servers(host_dns_servers())
+        .dns_servers(guest_dns_servers())
         .console(
             Console::new()
                 .stdout(ConsoleOutput::File(console.to_path_buf()))
@@ -86,44 +86,22 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Err
     Ok(vm)
 }
 
-/// Return the DNS servers from the host resolver file.
+/// The DNS servers for every guest, identical on every host.
 ///
-/// The guest agent writes these servers to `/etc/resolv.conf`.
-/// A missing or unreadable file gives no servers.
-/// Non-Unix hosts have no resolver file path here. They give none.
-fn host_dns_servers() -> Vec<IpAddr> {
-    #[cfg(unix)]
-    {
-        let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        parse_resolv_conf(&text)
-    }
-    #[cfg(not(unix))]
-    {
-        Vec::new()
-    }
-}
+/// Guest DNS is deliberately isolated from the host resolver: the VM
+/// behaves the same on any host, and job traffic is public (image
+/// pulls, package fetches). The guest agent writes these servers to
+/// `/etc/resolv.conf`. Names that only the host resolver knows
+/// (LAN-internal hosts, split-horizon VPN zones) do not resolve in
+/// the guest by design.
+const GUEST_DNS_SERVERS: [IpAddr; 2] = [
+    IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+    IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
+];
 
-/// Parse the nameserver addresses from one resolver file text.
-///
-/// Comment lines and invalid addresses drop out. Duplicates drop
-/// out. Order stays as in the file.
-fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
-    let mut servers: Vec<IpAddr> = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some("nameserver") {
-            continue;
-        }
-        let Some(address) = fields.next() else {
-            continue;
-        };
-        if let Ok(server) = address.parse::<IpAddr>()
-            && !servers.contains(&server)
-        {
-            servers.push(server);
-        }
-    }
-    servers
+/// Return the isolated guest DNS servers.
+fn guest_dns_servers() -> Vec<IpAddr> {
+    GUEST_DNS_SERVERS.to_vec()
 }
 
 /// Return a core error for a VM start failure.
@@ -377,23 +355,12 @@ mod tests {
     }
 
     #[test]
-    fn resolv_conf_nameservers_parse_in_order() {
-        let text = "nameserver 100.96.0.1\nnameserver 2001:4860:4860::8888\n";
-        let servers = parse_resolv_conf(text);
-        assert_eq!(servers.len(), 2, "both servers must parse: {servers:?}");
-        assert_eq!(servers[0].to_string(), "100.96.0.1");
-        assert_eq!(servers[1].to_string(), "2001:4860:4860::8888");
-    }
-
-    #[test]
-    fn resolv_conf_parser_skips_comments_and_bad_lines() {
-        let text = "# comment\n; comment\nnameserver\nnameserver not-an-ip\nsearch example.com\nnameserver 8.8.8.8 extra\nnameserver 8.8.8.8\n";
-        let servers = parse_resolv_conf(text);
-        assert_eq!(
-            servers.len(),
-            1,
-            "one valid server must remain: {servers:?}"
-        );
-        assert_eq!(servers[0].to_string(), "8.8.8.8");
+    fn guest_dns_servers_are_fixed_public_resolvers() {
+        // Isolated by design: identical on every host platform, never
+        // derived from the host resolver configuration.
+        let servers = guest_dns_servers();
+        assert_eq!(servers.len(), 2, "primary plus backup: {servers:?}");
+        assert_eq!(servers[0].to_string(), "1.1.1.1", "primary resolver");
+        assert_eq!(servers[1].to_string(), "1.0.0.1", "backup resolver");
     }
 }
