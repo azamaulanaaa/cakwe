@@ -12,6 +12,7 @@
 //! - `compose-root --lower <device>…` merges the lower disks under the
 //!   current root with overlayfs and pivots to the merged root
 //! - `idle` keeps the process alive until the VM stops
+//! - `serve` binds the guest control server and keeps the process alive
 //! - `stats [paths...]` prints one JSON monitor snapshot
 //! - `reset-peaks` writes zero to the cgroup peak files
 //!
@@ -73,6 +74,8 @@ enum Command {
     },
     /// Keep the process alive until the VM stops.
     Idle,
+    /// Bind the guest control server. Keep the process alive.
+    Serve,
     /// Print one JSON monitor snapshot to standard output.
     Stats {
         /// The mount paths to measure. The default path is `/` when the list is empty.
@@ -119,6 +122,7 @@ fn main() -> ExitCode {
         Command::Umount { path } => unmount_volume(&path),
         Command::ComposeRoot { lowers } => compose_root(&lowers),
         Command::Idle => return idle(),
+        Command::Serve => return serve(),
         Command::Stats { paths } => print_stats(&paths),
         Command::ResetPeaks => reset_peaks(),
         Command::Binfmt { command } => match command {
@@ -942,6 +946,45 @@ fn idle() -> ExitCode {
     }
 }
 
+/// Serve the guest control channel. Park the process.
+///
+/// The function writes the resolver file first.
+/// The function binds the control server on the default vsock port.
+/// The function starts the server with the agent process id.
+/// The default `SIGTERM` action ends the process.
+fn serve() -> ExitCode {
+    write_resolv_conf();
+    let server = match krun_init_common::server::Server::bind(
+        krun_init_common::control::DEFAULT_VSOCK_PORT,
+    ) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!(
+                "cakwe-agent: cannot bind the control server: {error}. Free the vsock port and retry."
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let pid = match i32::try_from(std::process::id()) {
+        Ok(pid) => pid,
+        Err(error) => {
+            eprintln!(
+                "cakwe-agent: cannot start the control server: {error}. Restart the agent and retry."
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = server.start(pid) {
+        eprintln!(
+            "cakwe-agent: cannot start the control server: {error}. Restart the agent and retry."
+        );
+        return ExitCode::FAILURE;
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
 /// Write the DNS servers from the environment to the resolver file.
 ///
 /// The manager passes the fixed guest servers in `CAKWE_DNS_SERVERS`.
@@ -1072,6 +1115,13 @@ mod tests {
     fn parses_idle() -> Result<(), clap::Error> {
         let cli = Cli::try_parse_from(["cakwe-agent", "idle"])?;
         assert_eq!(cli.command, Command::Idle);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_serve() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe-agent", "serve"])?;
+        assert_eq!(cli.command, Command::Serve);
         Ok(())
     }
 
@@ -1228,6 +1278,7 @@ mod tests {
             &["cakwe-agent", "mount", "/dev/vdb"][..],
             &["cakwe-agent", "umount"][..],
             &["cakwe-agent", "idle", "extra"][..],
+            &["cakwe-agent", "serve", "extra"][..],
             &[
                 "cakwe-agent",
                 "mount",
