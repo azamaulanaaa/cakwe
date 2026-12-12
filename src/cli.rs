@@ -530,7 +530,7 @@ fn default_qemu_dir() -> Option<PathBuf> {
 /// suffix `s` means seconds. The suffix `m` means minutes. The suffix `h`
 /// means hours.
 pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
-    let duration = cakwe_config::parse_timeout(text)?;
+    let duration = cakwe_config::parse_timeout(text).map_err(|error| error.to_string())?;
     if duration.is_zero() {
         return Err(format!(
             "`{text}` is not a valid timeout. Use a timeout greater than zero."

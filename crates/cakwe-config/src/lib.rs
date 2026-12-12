@@ -54,15 +54,17 @@
 //! sets guest network access. A VM gets network access only if the job
 //! and the manager both enable it.
 
-pub mod error;
+pub(crate) mod error;
 
 mod format;
 
 /// The cakwe configuration model.
-pub mod cakwe;
+pub(crate) mod cakwe;
+pub use cakwe::ConfigError;
 pub use cakwe::{
     CakweConfig, CakweConfigStep, Resources, SnapshotMount, VolumeMount, parse_size, parse_timeout,
     validate_cwd, validate_env_name, validate_mount_path,
 };
 pub use error::{Error, Result};
+pub use format::FormatError;
 pub use format::{FormatOptions, FormatOptionsBuilder, LineBreak, format_yaml};

@@ -5,7 +5,162 @@ use serde::de::value::MapDeserializer;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::error::{Error, Result};
+use crate::error::Result as ComposedResult;
+
+/// A result with [`ConfigError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, ConfigError>;
+
+/// An error from configuration validation.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The configuration has no image reference.
+    #[error("the configuration has no image. Set `image` to an image reference.")]
+    MissingImage,
+    /// The platform text is not valid, or cakwe cannot run it as a workload.
+    #[error(transparent)]
+    Platform(#[from] cakwe_platform::Error),
+    /// A step has no name.
+    ///
+    /// The `step` value is the 1-based position of the step in the list.
+    #[error("step {step} has no name. Set `name` for step {step}.")]
+    MissingStepName {
+        /// The 1-based position of the step in the list.
+        step: usize,
+    },
+    /// Two steps use the same name.
+    #[error("step name `{0}` is a duplicate. Give each step a different name.")]
+    DuplicateStepName(String),
+    /// A step sets no command field.
+    #[error("step `{step}` has no command. Set `cmd` or set `run`.")]
+    MissingStepCommand {
+        /// The name of the step.
+        step: String,
+    },
+    /// A step sets both command fields.
+    #[error("step `{step}` has both `cmd` and `run`. Keep one of `cmd` and `run`.")]
+    ConflictingStepCommand {
+        /// The name of the step.
+        step: String,
+    },
+    /// A step sets an empty `cmd` list. A step can also set a list with
+    /// an empty first value.
+    #[error(
+        "step `{step}` has an empty `cmd` list. Set `cmd` to a list with a program as the first value."
+    )]
+    EmptyStepCmd {
+        /// The name of the step.
+        step: String,
+    },
+    /// A step sets an empty `run` script.
+    #[error(
+        "step `{step}` has an empty `run` script. Set `run` to a script with at least one character."
+    )]
+    EmptyStepRun {
+        /// The name of the step.
+        step: String,
+    },
+    /// A timeout is zero.
+    #[error("the timeout for {context} is zero. Set a timeout greater than zero.")]
+    ZeroTimeout {
+        /// The timeout location. The value is `every step` for the default
+        /// timeout. The value names the step for a step timeout.
+        context: String,
+    },
+    /// The environment variable name is not valid.
+    #[error(
+        "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`, and start the name with a letter or `_`."
+    )]
+    InvalidEnvironmentVariableName(String),
+    /// The environment variable value contains a NUL byte.
+    #[error(
+        "the environment variable `{name}` has a value with a NUL byte. Remove the NUL byte from the value."
+    )]
+    InvalidEnvironmentVariableValue {
+        /// The environment variable name.
+        name: String,
+    },
+    /// One environment layer has a duplicate name.
+    #[error("the environment variable `{0}` is a duplicate in one layer. List each name once.")]
+    DuplicateEnvironmentVariable(String),
+    /// One environment layer lists a name in `env` and in `env_unset`.
+    #[error(
+        "the environment variable `{0}` is in `env` and in `env_unset`. Keep the name in one list."
+    )]
+    ConflictingEnvironmentVariable(String),
+    /// The working directory path is not valid.
+    #[error("`{0}` is not a valid working directory. Use an absolute path.")]
+    InvalidWorkingDirectory(String),
+    /// The volume name is not valid.
+    #[error(
+        "`{0}` is not a valid volume name. Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`."
+    )]
+    InvalidVolumeName(String),
+    /// The snapshot directory text is not valid.
+    #[error(
+        "`{0}` is not a valid snapshot directory. Set `dir` to a non-empty directory path with no NUL byte."
+    )]
+    InvalidSnapshotDir(String),
+    /// The volume size is not valid.
+    #[error("`{0}` is not a valid volume size. Use a multiple of 128 MiB, such as `1GiB`.")]
+    InvalidVolumeSize(String),
+    /// The mount path is not valid.
+    #[error(
+        "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
+    )]
+    InvalidMountPath(String),
+    /// One list has a duplicate mount path.
+    #[error("`{0}` is a duplicate mount path. Give each mount a different path.")]
+    DuplicateMountPath(String),
+    /// The `vcpus` value is zero.
+    #[error("the `vcpus` value is zero. Set `vcpus` to a value greater than zero.")]
+    ZeroVcpus,
+    /// The `memory_mib` value is zero.
+    #[error("the `memory_mib` value is zero. Set `memory_mib` to a value greater than zero.")]
+    ZeroMemoryMib,
+    /// The size text is not a valid size.
+    #[error(
+        "`{0}` is not a valid size. Use a number with `KiB`, `MiB`, or `GiB`, or a plain byte count."
+    )]
+    InvalidSize(String),
+    /// The timeout text is not a valid timeout.
+    #[error("`{0}` is not a valid timeout. Use a value such as `300s`, `5m`, or `1h`.")]
+    InvalidTimeout(String),
+}
+
+impl ConfigError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MissingImage => "config.missing_image",
+            Self::Platform(error) => error.code(),
+            Self::MissingStepName { .. } => "config.missing_step_name",
+            Self::DuplicateStepName(_) => "config.duplicate_step_name",
+            Self::MissingStepCommand { .. } => "config.missing_step_command",
+            Self::ConflictingStepCommand { .. } => "config.conflicting_step_command",
+            Self::EmptyStepCmd { .. } => "config.empty_step_cmd",
+            Self::EmptyStepRun { .. } => "config.empty_step_run",
+            Self::ZeroTimeout { .. } => "config.zero_timeout",
+            Self::InvalidEnvironmentVariableName(_) => "config.invalid_environment_variable_name",
+            Self::InvalidEnvironmentVariableValue { .. } => {
+                "config.invalid_environment_variable_value"
+            }
+            Self::DuplicateEnvironmentVariable(_) => "config.duplicate_environment_variable",
+            Self::ConflictingEnvironmentVariable(_) => "config.conflicting_environment_variable",
+            Self::InvalidWorkingDirectory(_) => "config.invalid_working_directory",
+            Self::InvalidVolumeName(_) => "config.invalid_volume_name",
+            Self::InvalidVolumeSize(_) => "config.invalid_volume_size",
+            Self::InvalidSnapshotDir(_) => "config.invalid_snapshot_dir",
+            Self::InvalidMountPath(_) => "config.invalid_mount_path",
+            Self::DuplicateMountPath(_) => "config.duplicate_mount_path",
+            Self::ZeroVcpus => "config.zero_vcpus",
+            Self::ZeroMemoryMib => "config.zero_memory_mib",
+            Self::InvalidSize(_) => "config.invalid_size",
+            Self::InvalidTimeout(_) => "config.invalid_timeout",
+        }
+    }
+}
 
 /// The default number of vCPUs.
 ///
@@ -40,7 +195,7 @@ const VOLUME_ALIGN: u64 = 128 * 1024 * 1024;
 /// The cakwe configuration.
 ///
 /// The `version` field selects the configuration variant.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CakweConfig {
     /// Configuration for version 1.
@@ -94,6 +249,40 @@ pub enum CakweConfig {
 }
 
 /// The field names of version 1, apart from `version`.
+impl std::fmt::Debug for CakweConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::V1 {
+                image,
+                platform,
+                env,
+                env_unset,
+                cwd,
+                timeout,
+                resources,
+                data,
+                volumes,
+                steps,
+            } => formatter
+                .debug_struct("CakweConfig::V1")
+                .field("image", image)
+                .field("platform", platform)
+                .field(
+                    "env_keys",
+                    &env.iter().map(|(name, _value)| name).collect::<Vec<_>>(),
+                )
+                .field("env_unset", env_unset)
+                .field("cwd", cwd)
+                .field("timeout", timeout)
+                .field("resources", resources)
+                .field("data", data)
+                .field("volumes", volumes)
+                .field("steps", steps)
+                .finish(),
+        }
+    }
+}
+
 const V1_FIELD_NAMES: &[&str] = &[
     "image",
     "platform",
@@ -117,7 +306,11 @@ const V1_FIELD_NAMES: &[&str] = &[
 #[serde(deny_unknown_fields)]
 struct V1Fields {
     /// The OCI (Open Container Initiative) image reference.
-    image: String,
+    ///
+    /// A missing field stays `None` here. Validation reports the
+    /// missing field as [`ConfigError::MissingImage`].
+    #[serde(default)]
+    image: Option<String>,
     /// The workload platform for image resolution.
     #[serde(default)]
     platform: Option<String>,
@@ -220,7 +413,7 @@ impl<'de> Deserialize<'de> for CakweConfig {
                 } = fields;
 
                 Ok(CakweConfig::V1 {
-                    image,
+                    image: image.unwrap_or_default(),
                     platform,
                     env,
                     env_unset,
@@ -245,11 +438,12 @@ impl CakweConfig {
     /// problem that the check finds.
     /// # Errors
     ///
-    /// Returns [`Error::Yaml`] when the YAML text is not valid.
-    /// Returns another [`Error`] variant when a value in the configuration
-    /// is not valid.
-    pub fn from_yaml(text: &str) -> Result<Self> {
-        let config: Self = serde_norway::from_str(text)?;
+    /// Returns [`crate::FormatError::Yaml`] when the YAML text is not valid.
+    /// Returns another [`crate::Error`] variant when a value in the
+    /// configuration is not valid.
+    pub fn from_yaml(text: &str) -> ComposedResult<Self> {
+        let config: Self =
+            serde_norway::from_str(text).map_err(crate::format::FormatError::from)?;
         config.validate()?;
         Ok(config)
     }
@@ -270,7 +464,7 @@ impl CakweConfig {
         } = self;
 
         if image.trim().is_empty() {
-            return Err(Error::MissingImage);
+            return Err(ConfigError::MissingImage);
         }
         if let Some(platform) = platform {
             validate_platform(platform)?;
@@ -282,15 +476,15 @@ impl CakweConfig {
         if let Some(timeout) = timeout
             && timeout.is_zero()
         {
-            return Err(Error::ZeroTimeout {
+            return Err(ConfigError::ZeroTimeout {
                 context: "every step".to_owned(),
             });
         }
         if resources.vcpus == 0 {
-            return Err(Error::ZeroVcpus);
+            return Err(ConfigError::ZeroVcpus);
         }
         if resources.memory_mib == 0 {
-            return Err(Error::ZeroMemoryMib);
+            return Err(ConfigError::ZeroMemoryMib);
         }
         validate_data(data)?;
         validate_volumes(volumes)?;
@@ -378,7 +572,7 @@ pub struct VolumeMount {
 }
 
 /// One step in the cakwe configuration.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CakweConfigStep {
@@ -437,6 +631,30 @@ pub struct CakweConfigStep {
     pub network: Option<bool>,
 }
 
+impl std::fmt::Debug for CakweConfigStep {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CakweConfigStep")
+            .field("name", &self.name)
+            .field("cmd", &self.cmd)
+            .field("run", &self.run)
+            .field(
+                "env_keys",
+                &self
+                    .env
+                    .iter()
+                    .map(|(name, _value)| name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("env_unset", &self.env_unset)
+            .field("cwd", &self.cwd)
+            .field("timeout", &self.timeout)
+            .field("volumes", &self.volumes)
+            .field("network", &self.network)
+            .finish()
+    }
+}
+
 /// Read an environment mapping as name and value pairs.
 ///
 /// The function keeps the document order. The function also keeps a
@@ -476,8 +694,10 @@ where
     D: Deserializer<'de>,
 {
     let text = Option::<String>::deserialize(deserializer)?;
-    text.map(|value| parse_timeout(&value).map_err(serde::de::Error::custom))
-        .transpose()
+    text.map(|value| {
+        parse_timeout(&value).map_err(|error| serde::de::Error::custom(error.to_string()))
+    })
+    .transpose()
 }
 
 /// Read an optional size value as a number of bytes.
@@ -492,7 +712,7 @@ where
         None => Ok(None),
         Some(serde_norway::Value::String(text)) => parse_size(&text)
             .map(Some)
-            .map_err(serde::de::Error::custom),
+            .map_err(|error| serde::de::Error::custom(error.to_string())),
         Some(serde_norway::Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
             serde::de::Error::custom(format!(
                 "`{number}` is not a valid volume size. Use a whole number of bytes."
@@ -511,8 +731,9 @@ where
 ///
 /// # Errors
 ///
-/// Returns a message when the text is not a size, or when the size is zero.
-pub fn parse_size(text: &str) -> std::result::Result<u64, String> {
+/// Returns [`ConfigError::InvalidSize`] when the text is not a size,
+/// or when the size is zero.
+pub fn parse_size(text: &str) -> Result<u64> {
     let trimmed = text.trim();
     let lower = trimmed.to_ascii_lowercase();
     let (digits, multiplier) = if let Some(digits) = lower.strip_suffix("kib") {
@@ -525,24 +746,28 @@ pub fn parse_size(text: &str) -> std::result::Result<u64, String> {
         (lower.as_str(), 1)
     };
 
-    let message = format!(
-        "`{text}` is not a valid size. Use a number with `KiB`, `MiB`, or `GiB`, or a plain byte count."
-    );
-    let amount: u64 = digits.parse().map_err(|_| message.clone())?;
+    let invalid = || ConfigError::InvalidSize(text.to_owned());
+    let amount: u64 = digits.parse().map_err(|_| invalid())?;
     if amount == 0 {
-        return Err(message);
+        return Err(invalid());
     }
-    amount.checked_mul(multiplier).ok_or(message)
+    amount.checked_mul(multiplier).ok_or_else(invalid)
 }
 
 /// Read a timeout text such as `300s`, `5m`, or `1h` as a duration.
 ///
 /// The text must contain one number and one suffix. The suffix `s` means
 /// seconds. The suffix `m` means minutes. The suffix `h` means hours.
-pub fn parse_timeout(text: &str) -> std::result::Result<Duration, String> {
+/// The suffixes match lowercase only. The size parser ignores case.
+/// The timeout parser does not.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::InvalidTimeout`] when the text is not a
+/// timeout.
+pub fn parse_timeout(text: &str) -> Result<Duration> {
     let trimmed = text.trim();
-    let message =
-        format!("`{text}` is not a valid timeout. Use a value such as `300s`, `5m`, or `1h`.");
+    let invalid = || ConfigError::InvalidTimeout(text.to_owned());
     let (digits, multiplier) = if let Some(digits) = trimmed.strip_suffix('h') {
         (digits, 60 * 60)
     } else if let Some(digits) = trimmed.strip_suffix('m') {
@@ -550,13 +775,13 @@ pub fn parse_timeout(text: &str) -> std::result::Result<Duration, String> {
     } else if let Some(digits) = trimmed.strip_suffix('s') {
         (digits, 1)
     } else {
-        return Err(message);
+        return Err(invalid());
     };
-    let amount: u64 = digits.parse().map_err(|_| message.clone())?;
+    let amount: u64 = digits.parse().map_err(|_| invalid())?;
     amount
         .checked_mul(multiplier)
         .map(Duration::from_secs)
-        .ok_or(message)
+        .ok_or_else(invalid)
 }
 
 /// Check that the platform is a supported workload.
@@ -578,10 +803,10 @@ fn validate_env(env: &[(String, String)], env_unset: &[String]) -> Result<()> {
     for (name, value) in env {
         validate_env_name(name)?;
         if value.contains('\0') {
-            return Err(Error::InvalidEnvironmentVariableValue { name: name.clone() });
+            return Err(ConfigError::InvalidEnvironmentVariableValue { name: name.clone() });
         }
         if !names.insert(name.clone()) {
-            return Err(Error::DuplicateEnvironmentVariable(name.clone()));
+            return Err(ConfigError::DuplicateEnvironmentVariable(name.clone()));
         }
     }
 
@@ -589,10 +814,10 @@ fn validate_env(env: &[(String, String)], env_unset: &[String]) -> Result<()> {
     for name in env_unset {
         validate_env_name(name)?;
         if !removed.insert(name.clone()) {
-            return Err(Error::DuplicateEnvironmentVariable(name.clone()));
+            return Err(ConfigError::DuplicateEnvironmentVariable(name.clone()));
         }
         if names.contains(name) {
-            return Err(Error::ConflictingEnvironmentVariable(name.clone()));
+            return Err(ConfigError::ConflictingEnvironmentVariable(name.clone()));
         }
     }
 
@@ -616,7 +841,7 @@ pub fn validate_env_name(name: &str) -> Result<()> {
     if first_is_valid && rest_is_valid {
         Ok(())
     } else {
-        Err(Error::InvalidEnvironmentVariableName(name.to_owned()))
+        Err(ConfigError::InvalidEnvironmentVariableName(name.to_owned()))
     }
 }
 
@@ -625,7 +850,7 @@ pub fn validate_cwd(cwd: &str) -> Result<()> {
     if cwd.starts_with('/') && !cwd.contains('\0') {
         Ok(())
     } else {
-        Err(Error::InvalidWorkingDirectory(cwd.to_owned()))
+        Err(ConfigError::InvalidWorkingDirectory(cwd.to_owned()))
     }
 }
 
@@ -640,11 +865,11 @@ fn validate_data(data: &[SnapshotMount]) -> Result<()> {
     let mut paths = BTreeSet::new();
     for disk in data {
         if disk.dir.trim().is_empty() || disk.dir.contains('\0') {
-            return Err(Error::InvalidSnapshotDir(disk.dir.clone()));
+            return Err(ConfigError::InvalidSnapshotDir(disk.dir.clone()));
         }
         validate_mount_path(&disk.path)?;
         if !paths.insert(disk.path.clone()) {
-            return Err(Error::DuplicateMountPath(disk.path.clone()));
+            return Err(ConfigError::DuplicateMountPath(disk.path.clone()));
         }
     }
     Ok(())
@@ -657,7 +882,7 @@ fn validate_steps(steps: &[CakweConfigStep]) -> Result<()> {
     for (index, step) in steps.iter().enumerate() {
         validate_step(index + 1, step)?;
         if !names.insert(step.name.clone()) {
-            return Err(Error::DuplicateStepName(step.name.clone()));
+            return Err(ConfigError::DuplicateStepName(step.name.clone()));
         }
     }
     Ok(())
@@ -667,7 +892,7 @@ fn validate_steps(steps: &[CakweConfigStep]) -> Result<()> {
 /// position in the list.
 fn validate_step(position: usize, step: &CakweConfigStep) -> Result<()> {
     if step.name.trim().is_empty() {
-        return Err(Error::MissingStepName { step: position });
+        return Err(ConfigError::MissingStepName { step: position });
     }
     validate_step_command(step)?;
     validate_env(&step.env, &step.env_unset)?;
@@ -677,7 +902,7 @@ fn validate_step(position: usize, step: &CakweConfigStep) -> Result<()> {
     if let Some(timeout) = step.timeout
         && timeout.is_zero()
     {
-        return Err(Error::ZeroTimeout {
+        return Err(ConfigError::ZeroTimeout {
             context: format!("step `{}`", step.name),
         });
     }
@@ -693,11 +918,11 @@ fn validate_volumes(volumes: &[VolumeMount]) -> Result<()> {
     let mut paths = BTreeSet::new();
     for volume in volumes {
         if !valid_name(&volume.name) {
-            return Err(Error::InvalidVolumeName(volume.name.clone()));
+            return Err(ConfigError::InvalidVolumeName(volume.name.clone()));
         }
         validate_mount_path(&volume.path)?;
         if !paths.insert(volume.path.clone()) {
-            return Err(Error::DuplicateMountPath(volume.path.clone()));
+            return Err(ConfigError::DuplicateMountPath(volume.path.clone()));
         }
         if let Some(size) = volume.size {
             validate_volume_size(size)?;
@@ -711,7 +936,7 @@ fn validate_volumes(volumes: &[VolumeMount]) -> Result<()> {
 /// The size must be greater than zero and a multiple of 128 MiB.
 fn validate_volume_size(size: u64) -> Result<()> {
     if size == 0 || !size.is_multiple_of(VOLUME_ALIGN) {
-        return Err(Error::InvalidVolumeSize(size.to_string()));
+        return Err(ConfigError::InvalidVolumeSize(size.to_string()));
     }
     Ok(())
 }
@@ -721,16 +946,16 @@ fn validate_volume_size(size: u64) -> Result<()> {
 /// Set `cmd` or `run`. Do not set both fields. Do not set no fields.
 fn validate_step_command(step: &CakweConfigStep) -> Result<()> {
     match (&step.cmd, &step.run) {
-        (Some(_), Some(_)) => Err(Error::ConflictingStepCommand {
+        (Some(_), Some(_)) => Err(ConfigError::ConflictingStepCommand {
             step: step.name.clone(),
         }),
-        (None, None) => Err(Error::MissingStepCommand {
+        (None, None) => Err(ConfigError::MissingStepCommand {
             step: step.name.clone(),
         }),
         (Some(cmd), None) => {
             let program_is_missing = cmd.first().is_none_or(|program| program.trim().is_empty());
             if program_is_missing {
-                Err(Error::EmptyStepCmd {
+                Err(ConfigError::EmptyStepCmd {
                     step: step.name.clone(),
                 })
             } else {
@@ -739,7 +964,7 @@ fn validate_step_command(step: &CakweConfigStep) -> Result<()> {
         }
         (None, Some(run)) => {
             if run.trim().is_empty() {
-                Err(Error::EmptyStepRun {
+                Err(ConfigError::EmptyStepRun {
                     step: step.name.clone(),
                 })
             } else {
@@ -760,13 +985,16 @@ fn validate_step_command(step: &CakweConfigStep) -> Result<()> {
 pub fn validate_mount_path(path: &str) -> Result<()> {
     let valid = path.starts_with('/')
         && path.len() <= MAX_MOUNT_PATH_LEN
+        && path
+            .split('/')
+            .all(|segment| segment != "." && segment != "..")
         && path.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':')
         });
     if valid {
         Ok(())
     } else {
-        Err(Error::InvalidMountPath(path.to_owned()))
+        Err(ConfigError::InvalidMountPath(path.to_owned()))
     }
 }
 
@@ -781,4 +1009,277 @@ fn valid_name(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<CakweConfig>();
+    assert_send_sync::<CakweConfigStep>();
+    assert_send_sync::<Resources>();
+    assert_send_sync::<SnapshotMount>();
+    assert_send_sync::<VolumeMount>();
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{
+        CakweConfig, CakweConfigStep, ConfigError, parse_size, parse_timeout, validate_mount_path,
+    };
+
+    fn all_config_errors() -> Vec<ConfigError> {
+        vec![
+            ConfigError::MissingImage,
+            ConfigError::Platform(cakwe_platform::Error::InvalidPlatform {
+                text: "linux".to_owned(),
+                reason: cakwe_platform::PlatformError::PartCount { parts: 1 },
+            }),
+            ConfigError::MissingStepName { step: 1 },
+            ConfigError::DuplicateStepName("test".to_owned()),
+            ConfigError::MissingStepCommand {
+                step: "test".to_owned(),
+            },
+            ConfigError::ConflictingStepCommand {
+                step: "test".to_owned(),
+            },
+            ConfigError::EmptyStepCmd {
+                step: "test".to_owned(),
+            },
+            ConfigError::EmptyStepRun {
+                step: "test".to_owned(),
+            },
+            ConfigError::ZeroTimeout {
+                context: "every step".to_owned(),
+            },
+            ConfigError::InvalidEnvironmentVariableName("1FOO".to_owned()),
+            ConfigError::InvalidEnvironmentVariableValue {
+                name: "FOO".to_owned(),
+            },
+            ConfigError::DuplicateEnvironmentVariable("FOO".to_owned()),
+            ConfigError::ConflictingEnvironmentVariable("FOO".to_owned()),
+            ConfigError::InvalidWorkingDirectory("relative".to_owned()),
+            ConfigError::InvalidVolumeName("bad/name".to_owned()),
+            ConfigError::InvalidVolumeSize("3MiB".to_owned()),
+            ConfigError::InvalidSnapshotDir(String::new()),
+            ConfigError::InvalidMountPath("relative".to_owned()),
+            ConfigError::DuplicateMountPath("/data".to_owned()),
+            ConfigError::ZeroVcpus,
+            ConfigError::ZeroMemoryMib,
+            ConfigError::InvalidSize("nope".to_owned()),
+            ConfigError::InvalidTimeout("nope".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn config_error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<ConfigError>();
+    }
+
+    #[test]
+    fn config_codes_are_unique() {
+        let errors = all_config_errors();
+        assert_eq!(errors.len(), 23);
+        let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn config_messages_have_no_semicolon() {
+        for error in all_config_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_domain_messages_end_with_a_period() {
+        // The config domain messages end with the fix sentence. The
+        // documented two-sentence exception in error.rs keeps that
+        // form. The platform wrapper delegates to platform messages.
+        // Those messages keep the platform form.
+        for error in all_config_errors() {
+            if matches!(error, ConfigError::Platform(_)) {
+                continue;
+            }
+            let message = error.to_string();
+            assert!(
+                message.ends_with('.'),
+                "the domain message must end with a period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            ConfigError::MissingImage.to_string(),
+            "the configuration has no image. Set `image` to an image reference."
+        );
+        assert_eq!(
+            ConfigError::ConflictingStepCommand {
+                step: "test".to_owned(),
+            }
+            .to_string(),
+            "step `test` has both `cmd` and `run`. Keep one of `cmd` and `run`."
+        );
+        assert_eq!(
+            ConfigError::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
+            "`1FOO` is not a valid environment variable name. \
+             Use ASCII letters, digits, or `_`, and start the name with a letter or `_`."
+        );
+        assert_eq!(
+            ConfigError::InvalidEnvironmentVariableValue {
+                name: "FOO".to_owned(),
+            }
+            .to_string(),
+            "the environment variable `FOO` has a value with a NUL byte. \
+             Remove the NUL byte from the value."
+        );
+        assert_eq!(
+            ConfigError::ConflictingEnvironmentVariable("FOO".to_owned()).to_string(),
+            "the environment variable `FOO` is in `env` and in `env_unset`. \
+             Keep the name in one list."
+        );
+        assert_eq!(
+            ConfigError::InvalidWorkingDirectory("relative".to_owned()).to_string(),
+            "`relative` is not a valid working directory. Use an absolute path."
+        );
+        assert_eq!(
+            ConfigError::InvalidSnapshotDir(String::new()).to_string(),
+            "`` is not a valid snapshot directory. Set `dir` to a non-empty directory path with no NUL byte."
+        );
+        assert_eq!(
+            ConfigError::ZeroTimeout {
+                context: "step `test`".to_owned(),
+            }
+            .code(),
+            "config.zero_timeout"
+        );
+        assert_eq!(
+            ConfigError::DuplicateMountPath("/data".to_owned()).to_string(),
+            "`/data` is a duplicate mount path. Give each mount a different path."
+        );
+        assert_eq!(
+            ConfigError::InvalidMountPath("relative".to_owned()).to_string(),
+            "`relative` is not a valid mount path. \
+             Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
+        );
+        assert_eq!(
+            ConfigError::DuplicateStepName("test".to_owned()).to_string(),
+            "step name `test` is a duplicate. Give each step a different name."
+        );
+    }
+
+    #[test]
+    fn parse_size_overflow_is_a_typed_error() -> Result<(), Box<dyn std::error::Error>> {
+        let error = parse_size("18446744073709551615GiB")
+            .err()
+            .ok_or("the overflowing size must fail")?;
+        assert_eq!(error.code(), "config.invalid_size");
+        assert_eq!(
+            error.to_string(),
+            "`18446744073709551615GiB` is not a valid size. \
+             Use a number with `KiB`, `MiB`, or `GiB`, or a plain byte count."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_timeout_uppercase_suffix_is_a_typed_error() -> Result<(), Box<dyn std::error::Error>> {
+        let error = parse_timeout("5M")
+            .err()
+            .ok_or("the uppercase timeout must fail")?;
+        assert_eq!(error.code(), "config.invalid_timeout");
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_image_field_is_missing_image() -> Result<(), Box<dyn std::error::Error>> {
+        let error = CakweConfig::from_yaml("version: 1\nsteps: []\n")
+            .err()
+            .ok_or("the missing image must fail")?;
+        assert_eq!(error.code(), "config.missing_image");
+        Ok(())
+    }
+
+    #[test]
+    fn a_duplicate_version_key_fails() -> Result<(), Box<dyn std::error::Error>> {
+        let error = CakweConfig::from_yaml("version: 1\nversion: 1\nimage: alpine\n")
+            .err()
+            .ok_or("the duplicate version must fail")?;
+        assert_eq!(error.code(), "config.yaml");
+        Ok(())
+    }
+
+    #[test]
+    fn mount_paths_reject_dot_segments() {
+        assert!(validate_mount_path("/a/../escape").is_err());
+        assert!(validate_mount_path("/a/./b").is_err());
+        assert!(validate_mount_path("/").is_ok());
+        assert!(validate_mount_path("/a/b").is_ok());
+    }
+
+    #[test]
+    fn deeply_nested_yaml_fails_gracefully() -> Result<(), Box<dyn std::error::Error>> {
+        let text = "[".repeat(10_000);
+        let error = CakweConfig::from_yaml(&text)
+            .err()
+            .ok_or("the deeply nested text must fail")?;
+        assert_eq!(error.code(), "config.yaml");
+        Ok(())
+    }
+
+    #[test]
+    fn step_debug_output_redacts_environment_values() {
+        let step = CakweConfigStep {
+            name: "test".to_owned(),
+            cmd: None,
+            run: Some("cargo test".to_owned()),
+            env: vec![("TOKEN".to_owned(), "super-secret-value".to_owned())],
+            env_unset: Vec::new(),
+            cwd: None,
+            timeout: None,
+            volumes: Vec::new(),
+            network: None,
+        };
+        let text = format!("{step:?}");
+        assert!(
+            !text.contains("super-secret-value"),
+            "the debug output must not contain the secret: {text}"
+        );
+        assert!(
+            text.contains("TOKEN"),
+            "the debug output keeps the key: {text}"
+        );
+    }
+
+    #[test]
+    fn config_debug_output_redacts_environment_values() {
+        let config = CakweConfig::V1 {
+            image: "alpine".to_owned(),
+            platform: None,
+            env: vec![("TOKEN".to_owned(), "super-secret-value".to_owned())],
+            env_unset: Vec::new(),
+            cwd: None,
+            timeout: None,
+            resources: super::Resources::default(),
+            data: Vec::new(),
+            volumes: Vec::new(),
+            steps: Vec::new(),
+        };
+        let text = format!("{config:?}");
+        assert!(
+            !text.contains("super-secret-value"),
+            "the debug output must not contain the secret: {text}"
+        );
+        assert!(
+            text.contains("TOKEN"),
+            "the debug output keeps the key: {text}"
+        );
+    }
 }

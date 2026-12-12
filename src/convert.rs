@@ -413,7 +413,7 @@ fn validate_mount_path(path: &str) -> Result<()> {
 /// The text is a plain number for bytes, or a number with a `KiB`, `MiB`,
 /// or `GiB` suffix. The suffix match ignores case.
 pub(crate) fn parse_size(spec: &str) -> Result<u64> {
-    cakwe_config::parse_size(spec).map_err(|_| Error::InvalidSize(spec.to_owned()))
+    cakwe_config::parse_size(spec).map_err(|error| Error::Config(error.into()))
 }
 
 /// Read a volume size text as a number of bytes. Reject a size that is

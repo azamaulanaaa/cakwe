@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use cakwe_config::{CakweConfig, Error, Resources};
+use cakwe_config::{CakweConfig, ConfigError, Error, Resources};
 
 #[test]
 fn deserialize_v1_config() -> Result<(), Error> {
@@ -263,7 +263,7 @@ fn reject_empty_image() {
         let result = CakweConfig::from_yaml(&yaml);
 
         assert!(
-            matches!(result, Err(Error::MissingImage)),
+            matches!(result, Err(Error::Config(ConfigError::MissingImage))),
             "the image must not be empty: {yaml}"
         );
     }
@@ -281,7 +281,7 @@ steps:
 
     assert!(matches!(
         CakweConfig::from_yaml(yaml),
-        Err(Error::MissingStepName { step: 1 })
+        Err(Error::Config(ConfigError::MissingStepName { step: 1 }))
     ));
 }
 
@@ -301,7 +301,7 @@ steps:
 
     assert!(matches!(
         &result,
-        Err(Error::DuplicateStepName(name)) if name == "test"
+        Err(Error::Config(ConfigError::DuplicateStepName(name))) if name == "test"
     ));
     if let Err(error) = result {
         assert_eq!(error.code(), "config.duplicate_step_name");
@@ -393,11 +393,11 @@ steps:
 
     assert!(matches!(
         CakweConfig::from_yaml(default_timeout),
-        Err(Error::ZeroTimeout { .. })
+        Err(Error::Config(ConfigError::ZeroTimeout { .. }))
     ));
     assert!(matches!(
         CakweConfig::from_yaml(step_timeout),
-        Err(Error::ZeroTimeout { .. })
+        Err(Error::Config(ConfigError::ZeroTimeout { .. }))
     ));
 }
 
@@ -420,11 +420,11 @@ steps: []
 
     assert!(matches!(
         CakweConfig::from_yaml(vcpus),
-        Err(Error::ZeroVcpus)
+        Err(Error::Config(ConfigError::ZeroVcpus))
     ));
     assert!(matches!(
         CakweConfig::from_yaml(memory_mib),
-        Err(Error::ZeroMemoryMib)
+        Err(Error::Config(ConfigError::ZeroMemoryMib))
     ));
 }
 
@@ -448,7 +448,7 @@ steps:
     for yaml in [top_level, step_level] {
         assert!(matches!(
             CakweConfig::from_yaml(yaml),
-            Err(Error::InvalidWorkingDirectory(_))
+            Err(Error::Config(ConfigError::InvalidWorkingDirectory(_)))
         ));
     }
 }
@@ -468,7 +468,7 @@ steps:
 
     assert!(matches!(
         CakweConfig::from_yaml(volume),
-        Err(Error::InvalidVolumeName(_))
+        Err(Error::Config(ConfigError::InvalidVolumeName(_)))
     ));
 }
 
@@ -499,7 +499,7 @@ steps: []
         assert!(
             matches!(
                 CakweConfig::from_yaml(yaml),
-                Err(Error::InvalidVolumeSize(_))
+                Err(Error::Config(ConfigError::InvalidVolumeSize(_)))
             ),
             "the volume size must be a multiple of 128 MiB: {yaml}"
         );
@@ -535,7 +535,7 @@ steps: []
 
     assert!(matches!(
         CakweConfig::from_yaml(yaml),
-        Err(Error::InvalidSnapshotDir(_))
+        Err(Error::Config(ConfigError::InvalidSnapshotDir(_)))
     ));
 }
 
@@ -567,7 +567,7 @@ fn reject_bad_mount_paths() {
         assert!(
             matches!(
                 CakweConfig::from_yaml(&yaml),
-                Err(Error::InvalidMountPath(_))
+                Err(Error::Config(ConfigError::InvalidMountPath(_)))
             ),
             "the mount path must fail: {path}"
         );
@@ -601,11 +601,11 @@ steps: []
 
     assert!(matches!(
         CakweConfig::from_yaml(volumes),
-        Err(Error::DuplicateMountPath(_))
+        Err(Error::Config(ConfigError::DuplicateMountPath(_)))
     ));
     assert!(matches!(
         CakweConfig::from_yaml(data),
-        Err(Error::DuplicateMountPath(_))
+        Err(Error::Config(ConfigError::DuplicateMountPath(_)))
     ));
 }
 
@@ -628,7 +628,9 @@ fn reject_invalid_env_names_at_both_layers() {
             assert!(
                 matches!(
                     CakweConfig::from_yaml(yaml),
-                    Err(Error::InvalidEnvironmentVariableName(_))
+                    Err(Error::Config(ConfigError::InvalidEnvironmentVariableName(
+                        _
+                    )))
                 ),
                 "the env name must fail: {yaml}"
             );
@@ -648,7 +650,9 @@ steps: []
 
     assert!(matches!(
         CakweConfig::from_yaml(yaml),
-        Err(Error::InvalidEnvironmentVariableValue { .. })
+        Err(Error::Config(
+            ConfigError::InvalidEnvironmentVariableValue { .. }
+        ))
     ));
 }
 
@@ -678,7 +682,9 @@ steps:
     for yaml in [job_layer, step_layer] {
         assert!(matches!(
             CakweConfig::from_yaml(yaml),
-            Err(Error::ConflictingEnvironmentVariable(_))
+            Err(Error::Config(ConfigError::ConflictingEnvironmentVariable(
+                _
+            )))
         ));
     }
 }
@@ -723,9 +729,9 @@ fn rejects_a_malformed_platform() {
         assert!(
             matches!(
                 CakweConfig::from_yaml(yaml),
-                Err(Error::Platform(
+                Err(Error::Config(ConfigError::Platform(
                     cakwe_platform::Error::InvalidPlatform { .. }
-                ))
+                )))
             ),
             "the platform must be rejected: {yaml}"
         );
@@ -741,9 +747,9 @@ fn rejects_a_platform_without_a_qemu_target() {
         assert!(
             matches!(
                 CakweConfig::from_yaml(yaml),
-                Err(Error::Platform(
+                Err(Error::Config(ConfigError::Platform(
                     cakwe_platform::Error::UnsupportedPlatform { .. }
-                ))
+                )))
             ),
             "the platform must be unsupported: {yaml}"
         );
@@ -771,7 +777,7 @@ steps: []
 
     assert!(matches!(
         CakweConfig::from_yaml(duplicate_unset),
-        Err(Error::DuplicateEnvironmentVariable(_))
+        Err(Error::Config(ConfigError::DuplicateEnvironmentVariable(_)))
     ));
     assert!(
         CakweConfig::from_yaml(duplicate_env).is_err(),
