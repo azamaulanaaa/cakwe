@@ -337,3 +337,75 @@ fn list_returns_sorted_entries_and_rejects_non_directories() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn a_large_directory_is_indexed_and_reads_back() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    writer.mkdir(b"/big", Meta::new(0o755))?;
+    for index in 0..300_u32 {
+        let path = format!("/big/file_number_{index:04}_with_a_long_name");
+        let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+        file.write_all(b"x")?;
+        file.finish()?;
+    }
+    for index in 0..3_u32 {
+        let path = format!("/big/café_{index}_with_a_long_name");
+        let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+        file.write_all(b"y")?;
+        file.finish()?;
+    }
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    assert!(reader.superblock().feature_compat() & cakwe_ext4::FEATURE_COMPAT_DIR_INDEX != 0);
+    assert_eq!(reader.superblock().hash_seed(), [8; 16]);
+    assert_eq!(reader.superblock().def_hash_version(), 1);
+    assert_ne!(
+        reader.superblock().flags() & cakwe_ext4::SUPERBLOCK_FLAG_UNSIGNED_HASH,
+        0
+    );
+    let big = reader.lookup(2, b"big")?.unwrap_or(0);
+    let big_inode = reader.read_inode(big)?;
+    assert!(big_inode.flags() & cakwe_ext4::INODE_FLAG_INDEX != 0);
+    let entries = reader.read_dir(big)?;
+    assert_eq!(entries.len(), 305);
+    assert!(
+        reader
+            .lookup(big, "café_2_with_a_long_name".as_bytes())?
+            .is_some()
+    );
+    let wanted = reader.lookup(big, b"file_number_0299_with_a_long_name")?;
+    assert!(wanted.is_some());
+    let mut contents = [0_u8; 1];
+    assert_eq!(reader.read_file(wanted.unwrap_or(0), 0, &mut contents)?, 1);
+    assert_eq!(&contents, b"x");
+    Ok(())
+}
+
+#[test]
+fn a_directory_with_an_interior_node_reads_back() -> Result<()> {
+    let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+        .block_size(cakwe_ext4::BlockSize::Size1024)
+        .build()?;
+    let mut writer = Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
+    writer.mkdir(b"/big", Meta::new(0o755))?;
+    for index in 0..400_u32 {
+        let path = format!("/big/f{index:0>254}");
+        let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+        file.write_all(b"x")?;
+        file.finish()?;
+    }
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    let big = reader.lookup(2, b"big")?.unwrap_or(0);
+    let big_inode = reader.read_inode(big)?;
+    assert!(big_inode.flags() & cakwe_ext4::INODE_FLAG_INDEX != 0);
+    let entries = reader.read_dir(big)?;
+    assert_eq!(entries.len(), 402);
+    let last_name = format!("f{:0>254}", 399);
+    assert!(reader.lookup(big, last_name.as_bytes())?.is_some());
+    Ok(())
+}

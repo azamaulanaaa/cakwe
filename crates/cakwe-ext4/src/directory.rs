@@ -1,4 +1,4 @@
-//! Linear directory blocks.
+//! Linear and indexed directory blocks.
 //!
 //! Each entry header is 8 bytes.
 //! The record length covers the name and padding.
@@ -323,6 +323,214 @@ fn build_combined(
         offset += len;
     }
     Ok(block)
+}
+
+/// The minimum size of one indexed directory root block in bytes.
+pub(crate) const DX_ROOT_MIN_SIZE: usize = 40;
+
+/// The minimum size of one interior indexed directory block in bytes.
+pub(crate) const DX_NODE_MIN_SIZE: usize = 16;
+
+/// The size of one indexed directory entry in bytes.
+pub(crate) const DX_ENTRY_SIZE: usize = 8;
+
+/// The hash field offset within one indexed directory entry in bytes.
+pub(crate) const DX_ENTRY_HASH_OFFSET: usize = 0;
+
+/// The block field offset within one indexed directory entry in bytes.
+pub(crate) const DX_ENTRY_BLOCK_OFFSET: usize = 4;
+
+/// The info length value of one indexed directory root.
+pub(crate) const DX_INFO_LENGTH: u8 = 8;
+
+/// The offset of the hash version in one indexed directory root block.
+pub(crate) const DX_HASH_VERSION_OFFSET: usize = 28;
+
+/// The offset of the info length in one indexed directory root block.
+pub(crate) const DX_INFO_LENGTH_OFFSET: usize = 29;
+
+/// The offset of the indirect levels in one indexed directory root block.
+pub(crate) const DX_INDIRECT_LEVELS_OFFSET: usize = 30;
+
+/// The offset of the countlimit in one indexed directory root block.
+pub(crate) const DX_ROOT_COUNTLIMIT_OFFSET: usize = 32;
+
+/// The offset of the countlimit in one interior indexed directory block.
+pub(crate) const DX_NODE_COUNTLIMIT_OFFSET: usize = 8;
+
+/// The count field offset within one indexed directory countlimit.
+pub(crate) const DX_COUNTLIMIT_COUNT_OFFSET: usize = 2;
+
+/// The block field offset within one indexed directory countlimit.
+pub(crate) const DX_COUNTLIMIT_BLOCK_OFFSET: usize = 4;
+
+/// The inode field offset of the fake entry in one interior block.
+pub(crate) const DX_FAKE_ENTRY_INODE_OFFSET: usize = 0;
+
+/// The record length offset of the fake entry in one interior block.
+pub(crate) const DX_FAKE_ENTRY_RECLEN_OFFSET: usize = 4;
+
+/// Build one indexed directory root block.
+///
+/// Each entry is one `(hash, logical block)` child pointer.
+/// The first entry uses the countlimit block field.
+/// The hash of the first entry is implicit zero.
+///
+/// # Errors
+///
+/// Returns [`ParseError::UnsupportedHashVersion`] when the hash
+/// version is not the supported version 1.
+/// Returns [`ParseError::UnsupportedIndirectLevels`] when the indirect
+/// levels exceed 2.
+/// Returns [`ParseError::InvalidLength`] when the block size is not a
+/// multiple of 4 bytes.
+/// Returns [`ParseError::InvalidLength`] when the block size is smaller
+/// than the root minimum size or larger than 65535 bytes.
+/// Returns [`ParseError::InvalidLength`] when the entries are empty.
+/// Returns [`ParseError::InvalidLength`] when the entries do not fit.
+pub fn build_dx_root(
+    inode: u32,
+    parent: u32,
+    hash_version: u8,
+    indirect_levels: u8,
+    entries: &[(u32, u32)],
+    block_size: usize,
+) -> Result<Vec<u8>> {
+    if hash_version != 1 {
+        return Err(ParseError::UnsupportedHashVersion {
+            version: hash_version,
+        });
+    }
+    if indirect_levels > 2 {
+        return Err(ParseError::UnsupportedIndirectLevels {
+            levels: indirect_levels,
+        });
+    }
+    if !block_size.is_multiple_of(4) {
+        return Err(ParseError::InvalidLength {
+            expected: block_size - block_size % 4,
+            actual: block_size,
+        });
+    }
+    if block_size < DX_ROOT_MIN_SIZE {
+        return Err(ParseError::InvalidLength {
+            expected: DX_ROOT_MIN_SIZE,
+            actual: block_size,
+        });
+    }
+    if block_size > usize::from(u16::MAX) {
+        return Err(ParseError::InvalidLength {
+            expected: usize::from(u16::MAX),
+            actual: block_size,
+        });
+    }
+    let limit = (block_size - DX_ROOT_COUNTLIMIT_OFFSET) / DX_ENTRY_SIZE;
+    if entries.is_empty() {
+        return Err(ParseError::InvalidLength {
+            expected: DX_ROOT_MIN_SIZE,
+            actual: 0,
+        });
+    }
+    if entries.len() > limit {
+        return Err(ParseError::InvalidLength {
+            expected: block_size,
+            actual: DX_ROOT_COUNTLIMIT_OFFSET + DX_ENTRY_SIZE * entries.len(),
+        });
+    }
+    let mut block = vec![0_u8; block_size];
+    let dot_len = record_len(1);
+    write_entry(&mut block, 0, inode, DirFileType::Directory, b".", dot_len);
+    write_entry(
+        &mut block,
+        dot_len,
+        parent,
+        DirFileType::Directory,
+        b"..",
+        block_size - dot_len,
+    );
+    // The root info sits after the dot and dot-dot names.
+    block[DX_HASH_VERSION_OFFSET] = hash_version;
+    block[DX_INFO_LENGTH_OFFSET] = DX_INFO_LENGTH;
+    block[DX_INDIRECT_LEVELS_OFFSET] = indirect_levels;
+    write_countlimit(&mut block, DX_ROOT_COUNTLIMIT_OFFSET, limit, entries);
+    Ok(block)
+}
+
+/// Build one interior indexed directory block.
+///
+/// Each entry is one `(hash, logical block)` child pointer.
+/// The first entry uses the countlimit block field.
+/// The hash of the first entry is implicit in the parent pointer.
+///
+/// # Errors
+///
+/// Returns [`ParseError::InvalidLength`] when the block size is not a
+/// multiple of 4 bytes.
+/// Returns [`ParseError::InvalidLength`] when the block size is smaller
+/// than the interior minimum size or larger than 65535 bytes.
+/// Returns [`ParseError::InvalidLength`] when the entries are empty.
+/// Returns [`ParseError::InvalidLength`] when the entries do not fit.
+pub fn build_dx_node(entries: &[(u32, u32)], block_size: usize) -> Result<Vec<u8>> {
+    if !block_size.is_multiple_of(4) {
+        return Err(ParseError::InvalidLength {
+            expected: block_size - block_size % 4,
+            actual: block_size,
+        });
+    }
+    if block_size < DX_NODE_MIN_SIZE {
+        return Err(ParseError::InvalidLength {
+            expected: DX_NODE_MIN_SIZE,
+            actual: block_size,
+        });
+    }
+    if block_size > usize::from(u16::MAX) {
+        return Err(ParseError::InvalidLength {
+            expected: usize::from(u16::MAX),
+            actual: block_size,
+        });
+    }
+    let limit = (block_size - DX_NODE_COUNTLIMIT_OFFSET) / DX_ENTRY_SIZE;
+    if entries.is_empty() {
+        return Err(ParseError::InvalidLength {
+            expected: DX_NODE_MIN_SIZE,
+            actual: 0,
+        });
+    }
+    if entries.len() > limit {
+        return Err(ParseError::InvalidLength {
+            expected: block_size,
+            actual: DX_NODE_COUNTLIMIT_OFFSET + DX_ENTRY_SIZE * entries.len(),
+        });
+    }
+    let mut block = vec![0_u8; block_size];
+    // The fake entry hides the countlimit and entries from linear scans.
+    write_u16(
+        &mut block,
+        DX_FAKE_ENTRY_RECLEN_OFFSET,
+        u16::try_from(block_size).unwrap_or(u16::MAX),
+    );
+    write_countlimit(&mut block, DX_NODE_COUNTLIMIT_OFFSET, limit, entries);
+    Ok(block)
+}
+
+/// Write one dx countlimit header and its following entries.
+fn write_countlimit(block: &mut [u8], offset: usize, limit: usize, entries: &[(u32, u32)]) {
+    write_u16(block, offset, u16::try_from(limit).unwrap_or(u16::MAX));
+    write_u16(
+        block,
+        offset + DX_COUNTLIMIT_COUNT_OFFSET,
+        u16::try_from(entries.len()).unwrap_or(u16::MAX),
+    );
+    write_u32(
+        block,
+        offset + DX_COUNTLIMIT_BLOCK_OFFSET,
+        entries.first().map_or(0, |entry| entry.1),
+    );
+    for (index, (hash, logical)) in entries.iter().enumerate().skip(1) {
+        let entry_offset = offset + DX_ENTRY_SIZE + (index - 1) * DX_ENTRY_SIZE;
+        write_u32(block, entry_offset + DX_ENTRY_HASH_OFFSET, *hash);
+        write_u32(block, entry_offset + DX_ENTRY_BLOCK_OFFSET, *logical);
+    }
 }
 
 /// Return the record length for one name length.

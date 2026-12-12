@@ -14,10 +14,10 @@
 //! A larger block size puts the superblock in block 0.
 
 use crate::spec::{
-    BYTES_PER_INODE, BlockSize, FEATURE_COMPAT_EXT_ATTR, FEATURE_INCOMPAT_EXTENTS,
-    FEATURE_INCOMPAT_FILETYPE, FEATURE_RO_COMPAT_EXTRA_ISIZE, FEATURE_RO_COMPAT_HUGE_FILE,
-    FEATURE_RO_COMPAT_LARGE_FILE, FEATURE_RO_COMPAT_SPARSE_SUPER, GROUP_DESCRIPTOR_SIZE, InodeSize,
-    InvalidInodeSize,
+    BYTES_PER_INODE, BlockSize, FEATURE_COMPAT_DIR_INDEX, FEATURE_COMPAT_EXT_ATTR,
+    FEATURE_INCOMPAT_EXTENTS, FEATURE_INCOMPAT_FILETYPE, FEATURE_RO_COMPAT_EXTRA_ISIZE,
+    FEATURE_RO_COMPAT_HUGE_FILE, FEATURE_RO_COMPAT_LARGE_FILE, FEATURE_RO_COMPAT_SPARSE_SUPER,
+    GROUP_DESCRIPTOR_SIZE, InodeSize, InvalidInodeSize,
 };
 use crate::superblock::{Superblock, SuperblockField};
 
@@ -245,7 +245,8 @@ impl Geometry {
                 block_size: block_size.bytes(),
             });
         }
-        if superblock.feature_compat() & !FEATURE_COMPAT_EXT_ATTR != 0 {
+        if superblock.feature_compat() & !(FEATURE_COMPAT_EXT_ATTR | FEATURE_COMPAT_DIR_INDEX) != 0
+        {
             return Err(unsupported(
                 SuperblockField::FeatureCompat,
                 u64::from(superblock.feature_compat()),

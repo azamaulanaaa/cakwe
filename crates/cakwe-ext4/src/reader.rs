@@ -9,7 +9,14 @@
 //! Extent depth decreases at each tree level.
 //! A corrupt extent tree cannot loop.
 
-use crate::directory::{DirEntry, parse_block};
+use std::collections::BTreeSet;
+
+use crate::directory::{
+    DX_COUNTLIMIT_BLOCK_OFFSET, DX_COUNTLIMIT_COUNT_OFFSET, DX_ENTRY_BLOCK_OFFSET,
+    DX_ENTRY_HASH_OFFSET, DX_ENTRY_SIZE, DX_FAKE_ENTRY_INODE_OFFSET, DX_FAKE_ENTRY_RECLEN_OFFSET,
+    DX_HASH_VERSION_OFFSET, DX_INDIRECT_LEVELS_OFFSET, DX_INFO_LENGTH, DX_INFO_LENGTH_OFFSET,
+    DX_NODE_COUNTLIMIT_OFFSET, DX_ROOT_COUNTLIMIT_OFFSET, DirEntry, parse_block,
+};
 use crate::extent::{
     ExtentField, ExtentHeader, ExtentIndex, ExtentLeaf, HEADER_SIZE, INDEX_SIZE, LEAF_SIZE,
 };
@@ -170,6 +177,16 @@ fn unsupported_extent(field: ExtentField, value: u64) -> ReadError {
     ReadError::UnsupportedExtent { field, value }
 }
 
+/// State carried through indexed directory validation.
+struct DxState {
+    /// The logical block count of the directory inode.
+    block_count: u64,
+    /// The logical blocks already visited.
+    visited: BTreeSet<u64>,
+    /// One reusable directory block buffer.
+    block: Vec<u8>,
+}
+
 /// Read one basic ext4 image.
 pub struct Reader<S: BlockStorage> {
     storage: S,
@@ -274,7 +291,7 @@ impl<S: BlockStorage> Reader<S> {
     /// Returns [`ReadError`] variants documented on the shared
     /// directory validation: [`ReadError::NotDirectory`] when the
     /// inode is not a directory, [`ReadError::UnsupportedDirectory`]
-    /// when the directory uses an index or has an invalid size,
+    /// when the directory has an invalid size,
     /// [`ReadError::InvalidInodeNumber`] when the number has no
     /// inode, a [`ParseError`] variant when a directory entry or
     /// extent header is not valid, [`ReadError::InvalidBlockNumber`]
@@ -283,6 +300,11 @@ impl<S: BlockStorage> Reader<S> {
     /// outside this subset, a [`GeometryError`] variant when a group
     /// is outside the image, or [`StorageError::Io`] when a storage
     /// operation fails.
+    /// Indexed directories are validated before the linear scan.
+    /// Returns [`ParseError::UnsupportedHashVersion`] or
+    /// [`ParseError::UnsupportedIndirectLevels`] when the indexed
+    /// root declares a hash version or level count outside this
+    /// subset.
     pub fn read_dir(&mut self, number: u32) -> std::result::Result<Vec<DirEntry>, ReadError> {
         let inode = self.read_inode(number)?;
         self.validate_directory(&inode, number)?;
@@ -301,15 +323,218 @@ impl<S: BlockStorage> Reader<S> {
     }
 
     /// Validate one directory inode for reading.
-    fn validate_directory(&self, inode: &Inode, number: u32) -> std::result::Result<(), ReadError> {
+    fn validate_directory(
+        &mut self,
+        inode: &Inode,
+        number: u32,
+    ) -> std::result::Result<(), ReadError> {
         if !inode.is_directory() {
             return Err(ReadError::NotDirectory(number));
         }
-        if inode.flags() & INODE_FLAG_INDEX != 0 {
-            return Err(ReadError::UnsupportedDirectory(number));
-        }
         let block_bytes = u64::from(self.geometry.block_size().bytes());
         if !inode.size().is_multiple_of(block_bytes) {
+            return Err(ReadError::UnsupportedDirectory(number));
+        }
+        if inode.flags() & INODE_FLAG_INDEX != 0 {
+            self.validate_indexed_directory(inode, number)?;
+        }
+        Ok(())
+    }
+
+    /// Validate the indexed structure of one directory inode.
+    ///
+    /// The root block must parse as a dx root with a supported hash
+    /// version and at most two indirect levels. Interior blocks are
+    /// reached by traversing dx entries, bounded by the indirect
+    /// levels and by the inode block count. Every interior block
+    /// must start with the fake entry. Leaf blocks are not checked
+    /// here. The linear scan in `read_dir` parses them next.
+    fn validate_indexed_directory(
+        &mut self,
+        inode: &Inode,
+        number: u32,
+    ) -> std::result::Result<(), ReadError> {
+        let block_bytes = u64::from(self.geometry.block_size().bytes());
+        let block_count = inode.size() / block_bytes;
+        if block_count == 0 {
+            return Err(ReadError::UnsupportedDirectory(number));
+        }
+        let mut block = vec![0_u8; self.geometry.block_size().bytes() as usize];
+        self.read_dx_block(inode, 0, &mut block, number)?;
+        let default_version = self.superblock.def_hash_version();
+        if default_version != 1 {
+            return Err(ParseError::UnsupportedHashVersion {
+                version: default_version,
+            }
+            .into());
+        }
+        let hash_version = block[DX_HASH_VERSION_OFFSET];
+        if hash_version != 1 {
+            return Err(ParseError::UnsupportedHashVersion {
+                version: hash_version,
+            }
+            .into());
+        }
+        if block[DX_INFO_LENGTH_OFFSET] != DX_INFO_LENGTH {
+            return Err(ReadError::UnsupportedDirectory(number));
+        }
+        let indirect_levels = block[DX_INDIRECT_LEVELS_OFFSET];
+        if indirect_levels > 2 {
+            return Err(ParseError::UnsupportedIndirectLevels {
+                levels: indirect_levels,
+            }
+            .into());
+        }
+        let root_capacity = (block.len() - DX_ROOT_COUNTLIMIT_OFFSET) / DX_ENTRY_SIZE;
+        let root_entries =
+            self.dx_countlimit_entries(&block, DX_ROOT_COUNTLIMIT_OFFSET, root_capacity, number)?;
+        let mut state = DxState {
+            block_count,
+            visited: BTreeSet::from([0]),
+            block,
+        };
+        self.validate_dx_children(inode, number, &root_entries, indirect_levels, &mut state)
+    }
+
+    /// Read entries from one dx countlimit header and its following slots.
+    fn dx_countlimit_entries(
+        &self,
+        block: &[u8],
+        countlimit_offset: usize,
+        capacity: usize,
+        number: u32,
+    ) -> std::result::Result<Vec<(u32, u32)>, ReadError> {
+        let limit = usize::from(u16::from_le_bytes([
+            block[countlimit_offset],
+            block[countlimit_offset + 1],
+        ]));
+        let count = usize::from(u16::from_le_bytes([
+            block[countlimit_offset + DX_COUNTLIMIT_COUNT_OFFSET],
+            block[countlimit_offset + DX_COUNTLIMIT_COUNT_OFFSET + 1],
+        ]));
+        let first_logical = u32::from_le_bytes([
+            block[countlimit_offset + DX_COUNTLIMIT_BLOCK_OFFSET],
+            block[countlimit_offset + DX_COUNTLIMIT_BLOCK_OFFSET + 1],
+            block[countlimit_offset + DX_COUNTLIMIT_BLOCK_OFFSET + 2],
+            block[countlimit_offset + DX_COUNTLIMIT_BLOCK_OFFSET + 3],
+        ]);
+        if limit == 0 || limit > capacity || count == 0 || count > limit {
+            return Err(ReadError::UnsupportedDirectory(number));
+        }
+        let mut entries = vec![(0_u32, first_logical)];
+        for index in 1..count {
+            let entry_offset = countlimit_offset + DX_ENTRY_SIZE + (index - 1) * DX_ENTRY_SIZE;
+            let hash = u32::from_le_bytes([
+                block[entry_offset + DX_ENTRY_HASH_OFFSET],
+                block[entry_offset + DX_ENTRY_HASH_OFFSET + 1],
+                block[entry_offset + DX_ENTRY_HASH_OFFSET + 2],
+                block[entry_offset + DX_ENTRY_HASH_OFFSET + 3],
+            ]);
+            let logical = u32::from_le_bytes([
+                block[entry_offset + DX_ENTRY_BLOCK_OFFSET],
+                block[entry_offset + DX_ENTRY_BLOCK_OFFSET + 1],
+                block[entry_offset + DX_ENTRY_BLOCK_OFFSET + 2],
+                block[entry_offset + DX_ENTRY_BLOCK_OFFSET + 3],
+            ]);
+            entries.push((hash, logical));
+        }
+        Ok(entries)
+    }
+
+    /// Validate dx children at one remaining indirect level.
+    fn validate_dx_children(
+        &mut self,
+        inode: &Inode,
+        number: u32,
+        entries: &[(u32, u32)],
+        levels_remaining: u8,
+        state: &mut DxState,
+    ) -> std::result::Result<(), ReadError> {
+        for &(_hash, logical) in entries {
+            let logical = u64::from(logical);
+            if logical == 0 || logical >= state.block_count || !state.visited.insert(logical) {
+                return Err(ReadError::UnsupportedDirectory(number));
+            }
+            if levels_remaining == 0 {
+                // A block referenced at leaf level must not carry
+                // the dx node signature. Such a block is an interior
+                // node, so the declared levels understate the tree
+                // and a linear scan would skip its fake entry and
+                // silently drop the whole subtree.
+                self.read_dx_block(inode, logical, &mut state.block, number)?;
+                if Self::is_dx_node_block(&state.block) {
+                    return Err(ReadError::UnsupportedDirectory(number));
+                }
+                continue;
+            }
+            self.read_dx_block(inode, logical, &mut state.block, number)?;
+            let fake_inode = u32::from_le_bytes([
+                state.block[DX_FAKE_ENTRY_INODE_OFFSET],
+                state.block[DX_FAKE_ENTRY_INODE_OFFSET + 1],
+                state.block[DX_FAKE_ENTRY_INODE_OFFSET + 2],
+                state.block[DX_FAKE_ENTRY_INODE_OFFSET + 3],
+            ]);
+            let fake_rec_len = usize::from(u16::from_le_bytes([
+                state.block[DX_FAKE_ENTRY_RECLEN_OFFSET],
+                state.block[DX_FAKE_ENTRY_RECLEN_OFFSET + 1],
+            ]));
+            if fake_inode != 0 || fake_rec_len != state.block.len() {
+                return Err(ReadError::UnsupportedDirectory(number));
+            }
+            let capacity = (state.block.len() - DX_NODE_COUNTLIMIT_OFFSET) / DX_ENTRY_SIZE;
+            let children = self.dx_countlimit_entries(
+                &state.block,
+                DX_NODE_COUNTLIMIT_OFFSET,
+                capacity,
+                number,
+            )?;
+            self.validate_dx_children(inode, number, &children, levels_remaining - 1, state)?;
+        }
+        Ok(())
+    }
+
+    /// Return true when one block carries the dx node signature.
+    ///
+    /// The signature is the fake entry (zero inode, full record
+    /// length) followed by a countlimit that parses within the
+    /// capacity of one block.
+    fn is_dx_node_block(block: &[u8]) -> bool {
+        let fake_inode = u32::from_le_bytes([
+            block[DX_FAKE_ENTRY_INODE_OFFSET],
+            block[DX_FAKE_ENTRY_INODE_OFFSET + 1],
+            block[DX_FAKE_ENTRY_INODE_OFFSET + 2],
+            block[DX_FAKE_ENTRY_INODE_OFFSET + 3],
+        ]);
+        let fake_rec_len = usize::from(u16::from_le_bytes([
+            block[DX_FAKE_ENTRY_RECLEN_OFFSET],
+            block[DX_FAKE_ENTRY_RECLEN_OFFSET + 1],
+        ]));
+        if fake_inode != 0 || fake_rec_len != block.len() {
+            return false;
+        }
+        let capacity = (block.len() - DX_NODE_COUNTLIMIT_OFFSET) / DX_ENTRY_SIZE;
+        let limit = usize::from(u16::from_le_bytes([
+            block[DX_NODE_COUNTLIMIT_OFFSET],
+            block[DX_NODE_COUNTLIMIT_OFFSET + 1],
+        ]));
+        let count = usize::from(u16::from_le_bytes([
+            block[DX_NODE_COUNTLIMIT_OFFSET + DX_COUNTLIMIT_COUNT_OFFSET],
+            block[DX_NODE_COUNTLIMIT_OFFSET + DX_COUNTLIMIT_COUNT_OFFSET + 1],
+        ]));
+        limit > 0 && limit <= capacity && count <= limit
+    }
+
+    /// Read one full indexed directory block by logical number.
+    fn read_dx_block(
+        &mut self,
+        inode: &Inode,
+        logical: u64,
+        block: &mut [u8],
+        number: u32,
+    ) -> std::result::Result<(), ReadError> {
+        let block_bytes = u64::from(self.geometry.block_size().bytes());
+        let read = self.read_inode_at(inode, logical * block_bytes, block)?;
+        if read != block.len() {
             return Err(ReadError::UnsupportedDirectory(number));
         }
         Ok(())
@@ -596,6 +821,66 @@ mod tests {
     fn formatted_reader(total_bytes: u64) -> TestResult<Reader<MemoryStorage>> {
         let (storage, _geometry) = formatted_storage(total_bytes)?;
         Ok(Reader::open(storage)?)
+    }
+
+    fn indexed_storage() -> TestResult<(MemoryStorage, u32, u64)> {
+        use std::io::Write as _;
+
+        use crate::writer::{Meta, Writer};
+        let geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let mut writer = Writer::create(
+            MemoryStorage::try_new(128 * 1024 * 1024)?,
+            geometry,
+            [8; 16],
+        )?;
+        writer.mkdir(b"/big", Meta::new(0o755))?;
+        for index in 0..150_u32 {
+            let path = format!("/big/file_number_{index:04}_with_a_long_name");
+            let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+            file.write_all(b"x")?;
+            file.finish()?;
+        }
+        writer.finish()?;
+        let storage = writer.into_storage();
+        let mut probe = Reader::open(storage.clone())?;
+        let big = probe.lookup(2, b"big")?.unwrap_or(0);
+        let inode = probe.read_inode(big)?;
+        assert!(inode.flags() & crate::spec::INODE_FLAG_INDEX != 0);
+        let leaf = ExtentLeaf::from_bytes(&inode.block()[crate::extent::HEADER_SIZE..])?;
+        Ok((storage, big, leaf.start()))
+    }
+
+    fn interior_indexed_storage() -> TestResult<(MemoryStorage, u32, u64)> {
+        use std::io::Write as _;
+
+        use crate::writer::{Meta, Writer};
+        let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+            .block_size(BlockSize::Size1024)
+            .build()?;
+        let block_bytes = u64::from(geometry.block_size().bytes());
+        let mut writer =
+            Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
+        writer.mkdir(b"/big", Meta::new(0o755))?;
+        for index in 0..400_u32 {
+            let path = format!("/big/f{index:0>254}");
+            let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+            file.write_all(b"x")?;
+            file.finish()?;
+        }
+        writer.finish()?;
+        let storage = writer.into_storage();
+        let mut probe = Reader::open(storage.clone())?;
+        let big = probe.lookup(2, b"big")?.unwrap_or(0);
+        let inode = probe.read_inode(big)?;
+        assert!(inode.flags() & crate::spec::INODE_FLAG_INDEX != 0);
+        // The unpatched interior image must validate and read back.
+        assert_eq!(probe.read_dir(big)?.len(), 402);
+        let runs = probe.extent_runs(&inode)?;
+        let root_block = runs
+            .first()
+            .ok_or("indexed directory has no extent runs")?
+            .start();
+        Ok((storage, big, root_block * block_bytes))
     }
 
     fn patch_inode(
@@ -926,6 +1211,111 @@ mod tests {
         assert!(matches!(
             reader.read_symlink_target(2),
             Err(ReadError::NotSymbolicLink(2))
+        ));
+        Ok(())
+    }
+    #[test]
+    fn corrupt_dx_hash_version_is_rejected() -> TestResult<()> {
+        let (mut storage, big, root_block) = indexed_storage()?;
+        storage.write_at(root_block * 4096 + 28, &[2])?;
+        let mut reader = Reader::open(storage)?;
+        assert!(matches!(
+            reader.read_dir(big),
+            Err(ReadError::Parse(ParseError::UnsupportedHashVersion {
+                version: 2
+            }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_dx_superblock_hash_version_is_rejected() -> TestResult<()> {
+        let (mut storage, big, _root_block) = indexed_storage()?;
+        // The superblock default hash version sits at offset 0xFC.
+        storage.write_at(1024 + 0xFC, &[2])?;
+        let mut reader = Reader::open(storage)?;
+        assert!(matches!(
+            reader.read_dir(big),
+            Err(ReadError::Parse(ParseError::UnsupportedHashVersion {
+                version: 2
+            }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_dx_info_length_is_rejected() -> TestResult<()> {
+        let (mut storage, big, root_block) = indexed_storage()?;
+        storage.write_at(root_block * 4096 + 29, &[9])?;
+        let mut reader = Reader::open(storage)?;
+        assert!(matches!(
+            reader.read_dir(big),
+            Err(ReadError::UnsupportedDirectory(number)) if number == big
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_dx_indirect_levels_is_rejected() -> TestResult<()> {
+        let (mut storage, big, root_block) = indexed_storage()?;
+        storage.write_at(root_block * 4096 + 30, &[3])?;
+        let mut reader = Reader::open(storage)?;
+        assert!(matches!(
+            reader.read_dir(big),
+            Err(ReadError::Parse(ParseError::UnsupportedIndirectLevels {
+                levels: 3
+            }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_dx_count_over_limit_is_rejected() -> TestResult<()> {
+        let (mut storage, big, root_block) = indexed_storage()?;
+        let base = root_block * 4096;
+        let mut word = [0_u8; 2];
+        storage.read_at(base + 32, &mut word)?;
+        let limit = u16::from_le_bytes(word);
+        storage.write_at(base + 34, &(limit + 1).to_le_bytes())?;
+        let mut reader = Reader::open(storage)?;
+        assert!(matches!(
+            reader.read_dir(big),
+            Err(ReadError::UnsupportedDirectory(number)) if number == big
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_dx_missing_fake_entry_is_rejected() -> TestResult<()> {
+        // Claim one indirect level on a depth-0 image. Validation
+        // then reads the leaf blocks as interior nodes and finds no
+        // fake entry (inode zero, full record length) on them.
+        let (mut storage, big, root_block) = indexed_storage()?;
+        storage.write_at(root_block * 4096 + 30, &[1])?;
+        let mut reader = Reader::open(storage)?;
+        assert!(matches!(
+            reader.read_dir(big),
+            Err(ReadError::UnsupportedDirectory(number)) if number == big
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_dx_understated_levels_is_rejected() -> TestResult<()> {
+        // An interior image declares one indirect level. Patch the
+        // root levels byte down to zero. Validation must then find
+        // the dx node signature on the referenced interior blocks
+        // instead of letting the linear scan skip them wholesale.
+        let (mut storage, big, root_offset) = interior_indexed_storage()?;
+        let levels_offset = root_offset + crate::directory::DX_INDIRECT_LEVELS_OFFSET as u64;
+        let mut level_byte = [0_u8; 1];
+        storage.read_at(levels_offset, &mut level_byte)?;
+        assert_eq!(level_byte, [1], "interior image must declare one level");
+        storage.write_at(levels_offset, &[0])?;
+        let mut reader = Reader::open(storage)?;
+        assert!(matches!(
+            reader.read_dir(big),
+            Err(ReadError::UnsupportedDirectory(number)) if number == big
         ));
         Ok(())
     }
