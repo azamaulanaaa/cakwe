@@ -327,6 +327,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cakwe-ext4"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "cakwe-image"
 version = "0.1.0"
 dependencies = [
