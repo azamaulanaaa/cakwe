@@ -219,6 +219,87 @@ pub const FIRST_INODE: u32 = 11;
 /// The inode number of the root directory.
 pub const ROOT_INODE: u32 = 2;
 
+/// The file-type mask of an inode mode.
+pub const MODE_TYPE_MASK: u16 = 0xF000;
+
+/// The mode type bits of a directory.
+pub const MODE_DIRECTORY: u16 = 0x4000;
+
+/// The mode type bits of a regular file.
+pub const MODE_REGULAR_FILE: u16 = 0x8000;
+
+/// The mode type bits of a symbolic link.
+pub const MODE_SYMBOLIC_LINK: u16 = 0xA000;
+
+/// The mode type bits of a FIFO.
+pub const MODE_FIFO: u16 = 0x1000;
+
+/// The mode type bits of a socket.
+pub const MODE_SOCKET: u16 = 0xC000;
+
+/// The mode type bits of a block device.
+pub const MODE_BLOCK_DEVICE: u16 = 0x6000;
+
+/// The mode type bits of a character device.
+pub const MODE_CHAR_DEVICE: u16 = 0x2000;
+
+/// The permission mask of an inode mode.
+pub const MODE_PERMISSIONS_MASK: u16 = 0o7777;
+
+/// The file kind named by the type bits of an inode mode.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum ModeKind {
+    /// A regular file.
+    RegularFile,
+    /// A directory.
+    Directory,
+    /// A symbolic link.
+    SymbolicLink,
+    /// A FIFO.
+    Fifo,
+    /// A socket.
+    Socket,
+    /// A block device.
+    BlockDevice,
+    /// A character device.
+    CharDevice,
+    /// An unknown kind carrying the raw type bits.
+    Unknown(u16),
+}
+
+impl ModeKind {
+    /// Return the kind named by one inode mode.
+    #[must_use]
+    pub const fn from_mode(mode: u16) -> Self {
+        match mode & MODE_TYPE_MASK {
+            MODE_REGULAR_FILE => Self::RegularFile,
+            MODE_DIRECTORY => Self::Directory,
+            MODE_SYMBOLIC_LINK => Self::SymbolicLink,
+            MODE_FIFO => Self::Fifo,
+            MODE_SOCKET => Self::Socket,
+            MODE_BLOCK_DEVICE => Self::BlockDevice,
+            MODE_CHAR_DEVICE => Self::CharDevice,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Return the mode type bits of this kind.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        match self {
+            Self::RegularFile => MODE_REGULAR_FILE,
+            Self::Directory => MODE_DIRECTORY,
+            Self::SymbolicLink => MODE_SYMBOLIC_LINK,
+            Self::Fifo => MODE_FIFO,
+            Self::Socket => MODE_SOCKET,
+            Self::BlockDevice => MODE_BLOCK_DEVICE,
+            Self::CharDevice => MODE_CHAR_DEVICE,
+            Self::Unknown(raw) => raw & MODE_TYPE_MASK,
+        }
+    }
+}
+
 /// The compatible feature flag for extended attributes.
 pub const FEATURE_COMPAT_EXT_ATTR: u32 = 0x0008;
 
