@@ -162,7 +162,8 @@ pub(crate) struct ServeArgs {
     ///
     /// The environment variable `CAKWE_TOKEN` sets the same value. Set
     /// the token here or with the global `--token` option. Do not set
-    /// two different values.
+    /// two different values. The token is sent in cleartext. Use it
+    /// only on trusted networks or through a loopback tunnel.
     #[arg(
         long = "token",
         env = "CAKWE_TOKEN",

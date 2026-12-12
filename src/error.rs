@@ -28,17 +28,13 @@ pub(crate) enum Error {
     #[error(transparent)]
     Core(#[from] cakwe_core::Error),
     /// The run command has no image and no configuration file.
-    #[error(
-        "the run command has no image. Add an image name after `run`. Or use `--file` to read a configuration file."
-    )]
+    #[error("the run command has no image. Add an image name after `run`.")]
     MissingImage,
     /// The run command has no command to run in the guest.
     #[error("the run command has no command. Add a command after the image name.")]
     MissingRunCommand,
     /// The run command sets a configuration file and ad-hoc options.
-    #[error(
-        "the run command has both a configuration file and ad-hoc options. Use one mode. Remove the options from the other mode."
-    )]
+    #[error("the run command has both a configuration file and ad-hoc options. Use one mode.")]
     ConflictingRunMode,
     /// The configuration version is not supported.
     #[error("the configuration version is not supported. Use version `1` in the configuration.")]
@@ -114,16 +110,21 @@ pub(crate) enum Error {
     )]
     MissingSnapshotId(String),
     /// The working directory path is not valid.
-    #[error(
-        "`{0}` is not a valid working directory. Use an absolute path. Start the path with `/`."
-    )]
+    #[error("`{0}` is not a valid working directory. Use an absolute path.")]
     InvalidWorkingDirectory(String),
     /// The size is not a multiple of 128 MiB.
     #[error("`{0}` is not a multiple of 128 MiB. Set `--size` to a multiple of 128 MiB.")]
     SizeNotMultiple(String),
     /// The client cannot connect to the server.
-    #[error("`{0}` is not a reachable server. Start the server or check the address.")]
-    RemoteUnavailable(String),
+    #[error("`{endpoint}` is not a reachable server. Start the server or check the address.")]
+    RemoteUnavailable {
+        /// The endpoint text. A connect failure carries the endpoint
+        /// and the transport error text together.
+        endpoint: String,
+        /// The transport failure, when the connect attempt made one.
+        #[source]
+        source: Option<tonic::transport::Error>,
+    },
     /// The server returned a structured error.
     ///
     /// The message is the server message. The code from the server is
@@ -136,8 +137,14 @@ pub(crate) enum Error {
         message: String,
     },
     /// The server transport stopped with an error.
-    #[error("the server transport stopped with an error: {0}")]
-    Transport(String),
+    #[error("the server transport stopped with an error: {message}")]
+    Transport {
+        /// The transport or protocol message.
+        message: String,
+        /// The transport failure, when a transport call made one.
+        #[source]
+        source: Option<tonic::transport::Error>,
+    },
     /// The job task panicked on the server.
     #[error(
         "the job task panicked. The server stopped the job. Check the server log for the job image name."
@@ -158,7 +165,7 @@ pub(crate) enum Error {
     StatsNeedsServer,
     /// A remote listen address has no token.
     #[error(
-        "the listen address `{0}` is not a loopback address. Set `--token` for a remote address. Or use a loopback address."
+        "the listen address `{0}` is not a loopback address. Set `--token` for a remote address."
     )]
     InsecureServerBind(String),
     /// The `config fmt` command mixes `-` with file paths.
@@ -172,6 +179,7 @@ impl Error {
     /// Return a stable code for this error.
     ///
     /// A remote error returns the code from the server.
+    #[must_use]
     pub(crate) fn code(&self) -> String {
         match self {
             Self::Io(_) => "cli.io",
@@ -201,9 +209,9 @@ impl Error {
             Self::MissingSnapshotId(_) => "cli.missing_snapshot_id",
             Self::InvalidWorkingDirectory(_) => "cli.invalid_working_directory",
             Self::SizeNotMultiple(_) => "cli.size_not_multiple",
-            Self::RemoteUnavailable(_) => "cli.remote_unavailable",
+            Self::RemoteUnavailable { .. } => "cli.remote_unavailable",
             Self::Remote { code, .. } => code.as_str(),
-            Self::Transport(_) => "cli.transport",
+            Self::Transport { .. } => "cli.transport",
             Self::JobTaskPanicked => "cli.job_task_panicked",
             Self::ConflictingServeOptions => "cli.conflicting_serve_options",
             Self::ConflictingTokens => "cli.conflicting_tokens",
@@ -227,6 +235,12 @@ mod tests {
     fn all_errors() -> Vec<Error> {
         vec![
             Error::Io(std::io::Error::other("test failure")),
+            Error::Config(cakwe_config::ConfigError::InvalidSize("large".to_owned()).into()),
+            Error::Disk(cakwe_disk::DiskError::Io(std::io::Error::other(
+                "test failure",
+            ))),
+            Error::Format(cakwe_config::FormatError::InvalidPrintWidth(0)),
+            Error::Core(cakwe_core::Error::Cancelled),
             Error::Snapshot(cakwe_disk::SnapshotError::InvalidSnapshotDir(
                 std::path::PathBuf::from("missing"),
             )),
@@ -269,12 +283,18 @@ mod tests {
             Error::MissingSnapshotId("snapshot-0".to_owned()),
             Error::InvalidWorkingDirectory("relative".to_owned()),
             Error::SizeNotMultiple("1KiB".to_owned()),
-            Error::RemoteUnavailable("http://127.0.0.1:50051".to_owned()),
+            Error::RemoteUnavailable {
+                endpoint: "http://127.0.0.1:50051".to_owned(),
+                source: None,
+            },
             Error::Remote {
                 code: "core.missing_image".to_owned(),
                 message: "the job image reference is empty".to_owned(),
             },
-            Error::Transport("transport closed".to_owned()),
+            Error::Transport {
+                message: "transport closed".to_owned(),
+                source: None,
+            },
             Error::JobTaskPanicked,
             Error::ConflictingServeOptions,
             Error::ConflictingTokens,
@@ -293,8 +313,55 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         let errors = all_errors();
+        // 36 enum variants. `Platform` is sampled twice, once for each
+        // platform error shape. The wrap variants carry one sample each.
+        assert_eq!(errors.len(), 37);
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
+    }
+
+    /// Build one transport error from a bad endpoint.
+    fn transport_error() -> std::result::Result<tonic::transport::Error, Box<dyn std::error::Error>>
+    {
+        tonic::transport::Endpoint::from_shared("http://exa mple.invalid")
+            .err()
+            .ok_or_else(|| "the bad endpoint must fail".into())
+    }
+
+    #[test]
+    fn remote_unavailable_keeps_the_transport_source()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let source = transport_error()?;
+        let error = Error::RemoteUnavailable {
+            endpoint: format!("http://127.0.0.1:50051: {source}"),
+            source: Some(source),
+        };
+        assert_eq!(error.code(), "cli.remote_unavailable");
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the transport error must stay the source"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transport_keeps_the_transport_source() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let source = transport_error()?;
+        let error = Error::Transport {
+            message: "transport closed".to_owned(),
+            source: Some(source),
+        };
+        assert_eq!(error.code(), "cli.transport");
+        assert_eq!(
+            error.to_string(),
+            "the server transport stopped with an error: transport closed"
+        );
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the transport error must stay the source"
+        );
+        Ok(())
     }
 
     #[test]
@@ -312,8 +379,7 @@ mod tests {
     fn messages_state_the_fix() {
         assert_eq!(
             Error::MissingImage.to_string(),
-            "the run command has no image. Add an image name after `run`. \
-             Or use `--file` to read a configuration file."
+            "the run command has no image. Add an image name after `run`."
         );
         assert_eq!(
             Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),

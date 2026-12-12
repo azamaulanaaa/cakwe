@@ -1306,14 +1306,16 @@ fn progress_stage_key(event: &ProgressEvent) -> String {
 ///
 /// Boundary events emit at once. Byte events emit when the shared
 /// throttle reports the event. A new stage starts a fresh throttle.
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning is fatal; a poisoned server progress state must not drop stage events silently"
+)]
 pub(crate) fn emit_server_progress(
     state: &Arc<Mutex<ProgressLogState>>,
     event: &ProgressEvent,
     parent: Option<&Span>,
 ) {
-    let Ok(mut state) = state.lock() else {
-        return;
-    };
+    let mut state = state.lock().expect("server progress state lock poisoned");
     if progress_is_boundary(event) {
         state.stage = String::new();
         state.throttle = ProgressThrottle::new();

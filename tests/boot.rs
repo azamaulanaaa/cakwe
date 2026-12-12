@@ -9,7 +9,7 @@
 //! cargo test --test boot -- --ignored
 //! ```
 //!
-//! A test also passes without running when `/dev/kvm` is missing.
+//! A test fails loudly when `/dev/kvm` is missing.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -115,10 +115,10 @@ grep -q extra-host /etc/hosts && echo copyup-ok\n";
 #[test]
 #[ignore = "requires KVM and network access to a registry"]
 fn composed_root_boots_and_merges() -> TestResult<()> {
-    if !kvm_available() {
-        eprintln!("skip: /dev/kvm is missing");
-        return Ok(());
-    }
+    assert!(
+        kvm_available(),
+        "/dev/kvm not found: boot tests require KVM; run on a host with KVM"
+    );
     let (store, cache) = test_dirs("merge")?;
     let args = vec![
         "--run".to_owned(),
@@ -143,10 +143,10 @@ fn composed_root_boots_and_merges() -> TestResult<()> {
 #[test]
 #[ignore = "requires KVM and network access to a registry"]
 fn step_monitor_reports_guest_network() -> TestResult<()> {
-    if !kvm_available() {
-        eprintln!("skip: /dev/kvm is missing");
-        return Ok(());
-    }
+    assert!(
+        kvm_available(),
+        "/dev/kvm not found: boot tests require KVM; run on a host with KVM"
+    );
     let (store, cache) = test_dirs("monitor-network")?;
     let root = store.parent().ok_or("the store path has no parent")?;
     let job = root.join("monitor-network.yaml");
@@ -188,10 +188,10 @@ steps:
 #[test]
 #[ignore = "requires KVM and network access to a registry"]
 fn step_network_overrides_the_job_default_temporarily() -> TestResult<()> {
-    if !kvm_available() {
-        eprintln!("skip: /dev/kvm is missing");
-        return Ok(());
-    }
+    assert!(
+        kvm_available(),
+        "/dev/kvm not found: boot tests require KVM; run on a host with KVM"
+    );
     let (store, cache) = test_dirs("step-network")?;
     let root = store.parent().ok_or("the store path has no parent")?;
     let url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.1-x86_64.tar.gz";
@@ -246,10 +246,10 @@ fn step_network_overrides_the_job_default_temporarily() -> TestResult<()> {
 #[test]
 #[ignore = "requires KVM and network access to a registry"]
 fn upper_size_gives_capacity_without_a_rootfs_rebuild() -> TestResult<()> {
-    if !kvm_available() {
-        eprintln!("skip: /dev/kvm is missing");
-        return Ok(());
-    }
+    assert!(
+        kvm_available(),
+        "/dev/kvm not found: boot tests require KVM; run on a host with KVM"
+    );
     let (store, cache) = test_dirs("capacity")?;
 
     let root = store.parent().ok_or("the store path has no parent")?;

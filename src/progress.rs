@@ -129,6 +129,13 @@ struct TerminalLockState {
 /// renders the line on the same thread. The layer takes the lock
 /// again. A plain mutex would block the thread at that point.
 /// Other threads wait until the hold count drops to zero.
+///
+/// Poison recovery resets the owner and the depth. A poisoned
+/// inner mutex means the holder panicked. The previous owner
+/// thread is gone. No other thread can hold a reentrant depth.
+/// The guard drop never panics. A panic in drop during unwind
+/// aborts the process. The recovery path only decrements and
+/// notifies.
 #[derive(Debug, Default)]
 pub(crate) struct TerminalLock {
     /// The lock state.
@@ -145,13 +152,23 @@ pub(crate) struct TerminalGuard<'a> {
 }
 
 impl TerminalLock {
+    /// Recover a poisoned state guard with no owner and no depth.
+    fn reset_poisoned(
+        poisoned: std::sync::PoisonError<std::sync::MutexGuard<'_, TerminalLockState>>,
+    ) -> std::sync::MutexGuard<'_, TerminalLockState> {
+        let mut guard = poisoned.into_inner();
+        guard.owner = None;
+        guard.depth = 0;
+        guard
+    }
+
     /// Take the lock for the current thread. Take it again if held.
     pub(crate) fn lock(&self) -> TerminalGuard<'_> {
         let current = std::thread::current().id();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => Self::reset_poisoned(poisoned),
+        };
         loop {
             match state.owner {
                 None => {
@@ -164,10 +181,10 @@ impl TerminalLock {
                     break;
                 }
                 Some(_) => {
-                    state = self
-                        .released
-                        .wait(state)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = match self.released.wait(state) {
+                        Ok(guard) => guard,
+                        Err(poisoned) => Self::reset_poisoned(poisoned),
+                    };
                 }
             }
         }
@@ -177,11 +194,11 @@ impl TerminalLock {
 
 impl Drop for TerminalGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .lock
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Never panic here. A panic in drop during unwind aborts.
+        let mut state = match self.lock.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         state.depth = state.depth.saturating_sub(1);
         if state.depth == 0 {
             state.owner = None;
@@ -817,11 +834,13 @@ impl TerminalProgress {
     }
 
     /// Return `true` when a queued wait is active.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+    )]
     pub(crate) fn queued_active(&self) -> bool {
-        match self.state.lock() {
-            Ok(state) => state.queued.is_some() && !state.queued_done,
-            Err(_) => false,
-        }
+        let state = self.state.lock().expect("progress state lock poisoned");
+        state.queued.is_some() && !state.queued_done
     }
 
     /// Record one queued notice and render the queued line.
@@ -829,11 +848,13 @@ impl TerminalProgress {
     /// The first notice stamps the receipt time.
     /// A later notice updates the reason and the position.
     /// A notice after the finish call does nothing.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+    )]
     pub(crate) fn note_queued(&self, reason: &str, position: Option<u32>) {
         let _terminal = self.terminal_lock.lock();
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let mut state = self.state.lock().expect("progress state lock poisoned");
         if state.queued_done {
             return;
         }
@@ -858,11 +879,13 @@ impl TerminalProgress {
     ///
     /// Return `true` while a ticker must keep the tick loop.
     /// Return `false` after the finish call.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+    )]
     pub(crate) fn tick_queued(&self) -> bool {
         let _terminal = self.terminal_lock.lock();
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
+        let mut state = self.state.lock().expect("progress state lock poisoned");
         if state.queued_done {
             return false;
         }
@@ -874,11 +897,13 @@ impl TerminalProgress {
     ///
     /// The call clears the transient queued bar. The call prints the
     /// final line only when a wait was active. Later calls do nothing.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+    )]
     pub(crate) fn finish_queued(&self) {
         let _terminal = self.terminal_lock.lock();
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let mut state = self.state.lock().expect("progress state lock poisoned");
         if state.queued_done {
             return;
         }
@@ -949,19 +974,34 @@ impl TerminalProgress {
 
     /// Return the app lines that the renderer captured in tests.
     #[cfg(test)]
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal in tests too; a lost capture hides the failure under test"
+    )]
     pub(crate) fn captured_lines(&self) -> Vec<String> {
-        match self.capture.lock() {
-            Ok(lines) => lines.clone(),
-            Err(_) => Vec::new(),
-        }
+        self.capture
+            .lock()
+            .expect("captured lines lock poisoned")
+            .clone()
+    }
+
+    /// Record one captured line in tests.
+    #[cfg(test)]
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal in tests too; a lost capture hides the failure under test"
+    )]
+    fn capture_push(&self, line: String) {
+        self.capture
+            .lock()
+            .expect("captured lines lock poisoned")
+            .push(line);
     }
 
     /// Write one line. The caller holds the terminal lock.
     fn write_line(&self, line: &str) {
         #[cfg(test)]
-        if let Ok(mut capture) = self.capture.lock() {
-            capture.push(line.to_owned());
-        }
+        self.capture_push(line.to_owned());
         match &self.multi {
             Some(multi) => {
                 let _ = multi.println(line);
@@ -979,11 +1019,13 @@ impl TerminalProgress {
     /// A flow that ends on a progress event has no pinned line to
     /// finish a bar. The caller finishes explicitly so the result
     /// line starts on a clean line. Transient bars clear at once.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+    )]
     pub(crate) fn finish(&self) {
         let _terminal = self.terminal_lock.lock();
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let mut state = self.state.lock().expect("progress state lock poisoned");
         for (_key, bar) in state.bars.drain() {
             bar.finish_and_clear();
         }
@@ -1068,9 +1110,7 @@ impl TerminalProgress {
             && let Some(bar) = state.bars.remove(&key)
         {
             #[cfg(test)]
-            if let Ok(mut capture) = self.capture.lock() {
-                capture.push(lines[0].clone());
-            }
+            self.capture_push(lines[0].clone());
             bar.finish_with_message(lines[0].clone());
             for line in &lines[1..] {
                 self.write_line(line);
@@ -1133,11 +1173,13 @@ impl TerminalProgress {
     }
 
     /// Render one progress value. The call takes the terminal lock.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+    )]
     pub(crate) fn report_progress(&self, progress: &UiProgress) {
         let _terminal = self.terminal_lock.lock();
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let mut state = self.state.lock().expect("progress state lock poisoned");
         self.report_progress_inner(progress, &mut state);
     }
 }
@@ -1152,6 +1194,10 @@ impl Drop for TerminalProgress {
             return;
         }
         let _terminal = self.terminal_lock.lock();
+        // Keep the early return on poison. A panic in drop during
+        // unwind aborts the process. Bar clearing here is teardown
+        // best effort. The poisoned state means a render already
+        // panicked on this thread.
         let Ok(state) = self.state.get_mut() else {
             return;
         };
@@ -2548,6 +2594,35 @@ mod tests {
             renderer.captured_lines(),
             ["[cakwe] pull alpine:3.20: digest sha256:abc"],
             "the result line prints after the clear on a clean line"
+        );
+    }
+
+    #[test]
+    fn lock_recovers_after_the_holder_panics() {
+        let lock = std::sync::Arc::new(super::TerminalLock::default());
+        let poisoner = {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                let mut state = match lock.state.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                state.owner = Some(std::thread::current().id());
+                state.depth = 1;
+                assert_eq!(state.depth, 999, "holder dies holding poisoned state");
+            })
+        };
+        assert!(poisoner.join().is_err(), "the holder thread must panic");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let acquirer = lock.clone();
+        std::thread::spawn(move || {
+            let _guard = acquirer.lock();
+            let _ = sender.send(());
+        });
+        assert!(
+            receiver.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the lock must recover after the holder panics"
         );
     }
 

@@ -115,10 +115,17 @@ fn line(text: impl std::fmt::Display) -> Result<()> {
 }
 
 /// Keep the first step print error in `slot`.
+///
+/// Lock poisoning is fatal here. The recording runs on a print
+/// callback thread. A panic loses the run loudly instead of
+/// dropping the first print error silently.
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning is fatal; a poisoned print-error slot must not drop the first print error silently"
+)]
 fn record_print_error(slot: &std::sync::Arc<std::sync::Mutex<Option<Error>>>, error: Error) {
-    if let Ok(mut slot) = slot.lock()
-        && slot.is_none()
-    {
+    let mut slot = slot.lock().expect("step print error lock poisoned");
+    if slot.is_none() {
         *slot = Some(error);
     }
 }
@@ -154,7 +161,7 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             let pulled = match parsed_platform {
                 Some(platform) => {
                     let mut options = PullOptions::new();
-                    options.platform(platform);
+                    options = options.platform(platform);
                     cakwe.pull_with(image, options).await
                 }
                 None => cakwe.pull(image).await,
@@ -258,18 +265,18 @@ fn build_cakwe_with_progress(
     progress_sink: cakwe_core::Progress,
 ) -> Result<Cakwe> {
     let mut builder = Cakwe::builder();
-    builder.store_dir(cli.store_dir());
-    builder.cache_dir(cli.cache_dir());
-    builder.network(Network::from_enabled(network));
-    builder.progress(progress_sink);
+    builder = builder.store_dir(cli.store_dir());
+    builder = builder.cache_dir(cli.cache_dir());
+    builder = builder.network(Network::from_enabled(network));
+    builder = builder.progress(progress_sink);
     if let Some(binary) = cli.gvproxy_bin() {
-        builder.gvproxy_bin(binary);
+        builder = builder.gvproxy_bin(binary);
     }
     if let Some(directory) = cli.qemu_dir() {
-        builder.qemu_dir(directory);
+        builder = builder.qemu_dir(directory);
     }
     if let Some(directory) = payload::directory("cakwe-libkrunfw") {
-        builder.library_dir(directory);
+        builder = builder.library_dir(directory);
     }
     Ok(builder.build()?)
 }
@@ -399,6 +406,10 @@ fn write_config_file(path: &Path, text: &str) -> Result<()> {
 /// internal. They feed the step and job reports. Step reports print
 /// at the finish of each step. The job report prints last.
 /// Return the first failing step code, or 124 for a timed out step.
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning is fatal; a poisoned print-error slot must not hide the first print failure"
+)]
 async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let renderer = logging::renderer_or_new(cli.verbose);
     // The spool tempdir owns the snapshot tar files. Keep the guard
@@ -424,17 +435,17 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // its default here so a step can enable network in a default-off
     // job. The core combines the manager gate with the job state.
     let mut builder = Cakwe::builder();
-    builder.store_dir(cli.store_dir());
-    builder.cache_dir(cli.cache_dir());
-    builder.progress(logging::progress_sink(Some(span.clone())));
+    builder = builder.store_dir(cli.store_dir());
+    builder = builder.cache_dir(cli.cache_dir());
+    builder = builder.progress(logging::progress_sink(Some(span.clone())));
     if let Some(binary) = cli.gvproxy_bin() {
-        builder.gvproxy_bin(binary);
+        builder = builder.gvproxy_bin(binary);
     }
     if let Some(directory) = cli.qemu_dir() {
-        builder.qemu_dir(directory);
+        builder = builder.qemu_dir(directory);
     }
     if let Some(directory) = payload::directory("cakwe-libkrunfw") {
-        builder.library_dir(directory);
+        builder = builder.library_dir(directory);
     }
     let manager = builder.build()?;
     let queued_renderer = renderer.clone();
@@ -472,7 +483,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let outcome_result = manager
         .run_with(&job, {
             let mut options = RunOptions::new();
-            options.on_step_start(move |started| {
+            options = options.on_step_start(move |started| {
                 queued_start_renderer.finish_queued();
                 let printed: Result<()> = match start_printer.lock() {
                     Ok(mut printer) => {
@@ -487,7 +498,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                     record_print_error(&start_error, error);
                 }
             });
-            options.on_step(move |finished| {
+            options = options.on_step(move |finished| {
                 live_index += 1;
                 let label = live_index
                     .checked_sub(1)
@@ -514,7 +525,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                     record_print_error(&callback_error, error);
                 }
             });
-            options.on_output(move |chunk| {
+            options = options.on_output(move |chunk| {
                 let label = match chunk.index.checked_sub(1).and_then(|index| {
                     chunk_labels.get(usize::try_from(index).unwrap_or(usize::MAX))
                 }) {
@@ -534,13 +545,13 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             // The local path calls the renderer direct. The remote
             // path calls the same renderer methods. One line form
             // serves both paths.
-            options.on_queued(move |notice| {
+            options = options.on_queued(move |notice| {
                 queued_notice_renderer.note_queued(
                     &wire::queued_reason_text(&notice.reason),
                     Some(notice.position),
                 );
             });
-            options.progress(logging::progress_sink(Some(span.clone())));
+            options = options.progress(logging::progress_sink(Some(span.clone())));
             options
         })
         .instrument(span.clone())
@@ -548,7 +559,11 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     queued_ticker.abort();
     queued_renderer.finish_queued();
     let outcome = outcome_result?;
-    if let Some(error) = print_error.lock().ok().and_then(|mut slot| slot.take()) {
+    if let Some(error) = print_error
+        .lock()
+        .expect("step print error lock poisoned")
+        .take()
+    {
         return Err(error);
     }
     let exit_code = wire::job_exit_code(&outcome);

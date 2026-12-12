@@ -61,16 +61,16 @@ pub(crate) fn job_from_config(
 
     let mut job = Job::new(image);
     if let Some(platform) = platform {
-        job.platform(parse_platform(&platform)?);
+        job = job.platform(parse_platform(&platform)?);
     }
     for (name, value) in env {
-        job.env(name, value);
+        job = job.env(name, value);
     }
     for name in env_unset {
-        job.env_unset(name);
+        job = job.env_unset(name);
     }
     for volume in volumes {
-        job.volume(volume_from_config(volume)?);
+        job = job.volume(volume_from_config(volume)?);
     }
     let mut spool_requests = Vec::with_capacity(data.len());
     for disk in data {
@@ -79,17 +79,17 @@ pub(crate) fn job_from_config(
     }
     let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
     for mount in snapshots {
-        job.snapshot(mount);
+        job = job.snapshot(mount);
     }
     for step in steps {
-        job.step(step_from_config(step, cwd.as_deref(), timeout)?);
+        job = job.step(step_from_config(step, cwd.as_deref(), timeout)?);
     }
 
     let disk_mib = resources.disk_mib;
     let mut converted = cakwe_core::Resources::new(resources.vcpus, resources.memory_mib);
-    converted.with_disk_mib(disk_mib);
-    job.resources(converted);
-    job.network(Network::from_enabled(network));
+    converted = converted.with_disk_mib(disk_mib);
+    job = job.resources(converted);
+    job = job.network(Network::from_enabled(network));
     Ok((job, spools))
 }
 
@@ -109,7 +109,7 @@ fn step_from_config(
             let program = values.next().ok_or(Error::MissingRunCommand)?;
             let mut core_step = Step::new(program);
             for arg in values {
-                core_step.arg(arg);
+                core_step = core_step.arg(arg);
             }
             core_step
         }
@@ -119,24 +119,24 @@ fn step_from_config(
     };
 
     for (name, value) in step.env {
-        core_step.env(name, value);
+        core_step = core_step.env(name, value);
     }
-    core_step.name(step.name);
+    core_step = core_step.name(step.name);
     for name in step.env_unset {
-        core_step.env_unset(name);
+        core_step = core_step.env_unset(name);
     }
 
     if let Some(cwd) = step.cwd.as_deref().or(default_cwd) {
-        core_step.cwd(cwd.to_owned());
+        core_step = core_step.cwd(cwd.to_owned());
     }
     if let Some(timeout) = step.timeout.or(default_timeout) {
-        core_step.timeout(timeout);
+        core_step = core_step.timeout(timeout);
     }
     for volume in step.volumes {
-        core_step.volume(volume_from_config(volume)?);
+        core_step = core_step.volume(volume_from_config(volume)?);
     }
     if let Some(enabled) = step.network {
-        core_step.network(Network::from_enabled(enabled));
+        core_step = core_step.network(Network::from_enabled(enabled));
     }
 
     Ok(core_step)
@@ -150,7 +150,7 @@ fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> 
     let name: VolumeName = volume.name.parse()?;
     let mut mount = VolumeMount::new(name, volume.path);
     if let Some(size) = volume.size {
-        mount.size(size);
+        mount = mount.size(size);
     }
     Ok(mount)
 }
@@ -186,41 +186,41 @@ pub(crate) fn job_from_run_args(
         let (program, rest) = args.command.split_first().ok_or(Error::MissingRunCommand)?;
         let mut step = Step::new(program.clone());
         for arg in rest {
-            step.arg(arg.clone());
+            step = step.arg(arg.clone());
         }
         step
     };
 
     for path in &args.env_file {
         for (name, value) in read_env_file(path)? {
-            step.env(name, value);
+            step = step.env(name, value);
         }
     }
     for spec in &args.env {
         let (name, value) = parse_env_spec(spec)?;
-        step.env(name, value);
+        step = step.env(name, value);
     }
     for name in &args.env_unset {
         validate_env_name(name)?;
-        step.env_unset(name.clone());
+        step = step.env_unset(name.clone());
     }
     if let Some(workdir) = &args.workdir {
         validate_cwd(workdir)?;
-        step.cwd(workdir.clone());
+        step = step.cwd(workdir.clone());
     }
     if let Some(timeout) = args.timeout {
-        step.timeout(timeout);
+        step = step.timeout(timeout);
     }
     for spec in &args.volumes {
         let (name, path) = parse_volume_spec(spec)?;
-        step.volume(VolumeMount::new(name, path));
+        step = step.volume(VolumeMount::new(name, path));
     }
 
     let network = args.network_enabled();
     let mut job = Job::new(image.clone());
-    job.step(step);
+    job = job.step(step);
     if let Some(platform) = &args.platform {
-        job.platform(parse_platform(platform)?);
+        job = job.platform(parse_platform(platform)?);
     }
     let mut spool_requests = Vec::with_capacity(args.data_dir.len());
     for spec in &args.data_dir {
@@ -230,10 +230,10 @@ pub(crate) fn job_from_run_args(
     }
     let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
     for mount in snapshots {
-        job.snapshot(mount);
+        job = job.snapshot(mount);
     }
 
-    job.network(Network::from_enabled(network));
+    job = job.network(Network::from_enabled(network));
     Ok((job, spools))
 }
 
@@ -633,7 +633,7 @@ steps:
         )?;
 
         let mut expected = cakwe_core::Resources::new(4, 4096);
-        expected.with_disk_mib(8192);
+        expected = expected.with_disk_mib(8192);
         assert_eq!(job.resources, expected);
         assert!(!job.network.is_enabled());
         Ok(())

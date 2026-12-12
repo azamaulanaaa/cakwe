@@ -196,10 +196,9 @@ pub(crate) mod build {
         } else {
             download_verified(url, &deb_path, sha256)?
         };
+        // Re-extract on every hit. The cached member file alone is
+        // not proof. Only the deb bytes carry the verified SHA-256.
         let member_path = cache.join(member);
-        if member_path.is_file() {
-            return read_file(&member_path);
-        }
         let bytes = extract_deb(&deb, member)?;
         write_cache(&member_path, &bytes)?;
         Ok(bytes)
@@ -390,6 +389,29 @@ pub(crate) mod build {
         })
     }
 
+    /// The largest accepted download, in bytes.
+    ///
+    /// The pinned payloads are qemu-user debs and the libkrunfw and
+    /// gvproxy binaries. Each stays well below this cap. The cap
+    /// bounds a wrong or hostile URL before memory fills.
+    const MAX_DOWNLOAD_SIZE: u64 = 512 * 1024 * 1024;
+
+    /// Read at most `cap` bytes from `reader`.
+    ///
+    /// A longer stream is an invalid-data error. The caller maps
+    /// the error to its download-read error.
+    fn read_capped(reader: impl Read, cap: u64) -> std::io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        reader.take(cap.saturating_add(1)).read_to_end(&mut data)?;
+        if data.len() as u64 > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the download exceeds the {cap} byte limit"),
+            ));
+        }
+        Ok(data)
+    }
+
     /// Download `url`, check its SHA-256, and cache it at `dest`.
     fn download_verified(url: &str, dest: &Path, expected: &str) -> Result<Vec<u8>, BuildError> {
         let response = ureq::get(url)
@@ -398,14 +420,12 @@ pub(crate) mod build {
                 url: url.to_owned(),
                 source,
             })?;
-        let mut data = Vec::new();
-        response
-            .into_reader()
-            .read_to_end(&mut data)
-            .map_err(|source| BuildError::DownloadRead {
+        let data = read_capped(response.into_reader(), MAX_DOWNLOAD_SIZE).map_err(|source| {
+            BuildError::DownloadRead {
                 url: url.to_owned(),
                 source,
-            })?;
+            }
+        })?;
         let actual = sha256_hex(&data);
         if actual != expected {
             return Err(BuildError::ChecksumMismatch {

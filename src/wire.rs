@@ -116,26 +116,26 @@ pub(crate) fn job_from_proto(
 ) -> Result<(Job, Vec<String>)> {
     let mut core = Job::new(job.image);
     if let Some(platform) = job.platform {
-        core.platform(crate::convert::parse_platform(&platform)?);
+        core = core.platform(crate::convert::parse_platform(&platform)?);
     }
     for entry in job.env {
-        core.env(entry.name, entry.value);
+        core = core.env(entry.name, entry.value);
     }
     for name in job.env_unset {
-        core.env_unset(name);
+        core = core.env_unset(name);
     }
     for mount in job.snapshots {
         let spool = spools
             .get(&mount.snapshot_id)
             .cloned()
             .ok_or_else(|| Error::UnknownSnapshotId(mount.snapshot_id.clone()))?;
-        core.snapshot(SnapshotMount::new(spool, mount.path));
+        core = core.snapshot(SnapshotMount::new(spool, mount.path));
     }
     for mount in job.volumes {
-        core.volume(volume_mount_from_proto(mount)?);
+        core = core.volume(volume_mount_from_proto(mount)?);
     }
     if let Some(resources) = job.resources {
-        core.resources(resources_from_proto(resources)?);
+        core = core.resources(resources_from_proto(resources)?);
     }
 
     let mut names = Vec::with_capacity(job.steps.len());
@@ -143,12 +143,12 @@ pub(crate) fn job_from_proto(
         let step = named.step.ok_or(Error::MissingRunCommand)?;
         let name = named.name;
         let mut converted = step_from_proto(step)?;
-        converted.name(name.clone());
-        core.step(converted);
+        converted = converted.name(name.clone());
+        core = core.step(converted);
         names.push(name);
     }
 
-    core.network(Network::from_enabled(job.network));
+    core = core.network(Network::from_enabled(job.network));
     Ok((core, names))
 }
 
@@ -173,25 +173,25 @@ fn step_from_proto(step: cakwe_proto::pb::Step) -> Result<Step> {
     }
     let mut core = Step::new(step.program);
     for arg in step.args {
-        core.arg(arg);
+        core = core.arg(arg);
     }
     for entry in step.env {
-        core.env(entry.name, entry.value);
+        core = core.env(entry.name, entry.value);
     }
     for name in step.env_unset {
-        core.env_unset(name);
+        core = core.env_unset(name);
     }
     if let Some(cwd) = step.cwd {
-        core.cwd(cwd);
+        core = core.cwd(cwd);
     }
     if let Some(millis) = step.timeout_millis {
-        core.timeout(Duration::from_millis(millis));
+        core = core.timeout(Duration::from_millis(millis));
     }
     for mount in step.volumes {
-        core.volume(volume_mount_from_proto(mount)?);
+        core = core.volume(volume_mount_from_proto(mount)?);
     }
     if let Some(enabled) = step.network {
-        core.network(Network::from_enabled(enabled));
+        core = core.network(Network::from_enabled(enabled));
     }
     Ok(core)
 }
@@ -211,7 +211,7 @@ fn volume_mount_from_proto(mount: cakwe_proto::pb::VolumeMount) -> Result<Volume
     let size = mount.size;
     let mut mount = VolumeMount::new(name, mount.path);
     if let Some(size) = size {
-        mount.size(size);
+        mount = mount.size(size);
     }
     Ok(mount)
 }
@@ -245,7 +245,7 @@ fn resources_from_proto(resources: cakwe_proto::pb::Resources) -> Result<Resourc
         });
     }
     let mut resources = Resources::new(vcpus, resources.memory_mib);
-    resources.with_disk_mib(resources.disk_mib);
+    resources = resources.with_disk_mib(resources.disk_mib);
     Ok(resources)
 }
 
@@ -1002,26 +1002,26 @@ mod tests {
         let volume: VolumeName = "cargo:test".parse()?;
         let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
         let mut sized = VolumeMount::new(volume.clone(), "/job-cache");
-        sized.size(cakwe_disk::MIN_IMAGE_SIZE);
+        sized = sized.size(cakwe_disk::MIN_IMAGE_SIZE);
         let mut inner = VolumeMount::new(volume, "/cache");
-        inner.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
+        inner = inner.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
         let mut step = Step::sh("cargo test");
-        step.env("RUSTFLAGS", "-D warnings");
-        step.env_unset("CI");
-        step.cwd("/work");
-        step.timeout(std::time::Duration::from_secs(300));
-        step.volume(inner);
-        step.network(Network::Enabled);
+        step = step.env("RUSTFLAGS", "-D warnings");
+        step = step.env_unset("CI");
+        step = step.cwd("/work");
+        step = step.timeout(std::time::Duration::from_secs(300));
+        step = step.volume(inner);
+        step = step.network(Network::Enabled);
         let mut job = Job::new("alpine:3.20");
-        job.platform(crate::convert::parse_platform("linux/arm64")?);
-        job.env("CI", "true");
-        job.env_unset("IMAGE_ONLY");
-        job.snapshot(SnapshotMount::new(spool.clone(), "/data"));
-        job.snapshot(SnapshotMount::new(spool.clone(), "/input"));
-        job.volume(sized);
-        job.resources(Resources::new(4, 4096));
-        job.step(step);
-        job.network(Network::Disabled);
+        job = job.platform(crate::convert::parse_platform("linux/arm64")?);
+        job = job.env("CI", "true");
+        job = job.env_unset("IMAGE_ONLY");
+        job = job.snapshot(SnapshotMount::new(spool.clone(), "/data"));
+        job = job.snapshot(SnapshotMount::new(spool.clone(), "/input"));
+        job = job.volume(sized);
+        job = job.resources(Resources::new(4, 4096));
+        job = job.step(step);
+        job = job.network(Network::Disabled);
         let names = ["test".to_owned()];
 
         let wire = job_to_proto(&job, &names);

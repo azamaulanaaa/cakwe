@@ -4,7 +4,8 @@
 //! commands for remote clients. The server sends guest output chunks
 //! during a step. The server sends one event per finished step. The
 //! server sends a structured error event for a setup failure after a
-//! stream starts.
+//! stream starts. The bearer token travels in cleartext. Use a
+//! loopback bind or a trusted network for token-protected serving.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
@@ -52,18 +53,18 @@ pub(crate) fn server_token(global: Option<&str>, serve: Option<&str>) -> Result<
 /// Raise the concurrent limit when monitor samples carry a job id.
 pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
     let mut policy = AdmissionPolicy::new();
-    policy.max_concurrent_jobs(args.max_jobs.unwrap_or(1));
+    policy = policy.max_concurrent_jobs(args.max_jobs.unwrap_or(1));
     if let Some(limit) = args.max_vcpus {
-        policy.max_vcpus(limit);
+        policy = policy.max_vcpus(limit);
     }
     if let Some(limit) = args.max_memory_mib {
-        policy.max_memory_mib(limit);
+        policy = policy.max_memory_mib(limit);
     }
     if let Some(limit) = args.max_queued_jobs {
-        policy.max_queued_jobs(limit);
+        policy = policy.max_queued_jobs(limit);
     }
     if let Some(mode) = args.admission_mode {
-        policy.mode(mode.core_mode());
+        policy = policy.mode(mode.core_mode());
     }
     policy
 }
@@ -89,18 +90,18 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let started = Instant::now();
 
     let mut builder = CoreCakwe::builder();
-    builder.store_dir(cli.store_dir());
-    builder.cache_dir(cli.cache_dir());
-    builder.network(Network::from_enabled(!args.no_network));
-    builder.admission_policy(serve_admission_policy(args));
+    builder = builder.store_dir(cli.store_dir());
+    builder = builder.cache_dir(cli.cache_dir());
+    builder = builder.network(Network::from_enabled(!args.no_network));
+    builder = builder.admission_policy(serve_admission_policy(args));
     if let Some(binary) = cli.gvproxy_bin() {
-        builder.gvproxy_bin(binary);
+        builder = builder.gvproxy_bin(binary);
     }
     if let Some(directory) = cli.qemu_dir() {
-        builder.qemu_dir(directory);
+        builder = builder.qemu_dir(directory);
     }
     if let Some(directory) = crate::payload::directory("cakwe-libkrunfw") {
-        builder.library_dir(directory);
+        builder = builder.library_dir(directory);
     }
     let cakwe = builder.build()?;
     let service = Service {
@@ -138,7 +139,11 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
             Ok(0)
         }
         Err(error) => {
-            let error = Error::Transport(error.to_string());
+            let message = error.to_string();
+            let error = Error::Transport {
+                message,
+                source: Some(error),
+            };
             logging::emit_server_shutdown(
                 &args.listen,
                 started,
@@ -236,10 +241,15 @@ impl AuthRejectionGate {
     /// The caller logs one warning with that count. Return `None`
     /// inside the interval. A suppressed call adds one to the next
     /// count.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned auth rejection gate must not suppress or flood warnings silently"
+    )]
     fn take(&self, now: Instant) -> Option<u64> {
-        let Ok(mut state) = self.state.lock() else {
-            return None;
-        };
+        let mut state = self
+            .state
+            .lock()
+            .expect("auth rejection gate lock poisoned");
         let due = state
             .last
             .is_none_or(|last| now.duration_since(last) >= AUTH_REJECTED_INTERVAL);
@@ -431,6 +441,10 @@ impl Drop for LiveSlotGuard {
         if !self.armed {
             return;
         }
+        // Keep the early return on poison. A panic in drop during
+        // unwind aborts the process. The next install overwrites
+        // the slot. The poisoned state means a holder panicked
+        // while setting the slot.
         if let Ok(mut slot) = self.live.lock() {
             *slot = None;
         }
@@ -622,6 +636,10 @@ impl CakweService for Service {
         Ok(Response::new(reply))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned live-slot or sample lock must not drop monitor forwards silently"
+    )]
     async fn run_job(
         &self,
         request: Request<tonic::Streaming<pb::RunJobMessage>>,
@@ -644,8 +662,10 @@ impl CakweService for Service {
                 return Err(status);
             }
             None => {
-                let error =
-                    Error::Transport("the job stream is empty. Send the job first.".to_owned());
+                let error = Error::Transport {
+                    message: "the job stream is empty. Send the job first.".to_owned(),
+                    source: None,
+                };
                 logging::emit_rpc_started("run_job", None, None);
                 logging::emit_rpc_finished(
                     "run_job",
@@ -679,9 +699,10 @@ impl CakweService for Service {
                 return Err(status);
             }
             None => {
-                let error = Error::Transport(
-                    "the first job message is empty. Send the job first.".to_owned(),
-                );
+                let error = Error::Transport {
+                    message: "the first job message is empty. Send the job first.".to_owned(),
+                    source: None,
+                };
                 logging::emit_rpc_started("run_job", None, None);
                 logging::emit_rpc_finished(
                     "run_job",
@@ -776,11 +797,12 @@ impl CakweService for Service {
             };
             match message.message {
                 Some(pb::run_job_message::Message::Job(_)) => {
-                    let error = Error::Transport(
-                        "the job stream has a second job message. \
-                         Send one job message first."
+                    let error = Error::Transport {
+                        message: "the job stream has a second job message. \
+                                  Send one job message first."
                             .to_owned(),
-                    );
+                        source: None,
+                    };
                     logging::emit_rpc_finished(
                         "run_job",
                         Some(&job_image),
@@ -951,7 +973,8 @@ impl CakweService for Service {
             async move {
                 let _spool_dir = spool_dir;
                 let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<pb::MonitorSample>(256);
-                if let Ok(mut slot) = live.lock() {
+                {
+                    let mut slot = live.lock().expect("live monitor slot lock poisoned");
                     *slot = Some(live_tx);
                 }
                 let mut live_guard = LiveSlotGuard::new(live.clone());
@@ -984,7 +1007,7 @@ impl CakweService for Service {
                 let result = cakwe
                     .run_with(&job, {
                         let mut options = RunOptions::new();
-                        options.on_step_start(move |started| {
+                        options = options.on_step_start(move |started| {
                             let name = start_names
                                 .get(
                                     usize::try_from(started.index.saturating_sub(1))
@@ -1002,7 +1025,7 @@ impl CakweService for Service {
                             // A full or closed channel drops the event.
                             let _sent = start_events.try_send(Ok(event));
                         });
-                        options.on_step(move |finished_step| {
+                        options = options.on_step(move |finished_step| {
                             index += 1;
                             let name = event_names
                                 .get(usize::try_from(index - 1).unwrap_or(usize::MAX))
@@ -1041,12 +1064,12 @@ impl CakweService for Service {
                             };
                             let _sent = step_events.try_send(Ok(event));
                         });
-                        options.on_sample(move |sample| {
+                        options = options.on_sample(move |sample| {
                             let proto_sample = wire::monitor_sample_to_proto(&sample);
-                            let sender = match live_sample.lock() {
-                                Ok(slot) => slot.clone(),
-                                Err(_) => None,
-                            };
+                            let sender = live_sample
+                                .lock()
+                                .expect("live monitor slot lock poisoned")
+                                .clone();
                             if let Some(sender) = sender {
                                 let _ = sender.send(proto_sample.clone());
                             }
@@ -1055,7 +1078,7 @@ impl CakweService for Service {
                             };
                             let _sent = sample_events.try_send(Ok(event));
                         });
-                        options.on_output(move |chunk| {
+                        options = options.on_output(move |chunk| {
                             let name = chunk
                                 .index
                                 .checked_sub(1)
@@ -1082,7 +1105,7 @@ impl CakweService for Service {
                             };
                             let _sent = chunk_events.try_send(Ok(event));
                         });
-                        options.on_queued(move |notice| {
+                        options = options.on_queued(move |notice| {
                             let waited_millis =
                                 u64::try_from(notice.waited.as_millis()).unwrap_or(u64::MAX);
                             logging::emit_job_queued(
@@ -1098,12 +1121,13 @@ impl CakweService for Service {
                             };
                             let _sent = queued_events.try_send(Ok(event));
                         });
-                        options.cancel_token(job_cancel);
-                        options.progress(progress);
+                        options = options.cancel_token(job_cancel);
+                        options = options.progress(progress);
                         options
                     })
                     .await;
-                if let Ok(mut slot) = live.lock() {
+                {
+                    let mut slot = live.lock().expect("live monitor slot lock poisoned");
                     *slot = None;
                 }
                 live_guard.disarm();
@@ -1198,6 +1222,10 @@ impl CakweService for Service {
         }))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned live monitor slot must not silently end the stream"
+    )]
     async fn watch_monitor(
         &self,
         _request: Request<pb::WatchMonitorRequest>,
@@ -1205,10 +1233,11 @@ impl CakweService for Service {
         let started = Instant::now();
         let span = logging::rpc_span("watch_monitor", "");
         logging::emit_rpc_started("watch_monitor", None, Some(&span));
-        let sender = match self.live.lock() {
-            Ok(slot) => slot.clone(),
-            Err(_) => None,
-        };
+        let sender = self
+            .live
+            .lock()
+            .expect("live monitor slot lock poisoned")
+            .clone();
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::MonitorSample, Status>>(64);
         if let Some(sender) = sender {
@@ -1282,7 +1311,7 @@ impl CakweService for Service {
                     Some(platform) => match crate::convert::parse_platform(&platform) {
                         Ok(platform) => {
                             let mut pull_options = cakwe_core::PullOptions::new();
-                            pull_options.platform(platform);
+                            pull_options = pull_options.platform(platform);
                             manager
                                 .pull_with(&reference, pull_options)
                                 .await

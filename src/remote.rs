@@ -156,13 +156,22 @@ async fn connect(cli: &Cli) -> Result<Client> {
     let server = cli
         .server
         .as_deref()
-        .ok_or_else(|| Error::RemoteUnavailable("no server address".to_owned()))?;
+        .ok_or_else(|| Error::RemoteUnavailable {
+            endpoint: "no server address".to_owned(),
+            source: None,
+        })?;
     let endpoint = endpoint_text(server);
     let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())
-        .map_err(|error| Error::RemoteUnavailable(format!("{endpoint}: {error}")))?
+        .map_err(|error| Error::RemoteUnavailable {
+            endpoint: format!("{endpoint}: {error}"),
+            source: Some(error),
+        })?
         .connect()
         .await
-        .map_err(|error| Error::RemoteUnavailable(format!("{endpoint}: {error}")))?;
+        .map_err(|error| Error::RemoteUnavailable {
+            endpoint: format!("{endpoint}: {error}"),
+            source: Some(error),
+        })?;
     Ok(CakweClient::with_interceptor(
         channel,
         AuthInterceptor(cli.token.clone()),
@@ -943,9 +952,9 @@ mod tests {
     fn snapshot_label_uses_the_first_guest_path_for_the_spool() {
         let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
         let mut job = cakwe_core::Job::new("alpine:3.20");
-        job.snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/data"));
-        job.snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/input"));
-        job.step(cakwe_core::Step::sh("true"));
+        job = job.snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/data"));
+        job = job.snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/input"));
+        job = job.step(cakwe_core::Step::sh("true"));
 
         assert_eq!(snapshot_label(&job, "snapshot-0", &spool), "/data");
     }
@@ -954,7 +963,7 @@ mod tests {
     fn snapshot_label_falls_back_to_the_snapshot_id() {
         let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
         let mut job = cakwe_core::Job::new("alpine:3.20");
-        job.step(cakwe_core::Step::sh("true"));
+        job = job.step(cakwe_core::Step::sh("true"));
 
         assert_eq!(snapshot_label(&job, "snapshot-0", &spool), "snapshot-0");
     }
@@ -975,8 +984,8 @@ mod tests {
             vec![b'x'; usize::try_from(total).unwrap_or(usize::MAX)],
         )?;
         let mut job = cakwe_core::Job::new("alpine:3.20");
-        job.snapshot(cakwe_core::SnapshotMount::new(spool, "/data"));
-        job.step(cakwe_core::Step::sh("true"));
+        job = job.snapshot(cakwe_core::SnapshotMount::new(spool, "/data"));
+        job = job.step(cakwe_core::Step::sh("true"));
         let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
         let captured_renderer = renderer.clone();
         let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));
