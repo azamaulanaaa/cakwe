@@ -48,6 +48,11 @@ fn a_writer_built_image_is_clean_under_e2fsck() -> Result<(), Box<dyn std::error
     )?;
     writer.symlink(b"/longtarget", &[b'a'; 100], Meta::new(0o777))?;
     {
+        let mut file = writer.create_file(b"/med", Meta::new(0o644))?;
+        file.write_all(&[b'm'; 100])?;
+        file.finish()?;
+    }
+    {
         let meta = Meta::new(0o644).with_xattr(b"user.big".to_vec(), vec![7_u8; 300]);
         let mut file = writer.create_file(b"/bigxattr", meta)?;
         file.write_all(b"x")?;

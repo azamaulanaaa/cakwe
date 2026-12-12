@@ -8,6 +8,7 @@ use std::io::Write as _;
 
 use cakwe_ext4::BlockSize;
 use cakwe_ext4::GeometryBuilder;
+use cakwe_ext4::InodeSize;
 use cakwe_ext4::MemoryStorage;
 use cakwe_ext4::Reader;
 use cakwe_ext4::{Meta, SpecialKind, WriteError, Writer, Xattr};
@@ -21,6 +22,27 @@ fn writer(total_bytes: u64) -> Result<Writer<MemoryStorage>> {
         geometry,
         [8; 16],
     )?)
+}
+
+fn writer_with(total_bytes: u64, geometry: cakwe_ext4::Geometry) -> Result<Writer<MemoryStorage>> {
+    Ok(Writer::create(
+        MemoryStorage::try_new(total_bytes)?,
+        geometry,
+        [8; 16],
+    )?)
+}
+
+fn read_all(reader: &mut Reader<MemoryStorage>, number: u32) -> Result<Vec<u8>> {
+    let size = usize::try_from(reader.read_inode(number)?.size()).unwrap_or(0);
+    let mut buffer = vec![0_u8; size];
+    assert_eq!(reader.read_file(number, 0, &mut buffer)?, size);
+    Ok(buffer)
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|index| ((index * 7 + 1) % 251) as u8)
+        .collect()
 }
 
 #[test]
@@ -44,6 +66,15 @@ fn a_file_round_trips_through_the_reader() -> Result<()> {
     let mut buffer = [0_u8; 7];
     assert_eq!(reader.read_file(hostname, 0, &mut buffer)?, 7);
     assert_eq!(&buffer, b"alpine\n");
+    let hostname_inode = reader.read_inode(hostname)?;
+    // Files of at most the 60-byte block field stay on extents, so
+    // no empty system.data attribute is written for them.
+    assert_eq!(
+        hostname_inode.flags() & cakwe_ext4::INODE_FLAG_INLINE_DATA,
+        0
+    );
+    assert_ne!(hostname_inode.flags() & cakwe_ext4::INODE_FLAG_EXTENTS, 0);
+    assert_eq!(hostname_inode.blocks_count(), 8);
     let link_target = reader.lookup(12, b"hostname-link")?;
     assert_eq!(link_target, Some(hostname));
     let mut again = [0_u8; 7];
@@ -56,6 +87,169 @@ fn a_file_round_trips_through_the_reader() -> Result<()> {
     assert_eq!(reader.read_symlink_target(link_inode)?, b"../zoneinfo/UTC");
     let long_inode = reader.lookup(2, b"long")?.unwrap_or(0);
     assert_eq!(reader.read_symlink_target(long_inode)?, vec![b'y'; 100]);
+    Ok(())
+}
+
+#[test]
+fn inline_files_read_past_the_block_area() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    let mut numbers = Vec::new();
+    let mut expected: Vec<Vec<u8>> = Vec::new();
+    for (name, size) in [
+        (&b"exact60"[..], 60_usize),
+        (&b"sixtyone"[..], 61),
+        (&b"hundred"[..], 100),
+        (&b"exactfit"[..], 128),
+        (&b"overfit"[..], 129),
+    ] {
+        let data = pattern(size);
+        let number = {
+            let mut file = writer.create_file(name, Meta::new(0o644))?;
+            file.write_all(&data)?;
+            file.finish()?
+        };
+        numbers.push(number);
+        expected.push(data);
+    }
+    let with_user_data = pattern(100);
+    let with_user = {
+        let mut file = writer.create_file(
+            b"/withuser",
+            Meta::new(0o644).with_xattr(b"user.test".to_vec(), b"abc".to_vec()),
+        )?;
+        file.write_all(&with_user_data)?;
+        file.finish()?
+    };
+    let with_acl_data = pattern(100);
+    let with_acl = {
+        let mut file = writer.create_file(
+            b"/withacl",
+            Meta::new(0o644).with_xattr(b"system.posix_acl_access".to_vec(), vec![0_u8; 8]),
+        )?;
+        file.write_all(&with_acl_data)?;
+        file.finish()?
+    };
+    let empty = {
+        let mut file = writer.create_file(b"/empty", Meta::new(0o644))?;
+        file.finish()?
+    };
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    for (number, want) in numbers.iter().zip(expected.iter()) {
+        assert_eq!(&read_all(&mut reader, *number)?, want);
+    }
+    // Offsets around the 60-byte block area boundary.
+    let hundred = numbers[2];
+    let mut cross = [0_u8; 10];
+    assert_eq!(reader.read_file(hundred, 55, &mut cross)?, 10);
+    assert_eq!(&cross, &pattern(100)[55..65]);
+    let mut head = [0_u8; 60];
+    assert_eq!(reader.read_file(hundred, 0, &mut head)?, 60);
+    assert_eq!(&head, &pattern(100)[..60]);
+    let mut tail = [0_u8; 40];
+    assert_eq!(reader.read_file(hundred, 60, &mut tail)?, 40);
+    assert_eq!(&tail, &pattern(100)[60..]);
+    let mut last = [0_u8; 1];
+    assert_eq!(reader.read_file(hundred, 99, &mut last)?, 1);
+    assert_eq!(last[0], pattern(100)[99]);
+    let mut past = [0_u8; 1];
+    assert_eq!(reader.read_file(hundred, 100, &mut past)?, 0);
+    assert_eq!(&read_all(&mut reader, with_user)?, &with_user_data);
+    assert_eq!(&read_all(&mut reader, with_acl)?, &with_acl_data);
+    assert_eq!(read_all(&mut reader, empty)?, Vec::<u8>::new());
+
+    let inline = cakwe_ext4::INODE_FLAG_INLINE_DATA;
+    // The exact-60 file stays on extents. Only larger files are
+    // inlined, so no empty system.data attribute is ever written.
+    let exact60 = reader.read_inode(numbers[0])?;
+    assert_eq!(exact60.flags() & inline, 0);
+    assert_ne!(exact60.flags() & cakwe_ext4::INODE_FLAG_EXTENTS, 0);
+    for number in [&numbers[1], &numbers[2], &numbers[3], &with_user, &with_acl] {
+        let inode = reader.read_inode(*number)?;
+        assert_ne!(inode.flags() & inline, 0);
+        assert_eq!(inode.blocks_count(), 0);
+    }
+    let overfit = reader.read_inode(numbers[4])?;
+    assert_eq!(overfit.flags() & inline, 0);
+    assert_ne!(overfit.flags() & cakwe_ext4::INODE_FLAG_EXTENTS, 0);
+    let empty_inode = reader.read_inode(empty)?;
+    assert_eq!(empty_inode.flags() & inline, 0);
+    Ok(())
+}
+
+#[test]
+fn a_file_that_falls_back_after_a_refinish_keeps_its_contents() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    let data = pattern(100);
+    let number = {
+        let mut file = writer.create_file(b"/fallback", Meta::new(0o644))?;
+        file.write_all(&data)?;
+        file.finish()?
+    };
+    writer.finish()?;
+    writer.setattr(
+        b"/fallback",
+        Meta::new(0o644).with_xattr(b"user.big".to_vec(), vec![b'x'; 1000]),
+    )?;
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    let inode = reader.read_inode(number)?;
+    assert_eq!(inode.flags() & cakwe_ext4::INODE_FLAG_INLINE_DATA, 0);
+    assert_ne!(inode.flags() & cakwe_ext4::INODE_FLAG_EXTENTS, 0);
+    // One data block plus one external xattr block, in 512-byte units.
+    assert_eq!(inode.blocks_count(), 16);
+    assert_eq!(read_all(&mut reader, number)?, data);
+    Ok(())
+}
+
+#[test]
+fn a_small_file_on_a_128_byte_inode_is_not_inline() -> Result<()> {
+    let total = 16 * 1024 * 1024;
+    let geometry = GeometryBuilder::new(total)
+        .block_size(BlockSize::Size1024)
+        .inode_size(InodeSize::Size128)
+        .build()?;
+    let mut writer = writer_with(total, geometry)?;
+    let number = {
+        let mut file = writer.create_file(b"/small", Meta::new(0o644))?;
+        file.write_all(b"tiny")?;
+        file.finish()?
+    };
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    let inode = reader.read_inode(number)?;
+    assert_eq!(inode.flags() & cakwe_ext4::INODE_FLAG_INLINE_DATA, 0);
+    assert_eq!(read_all(&mut reader, number)?, b"tiny");
+    Ok(())
+}
+
+#[test]
+fn an_inline_file_on_a_4096_byte_inode_reads_back() -> Result<()> {
+    let total = 128 * 1024 * 1024;
+    let geometry = GeometryBuilder::new(total)
+        .block_size(BlockSize::Size4096)
+        .inode_size(InodeSize::Size4096)
+        .build()?;
+    let mut writer = writer_with(total, geometry)?;
+    let data = pattern(300);
+    let number = {
+        let mut file = writer.create_file(b"/wide", Meta::new(0o644))?;
+        file.write_all(&data)?;
+        file.finish()?
+    };
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    let inode = reader.read_inode(number)?;
+    assert_ne!(inode.flags() & cakwe_ext4::INODE_FLAG_INLINE_DATA, 0);
+    assert_eq!(read_all(&mut reader, number)?, data);
     Ok(())
 }
 
@@ -407,5 +601,34 @@ fn a_directory_with_an_interior_node_reads_back() -> Result<()> {
     assert_eq!(entries.len(), 402);
     let last_name = format!("f{:0>254}", 399);
     assert!(reader.lookup(big, last_name.as_bytes())?.is_some());
+    Ok(())
+}
+
+#[test]
+fn system_data_xattr_is_rejected() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    let reserved =
+        |mode: u16| Meta::new(mode).with_xattr(b"system.data".to_vec(), b"reserved".to_vec());
+    assert!(matches!(
+        writer.create_file(b"/f", reserved(0o644)),
+        Err(WriteError::UnsupportedXattr(name)) if name == "system.data"
+    ));
+    assert!(matches!(
+        writer.mkdir(b"/d", reserved(0o755)),
+        Err(WriteError::UnsupportedXattr(name)) if name == "system.data"
+    ));
+    {
+        let mut file = writer.create_file(b"/plain", Meta::new(0o644))?;
+        file.write_all(b"x")?;
+        file.finish()?;
+    }
+    assert!(matches!(
+        writer.setattr(b"/plain", reserved(0o600)),
+        Err(WriteError::UnsupportedXattr(name)) if name == "system.data"
+    ));
+    assert_eq!(
+        WriteError::UnsupportedXattr("system.data".to_owned()).to_string(),
+        "the extended attribute `system.data` is not supported"
+    );
     Ok(())
 }

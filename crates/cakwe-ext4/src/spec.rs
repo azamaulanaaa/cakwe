@@ -228,6 +228,9 @@ pub const INODE_FLAG_EXTENTS: u32 = 0x0008_0000;
 /// The inode flag for an indexed directory.
 pub const INODE_FLAG_INDEX: u32 = 0x0000_1000;
 
+/// The inode flag for inline data.
+pub const INODE_FLAG_INLINE_DATA: u32 = 0x1000_0000;
+
 /// The file-type mask of an inode mode.
 pub const MODE_TYPE_MASK: u16 = 0xF000;
 
@@ -327,6 +330,9 @@ pub const FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 /// The incompatible feature flag for flexible block groups.
 pub const FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
 
+/// The incompatible feature flag for inline data.
+pub const FEATURE_INCOMPAT_INLINE_DATA: u32 = 0x8000;
+
 /// The largest supported log2 groups per flex value.
 pub const MAX_LOG_GROUPS_PER_FLEX: u8 = 4;
 
@@ -348,8 +354,10 @@ pub const FEATURE_RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
 pub const FEATURE_COMPAT: u32 = FEATURE_COMPAT_EXT_ATTR | FEATURE_COMPAT_DIR_INDEX;
 
 /// The incompatible features of an image in this subset.
-pub const FEATURE_INCOMPAT: u32 =
-    FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS | FEATURE_INCOMPAT_FLEX_BG;
+pub const FEATURE_INCOMPAT: u32 = FEATURE_INCOMPAT_FILETYPE
+    | FEATURE_INCOMPAT_EXTENTS
+    | FEATURE_INCOMPAT_FLEX_BG
+    | FEATURE_INCOMPAT_INLINE_DATA;
 
 /// The read-only compatible features of an image in this subset.
 pub const FEATURE_RO_COMPAT: u32 = FEATURE_RO_COMPAT_SPARSE_SUPER

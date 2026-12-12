@@ -46,7 +46,7 @@ fn an_unsupported_feature_bit_is_rejected() -> TestResult<()> {
         error.error(),
         ReadError::Geometry(GeometryError::UnsupportedSuperblock {
             field: SuperblockField::FeatureIncompat,
-            value: 706
+            value: 33474
         })
     ));
     Ok(())

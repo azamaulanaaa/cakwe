@@ -21,9 +21,13 @@ use crate::extent::{
     ExtentField, ExtentHeader, ExtentIndex, ExtentLeaf, HEADER_SIZE, INDEX_SIZE, LEAF_SIZE,
 };
 use crate::geometry::{Geometry, GeometryError};
-use crate::inode::Inode;
+use crate::inode::{
+    BLOCK_FIELD_SIZE, INLINE_XATTR_MAGIC, Inode, XATTR_AREA_OFFSET, XATTR_INDEX_SYSTEM,
+};
 use crate::parse::ParseError;
-use crate::spec::{INODE_FLAG_EXTENTS, INODE_FLAG_INDEX, SUPERBLOCK_OFFSET};
+use crate::spec::{
+    INODE_FLAG_EXTENTS, INODE_FLAG_INDEX, INODE_FLAG_INLINE_DATA, SUPERBLOCK_OFFSET,
+};
 use crate::storage::{BlockStorage, FileStorage, StorageError};
 use crate::superblock::Superblock;
 
@@ -293,8 +297,8 @@ impl<S: BlockStorage> Reader<S> {
     /// inode is not a directory, [`ReadError::UnsupportedDirectory`]
     /// when the directory has an invalid size,
     /// [`ReadError::InvalidInodeNumber`] when the number has no
-    /// inode, a [`ParseError`] variant when a directory entry or
-    /// extent header is not valid, [`ReadError::InvalidBlockNumber`]
+    /// inode, a [`ParseError`] variant when a directory entry, extent
+    /// header, or inline data is not valid, [`ReadError::InvalidBlockNumber`]
     /// when an extent block is outside the image,
     /// [`ReadError::UnsupportedExtent`] when an extent field is
     /// outside this subset, a [`GeometryError`] variant when a group
@@ -586,6 +590,9 @@ impl<S: BlockStorage> Reader<S> {
     /// outside the image.
     /// Returns [`ParseError::InvalidExtentMagic`] when an extent header has
     /// another magic.
+    /// Returns [`ParseError::InvalidLength`] when an inline-data inode
+    /// larger than the inode block field has no valid
+    /// `system.data` value.
     /// Returns [`ReadError::UnsupportedExtent`] when an extent field is
     /// outside this subset.
     /// Returns [`StorageError::Io`] when a storage operation fails.
@@ -609,7 +616,7 @@ impl<S: BlockStorage> Reader<S> {
     /// Returns [`ReadError::NotSymbolicLink`] when the inode is not a link.
     /// Returns [`ReadError::InvalidInodeNumber`] when the number has no inode.
     /// Returns [`ParseError::InvalidLength`] when the target is longer than
-    /// one block.
+    /// one block or inline assembly fails.
     /// Returns [`ParseError::InvalidExtentMagic`] when an extent header has
     /// another magic.
     /// Returns [`ReadError::InvalidBlockNumber`] when an extent block is
@@ -665,6 +672,12 @@ impl<S: BlockStorage> Reader<S> {
         if wanted == 0 {
             return Ok(0);
         }
+        if inode.flags() & INODE_FLAG_INLINE_DATA != 0 {
+            let source = self.inline_data_bytes(inode)?;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            buffer[..wanted].copy_from_slice(&source[start..start + wanted]);
+            return Ok(wanted);
+        }
         let runs = self.extent_runs(inode)?;
         let block_bytes = u64::from(self.geometry.block_size().bytes());
         let mut done = 0_usize;
@@ -691,6 +704,86 @@ impl<S: BlockStorage> Reader<S> {
             done += chunk;
         }
         Ok(wanted)
+    }
+
+    /// Assemble the inline data bytes of one inode.
+    fn inline_data_bytes(&self, inode: &Inode) -> std::result::Result<Vec<u8>, ReadError> {
+        let size = inode.size();
+        let size_usize =
+            usize::try_from(size).map_err(|_| unsupported_extent(ExtentField::Length, size))?;
+        let mut source = inode.block()[..size_usize.min(BLOCK_FIELD_SIZE)].to_vec();
+        if size_usize > BLOCK_FIELD_SIZE {
+            let value = self
+                .inline_xattr_value(inode, b"data")?
+                .ok_or(ReadError::Parse(ParseError::InvalidLength {
+                    expected: size_usize,
+                    actual: source.len(),
+                }))?;
+            source.extend_from_slice(&value);
+        }
+        if source.len() != size_usize {
+            return Err(ReadError::Parse(ParseError::InvalidLength {
+                expected: size_usize,
+                actual: source.len(),
+            }));
+        }
+        Ok(source)
+    }
+
+    /// Return one inline xattr value by suffix name.
+    ///
+    /// The function returns `None` when the area has no magic header
+    /// or no matching entry.
+    /// The function returns an error when an entry name or a matched
+    /// value is truncated.
+    fn inline_xattr_value(
+        &self,
+        inode: &Inode,
+        suffix: &[u8],
+    ) -> std::result::Result<Option<Vec<u8>>, ReadError> {
+        let bytes = inode.as_bytes();
+        if bytes.len() <= XATTR_AREA_OFFSET {
+            return Ok(None);
+        }
+        let area = &bytes[XATTR_AREA_OFFSET..];
+        if area.len() < 4 || area[0..4] != INLINE_XATTR_MAGIC.to_le_bytes() {
+            return Ok(None);
+        }
+        let mut offset = 4_usize;
+        while offset + 16 <= area.len() {
+            if area[offset..offset + 4] == [0_u8; 4] {
+                break;
+            }
+            let name_len = usize::from(area[offset]);
+            let name_end = offset + 16 + name_len;
+            if name_end > area.len() {
+                return Err(ReadError::Parse(ParseError::InvalidLength {
+                    expected: area.len(),
+                    actual: name_end,
+                }));
+            }
+            let index = area[offset + 1];
+            let value_offset =
+                4 + usize::from(u16::from_le_bytes([area[offset + 2], area[offset + 3]]));
+            let value_size = u32::from_le_bytes([
+                area[offset + 8],
+                area[offset + 9],
+                area[offset + 10],
+                area[offset + 11],
+            ]) as usize;
+            if index == XATTR_INDEX_SYSTEM && &area[offset + 16..name_end] == suffix {
+                if value_offset > area.len() || value_size > area.len() - value_offset {
+                    return Err(ReadError::Parse(ParseError::InvalidLength {
+                        expected: area.len(),
+                        actual: value_offset.saturating_add(value_size),
+                    }));
+                }
+                let value_end = value_offset + value_size;
+                return Ok(Some(area[value_offset..value_end].to_vec()));
+            }
+            offset += 16 + name_len.div_ceil(4) * 4;
+        }
+        Ok(None)
     }
 
     /// Collect the validated extent runs of one inode.
@@ -805,7 +898,7 @@ mod tests {
     use crate::geometry::{Geometry, GeometryBuilder, GeometryError};
     use crate::inode::Inode;
     use crate::parse::ParseError;
-    use crate::spec::{BlockSize, INODE_FLAG_EXTENTS};
+    use crate::spec::{BlockSize, INODE_FLAG_EXTENTS, INODE_FLAG_INLINE_DATA};
     use crate::storage::{BlockStorage, MemoryStorage};
     use crate::superblock::{Superblock, SuperblockField};
 
@@ -908,6 +1001,21 @@ mod tests {
         Ok(inode)
     }
 
+    fn inline_inode(geometry: &Geometry) -> TestResult<Inode> {
+        let mut inode = regular_inode(geometry, 100, 0)?;
+        inode.set_flags(INODE_FLAG_INLINE_DATA);
+        inode.block_mut().fill(b'a');
+        let mut bytes = inode.as_bytes().to_vec();
+        bytes[160..164].copy_from_slice(&0xEA02_0000_u32.to_le_bytes());
+        bytes[164] = 4;
+        bytes[165] = 7;
+        bytes[166..168].copy_from_slice(&52_u16.to_le_bytes());
+        bytes[172..176].copy_from_slice(&40_u32.to_le_bytes());
+        bytes[180..184].copy_from_slice(b"data");
+        bytes[216..256].fill(b'b');
+        Ok(Inode::from_bytes(&bytes)?)
+    }
+
     #[test]
     fn an_open_reader_derives_geometry_from_the_superblock() -> TestResult<()> {
         let mut reader = formatted_reader(128 * 1024 * 1024)?;
@@ -962,6 +1070,50 @@ mod tests {
         assert_eq!(reader.read_file(12, 6, &mut tail)?, 5);
         assert_eq!(&tail, b"world");
         assert_eq!(reader.read_file(12, 11, &mut buffer)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_data_reads_from_the_block_and_xattr_areas() -> TestResult<()> {
+        let (mut storage, geometry) = formatted_storage(128 * 1024 * 1024)?;
+        let inode = inline_inode(&geometry)?;
+        patch_inode(&mut storage, &geometry, 12, &inode)?;
+
+        let mut reader = Reader::open(storage)?;
+        let mut buffer = [0_u8; 100];
+        assert_eq!(reader.read_file(12, 0, &mut buffer)?, 100);
+        assert!(buffer[..60].iter().all(|byte| *byte == b'a'));
+        assert!(buffer[60..].iter().all(|byte| *byte == b'b'));
+        let mut cross = [0_u8; 10];
+        assert_eq!(reader.read_file(12, 55, &mut cross)?, 10);
+        assert!(cross[..5].iter().all(|byte| *byte == b'a'));
+        assert!(cross[5..].iter().all(|byte| *byte == b'b'));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_inline_xattr_entries_are_rejected() -> TestResult<()> {
+        let base_geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let base = inline_inode(&base_geometry)?.as_bytes().to_vec();
+        let mut bad_magic = base.clone();
+        bad_magic[160..164].fill(0);
+        let mut wrong_value_size = base.clone();
+        wrong_value_size[172..176].copy_from_slice(&10_u32.to_le_bytes());
+        let mut huge_value_size = base.clone();
+        huge_value_size[172..176].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut truncated_name = base.clone();
+        truncated_name[164] = 200;
+        for bytes in [bad_magic, wrong_value_size, huge_value_size, truncated_name] {
+            let (mut storage, geometry) = formatted_storage(128 * 1024 * 1024)?;
+            let inode = Inode::from_bytes(&bytes)?;
+            patch_inode(&mut storage, &geometry, 12, &inode)?;
+            let mut reader = Reader::open(storage)?;
+            let mut buffer = [0_u8; 100];
+            assert!(matches!(
+                reader.read_file(12, 0, &mut buffer),
+                Err(ReadError::Parse(ParseError::InvalidLength { .. }))
+            ));
+        }
         Ok(())
     }
 
@@ -1092,7 +1244,7 @@ mod tests {
             error.error(),
             ReadError::Geometry(GeometryError::UnsupportedSuperblock {
                 field: SuperblockField::FeatureIncompat,
-                value: 706
+                value: 33474
             })
         ));
         Ok(())

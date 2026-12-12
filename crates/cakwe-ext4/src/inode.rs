@@ -47,7 +47,13 @@ const OFF_EXTRA_ISIZE: usize = 0x80;
 const OFF_CTIME_EXTRA: usize = 0x84;
 const OFF_MTIME_EXTRA: usize = 0x88;
 const OFF_ATIME_EXTRA: usize = 0x8C;
-const XATTR_AREA_OFFSET: usize = 160;
+pub(crate) const XATTR_AREA_OFFSET: usize = 160;
+
+/// The magic value at the start of one inline xattr area.
+pub(crate) const INLINE_XATTR_MAGIC: u32 = 0xEA02_0000;
+
+/// The xattr name index of the system namespace.
+pub(crate) const XATTR_INDEX_SYSTEM: u8 = 7;
 
 /// One inode as on-disk bytes.
 ///
