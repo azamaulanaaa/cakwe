@@ -216,7 +216,7 @@ mod tests {
     async fn materialize_with_progress_reports_convert_progress() -> Result<()> {
         let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
         let recorded = seen.clone();
-        let progress = Progress::from_fn(move |event| {
+        let progress = Progress::from_closure(move |event| {
             if let Ok(mut events) = recorded.lock() {
                 events.push(event.clone());
             }

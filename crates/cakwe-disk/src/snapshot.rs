@@ -44,7 +44,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use cakwe_progress::{Progress, ProgressEvent, SnapshotProgressThrottle};
+use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use cakwe_store::Digest;
 use tar::{Builder, EntryType, Header};
 
@@ -137,7 +137,7 @@ pub fn spool_dir_with_progress(
         total_bytes,
         done_bytes: 0,
         progress: progress.clone(),
-        throttle: SnapshotProgressThrottle::new(),
+        throttle: ProgressThrottle::new(),
     };
     walk(&root, "", &rules, &mut builder, &mut state)?;
     builder.finish()?;
@@ -452,7 +452,7 @@ struct SpoolState {
     /// The sink for spool progress events.
     progress: Progress,
     /// The gate for periodic progress events.
-    throttle: SnapshotProgressThrottle,
+    throttle: ProgressThrottle,
 }
 
 /// A file reader that counts the bytes that the tar writer reads.
@@ -721,7 +721,7 @@ mod tests {
     fn spool_with_progress_capture(source: &Path, directory: &Path) -> Result<Vec<ProgressEvent>> {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = seen.clone();
-        let progress = Progress::from_fn(move |event| {
+        let progress = Progress::from_closure(move |event| {
             if let Ok(mut events) = recorded.lock() {
                 events.push(event.clone());
             }

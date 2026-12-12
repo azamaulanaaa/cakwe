@@ -265,7 +265,7 @@ impl CakweBuilder {
             library_dirs: self.library_dirs,
             agent,
             injected: Arc::new(Mutex::new(HashMap::new())),
-            progress: self.progress.unwrap_or_default(),
+            progress: self.progress.unwrap_or_else(Progress::noop),
             host_info,
             admission,
         })

@@ -1344,7 +1344,6 @@ type SampleSink = session::SampleSink;
 type OutputCallback = Arc<Mutex<Option<Box<dyn FnMut(StepOutputChunk) + Send>>>>;
 
 /// The callbacks for one job run.
-#[derive(Default)]
 struct JobSinks {
     /// The callback for each started step.
     on_step_start: Option<StartSink>,
@@ -1356,6 +1355,18 @@ struct JobSinks {
     on_output: Option<OutputCallback>,
     /// The progress sink for the disk builds of the run.
     progress: Progress,
+}
+
+impl Default for JobSinks {
+    fn default() -> Self {
+        Self {
+            on_step_start: None,
+            on_step: None,
+            on_sample: None,
+            on_output: None,
+            progress: Progress::noop(),
+        }
+    }
 }
 
 /// Wrap a sample callback for use on the sampler and session threads.

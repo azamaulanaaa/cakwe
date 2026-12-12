@@ -573,13 +573,13 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
             index,
             total,
             digest,
-            size,
+            total_bytes,
         } => {
             wire.kind = ProgressKind::LayerDownloadStarted as i32;
             wire.index = count32(*index);
             wire.total = count32(*total);
             wire.digest = digest.clone();
-            wire.size = *size;
+            wire.size = *total_bytes;
         }
         ProgressEvent::LayerDownloadProgress {
             index,
@@ -599,40 +599,40 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
             index,
             total,
             digest,
-            size,
+            total_bytes,
             elapsed,
         } => {
             wire.kind = ProgressKind::LayerDownloaded as i32;
             wire.index = count32(*index);
             wire.total = count32(*total);
             wire.digest = digest.clone();
-            wire.size = *size;
+            wire.size = *total_bytes;
             wire.elapsed_millis = millis(*elapsed);
         }
         ProgressEvent::LayerCached {
             index,
             total,
             digest,
-            size,
+            total_bytes,
         } => {
             wire.kind = ProgressKind::LayerCached as i32;
             wire.index = count32(*index);
             wire.total = count32(*total);
             wire.digest = digest.clone();
-            wire.size = *size;
+            wire.size = *total_bytes;
         }
         ProgressEvent::PullFinished {
             reference,
             manifest_digest,
-            downloaded,
-            cached,
+            downloaded_layers,
+            cached_layers,
             image_existed,
         } => {
             wire.kind = ProgressKind::PullFinished as i32;
             wire.reference = reference.clone();
             wire.manifest_digest = manifest_digest.clone();
-            wire.downloaded = count32(*downloaded);
-            wire.cached = count32(*cached);
+            wire.downloaded = count32(*downloaded_layers);
+            wire.cached = count32(*cached_layers);
             wire.image_existed = *image_existed;
         }
         ProgressEvent::BaseDiskBuildStarted {
@@ -758,7 +758,7 @@ pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Optio
                 index,
                 total,
                 digest: wire.digest,
-                size: wire.size,
+                total_bytes: wire.size,
             }
         }
         x if x == ProgressKind::LayerDownloadProgress as i32 => {
@@ -774,20 +774,20 @@ pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Optio
             index,
             total,
             digest: wire.digest,
-            size: wire.size,
+            total_bytes: wire.size,
             elapsed,
         },
         x if x == ProgressKind::LayerCached as i32 => ProgressEvent::LayerCached {
             index,
             total,
             digest: wire.digest,
-            size: wire.size,
+            total_bytes: wire.size,
         },
         x if x == ProgressKind::PullFinished as i32 => ProgressEvent::PullFinished {
             reference: wire.reference,
             manifest_digest: wire.manifest_digest,
-            downloaded: wire.downloaded as usize,
-            cached: wire.cached as usize,
+            downloaded_layers: wire.downloaded as usize,
+            cached_layers: wire.cached as usize,
             image_existed: wire.image_existed,
         },
         x if x == ProgressKind::BaseDiskBuildStarted as i32 => {
@@ -1243,8 +1243,8 @@ mod tests {
             ProgressEvent::PullFinished {
                 reference: "docker.io/library/alpine:3.20".to_owned(),
                 manifest_digest: "sha256:def".to_owned(),
-                downloaded: 1,
-                cached: 1,
+                downloaded_layers: 1,
+                cached_layers: 1,
                 image_existed: false,
             },
             ProgressEvent::BaseDiskReady {
