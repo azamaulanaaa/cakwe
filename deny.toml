@@ -66,13 +66,14 @@ skip-tree = []
 
 [sources]
 # All dependencies must come from crates.io or the git repositories pinned
-# below. The workspace embeds libkrun and its FFI helpers from git.
+# below. The workspace embeds libkrun, an ext4 driver, and FFI helpers from git.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/libkrun/libkrun",
     "https://github.com/mtjhrc/ffier.git",
+    "https://github.com/arcboxlabs/ext4-rs",
 ]
 
 [sources.allow-org]
