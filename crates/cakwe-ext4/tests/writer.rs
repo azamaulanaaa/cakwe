@@ -302,3 +302,38 @@ fn a_deep_extent_tree_round_trips_through_the_reader() -> Result<()> {
     assert_eq!(buffer[11 * 8192], 0xA);
     Ok(())
 }
+
+#[test]
+fn list_returns_sorted_entries_and_rejects_non_directories() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    writer.mkdir(b"/etc", Meta::new(0o755))?;
+    {
+        let mut file = writer.create_file(b"/etc/hostname", Meta::new(0o644))?;
+        file.write_all(b"x")?;
+        file.finish()?;
+    }
+    let root_entries = writer.list(b"/")?;
+    let root_names: Vec<&[u8]> = root_entries.iter().map(|entry| entry.name()).collect();
+    assert_eq!(
+        root_names,
+        vec![b"etc".as_slice(), b"lost+found".as_slice()]
+    );
+    assert_eq!(root_entries[0].inode(), 12);
+    assert_eq!(
+        root_entries[0].file_type(),
+        cakwe_ext4::DirFileType::Directory
+    );
+    let etc_entries = writer.list(b"/etc")?;
+    assert_eq!(etc_entries.len(), 1);
+    assert_eq!(etc_entries[0].name(), b"hostname");
+    assert_eq!(etc_entries[0].file_type(), cakwe_ext4::DirFileType::Regular);
+    assert!(matches!(
+        writer.list(b"/missing"),
+        Err(WriteError::NotFound(_))
+    ));
+    assert!(matches!(
+        writer.list(b"/etc/hostname"),
+        Err(WriteError::NotDirectory(_))
+    ));
+    Ok(())
+}

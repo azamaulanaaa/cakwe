@@ -12,8 +12,8 @@
 //! - [`DiskBuilder`] composes them and stores the artifact.
 //!
 //! The crate is pure Rust. It does not call `mke2fs`, `qemu-img`, or any other
-//! host tool. The ext4 formatter is [`arcbox_ext4`], which also applies OCI
-//! whiteouts. The qcow2 writer is [`imago`], the same library that libkrun uses
+//! host tool. The ext4 writer is [`cakwe_ext4::Writer`]. The unpack layer
+//! in [`ext4`] applies OCI whiteouts. The qcow2 writer is [`imago`], the same library that libkrun uses
 //! to read qcow2.
 //!
 //! # Terms
@@ -138,6 +138,12 @@ pub mod size;
 pub mod snapshot;
 pub mod store;
 mod tar;
+
+/// The ext4 image crate used for disk images.
+///
+/// Its error and image types appear in [`Error`], so callers can name
+/// the matching versions through this re-export.
+pub use cakwe_ext4;
 
 pub use builder::DiskBuilder;
 pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
