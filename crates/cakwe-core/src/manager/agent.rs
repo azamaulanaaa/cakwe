@@ -15,7 +15,10 @@ pub(crate) const PATH: &str = "/.cakwe/agent";
 const MODE: u32 = 0o755;
 
 /// The static agent binary for the build target.
-const BINARY: &[u8] = include_bytes!(env!("CAKWE_AGENT_BIN"));
+///
+/// `cakwe-vm` builds the agent and embeds it in that crate. This
+/// crate reuses the same bytes for the agent layer.
+const BINARY: &[u8] = cakwe_vm::AGENT_BINARY;
 
 /// The agent layer and its content digest.
 ///
