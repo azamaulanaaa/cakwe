@@ -86,6 +86,7 @@ impl CancelToken {
     }
 
     /// Return `true` when a holder set the flag.
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
@@ -108,7 +109,7 @@ impl Default for CancelToken {
 /// Wait mode waits with no timeout.
 /// FailFast mode returns an error at once.
 /// Unlimited mode skips admission completely.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum AdmissionMode {
     /// Wait until the job fits.
@@ -123,11 +124,12 @@ pub enum AdmissionMode {
 /// The operator limits for admission.
 ///
 /// Start with [`AdmissionPolicy::new`] and chain the setters.
+/// Each setter consumes the policy and returns it.
 /// The last call for one field wins.
 /// A missing limit means the host budget alone applies.
 /// `CakweBuilder::build` rejects a zero limit.
 /// The CPU overcommit factor scales the host CPU budget.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct AdmissionPolicy {
     /// How admission treats a job that does not fit.
@@ -256,8 +258,9 @@ pub(crate) struct AdmissionRequest {
 
 /// The return value of the live pressure check.
 ///
-/// The check returns `true` when the host is under low pressure.
-/// A low pressure result blocks a grant from the queue.
+/// The check returns `true` when the host pressure blocks a grant
+/// from the queue. `pressure_blocks` reads a fresh host probe.
+/// `host_under_pressure` applies one configured check.
 pub(crate) type PressureCheck = Arc<dyn Fn(&AdmissionRequest) -> bool + Send + Sync>;
 
 /// The result of one wait scan.
@@ -340,8 +343,8 @@ impl AdmissionScheduler {
         pressure: Option<PressureCheck>,
     ) -> Self {
         Self {
-            budget_vcpus: cpu_budget(base_vcpus, policy),
-            budget_memory_mib: memory_budget(base_memory_mib, policy),
+            budget_vcpus: cpu_budget(base_vcpus, policy.clone()),
+            budget_memory_mib: memory_budget(base_memory_mib, policy.clone()),
             policy,
             state: Mutex::new(AdmissionState::default()),
             notify: Notify::new(),
@@ -351,7 +354,7 @@ impl AdmissionScheduler {
 
     /// Return the policy of the scheduler.
     pub(crate) fn policy(&self) -> AdmissionPolicy {
-        self.policy
+        self.policy.clone()
     }
 
     /// Return the effective budgets.
@@ -374,13 +377,15 @@ impl AdmissionScheduler {
 
     /// Lock the scheduler state.
     ///
-    /// A poisoned lock keeps the state in this process.
-    /// The scan code holds the lock for short steps only.
+    /// Lock poisoning is fatal. Resuming on poisoned state can
+    /// corrupt reservations. The scan code holds the lock for
+    /// short steps only.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned state can corrupt reservations"
+    )]
     fn lock_state(&self) -> MutexGuard<'_, AdmissionState> {
-        match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        self.state.lock().expect("admission state lock poisoned")
     }
 
     /// Release one granted reservation and wake the waiters.
@@ -393,7 +398,7 @@ impl AdmissionScheduler {
     }
 
     /// Return `true` when the live host pressure blocks a queued grant.
-    fn pressure_low(&self, request: &AdmissionRequest) -> bool {
+    fn host_under_pressure(&self, request: &AdmissionRequest) -> bool {
         match &self.pressure {
             Some(check) => check(request),
             None => false,
@@ -466,7 +471,7 @@ impl AdmissionScheduler {
             request,
             self.budget_vcpus,
             self.budget_memory_mib,
-            self.policy,
+            self.policy.clone(),
         ) {
             reserve_values(&mut state, request);
             return Ok(self.permit_for(request));
@@ -515,7 +520,7 @@ impl AdmissionScheduler {
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            let low_pressure = waited && self.pressure_low(&request);
+            let low_pressure = waited && self.host_under_pressure(&request);
 
             // The lock scope ends before the await.
             // The scope keeps the acquire future Send.
@@ -532,7 +537,7 @@ impl AdmissionScheduler {
                         &request,
                         self.budget_vcpus,
                         self.budget_memory_mib,
-                        self.policy,
+                        self.policy.clone(),
                     );
                     let full_limit = if blocked {
                         self.policy.max_queued_jobs.filter(|limit| {
@@ -575,7 +580,7 @@ impl AdmissionScheduler {
                             &mut state,
                             self.budget_vcpus,
                             self.budget_memory_mib,
-                            self.policy,
+                            self.policy.clone(),
                         )
                     };
                     let own_granted = guard.as_ref().is_some_and(|waiter_guard| {
@@ -773,7 +778,13 @@ fn scan(
                 volumes: waiter.volumes.clone(),
             }
         };
-        if fits(state, &request, budget_vcpus, budget_memory_mib, policy) {
+        if fits(
+            state,
+            &request,
+            budget_vcpus,
+            budget_memory_mib,
+            policy.clone(),
+        ) {
             state.waiters[index].granted = true;
             reserve_values(state, &request);
             granted_any = true;
@@ -814,15 +825,29 @@ fn queue_position(state: &AdmissionState, id: u64) -> u32 {
 }
 
 /// Send one queued notice to the sink when the sink exists.
+///
+/// A notice is dropped when another thread is mid-call with the
+/// callback. The callback runs outside the lock.
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning is fatal; losing a queued notice silently hides queue state"
+)]
 fn report_wait(on_wait: &Option<QueuedSink>, notice: QueuedNotice) {
     let Some(sink) = on_wait else {
         return;
     };
-    let Ok(mut slot) = sink.lock() else {
-        return;
-    };
-    if let Some(callback) = slot.as_mut() {
-        callback(notice);
+    let mut callback = sink
+        .lock()
+        .expect("queued notice sink lock poisoned")
+        .take();
+    if let Some(callback_ref) = callback.as_mut() {
+        callback_ref(notice);
+    }
+    if let Some(callback_inner) = callback.take() {
+        let mut slot = sink.lock().expect("queued notice sink lock poisoned");
+        if slot.is_none() {
+            *slot = Some(callback_inner);
+        }
     }
 }
 
@@ -902,7 +927,7 @@ impl Drop for WaiterGuard {
 /// Available memory below the request blocks the grant.
 /// Available memory below 512 MiB blocks the grant.
 /// A one minute load above twice the effective CPUs blocks the grant.
-pub(crate) fn host_pressure_low(request: &AdmissionRequest) -> bool {
+pub(crate) fn pressure_blocks(request: &AdmissionRequest) -> bool {
     let info = HostInfo::probe();
     let cgroup_headroom = match (info.cgroup_memory_max_mib, info.cgroup_memory_current_mib) {
         (Some(maximum), Some(current)) => Some(maximum.saturating_sub(current)),
@@ -1012,7 +1037,8 @@ mod tests {
 
     #[test]
     fn policy_setters_last_call_wins() {
-        let policy = AdmissionPolicy::new()
+        let mut policy = AdmissionPolicy::new();
+        policy = policy
             .mode(AdmissionMode::FailFast)
             .mode(AdmissionMode::Wait)
             .max_vcpus(2)
@@ -1033,11 +1059,31 @@ mod tests {
     #[test]
     fn policy_rejects_zero_limits() {
         for policy in [
-            AdmissionPolicy::new().max_vcpus(0),
-            AdmissionPolicy::new().max_memory_mib(0),
-            AdmissionPolicy::new().max_concurrent_jobs(0),
-            AdmissionPolicy::new().max_queued_jobs(0),
-            AdmissionPolicy::new().cpu_overcommit(0.0),
+            {
+                let mut policy = AdmissionPolicy::new();
+                policy = policy.max_vcpus(0);
+                policy
+            },
+            {
+                let mut policy = AdmissionPolicy::new();
+                policy = policy.max_memory_mib(0);
+                policy
+            },
+            {
+                let mut policy = AdmissionPolicy::new();
+                policy = policy.max_concurrent_jobs(0);
+                policy
+            },
+            {
+                let mut policy = AdmissionPolicy::new();
+                policy = policy.max_queued_jobs(0);
+                policy
+            },
+            {
+                let mut policy = AdmissionPolicy::new();
+                policy = policy.cpu_overcommit(0.0);
+                policy
+            },
         ] {
             assert!(policy.validate().is_err(), "policy must fail: {policy:?}");
         }
@@ -1056,18 +1102,19 @@ mod tests {
             budget_vcpus: Some(7),
             budget_memory_mib: Some(14336),
         };
-        let built = AdmissionScheduler::new(
-            AdmissionPolicy::new().max_vcpus(2).max_memory_mib(4096),
-            &host,
-            None,
-        );
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.max_vcpus(2);
+        policy = policy.max_memory_mib(4096);
+        let built = AdmissionScheduler::new(policy, &host, None);
 
         assert_eq!(built.budgets(), (2, 4096));
     }
 
     #[test]
     fn overcommit_scales_the_cpu_budget() {
-        let scheduler = scheduler(AdmissionPolicy::new().cpu_overcommit(2.0));
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.cpu_overcommit(2.0);
+        let scheduler = scheduler(policy);
 
         assert_eq!(scheduler.budgets(), (8, 8192));
     }
@@ -1091,7 +1138,9 @@ mod tests {
 
     #[tokio::test]
     async fn unlimited_mode_skips_the_budget_check() -> Result<(), Box<dyn std::error::Error>> {
-        let scheduler = scheduler(AdmissionPolicy::new().mode(AdmissionMode::Unlimited));
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.mode(AdmissionMode::Unlimited);
+        let scheduler = scheduler(policy);
         let permit = scheduler
             .acquire(request(64, 1_048_576, &["cache"]), None)
             .await?;
@@ -1364,7 +1413,9 @@ mod tests {
 
     #[tokio::test]
     async fn fail_fast_returns_at_once_for_resources() -> Result<(), Box<dyn std::error::Error>> {
-        let scheduler = scheduler(AdmissionPolicy::new().mode(AdmissionMode::FailFast));
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.mode(AdmissionMode::FailFast);
+        let scheduler = scheduler(policy);
         let holder = scheduler.acquire(request(3, 4096, &[]), None).await?;
 
         let denied = scheduler.acquire(request(2, 2048, &[]), None).await;
@@ -1379,7 +1430,9 @@ mod tests {
     #[tokio::test]
     async fn fail_fast_returns_volume_busy_for_a_volume() -> Result<(), Box<dyn std::error::Error>>
     {
-        let scheduler = scheduler(AdmissionPolicy::new().mode(AdmissionMode::FailFast));
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.mode(AdmissionMode::FailFast);
+        let scheduler = scheduler(policy);
         let holder = scheduler
             .acquire(request(1, 1024, &["cache"]), None)
             .await?;
@@ -1395,11 +1448,10 @@ mod tests {
 
     #[tokio::test]
     async fn queue_full_fails_the_next_waiter() -> Result<(), Box<dyn std::error::Error>> {
-        let scheduler = scheduler(
-            AdmissionPolicy::new()
-                .max_concurrent_jobs(1)
-                .max_queued_jobs(1),
-        );
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.max_concurrent_jobs(1);
+        policy = policy.max_queued_jobs(1);
+        let scheduler = scheduler(policy);
         let holder = scheduler.acquire(request(1, 1024, &[]), None).await?;
 
         let waiting = Arc::clone(&scheduler);
@@ -1422,7 +1474,9 @@ mod tests {
 
     #[tokio::test]
     async fn max_concurrent_jobs_limits_running_jobs() -> Result<(), Box<dyn std::error::Error>> {
-        let scheduler = scheduler(AdmissionPolicy::new().max_concurrent_jobs(1));
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.max_concurrent_jobs(1);
+        let scheduler = scheduler(policy);
         let holder = scheduler.acquire(request(1, 1024, &[]), None).await?;
 
         let waiting = Arc::clone(&scheduler);
@@ -1441,13 +1495,15 @@ mod tests {
     #[tokio::test]
     async fn low_pressure_blocks_a_queued_grant_only() -> Result<(), Box<dyn std::error::Error>> {
         let low = Arc::new(AtomicBool::new(true));
-        let pressure_low = Arc::clone(&low);
+        let pressure_blocked = Arc::clone(&low);
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.max_concurrent_jobs(1);
         let scheduler = Arc::new(AdmissionScheduler::from_budgets(
-            AdmissionPolicy::new().max_concurrent_jobs(1),
+            policy,
             Some(4),
             Some(8192),
             Some(Arc::new(move |_request| {
-                pressure_low.load(Ordering::Relaxed)
+                pressure_blocked.load(Ordering::Relaxed)
             })),
         ));
         let holder = scheduler.acquire(request(1, 1024, &[]), None).await?;

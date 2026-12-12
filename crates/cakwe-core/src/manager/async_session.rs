@@ -20,6 +20,20 @@ pub struct AsyncVmSession {
     slot: AsyncSlot<VmSession>,
 }
 
+impl std::fmt::Debug for AsyncVmSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A contended or poisoned slot reads as occupied.
+        let occupied = match self.slot.inner.try_lock() {
+            Ok(guard) => guard.is_some(),
+            Err(_) => true,
+        };
+        formatter
+            .debug_struct("AsyncVmSession")
+            .field("occupied", &occupied)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AsyncVmSession {
     /// Wrap one blocking session.
     pub fn new(session: VmSession) -> Self {

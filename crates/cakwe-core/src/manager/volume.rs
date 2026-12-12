@@ -120,7 +120,7 @@ pub(crate) async fn attach(
         let name = &request.name;
         let lock = VolumeLock::acquire(&locks, name)?;
         let mut cache = DiskCache::new(store.clone(), name.as_str());
-        cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
+        cache = cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
         let (id, path) = slot(directory, "volume", first_index + index)?;
         let disk = cache.materialize(&path).await?;
@@ -162,6 +162,9 @@ pub(crate) fn disks(volumes: &[AttachedVolume]) -> Vec<DiskAttachment> {
 pub(crate) fn validate_path(path: &str) -> Result<()> {
     if !path.starts_with('/')
         || path.len() > 512
+        || path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
         || !path.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':')
         })
@@ -183,19 +186,21 @@ pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// snapshots share this mount mechanics. The command always mounts
 /// read-write.
 pub(crate) fn mount_agent_step(device: &str, path: &str) -> Step {
-    Step::new(AGENT)
-        .arg("mount")
-        .arg(device)
-        .arg(path)
-        .timeout(TOOL_TIMEOUT)
+    let mut step = Step::new(AGENT);
+    step = step.arg("mount");
+    step = step.arg(device);
+    step = step.arg(path);
+    step = step.timeout(TOOL_TIMEOUT);
+    step
 }
 
 /// Build the guest command that unmounts `path`.
 pub(crate) fn unmount_agent_step(path: &str) -> Step {
-    Step::new(AGENT)
-        .arg("umount")
-        .arg(path)
-        .timeout(TOOL_TIMEOUT)
+    let mut step = Step::new(AGENT);
+    step = step.arg("umount");
+    step = step.arg(path);
+    step = step.timeout(TOOL_TIMEOUT);
+    step
 }
 
 /// Build the guest command that mounts `volume` at `mount.path`.
@@ -319,5 +324,19 @@ mod tests {
 
         assert!(VolumeLock::acquire(root.path(), &name).is_ok());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod validate_tests {
+    use super::validate_path;
+
+    #[test]
+    fn mount_path_rejects_dot_segments() {
+        assert!(validate_path("/a/../escape").is_err());
+        assert!(validate_path("/a/./b").is_err());
+        assert!(validate_path("/").is_ok());
+        assert!(validate_path("/a/b").is_ok());
+        assert!(validate_path("/a/b/").is_ok());
     }
 }

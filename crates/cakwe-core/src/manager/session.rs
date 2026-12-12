@@ -143,6 +143,23 @@ pub(crate) struct SessionDisks {
     pub(crate) network_default: bool,
 }
 
+impl std::fmt::Debug for VmSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VmSession")
+            .field("id", &self.id)
+            .field("image", &self.image)
+            .field("has_vm", &self.vm.is_some())
+            .field("volumes", &self.volumes.len())
+            .field("job_volumes", &self.job_volumes.len())
+            .field("snapshots", &self.snapshots.len())
+            .field("sample_sink_present", &self.sample_sink.is_some())
+            .field("output_sink_present", &self.output_sink.is_some())
+            .field("cancel_present", &self.cancel.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl VmSession {
     /// Create a session around a running VM and mount its snapshots.
     ///
@@ -375,16 +392,19 @@ impl VmSession {
     }
 
     /// Return the session id.
+    #[must_use]
     pub fn id(&self) -> VmId {
         self.id
     }
 
     /// Return the image that the VM booted.
+    #[must_use]
     pub fn image_id(&self) -> &ImageId {
         &self.image
     }
 
     /// Return `true` when a holder cancelled the token.
+    #[must_use]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel
             .as_ref()
@@ -392,6 +412,7 @@ impl VmSession {
     }
 
     /// Return the current state.
+    #[must_use]
     pub fn status(&self) -> VmStatus {
         match &self.vm {
             Some(vm) => VmStatus::from(vm.state()),
@@ -451,11 +472,13 @@ impl VmSession {
     }
 
     /// Return the completed step reports, in order.
+    #[must_use]
     pub fn step_reports(&self) -> &[StepReport] {
         self.monitor.step_reports()
     }
 
     /// Return the realtime samples that the session took, in order.
+    #[must_use]
     pub fn samples(&self) -> &[VmMonitorSample] {
         self.monitor.samples()
     }
@@ -464,6 +487,7 @@ impl VmSession {
     ///
     /// The time taken runs from session creation to this call.
     /// The totals use the first-to-last counter delta.
+    #[must_use]
     pub fn job_report(&self) -> JobReport {
         self.monitor.job_report(Instant::now())
     }
@@ -798,18 +822,21 @@ fn unmount_all(vm: &Vm, mounted: &[&VolumeMount], cancel: Option<&CancelToken>) 
 
 /// Build the guest stats step for `paths`.
 fn stats_step(paths: &[String]) -> Step {
-    let mut step = Step::new(volume::AGENT).arg("stats");
+    let mut step = Step::new(volume::AGENT);
+    step = step.arg("stats");
     for path in paths {
         step = step.arg(path);
     }
-    step.timeout(volume::TOOL_TIMEOUT)
+    step = step.timeout(volume::TOOL_TIMEOUT);
+    step
 }
 
 /// Build the guest reset-peaks step.
 fn reset_peaks_step() -> Step {
-    Step::new(volume::AGENT)
-        .arg("reset-peaks")
-        .timeout(volume::TOOL_TIMEOUT)
+    let mut step = Step::new(volume::AGENT);
+    step = step.arg("reset-peaks");
+    step = step.timeout(volume::TOOL_TIMEOUT);
+    step
 }
 
 /// Fetch one guest snapshot with the agent stats command.
@@ -927,6 +954,12 @@ impl StopFlag {
     }
 
     /// Wait for one interval. Return `true` when the stop call happened.
+    ///
+    /// A poisoned stop flag reports stopped. Poison fails toward
+    /// stopping here by design. This site is the one exception to
+    /// the fatal poison rule. Treating poison as stopped is safe
+    /// for a sampler thread. The read does not touch shared state
+    /// beyond the flag.
     fn wait_interval(&self, interval: Duration) -> bool {
         let Ok(guard) = self.stopped.lock() else {
             return true;
@@ -941,6 +974,11 @@ impl StopFlag {
     }
 
     /// Set the stop flag and wake the sampler thread.
+    ///
+    /// A poisoned guard still wakes the sampler. The notify call
+    /// runs outside the lock branch. The flag value stays false
+    /// inside the poisoned mutex. The waiter treats poison as
+    /// stopped on the read side.
     fn stop(&self) {
         if let Ok(mut guard) = self.stopped.lock() {
             *guard = true;
@@ -1033,13 +1071,13 @@ fn register_binfmt(
     registration: &BinfmtRegistration,
     cancel: Option<&CancelToken>,
 ) -> Result<()> {
-    let step = Step::new(agent::PATH)
-        .arg("binfmt")
-        .arg("register")
-        .arg(registration.target)
-        .arg(registration.magic.as_str())
-        .arg(registration.mask.as_str())
-        .arg(registration.guest_path.as_str());
+    let mut step = Step::new(agent::PATH);
+    step = step.arg("binfmt");
+    step = step.arg("register");
+    step = step.arg(registration.target);
+    step = step.arg(registration.magic.as_str());
+    step = step.arg(registration.mask.as_str());
+    step = step.arg(registration.guest_path.as_str());
     let result = agent_step(vm, &step, "emulation", cancel)?;
     if result.code == 0 {
         return Ok(());
@@ -1096,11 +1134,13 @@ fn vm_error_source(error: Error) -> cakwe_vm::VmError {
 /// the agent pivots to the merged root. The call runs before every
 /// other agent command of the session.
 fn compose_root(vm: &Vm, lower_devices: &[String], cancel: Option<&CancelToken>) -> Result<()> {
-    let mut step = Step::new(agent::PATH).arg("compose-root");
+    let mut step = Step::new(agent::PATH);
+    step = step.arg("compose-root");
     for device in lower_devices {
-        step = step.arg("--lower").arg(device);
+        step = step.arg("--lower");
+        step = step.arg(device);
     }
-    let step = step.timeout(volume::TOOL_TIMEOUT);
+    step = step.timeout(volume::TOOL_TIMEOUT);
 
     let result = agent_step(vm, &step, "root", cancel)?;
     if result.code == 0 {
@@ -1513,17 +1553,17 @@ fn request(command: &Command) -> ExecRequest {
     let mut request = ExecRequest::new(&command.program);
 
     for arg in &command.argv {
-        request.arg(arg);
+        request = request.arg(arg);
     }
     for var in &command.env {
-        request.env_var(var);
+        request = request.env_var(var);
     }
     // A step with no cwd runs in `/`. The guest init process keeps the
     // old blank root as its cwd after the agent pivots to the merged
     // root. An inherited cwd would resolve relative paths in the old
     // root. An explicit `/` resolves in the merged root.
     let cwd = command.cwd.as_deref().unwrap_or("/");
-    request.cwd(cwd);
+    request = request.cwd(cwd);
 
     request
 }
@@ -1553,7 +1593,9 @@ mod tests {
 
     #[test]
     fn command_puts_the_program_first() -> Result<()> {
-        let step = Step::new("/bin/sh").arg("-c").arg("true");
+        let mut step = Step::new("/bin/sh");
+        step = step.arg("-c");
+        step = step.arg("true");
 
         let command = command(&SessionEnv::default(), &step)?;
 
@@ -1566,7 +1608,10 @@ mod tests {
 
     #[test]
     fn bare_program_names_resolve_through_the_shell() -> Result<()> {
-        let step = Step::new("echo").arg("hello").arg("a b").arg("$HOME");
+        let mut step = Step::new("echo");
+        step = step.arg("hello");
+        step = step.arg("a b");
+        step = step.arg("$HOME");
 
         let command = command(&SessionEnv::default(), &step)?;
 
@@ -1593,7 +1638,8 @@ mod tests {
     #[test]
     fn slash_programs_run_unwrapped() -> Result<()> {
         for program in ["/bin/echo", "./tool", "../tool", "a/b"] {
-            let step = Step::new(program).arg("x");
+            let mut step = Step::new(program);
+            step = step.arg("x");
 
             let command = command(&SessionEnv::default(), &step)?;
 
@@ -1605,9 +1651,9 @@ mod tests {
 
     #[test]
     fn command_keeps_a_user_path_and_other_variables() -> Result<()> {
-        let step = Step::new("/bin/echo")
-            .env("PATH", "/custom/bin")
-            .env("LANG", "C");
+        let mut step = Step::new("/bin/echo");
+        step = step.env("PATH", "/custom/bin");
+        step = step.env("LANG", "C");
 
         let command = command(&SessionEnv::default(), &step)?;
 
@@ -1617,7 +1663,8 @@ mod tests {
 
     #[test]
     fn command_passes_the_working_directory() -> Result<()> {
-        let step = Step::new("pwd").cwd("/work");
+        let mut step = Step::new("pwd");
+        step = step.cwd("/work");
 
         let command = command(&SessionEnv::default(), &step)?;
 
@@ -1692,7 +1739,8 @@ mod tests {
             session_env(&[], &[]),
             &[("PATH", "/image/bin"), ("ONLY_IMAGE", "x")],
         );
-        let first = Step::new("/bin/true").env_unset("ONLY_IMAGE");
+        let mut first = Step::new("/bin/true");
+        first = first.env_unset("ONLY_IMAGE");
         let second = Step::new("/bin/true");
 
         let first_command = command(&session, &first)?;
@@ -1720,7 +1768,9 @@ mod tests {
     #[test]
     fn step_variables_replace_session_variables() -> Result<()> {
         let session = session_env(&[("FOO", "job"), ("OTHER", "x")], &[]);
-        let step = Step::new("/bin/true").env("FOO", "step").env("FOO", "last");
+        let mut step = Step::new("/bin/true");
+        step = step.env("FOO", "step");
+        step = step.env("FOO", "last");
 
         let command = command(&session, &step)?;
 
@@ -1738,9 +1788,13 @@ mod tests {
     #[test]
     fn step_overrides_do_not_carry_to_the_next_step() -> Result<()> {
         let session = session_env(&[("FOO", "job")], &[]);
-        let first = Step::new("/bin/true").env("FOO", "step").env_unset("PATH");
-        let second = Step::new("/bin/true").env("BAR", "removed-next");
-        let third = Step::new("/bin/true").env_unset("FOO");
+        let mut first = Step::new("/bin/true");
+        first = first.env("FOO", "step");
+        first = first.env_unset("PATH");
+        let mut second = Step::new("/bin/true");
+        second = second.env("BAR", "removed-next");
+        let mut third = Step::new("/bin/true");
+        third = third.env_unset("FOO");
         let fourth = Step::new("/bin/true");
 
         let first_command = command(&session, &first)?;
@@ -1774,7 +1828,9 @@ mod tests {
     #[test]
     fn a_step_unset_clears_session_variables_and_the_default_path() -> Result<()> {
         let session = session_env(&[("FOO", "job")], &[]);
-        let step = Step::new("/bin/true").env_unset("FOO").env_unset("PATH");
+        let mut step = Step::new("/bin/true");
+        step = step.env_unset("FOO");
+        step = step.env_unset("PATH");
 
         let command = command(&session, &step)?;
 
@@ -1796,7 +1852,8 @@ mod tests {
     #[test]
     fn command_rejects_an_invalid_variable_name() {
         for name in ["", "1FOO", "A-B", "A=B", "A B"] {
-            let step = Step::new("/bin/true").env(name, "x");
+            let mut step = Step::new("/bin/true");
+            step = step.env(name, "x");
 
             assert!(
                 matches!(command(&SessionEnv::default(), &step), Err(Error::Input(InputError::InvalidEnvironmentVariableName(invalid))) if invalid == name),
@@ -1807,7 +1864,8 @@ mod tests {
 
     #[test]
     fn command_rejects_an_invalid_unset_name() {
-        let step = Step::new("/bin/true").env_unset("A=B");
+        let mut step = Step::new("/bin/true");
+        step = step.env_unset("A=B");
 
         assert!(matches!(
             command(&SessionEnv::default(), &step),
@@ -1828,7 +1886,8 @@ mod tests {
 
     #[test]
     fn command_rejects_a_value_with_a_nul_byte() {
-        let step = Step::new("/bin/true").env("FOO", "a\0b");
+        let mut step = Step::new("/bin/true");
+        step = step.env("FOO", "a\0b");
 
         assert!(matches!(
             command(&SessionEnv::default(), &step),

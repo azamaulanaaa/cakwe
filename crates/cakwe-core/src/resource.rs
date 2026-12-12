@@ -20,7 +20,7 @@ pub const DEFAULT_VOLUME_SIZE: u64 = 8 * cakwe_disk::GROUP_ALIGN;
 ///
 /// The id is content, not a reference. A tag that moves to a new manifest gets
 /// a new id, so a cached base disk can never be reused for different content.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ImageId(String);
 
 impl ImageId {
@@ -30,6 +30,7 @@ impl ImageId {
     }
 
     /// Return the hex part of the manifest digest.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -65,6 +66,7 @@ pub struct VolumeName(String);
 
 impl VolumeName {
     /// Return the name text.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -152,6 +154,7 @@ impl VmId {
     }
 
     /// Return the numeric value.
+    #[must_use]
     pub fn get(self) -> u64 {
         self.0
     }

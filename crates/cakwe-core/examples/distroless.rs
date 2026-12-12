@@ -81,10 +81,10 @@ async fn run() -> anyhow::Result<()> {
         // The agent is the only program in the image. The step never returns,
         // so the timeout proves that the mount happened before the step ran.
         // The session unmounts the volume after the step is killed.
-        let step = Step::new("/.cakwe/agent")
-            .arg("idle")
-            .timeout(Duration::from_secs(2))
-            .volume(VolumeMount::new(volume, "/cache"));
+        let mut step = Step::new("/.cakwe/agent");
+        step = step.arg("idle");
+        step = step.timeout(Duration::from_secs(2));
+        step = step.volume(VolumeMount::new(volume, "/cache"));
         let result = session.exec(&step)?;
         println!(
             "mount probe: code={} timed_out={}",

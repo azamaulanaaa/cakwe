@@ -85,6 +85,8 @@ impl RunOptions {
     ///
     /// The callback runs on the sampler thread and on the session thread. It
     /// must not block for long and must not panic. The last callback wins.
+    /// A sample is dropped when another thread is mid-call with the
+    /// callback. Concurrent attempts do not queue behind the call.
     pub fn on_sample(mut self, callback: impl FnMut(VmMonitorSample) + Send + 'static) -> Self {
         self.on_sample = Some(Box::new(callback));
         self
@@ -94,6 +96,8 @@ impl RunOptions {
     ///
     /// The callback runs on the session execution thread. It must not block
     /// for long and must not panic. The last callback wins.
+    /// A chunk is dropped when another thread is mid-call with the
+    /// callback. Concurrent attempts do not queue behind the call.
     pub fn on_output(mut self, callback: impl FnMut(StepOutputChunk) + Send + 'static) -> Self {
         self.on_output = Some(Box::new(callback));
         self

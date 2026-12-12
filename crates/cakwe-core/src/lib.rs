@@ -166,15 +166,15 @@
 //! use cakwe_core::{Job, Cakwe, Step};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let manager = Cakwe::builder()
-//!     .store_dir("/var/lib/cakwe/objects")
-//!     .cache_dir("/var/lib/cakwe/cache")
-//!     .build()?;
-//! let job = Job::new("alpine:3.20").step(
-//!     Step::new("/bin/sh")
-//!         .arg("-c")
-//!         .arg("echo hello from the guest"),
-//! );
+//! let mut builder = Cakwe::builder();
+//! builder = builder.store_dir("/var/lib/cakwe/objects");
+//! builder = builder.cache_dir("/var/lib/cakwe/cache");
+//! let manager = builder.build()?;
+//! let mut step = Step::new("/bin/sh");
+//! step = step.arg("-c");
+//! step = step.arg("echo hello from the guest");
+//! let mut job = Job::new("alpine:3.20");
+//! job = job.step(step);
 //!
 //! let outcome = manager.run(&job).await?;
 //! for step in &outcome.steps {
@@ -219,6 +219,7 @@ pub use monitoring::{
     MountSnapshot, MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation,
     VmMonitorSample,
 };
+pub use object_store::Error as ObjectStoreError;
 pub use resource::{
     BaseDisk, DEFAULT_VOLUME_SIZE, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, VmStatus,
     Volume, VolumeName,

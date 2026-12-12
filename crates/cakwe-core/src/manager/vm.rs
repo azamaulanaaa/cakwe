@@ -66,7 +66,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
         disks,
     } = start;
     let mut builder = VmBuilder::new(root.upper().to_path_buf());
-    builder
+    builder = builder
         .control(Control::unix_socket(socket.to_path_buf()))
         .network(cakwe_vm::Network::from_enabled(network.is_enabled()))
         .vcpus(resources.vcpus)
@@ -74,18 +74,18 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
         .dns_servers(guest_dns_servers())
         .disks(disks);
     let mut console_config = Console::new();
-    console_config
+    console_config = console_config
         .stdout(ConsoleOutput::File(console.to_path_buf()))
         .stderr(ConsoleOutput::File(console.to_path_buf()));
-    builder.console(console_config);
+    builder = builder.console(console_config);
     if let Some(proxy) = network_proxy {
-        builder.network_proxy(proxy);
+        builder = builder.network_proxy(proxy);
     }
     if let Some(idle) = idle {
-        builder.idle(idle.iter().map(String::as_str));
+        builder = builder.idle(idle.iter().map(String::as_str));
     }
     for directory in library_dirs {
-        builder.library_dir(directory);
+        builder = builder.library_dir(directory);
     }
 
     let vm = builder.start()?;
@@ -180,7 +180,7 @@ mod tests {
 
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
         let mut builder = cakwe_vm::VmBuilder::new("/missing/job.qcow2");
-        builder
+        builder = builder
             .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
             .vcpus(0);
         builder

@@ -10,15 +10,17 @@ use object_store::local::LocalFileSystem;
 
 use super::Cakwe;
 use super::agent::Agent;
-use crate::admission::{AdmissionMode, AdmissionPolicy, AdmissionScheduler, host_pressure_low};
+use crate::admission::{AdmissionMode, AdmissionPolicy, AdmissionScheduler, pressure_blocks};
 use crate::error::{Error, HostError, Result};
 use crate::job::Network;
 
 /// A builder for [`Cakwe`].
 ///
+/// Each setter consumes the builder and returns it.
+/// [`CakweBuilder::build`] consumes the builder.
+/// A builder cannot build twice.
 /// The store and the cache directory are required. [`CakweBuilder::build`]
 /// fails when either is missing, and creates the directories that do not exist.
-#[derive(Default)]
 pub struct CakweBuilder {
     source: Option<Source>,
     cache_dir: Option<PathBuf>,
@@ -40,13 +42,47 @@ enum Source {
     Directory(PathBuf),
 }
 
+impl std::fmt::Debug for CakweBuilder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CakweBuilder")
+            .field("source_present", &self.source.is_some())
+            .field("cache_dir", &self.cache_dir)
+            .field("idle_present", &self.idle.is_some())
+            .field("network", &self.network)
+            .field("gvproxy_bin", &self.gvproxy_bin)
+            .field("qemu_dir", &self.qemu_dir)
+            .field("library_dirs", &self.library_dirs)
+            .field("progress_present", &self.progress.is_some())
+            .field("admission_policy_present", &self.admission_policy.is_some())
+            .finish()
+    }
+}
+
 impl CakweBuilder {
+    /// Create an empty builder.
+    pub(crate) fn new() -> Self {
+        Self {
+            source: None,
+            cache_dir: None,
+            idle: None,
+            network: None,
+            gvproxy_bin: None,
+            qemu_dir: None,
+            library_dirs: Vec::new(),
+            progress: None,
+            admission_policy: None,
+        }
+    }
+
     /// Use `store` as the object store.
     ///
     /// Build a custom store with [`Store::new`] over an `object_store`
     /// backend. The backend type comes from the `object_store` crate.
-    /// Add that crate as a direct dependency to construct a custom store.
-    /// A store from [`Cakwe::store`] needs no extra dependency.
+    /// Add that crate as a direct dependency to implement a custom
+    /// store. The backend error type is re-exported as
+    /// [`crate::ObjectStoreError`]. A store from [`Cakwe::store`]
+    /// needs no extra dependency.
     pub fn store(mut self, store: Store) -> Self {
         self.source = Some(Source::Store(store));
         self
@@ -159,67 +195,55 @@ impl CakweBuilder {
     /// The call changes the mode of the current policy.
     /// Use [`CakweBuilder::admission_policy`] to replace the whole policy.
     pub fn admission_mode(mut self, mode: AdmissionMode) -> Self {
-        let policy = self.admission_policy.take().unwrap_or_default().mode(mode);
+        let mut policy = self.admission_policy.take().unwrap_or_default();
+        policy = policy.mode(mode);
         self.admission_policy = Some(policy);
         self
     }
 
     /// Set the operator vCPU limit. The last call wins.
     pub fn max_vcpus(mut self, limit: u32) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_vcpus(limit);
+        let mut policy = self.admission_policy.take().unwrap_or_default();
+        policy = policy.max_vcpus(limit);
         self.admission_policy = Some(policy);
         self
     }
 
     /// Set the operator memory limit in MiB. The last call wins.
     pub fn max_memory_mib(mut self, limit: u32) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_memory_mib(limit);
+        let mut policy = self.admission_policy.take().unwrap_or_default();
+        policy = policy.max_memory_mib(limit);
         self.admission_policy = Some(policy);
         self
     }
 
     /// Set the operator concurrent job limit. The last call wins.
     pub fn max_concurrent_jobs(mut self, limit: usize) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_concurrent_jobs(limit);
+        let mut policy = self.admission_policy.take().unwrap_or_default();
+        policy = policy.max_concurrent_jobs(limit);
         self.admission_policy = Some(policy);
         self
     }
 
     /// Set the operator queued job limit. The last call wins.
     pub fn max_queued_jobs(mut self, limit: usize) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .max_queued_jobs(limit);
+        let mut policy = self.admission_policy.take().unwrap_or_default();
+        policy = policy.max_queued_jobs(limit);
         self.admission_policy = Some(policy);
         self
     }
 
     /// Set the CPU overcommit factor. The last call wins.
     pub fn cpu_overcommit(mut self, factor: f64) -> Self {
-        let policy = self
-            .admission_policy
-            .take()
-            .unwrap_or_default()
-            .cpu_overcommit(factor);
+        let mut policy = self.admission_policy.take().unwrap_or_default();
+        policy = policy.cpu_overcommit(factor);
         self.admission_policy = Some(policy);
         self
     }
 
     /// Build the manager.
+    ///
+    /// The method consumes the builder.
     ///
     /// Fails when the store or the cache directory is missing. Creates the
     /// store directory and the cache directory when they do not exist.
@@ -230,12 +254,21 @@ impl CakweBuilder {
     /// Returns [`crate::Error`] when the admission policy is not valid.
     /// Returns [`crate::Error`] when a directory cannot be created.
     pub fn build(self) -> Result<Cakwe> {
-        let admission_policy = self.admission_policy.unwrap_or_default();
+        let Self {
+            source,
+            cache_dir,
+            idle,
+            network,
+            gvproxy_bin,
+            qemu_dir,
+            library_dirs,
+            progress,
+            admission_policy,
+        } = self;
+        let admission_policy = admission_policy.unwrap_or_default();
         admission_policy.validate()?;
-        let source = self.source.ok_or(Error::Host(HostError::MissingStore))?;
-        let cache_dir = self
-            .cache_dir
-            .ok_or(Error::Host(HostError::MissingCacheDir))?;
+        let source = source.ok_or(Error::Host(HostError::MissingStore))?;
+        let cache_dir = cache_dir.ok_or(Error::Host(HostError::MissingCacheDir))?;
 
         let store = match source {
             Source::Store(store) => store,
@@ -244,15 +277,13 @@ impl CakweBuilder {
 
         std::fs::create_dir_all(&cache_dir)?;
         let agent = Arc::new(Agent::new()?);
-        let idle = self
-            .idle
-            .or_else(|| Some(vec![super::agent::PATH.to_owned(), "serve".to_owned()]));
-        let network = self.network.unwrap_or_default();
+        let idle = idle.or_else(|| Some(vec![super::agent::PATH.to_owned(), "serve".to_owned()]));
+        let network = network.unwrap_or_default();
         let host_info = crate::host::HostInfo::probe();
         let admission = Arc::new(AdmissionScheduler::new(
             admission_policy,
             &host_info,
-            Some(Arc::new(host_pressure_low)),
+            Some(Arc::new(pressure_blocks)),
         ));
 
         Ok(Cakwe {
@@ -260,12 +291,12 @@ impl CakweBuilder {
             cache_dir,
             idle,
             network,
-            gvproxy_bin: self.gvproxy_bin,
-            qemu_dir: self.qemu_dir,
-            library_dirs: self.library_dirs,
+            gvproxy_bin,
+            qemu_dir,
+            library_dirs,
             agent,
             injected: Arc::new(Mutex::new(HashMap::new())),
-            progress: self.progress.unwrap_or_else(Progress::noop),
+            progress: progress.unwrap_or_else(Progress::noop),
             host_info,
             admission,
         })
@@ -275,6 +306,7 @@ impl CakweBuilder {
 /// Create a local object store in `store_dir`.
 fn local_store(store_dir: &Path) -> Result<Store> {
     std::fs::create_dir_all(store_dir)?;
-    let objects = LocalFileSystem::new_with_prefix(store_dir).map_err(std::io::Error::other)?;
+    let objects = LocalFileSystem::new_with_prefix(store_dir)
+        .map_err(|error| Error::Host(HostError::ObjectStore(error)))?;
     Ok(Store::new(objects))
 }

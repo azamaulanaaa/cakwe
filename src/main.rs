@@ -131,7 +131,8 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
             let cakwe = cakwe(cli)?;
             let image = match platform {
                 Some(platform) => {
-                    let options = PullOptions::new().platform(convert::parse_platform(platform)?);
+                    let mut options = PullOptions::new();
+                    options.platform(convert::parse_platform(platform)?);
                     cakwe.pull_with(image, options).await?
                 }
                 None => cakwe.pull(image).await?,
@@ -231,19 +232,19 @@ fn build_cakwe_with_progress(
     network: bool,
     progress_sink: cakwe_core::Progress,
 ) -> Result<Cakwe> {
-    let mut builder = Cakwe::builder()
-        .store_dir(cli.store_dir())
-        .cache_dir(cli.cache_dir())
-        .network(Network::from_enabled(network))
-        .progress(progress_sink);
+    let mut builder = Cakwe::builder();
+    builder.store_dir(cli.store_dir());
+    builder.cache_dir(cli.cache_dir());
+    builder.network(Network::from_enabled(network));
+    builder.progress(progress_sink);
     if let Some(binary) = cli.gvproxy_bin() {
-        builder = builder.gvproxy_bin(binary);
+        builder.gvproxy_bin(binary);
     }
     if let Some(directory) = cli.qemu_dir() {
-        builder = builder.qemu_dir(directory);
+        builder.qemu_dir(directory);
     }
     if let Some(directory) = payload::directory("cakwe-libkrunfw") {
-        builder = builder.library_dir(directory);
+        builder.library_dir(directory);
     }
     Ok(builder.build()?)
 }
@@ -397,18 +398,18 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // The job network state stays on the job. The manager gate keeps
     // its default here so a step can enable network in a default-off
     // job. The core combines the manager gate with the job state.
-    let mut builder = Cakwe::builder()
-        .store_dir(cli.store_dir())
-        .cache_dir(cli.cache_dir())
-        .progress(logging::progress_sink(Some(span.clone())));
+    let mut builder = Cakwe::builder();
+    builder.store_dir(cli.store_dir());
+    builder.cache_dir(cli.cache_dir());
+    builder.progress(logging::progress_sink(Some(span.clone())));
     if let Some(binary) = cli.gvproxy_bin() {
-        builder = builder.gvproxy_bin(binary);
+        builder.gvproxy_bin(binary);
     }
     if let Some(directory) = cli.qemu_dir() {
-        builder = builder.qemu_dir(directory);
+        builder.qemu_dir(directory);
     }
     if let Some(directory) = payload::directory("cakwe-libkrunfw") {
-        builder = builder.library_dir(directory);
+        builder.library_dir(directory);
     }
     let manager = builder.build()?;
     let queued_renderer = renderer.clone();
@@ -444,81 +445,79 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let chunk_labels = labels.clone();
     let mut live_index = 0_u32;
     let outcome_result = manager
-        .run_with(
-            &job,
-            RunOptions::new()
-                .on_step_start(move |started| {
-                    queued_start_renderer.finish_queued();
-                    let printed: Result<()> = match start_printer.lock() {
-                        Ok(mut printer) => {
-                            printer.start(started.index, &started.name);
-                            Ok(())
-                        }
-                        Err(_) => Err(Error::Io(std::io::Error::other(
-                            "the step printer lock is poisoned",
-                        ))),
-                    };
-                    if let Err(error) = printed {
-                        record_print_error(&start_error, error);
+        .run_with(&job, {
+            let mut options = RunOptions::new();
+            options.on_step_start(move |started| {
+                queued_start_renderer.finish_queued();
+                let printed: Result<()> = match start_printer.lock() {
+                    Ok(mut printer) => {
+                        printer.start(started.index, &started.name);
+                        Ok(())
                     }
-                })
-                .on_step(move |finished| {
-                    live_index += 1;
-                    let label = live_index
-                        .checked_sub(1)
-                        .and_then(|index| labels.get(usize::try_from(index).unwrap_or(usize::MAX)))
-                        .map(String::as_str)
-                        .unwrap_or(&finished.result.program);
-                    let printed = match printer.lock() {
-                        Ok(mut printer) => printer.finish(output::StepOutput {
-                            index: live_index,
-                            label,
-                            timed_out: finished.result.timed_out,
-                            code: finished.result.code,
-                            stdout: &finished.result.stdout,
-                            stderr: &finished.result.stderr,
-                            truncated: finished.result.stdout_truncated
-                                || finished.result.stderr_truncated,
-                            report: finished.report.as_ref(),
-                        }),
-                        Err(_) => Err(Error::Io(std::io::Error::other(
-                            "the step printer lock is poisoned",
-                        ))),
-                    };
-                    if let Err(error) = printed {
-                        record_print_error(&callback_error, error);
-                    }
-                })
-                .on_output(move |chunk| {
-                    let label = match chunk.index.checked_sub(1).and_then(|index| {
-                        chunk_labels.get(usize::try_from(index).unwrap_or(usize::MAX))
-                    }) {
-                        Some(label) => label.as_str(),
-                        None => "",
-                    };
-                    let printed = match chunk_printer.lock() {
-                        Ok(mut printer) => {
-                            printer.chunk(chunk.index, label, chunk.stream, &chunk.data)
-                        }
-                        Err(_) => Err(Error::Io(std::io::Error::other(
-                            "the step printer lock is poisoned",
-                        ))),
-                    };
-                    if let Err(error) = printed {
-                        record_print_error(&chunk_error, error);
-                    }
-                })
-                // The local path calls the renderer direct. The remote
-                // path calls the same renderer methods. One line form
-                // serves both paths.
-                .on_queued(move |notice| {
-                    queued_notice_renderer.note_queued(
-                        &wire::queued_reason_text(&notice.reason),
-                        Some(notice.position),
-                    );
-                })
-                .progress(logging::progress_sink(Some(span.clone()))),
-        )
+                    Err(_) => Err(Error::Io(std::io::Error::other(
+                        "the step printer lock is poisoned",
+                    ))),
+                };
+                if let Err(error) = printed {
+                    record_print_error(&start_error, error);
+                }
+            });
+            options.on_step(move |finished| {
+                live_index += 1;
+                let label = live_index
+                    .checked_sub(1)
+                    .and_then(|index| labels.get(usize::try_from(index).unwrap_or(usize::MAX)))
+                    .map(String::as_str)
+                    .unwrap_or(&finished.result.program);
+                let printed = match printer.lock() {
+                    Ok(mut printer) => printer.finish(output::StepOutput {
+                        index: live_index,
+                        label,
+                        timed_out: finished.result.timed_out,
+                        code: finished.result.code,
+                        stdout: &finished.result.stdout,
+                        stderr: &finished.result.stderr,
+                        truncated: finished.result.stdout_truncated
+                            || finished.result.stderr_truncated,
+                        report: finished.report.as_ref(),
+                    }),
+                    Err(_) => Err(Error::Io(std::io::Error::other(
+                        "the step printer lock is poisoned",
+                    ))),
+                };
+                if let Err(error) = printed {
+                    record_print_error(&callback_error, error);
+                }
+            });
+            options.on_output(move |chunk| {
+                let label = match chunk.index.checked_sub(1).and_then(|index| {
+                    chunk_labels.get(usize::try_from(index).unwrap_or(usize::MAX))
+                }) {
+                    Some(label) => label.as_str(),
+                    None => "",
+                };
+                let printed = match chunk_printer.lock() {
+                    Ok(mut printer) => printer.chunk(chunk.index, label, chunk.stream, &chunk.data),
+                    Err(_) => Err(Error::Io(std::io::Error::other(
+                        "the step printer lock is poisoned",
+                    ))),
+                };
+                if let Err(error) = printed {
+                    record_print_error(&chunk_error, error);
+                }
+            });
+            // The local path calls the renderer direct. The remote
+            // path calls the same renderer methods. One line form
+            // serves both paths.
+            options.on_queued(move |notice| {
+                queued_notice_renderer.note_queued(
+                    &wire::queued_reason_text(&notice.reason),
+                    Some(notice.position),
+                );
+            });
+            options.progress(logging::progress_sink(Some(span.clone())));
+            options
+        })
         .instrument(span.clone())
         .await;
     queued_ticker.abort();

@@ -6,7 +6,9 @@
 //! variant to the other areas. The stage errors are [`crate::DiskError`],
 //! [`crate::ImageError`], [`crate::StoreError`], and [`crate::VmError`].
 //! Callers read a stage error detail through `Display` and `code`.
-//! Callers reach the source error through `source`.
+//! Callers reach the source error through `source`. A guest message
+//! states a fix when the reader can act on a specific remedy. The
+//! message then ends with a period.
 //!
 //! This is the orchestrator's error and stays in the process that runs the
 //! VM. It is not a wire type. A remote client maps the server's failure to
@@ -129,7 +131,9 @@ pub enum InputError {
     #[error("the admission policy is not valid. {0}")]
     InvalidAdmissionPolicy(String),
     /// The qemu-user binary is not usable.
-    #[error("the qemu-user binary `{path}` is not valid: {reason}")]
+    #[error(
+        "the qemu-user binary `{path}` is not valid: {reason}. Install a valid qemu-user binary."
+    )]
     InvalidEmulator {
         /// The host path.
         path: String,
@@ -146,13 +150,15 @@ pub enum ResourceError {
     #[error("the image `{0}` is not in the local index. Pull the image first.")]
     ImageNotFound(ImageId),
     /// The volume does not exist.
-    #[error("the volume `{0}` does not exist")]
+    #[error("the volume `{0}` does not exist. Create the volume first.")]
     VolumeNotFound(VolumeName),
     /// The volume already exists.
-    #[error("the volume `{0}` already exists")]
+    #[error("the volume `{0}` already exists. Remove the volume first, or use a different name.")]
     VolumeExists(VolumeName),
     /// The volume is locked.
-    #[error("a session holds a lock on the volume `{0}`")]
+    #[error(
+        "a session holds a lock on the volume `{0}`. Stop the session, or wait for the session to finish."
+    )]
     VolumeBusy(VolumeName),
     /// Two mounts request different sizes for one volume.
     #[error(
@@ -179,7 +185,7 @@ pub enum ResourceError {
         actual: u64,
     },
     /// The base disk is not in the cache.
-    #[error("the base disk `{0}` is not in the cache")]
+    #[error("the base disk `{0}` is not in the cache. Pull the image to build the base disk.")]
     BaseDiskNotFound(String),
     /// An indexed image uses the base disk.
     #[error("the base disk `{key}` belongs to the image `{reference}`. Remove the image first.")]
@@ -205,7 +211,7 @@ pub enum ResourceError {
     },
     /// The available resources do not fit the job now.
     #[error(
-        "the job requests {vcpus} vcpus and {memory_mib} MiB. The available budget is {available_vcpus} vcpus and {available_memory_mib} MiB. Wait for a running job to finish. Reduce the job resources."
+        "the job requests {vcpus} vcpus and {memory_mib} MiB. The available budget is {available_vcpus} vcpus and {available_memory_mib} MiB. Wait for a running job to finish."
     )]
     InsufficientResources {
         /// The requested vCPU count.
@@ -227,7 +233,7 @@ pub enum ResourceError {
     },
     /// The job queue is full.
     #[error(
-        "the job queue holds {max_queued_jobs} waiting jobs. The queue limit is {max_queued_jobs}. Wait for a running job to finish. Raise the queue limit."
+        "the job queue holds {max_queued_jobs} waiting jobs. The queue limit is {max_queued_jobs}. Wait for a running job to finish."
     )]
     JobQueueFull {
         /// The queue limit.
@@ -263,6 +269,9 @@ pub enum HostError {
     /// A digest operation failed.
     #[error("the object store returned an error: {0}")]
     StoreDigest(#[from] cakwe_store::DigestError),
+    /// The local object store could not be created.
+    #[error("the object store returned an error: {0}")]
+    ObjectStore(#[from] object_store::Error),
     /// An image record could not be read or written.
     #[error("the image record is not valid JSON: {0}")]
     RecordJson(#[source] serde_json::Error),
@@ -279,10 +288,10 @@ pub enum HostError {
     #[error("the manager could not create the Tokio runtime: {0}")]
     Runtime(#[source] std::io::Error),
     /// The builder has no object store.
-    #[error("the builder has no object store. Call `CakweBuilder::store` or `store_dir`.")]
+    #[error("the builder has no object store")]
     MissingStore,
     /// The builder has no cache directory.
-    #[error("the builder has no cache directory. Call `CakweBuilder::cache_dir`.")]
+    #[error("the builder has no cache directory")]
     MissingCacheDir,
     /// A step output reader thread panicked.
     #[error("the step output reader thread stopped before it finished")]
@@ -295,7 +304,7 @@ pub enum HostError {
 pub enum GuestError {
     /// The guest did not start the injected agent.
     #[error(
-        "the guest did not start the cakwe agent `{program}` for the disk `{disk}`: {source}. Build the base image again with this cakwe version"
+        "the guest did not start the cakwe agent `{program}` for the disk `{disk}`: {source}. Build the base image again with this cakwe version."
     )]
     AgentNotStarted {
         /// The volume name or the snapshot mount path.
@@ -353,9 +362,7 @@ pub enum GuestError {
         source: cakwe_disk::DiskError,
     },
     /// The snapshot spool file does not exist.
-    #[error(
-        "the snapshot spool file `{0}` does not exist. Spool the snapshot directory again and start the job again."
-    )]
+    #[error("the snapshot spool file `{0}` does not exist")]
     SnapshotSpoolNotFound(PathBuf),
     /// The guest could not mount a snapshot.
     #[error("the guest could not mount the snapshot at `{path}` (exit code {code}): {detail}")]
@@ -390,10 +397,7 @@ pub enum GuestError {
         detail: String,
     },
     /// The guest could not compose the root filesystem.
-    #[error(
-        "the guest could not compose the root filesystem (exit code {code}): {detail}. \
-         Start the job again. Report the error if it occurs again."
-    )]
+    #[error("the guest could not compose the root filesystem (exit code {code}): {detail}")]
     RootCompose {
         /// The guest exit code.
         code: i32,
@@ -401,9 +405,7 @@ pub enum GuestError {
         detail: String,
     },
     /// The guest agent returned output that is not valid JSON.
-    #[error(
-        "the guest monitor snapshot is not valid. The agent must print one JSON object to standard output: {0}"
-    )]
+    #[error("the guest monitor snapshot is not valid: {0}")]
     MonitorSnapshot(#[source] serde_json::Error),
     /// The guest agent exited with an error code.
     #[error("the guest monitor snapshot failed. The agent exited with code {code}: {detail}")]
@@ -417,6 +419,7 @@ pub enum GuestError {
 
 impl Error {
     /// Return a stable code for this error.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::Input(error) => error.code(),
@@ -431,6 +434,7 @@ impl Error {
 
 impl InputError {
     /// Return a stable code for this error.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::MissingImage => "core.missing_image",
@@ -457,6 +461,7 @@ impl InputError {
 
 impl ResourceError {
     /// Return a stable code for this error.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::ImageNotFound(_) => "core.image_not_found",
@@ -477,6 +482,7 @@ impl ResourceError {
 
 impl HostError {
     /// Return a stable code for this error.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::Image(_) => "core.image",
@@ -485,6 +491,7 @@ impl HostError {
             Self::VmStart { .. } => "core.vm_start",
             Self::StoreObject(_) => "core.store",
             Self::StoreDigest(_) => "core.store_digest",
+            Self::ObjectStore(_) => "core.object_store",
             Self::RecordJson(_) => "core.image_record_json",
             Self::ManifestJson(_) => "core.manifest_json",
             Self::Io(_) => "core.io",
@@ -499,6 +506,7 @@ impl HostError {
 
 impl GuestError {
     /// Return a stable code for this error.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::AgentNotStarted { .. } => "core.agent_not_started",
@@ -561,10 +569,7 @@ impl From<cakwe_disk::RootError> for Error {
 
 impl From<cakwe_disk::Qcow2Error> for Error {
     fn from(error: cakwe_disk::Qcow2Error) -> Self {
-        match error {
-            cakwe_disk::Qcow2Error::Io(io) => Self::Host(HostError::Io(io)),
-            ref other => Self::Host(HostError::Io(std::io::Error::other(other.to_string()))),
-        }
+        Self::Host(HostError::Disk(error.into()))
     }
 }
 
@@ -643,7 +648,7 @@ mod tests {
     /// Build one VM error.
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
         let mut builder = cakwe_vm::VmBuilder::new("/missing/job.qcow2");
-        builder
+        builder = builder
             .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
             .vcpus(0);
         builder
@@ -671,6 +676,18 @@ mod tests {
     }
 
     /// Build one digest error.
+    /// Build one object store error.
+    fn object_store_error() -> std::result::Result<object_store::Error, Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("plain-file");
+        std::fs::write(&file, b"x")?;
+        let prefix = file.join("objects");
+        object_store::local::LocalFileSystem::new_with_prefix(&prefix)
+            .err()
+            .ok_or_else(|| "the local store creation must fail".into())
+    }
+
     fn digest_error() -> std::result::Result<cakwe_store::DigestError, Box<dyn std::error::Error>> {
         cakwe_store::Digest::parse("bad")
             .err()
@@ -771,6 +788,7 @@ mod tests {
             .into(),
             HostError::StoreObject(store_error()).into(),
             HostError::StoreDigest(digest_error()?).into(),
+            HostError::ObjectStore(object_store_error()?).into(),
             HostError::RecordJson(json).into(),
             HostError::ManifestJson(json_error()?).into(),
             HostError::Io(std::io::Error::other("test failure")).into(),
@@ -840,6 +858,7 @@ mod tests {
             }
             .into(),
             Error::SessionStopped,
+            Error::Cancelled,
         ])
     }
 
@@ -847,6 +866,154 @@ mod tests {
     fn error_is_send_and_sync() {
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn per_group_variant_counts() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let errors = all_errors()?;
+        let inputs = errors
+            .iter()
+            .filter(|error| matches!(error, Error::Input(_)))
+            .count();
+        let resources = errors
+            .iter()
+            .filter(|error| matches!(error, Error::Resource(_)))
+            .count();
+        let hosts = errors
+            .iter()
+            .filter(|error| matches!(error, Error::Host(_)))
+            .count();
+        let guests = errors
+            .iter()
+            .filter(|error| matches!(error, Error::Guest(_)))
+            .count();
+        assert_eq!(inputs, 16);
+        assert_eq!(resources, 12);
+        assert_eq!(hosts, 15);
+        assert_eq!(guests, 12);
+        assert_eq!(errors.len(), 57);
+        Ok(())
+    }
+
+    #[test]
+    fn group_messages_end_with_the_group_period_form()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            match &error {
+                Error::Input(_) | Error::Resource(_) => {
+                    assert!(
+                        message.ends_with('.'),
+                        "the input and resource messages end with a period: {message}"
+                    );
+                }
+                Error::Guest(GuestError::AgentNotStarted { .. }) => {
+                    // The module doc documents this exception. A guest
+                    // fix for a specific remedy ends with a period.
+                    assert!(
+                        message.ends_with('.'),
+                        "the agent message ends with its fix sentence: {message}"
+                    );
+                }
+                Error::Host(_) | Error::Guest(_) | Error::SessionStopped | Error::Cancelled => {
+                    assert!(
+                        !message.ends_with('.'),
+                        "the host and guest messages carry no trailing period: {message}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reworded_messages_state_one_fix() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let volume: VolumeName = "cache".parse()?;
+        assert_eq!(
+            ResourceError::VolumeNotFound(volume.clone()).to_string(),
+            "the volume `cache` does not exist. Create the volume first."
+        );
+        assert_eq!(
+            ResourceError::VolumeExists(volume.clone()).to_string(),
+            "the volume `cache` already exists. Remove the volume first, or use a different name."
+        );
+        assert_eq!(
+            ResourceError::VolumeBusy(volume.clone()).to_string(),
+            "a session holds a lock on the volume `cache`. Stop the session, or wait for the session to finish."
+        );
+        assert_eq!(
+            ResourceError::BaseDiskNotFound("a".repeat(64)).to_string(),
+            format!(
+                "the base disk `{}` is not in the cache. Pull the image to build the base disk.",
+                "a".repeat(64)
+            )
+        );
+        assert_eq!(
+            HostError::MissingStore.to_string(),
+            "the builder has no object store"
+        );
+        assert_eq!(
+            HostError::MissingCacheDir.to_string(),
+            "the builder has no cache directory"
+        );
+        assert_eq!(
+            GuestError::SnapshotSpoolNotFound(std::path::PathBuf::from("/tmp/snapshot.tar"))
+                .to_string(),
+            "the snapshot spool file `/tmp/snapshot.tar` does not exist"
+        );
+        assert_eq!(
+            GuestError::RootCompose {
+                code: 1,
+                detail: "test failure".to_owned(),
+            }
+            .to_string(),
+            "the guest could not compose the root filesystem (exit code 1): test failure"
+        );
+        assert_eq!(
+            ResourceError::InsufficientResources {
+                vcpus: 4,
+                memory_mib: 4096,
+                available_vcpus: 2,
+                available_memory_mib: 2048,
+            }
+            .to_string(),
+            "the job requests 4 vcpus and 4096 MiB. The available budget is 2 vcpus and 2048 MiB. \
+             Wait for a running job to finish."
+        );
+        assert_eq!(
+            ResourceError::JobQueueFull { max_queued_jobs: 2 }.to_string(),
+            "the job queue holds 2 waiting jobs. The queue limit is 2. \
+             Wait for a running job to finish."
+        );
+        let agent = GuestError::AgentNotStarted {
+            disk: "cache".to_owned(),
+            program: "/.cakwe/agent".to_owned(),
+            source: vm_error()?,
+        }
+        .to_string();
+        assert!(
+            agent.ends_with("Build the base image again with this cakwe version."),
+            "the agent message ends with its fix sentence: {agent}"
+        );
+        let monitor = GuestError::MonitorSnapshot(json_error()?).to_string();
+        assert!(
+            monitor.starts_with("the guest monitor snapshot is not valid: "),
+            "the monitor message keeps the source as colon detail: {monitor}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn object_store_error_keeps_its_source() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let source = object_store_error()?;
+        let error = Error::from(HostError::ObjectStore(source));
+        assert_eq!(error.code(), "core.object_store");
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the error must keep the object store error as the source"
+        );
+        Ok(())
     }
 
     #[test]

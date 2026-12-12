@@ -127,12 +127,13 @@ impl std::fmt::Debug for Cakwe {
 impl Cakwe {
     /// Return a builder for a manager.
     pub fn builder() -> CakweBuilder {
-        CakweBuilder::default()
+        CakweBuilder::new()
     }
 
     /// Return the store.
     ///
     /// Use the store to pre-seed layers, or to inspect what a job pulled.
+    #[must_use]
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -142,12 +143,14 @@ impl Cakwe {
     /// The directory holds prepared base disks and per-VM temporary
     /// directories. Its internal layout is not part of the API; treat the path
     /// as a location to measure or clean, not as a set of files to read.
+    #[must_use]
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
 
     /// Return `true` when a new VM gets guest network access at boot.
-    pub fn network(&self) -> bool {
+    #[must_use]
+    pub fn network_enabled(&self) -> bool {
         self.network.is_enabled()
     }
 
@@ -156,11 +159,13 @@ impl Cakwe {
     /// The budgets in the facts have no operator limit.
     /// Admission applies the operator limit from the builder.
     /// A missing budget means the host sets no known limit.
+    #[must_use]
     pub fn host_info(&self) -> &crate::host::HostInfo {
         &self.host_info
     }
 
     /// Return the admission policy of the manager.
+    #[must_use]
     pub fn admission_policy(&self) -> AdmissionPolicy {
         self.admission.policy()
     }
@@ -168,6 +173,7 @@ impl Cakwe {
     /// Return the effective vCPU budget for admission.
     ///
     /// The value is `None` when no known limit applies.
+    #[must_use]
     pub fn budget_vcpus(&self) -> Option<u32> {
         known_budget(self.admission.budgets().0)
     }
@@ -175,16 +181,19 @@ impl Cakwe {
     /// Return the effective memory budget for admission in MiB.
     ///
     /// The value is `None` when no known limit applies.
+    #[must_use]
     pub fn budget_memory_mib(&self) -> Option<u32> {
         known_budget(self.admission.budgets().1)
     }
 
     /// Return the number of jobs that hold an admission permit.
+    #[must_use]
     pub fn running_jobs(&self) -> usize {
         self.admission.counts().0
     }
 
     /// Return the number of jobs that wait for admission.
+    #[must_use]
     pub fn queued_jobs(&self) -> usize {
         self.admission.counts().1
     }
@@ -502,7 +511,7 @@ impl Cakwe {
     /// Returns [`crate::Error`] when a file operation fails.
     pub async fn create_volume(&self, name: &VolumeName, size: u64) -> Result<Volume> {
         let mut cache = DiskCache::new(self.store.clone(), name.as_str());
-        cache.size(size);
+        cache = cache.size(size);
         if cache.exists().await? {
             return Err(Error::Resource(ResourceError::VolumeExists(name.clone())));
         }
@@ -680,6 +689,10 @@ impl Cakwe {
     /// A native platform uses the plain agent. A foreign platform adds the
     /// qemu-user binary to the layer, so the layer digest also keys the base
     /// disk on the emulator content.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned injected-agent cache must not fall through to re-resolve"
+    )]
     async fn injection(&self, platform: &Platform) -> Result<Injection> {
         match platform.execution() {
             Execution::Native => Ok(Injection {
@@ -693,11 +706,16 @@ impl Cakwe {
                         emulator::guest_path(binfmt.target()),
                     ))
                 };
-                if let Ok(map) = self.injected.lock()
-                    && let Some(agent) = map.get(platform)
-                {
+                let cached_agent = {
+                    let map = self
+                        .injected
+                        .lock()
+                        .expect("injected sessions lock poisoned");
+                    map.get(platform).cloned()
+                };
+                if let Some(agent) = cached_agent {
                     return Ok(Injection {
-                        agent: agent.clone(),
+                        agent,
                         workload: registration(),
                     });
                 }
@@ -706,7 +724,11 @@ impl Cakwe {
                     emulator::resolve(&self.store, platform, binfmt, self.qemu_dir.as_deref())
                         .await?;
                 let agent = Arc::new(Agent::with_emulator(&emulator)?);
-                if let Ok(mut map) = self.injected.lock() {
+                {
+                    let mut map = self
+                        .injected
+                        .lock()
+                        .expect("injected sessions lock poisoned");
                     map.insert(platform.clone(), agent.clone());
                 }
                 Ok(Injection {
@@ -770,7 +792,7 @@ impl Cakwe {
     /// variables that every step shares.
     ///
     /// The new VM gets guest network access only if the manager enables
-    /// network access. See [`Cakwe::network`].
+    /// network access. See [`Cakwe::network_enabled`].
     /// # Errors
     ///
     /// Returns [`crate::Error`] when the id is not indexed.
@@ -1230,6 +1252,10 @@ impl Cakwe {
     /// A successful job stops the VM and saves the attached volumes. A failed
     /// job stops the VM and discards them, so a broken build never overwrites a
     /// good cache.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned step-output callback lock must not drop output silently"
+    )]
     fn run_session(
         &self,
         start: SessionStart<'_>,
@@ -1248,10 +1274,20 @@ impl Cakwe {
                     stream,
                     bytes.to_vec(),
                 );
-                if let Ok(mut callback) = on_output.lock()
-                    && let Some(callback) = callback.as_mut()
-                {
-                    callback(chunk);
+                let mut callback = on_output
+                    .lock()
+                    .expect("step output callback lock poisoned")
+                    .take();
+                if let Some(callback_ref) = callback.as_mut() {
+                    callback_ref(chunk);
+                }
+                if let Some(callback_inner) = callback.take() {
+                    let mut slot = on_output
+                        .lock()
+                        .expect("step output callback lock poisoned");
+                    if slot.is_none() {
+                        *slot = Some(callback_inner);
+                    }
                 }
             })));
         }
@@ -1373,23 +1409,24 @@ impl Default for JobSinks {
 }
 
 /// Wrap a sample callback for use on the sampler and session threads.
+#[expect(
+    clippy::expect_used,
+    reason = "lock poisoning is fatal; a poisoned sample callback lock must not drop samples silently"
+)]
 fn monitor_sample_sink(
     on_sample: impl FnMut(crate::monitoring::VmMonitorSample) + Send + 'static,
 ) -> SampleSink {
     let cell = Arc::new(Mutex::new(Some(on_sample)));
     Arc::new(move |sample| {
-        let mut callback = match cell.lock() {
-            Ok(mut slot) => slot.take(),
-            Err(_) => None,
-        };
+        let mut callback = cell.lock().expect("sample callback lock poisoned").take();
         if let Some(callback_ref) = callback.as_mut() {
             callback_ref(sample.clone());
         }
-        if let Some(callback_inner) = callback.take()
-            && let Ok(mut slot) = cell.lock()
-            && slot.is_none()
-        {
-            *slot = Some(callback_inner);
+        if let Some(callback_inner) = callback.take() {
+            let mut slot = cell.lock().expect("sample callback lock poisoned");
+            if slot.is_none() {
+                *slot = Some(callback_inner);
+            }
         }
     })
 }
@@ -1437,7 +1474,7 @@ fn lower_disks(root: &RootDisks) -> Result<Vec<DiskAttachment>> {
     for (index, lower) in root.lowers().iter().enumerate() {
         let id = volume::device_id(index)?;
         let mut disk = DiskAttachment::new(id, lower.clone());
-        disk.read_only();
+        disk = disk.read_only();
         disks.push(disk);
     }
     Ok(disks)
@@ -1640,7 +1677,7 @@ mod tests {
             .cache_dir(root.path().join("cache"))
             .build()?;
 
-        assert!(manager.network());
+        assert!(manager.network_enabled());
         Ok(())
     }
 
@@ -1653,7 +1690,7 @@ mod tests {
             .network(Network::Disabled)
             .build()?;
 
-        assert!(!manager.network());
+        assert!(!manager.network_enabled());
         Ok(())
     }
 
@@ -1697,7 +1734,7 @@ mod tests {
             .network(Network::Enabled)
             .build()?;
 
-        assert!(manager.network());
+        assert!(manager.network_enabled());
         Ok(())
     }
 
@@ -1734,12 +1771,15 @@ mod tests {
     #[tokio::test]
     async fn run_rejects_a_job_above_the_operator_limit() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .admission_policy(AdmissionPolicy::new().max_vcpus(1))
-            .build()?;
-        let job = Job::new("alpine:3.20").resources(Resources::new(2, 2048));
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.max_vcpus(1);
+        let mut builder = Cakwe::builder();
+        builder = builder.store_dir(root.path().join("objects"));
+        builder = builder.cache_dir(root.path().join("cache"));
+        builder = builder.admission_policy(policy);
+        let manager = builder.build()?;
+        let mut job = Job::new("alpine:3.20");
+        job = job.resources(Resources::new(2, 2048));
 
         let result = manager.run(&job).await;
 
@@ -1806,9 +1846,9 @@ mod tests {
             .cache_dir(root.path().join("cache"))
             .build()?;
 
-        let result = manager
-            .run_with(&Job::new(""), RunOptions::new().on_sample(|_sample| {}))
-            .await;
+        let mut options = RunOptions::new();
+        options = options.on_sample(|_sample| {});
+        let result = manager.run_with(&Job::new(""), options).await;
 
         assert!(matches!(
             result,
@@ -1827,12 +1867,9 @@ mod tests {
         let cancel = CancelToken::new();
         cancel.cancel();
 
-        let result = manager
-            .run_with(
-                &Job::new("alpine:3.22"),
-                RunOptions::new().cancel_token(cancel),
-            )
-            .await;
+        let mut options = RunOptions::new();
+        options = options.cancel_token(cancel);
+        let result = manager.run_with(&Job::new("alpine:3.22"), options).await;
 
         assert!(
             matches!(result, Err(Error::Cancelled)),
@@ -2075,12 +2112,12 @@ mod tests {
     fn volume_requests_are_distinct_and_ordered() -> crate::error::Result<()> {
         let cache: VolumeName = "cache".parse()?;
         let target: VolumeName = "target".parse()?;
-        let steps = vec![
-            Step::sh("one").volume(VolumeMount::new(cache.clone(), "/cache")),
-            Step::sh("two")
-                .volume(VolumeMount::new(target.clone(), "/target"))
-                .volume(VolumeMount::new(cache.clone(), "/cache")),
-        ];
+        let mut one = Step::sh("one");
+        one = one.volume(VolumeMount::new(cache.clone(), "/cache"));
+        let mut two = Step::sh("two");
+        two = two.volume(VolumeMount::new(target.clone(), "/target"));
+        two = two.volume(VolumeMount::new(cache.clone(), "/cache"));
+        let steps = vec![one, two];
 
         let requests = volume::requests(&[], &steps)?;
         let names: Vec<_> = requests
@@ -2094,22 +2131,26 @@ mod tests {
     #[test]
     fn volume_requests_take_one_size_and_reject_a_conflict() -> crate::error::Result<()> {
         let cache: VolumeName = "cache".parse()?;
-        let steps = vec![
-            Step::sh("one").volume(VolumeMount::new(cache.clone(), "/cache")),
-            Step::sh("two")
-                .volume(VolumeMount::new(cache.clone(), "/other").size(cakwe_disk::MIN_IMAGE_SIZE)),
-        ];
+        let mut one = Step::sh("one");
+        one = one.volume(VolumeMount::new(cache.clone(), "/cache"));
+        let mut sized = VolumeMount::new(cache.clone(), "/other");
+        sized = sized.size(cakwe_disk::MIN_IMAGE_SIZE);
+        let mut two = Step::sh("two");
+        two = two.volume(sized);
+        let steps = vec![one, two];
 
         let requests = volume::requests(&[], &steps)?;
         assert_eq!(requests[0].size, Some(cakwe_disk::MIN_IMAGE_SIZE));
 
-        let steps = vec![
-            Step::sh("one")
-                .volume(VolumeMount::new(cache.clone(), "/cache").size(cakwe_disk::MIN_IMAGE_SIZE)),
-            Step::sh("two").volume(
-                VolumeMount::new(cache.clone(), "/other").size(2 * cakwe_disk::MIN_IMAGE_SIZE),
-            ),
-        ];
+        let mut sized_one = VolumeMount::new(cache.clone(), "/cache");
+        sized_one = sized_one.size(cakwe_disk::MIN_IMAGE_SIZE);
+        let mut one = Step::sh("one");
+        one = one.volume(sized_one);
+        let mut sized_two = VolumeMount::new(cache.clone(), "/other");
+        sized_two = sized_two.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
+        let mut two = Step::sh("two");
+        two = two.volume(sized_two);
+        let steps = vec![one, two];
         assert!(matches!(
             volume::requests(&[], &steps),
             Err(Error::Resource(ResourceError::VolumeSizeConflict { .. }))

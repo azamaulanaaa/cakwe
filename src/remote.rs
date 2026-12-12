@@ -908,10 +908,10 @@ mod tests {
     #[test]
     fn snapshot_label_uses_the_first_guest_path_for_the_spool() {
         let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
-        let job = cakwe_core::Job::new("alpine:3.20")
-            .snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/data"))
-            .snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/input"))
-            .step(cakwe_core::Step::sh("true"));
+        let mut job = cakwe_core::Job::new("alpine:3.20");
+        job.snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/data"));
+        job.snapshot(cakwe_core::SnapshotMount::new(spool.clone(), "/input"));
+        job.step(cakwe_core::Step::sh("true"));
 
         assert_eq!(snapshot_label(&job, "snapshot-0", &spool), "/data");
     }
@@ -919,7 +919,8 @@ mod tests {
     #[test]
     fn snapshot_label_falls_back_to_the_snapshot_id() {
         let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
-        let job = cakwe_core::Job::new("alpine:3.20").step(cakwe_core::Step::sh("true"));
+        let mut job = cakwe_core::Job::new("alpine:3.20");
+        job.step(cakwe_core::Step::sh("true"));
 
         assert_eq!(snapshot_label(&job, "snapshot-0", &spool), "snapshot-0");
     }
@@ -939,9 +940,9 @@ mod tests {
             &spool,
             vec![b'x'; usize::try_from(total).unwrap_or(usize::MAX)],
         )?;
-        let job = cakwe_core::Job::new("alpine:3.20")
-            .snapshot(cakwe_core::SnapshotMount::new(spool, "/data"))
-            .step(cakwe_core::Step::sh("true"));
+        let mut job = cakwe_core::Job::new("alpine:3.20");
+        job.snapshot(cakwe_core::SnapshotMount::new(spool, "/data"));
+        job.step(cakwe_core::Step::sh("true"));
         let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
         let captured_renderer = renderer.clone();
         let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));

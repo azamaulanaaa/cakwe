@@ -51,18 +51,19 @@ pub(crate) fn server_token(global: Option<&str>, serve: Option<&str>) -> Result<
 /// The live monitor has one slot today.
 /// Raise the concurrent limit when monitor samples carry a job id.
 pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
-    let mut policy = AdmissionPolicy::new().max_concurrent_jobs(args.max_jobs.unwrap_or(1));
+    let mut policy = AdmissionPolicy::new();
+    policy.max_concurrent_jobs(args.max_jobs.unwrap_or(1));
     if let Some(limit) = args.max_vcpus {
-        policy = policy.max_vcpus(limit);
+        policy.max_vcpus(limit);
     }
     if let Some(limit) = args.max_memory_mib {
-        policy = policy.max_memory_mib(limit);
+        policy.max_memory_mib(limit);
     }
     if let Some(limit) = args.max_queued_jobs {
-        policy = policy.max_queued_jobs(limit);
+        policy.max_queued_jobs(limit);
     }
     if let Some(mode) = args.admission_mode {
-        policy = policy.mode(mode.core_mode());
+        policy.mode(mode.core_mode());
     }
     policy
 }
@@ -87,19 +88,19 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let auth_present = token.is_some();
     let started = Instant::now();
 
-    let mut builder = CoreCakwe::builder()
-        .store_dir(cli.store_dir())
-        .cache_dir(cli.cache_dir())
-        .network(Network::from_enabled(!args.no_network))
-        .admission_policy(serve_admission_policy(args));
+    let mut builder = CoreCakwe::builder();
+    builder.store_dir(cli.store_dir());
+    builder.cache_dir(cli.cache_dir());
+    builder.network(Network::from_enabled(!args.no_network));
+    builder.admission_policy(serve_admission_policy(args));
     if let Some(binary) = cli.gvproxy_bin() {
-        builder = builder.gvproxy_bin(binary);
+        builder.gvproxy_bin(binary);
     }
     if let Some(directory) = cli.qemu_dir() {
-        builder = builder.qemu_dir(directory);
+        builder.qemu_dir(directory);
     }
     if let Some(directory) = crate::payload::directory("cakwe-libkrunfw") {
-        builder = builder.library_dir(directory);
+        builder.library_dir(directory);
     }
     let cakwe = builder.build()?;
     let service = Service {
@@ -981,136 +982,126 @@ impl CakweService for Service {
                 let queued_span = inner_span.clone();
                 let live_sample = live.clone();
                 let result = cakwe
-                    .run_with(
-                        &job,
-                        RunOptions::new()
-                            .on_step_start(move |started| {
-                                let name = start_names
-                                    .get(
-                                        usize::try_from(started.index.saturating_sub(1))
-                                            .unwrap_or(usize::MAX),
-                                    )
-                                    .cloned()
-                                    .unwrap_or_default();
-                                logging::emit_step_started(Some(&start_span), started.index, &name);
-                                let mut wire_started = wire::step_started_to_proto(&started);
-                                wire_started.name = name;
-                                let event = pb::RunJobEvent {
-                                    event: Some(pb::run_job_event::Event::StepStarted(
-                                        wire_started,
-                                    )),
-                                };
-                                // try_send never blocks the session thread.
-                                // A full or closed channel drops the event.
-                                let _sent = start_events.try_send(Ok(event));
-                            })
-                            .on_step(move |finished_step| {
-                                index += 1;
-                                let name = event_names
-                                    .get(usize::try_from(index - 1).unwrap_or(usize::MAX))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                logging::emit_step_finished(
-                                    Some(&step_span),
-                                    index,
-                                    &name,
-                                    finished_step.result.timed_out,
-                                    finished_step.result.code,
-                                    finished_step.result.stdout_truncated
-                                        || finished_step.result.stderr_truncated,
-                                    u64::try_from(finished_step.result.stdout.len())
-                                        .unwrap_or(u64::MAX),
-                                    u64::try_from(finished_step.result.stderr.len())
-                                        .unwrap_or(u64::MAX),
-                                );
-                                if let Some(report) = finished_step.report.as_ref() {
-                                    logging::emit_step_report(
-                                        Some(&step_span),
+                    .run_with(&job, {
+                        let mut options = RunOptions::new();
+                        options.on_step_start(move |started| {
+                            let name = start_names
+                                .get(
+                                    usize::try_from(started.index.saturating_sub(1))
+                                        .unwrap_or(usize::MAX),
+                                )
+                                .cloned()
+                                .unwrap_or_default();
+                            logging::emit_step_started(Some(&start_span), started.index, &name);
+                            let mut wire_started = wire::step_started_to_proto(&started);
+                            wire_started.name = name;
+                            let event = pb::RunJobEvent {
+                                event: Some(pb::run_job_event::Event::StepStarted(wire_started)),
+                            };
+                            // try_send never blocks the session thread.
+                            // A full or closed channel drops the event.
+                            let _sent = start_events.try_send(Ok(event));
+                        });
+                        options.on_step(move |finished_step| {
+                            index += 1;
+                            let name = event_names
+                                .get(usize::try_from(index - 1).unwrap_or(usize::MAX))
+                                .cloned()
+                                .unwrap_or_default();
+                            logging::emit_step_finished(
+                                Some(&step_span),
+                                index,
+                                &name,
+                                finished_step.result.timed_out,
+                                finished_step.result.code,
+                                finished_step.result.stdout_truncated
+                                    || finished_step.result.stderr_truncated,
+                                u64::try_from(finished_step.result.stdout.len())
+                                    .unwrap_or(u64::MAX),
+                                u64::try_from(finished_step.result.stderr.len())
+                                    .unwrap_or(u64::MAX),
+                            );
+                            if let Some(report) = finished_step.report.as_ref() {
+                                logging::emit_step_report(Some(&step_span), index, &name, report);
+                            }
+                            let event = pb::RunJobEvent {
+                                event: Some(pb::run_job_event::Event::StepFinished(
+                                    pb::StepFinished {
                                         index,
-                                        &name,
-                                        report,
-                                    );
-                                }
-                                let event = pb::RunJobEvent {
-                                    event: Some(pb::run_job_event::Event::StepFinished(
-                                        pb::StepFinished {
-                                            index,
-                                            name,
-                                            result: Some(wire::step_result_to_proto(
-                                                &finished_step.result,
-                                            )),
-                                            report: finished_step
-                                                .report
-                                                .as_ref()
-                                                .map(wire::step_report_to_proto),
-                                        },
-                                    )),
-                                };
-                                let _sent = step_events.try_send(Ok(event));
-                            })
-                            .on_sample(move |sample| {
-                                let proto_sample = wire::monitor_sample_to_proto(&sample);
-                                let sender = match live_sample.lock() {
-                                    Ok(slot) => slot.clone(),
-                                    Err(_) => None,
-                                };
-                                if let Some(sender) = sender {
-                                    let _ = sender.send(proto_sample.clone());
-                                }
-                                let event = pb::RunJobEvent {
-                                    event: Some(pb::run_job_event::Event::MonitorSample(
-                                        proto_sample,
-                                    )),
-                                };
-                                let _sent = sample_events.try_send(Ok(event));
-                            })
-                            .on_output(move |chunk| {
-                                let name = chunk
-                                    .index
-                                    .checked_sub(1)
-                                    .and_then(|index| {
-                                        chunk_names
-                                            .get(usize::try_from(index).unwrap_or(usize::MAX))
-                                    })
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let stream_name = match chunk.stream {
-                                    cakwe_core::OutputStream::Stdout => "stdout",
-                                    cakwe_core::OutputStream::Stderr => "stderr",
-                                    _ => "unknown",
-                                };
-                                logging::emit_step_output(
-                                    Some(&output_span),
-                                    chunk.index,
-                                    stream_name,
-                                    u64::try_from(chunk.data.len()).unwrap_or(u64::MAX),
-                                );
-                                let event = pb::RunJobEvent {
-                                    event: Some(pb::run_job_event::Event::StepOutputChunk(
-                                        wire::step_output_chunk_to_proto(&chunk, &name),
-                                    )),
-                                };
-                                let _sent = chunk_events.try_send(Ok(event));
-                            })
-                            .on_queued(move |notice| {
-                                let waited_millis =
-                                    u64::try_from(notice.waited.as_millis()).unwrap_or(u64::MAX);
-                                logging::emit_job_queued(
-                                    Some(&queued_span),
-                                    &wire::queued_reason_text(&notice.reason),
-                                    notice.position,
-                                    waited_millis,
-                                );
-                                let event = pb::RunJobEvent {
-                                    event: Some(pb::run_job_event::Event::Queued(
-                                        wire::job_queued_to_proto(&notice),
-                                    )),
-                                };
-                                let _sent = queued_events.try_send(Ok(event));
-                            })
-                            .cancel_token(job_cancel)
-                            .progress(progress),
-                    )
+                                        name,
+                                        result: Some(wire::step_result_to_proto(
+                                            &finished_step.result,
+                                        )),
+                                        report: finished_step
+                                            .report
+                                            .as_ref()
+                                            .map(wire::step_report_to_proto),
+                                    },
+                                )),
+                            };
+                            let _sent = step_events.try_send(Ok(event));
+                        });
+                        options.on_sample(move |sample| {
+                            let proto_sample = wire::monitor_sample_to_proto(&sample);
+                            let sender = match live_sample.lock() {
+                                Ok(slot) => slot.clone(),
+                                Err(_) => None,
+                            };
+                            if let Some(sender) = sender {
+                                let _ = sender.send(proto_sample.clone());
+                            }
+                            let event = pb::RunJobEvent {
+                                event: Some(pb::run_job_event::Event::MonitorSample(proto_sample)),
+                            };
+                            let _sent = sample_events.try_send(Ok(event));
+                        });
+                        options.on_output(move |chunk| {
+                            let name = chunk
+                                .index
+                                .checked_sub(1)
+                                .and_then(|index| {
+                                    chunk_names.get(usize::try_from(index).unwrap_or(usize::MAX))
+                                })
+                                .cloned()
+                                .unwrap_or_default();
+                            let stream_name = match chunk.stream {
+                                cakwe_core::OutputStream::Stdout => "stdout",
+                                cakwe_core::OutputStream::Stderr => "stderr",
+                                _ => "unknown",
+                            };
+                            logging::emit_step_output(
+                                Some(&output_span),
+                                chunk.index,
+                                stream_name,
+                                u64::try_from(chunk.data.len()).unwrap_or(u64::MAX),
+                            );
+                            let event = pb::RunJobEvent {
+                                event: Some(pb::run_job_event::Event::StepOutputChunk(
+                                    wire::step_output_chunk_to_proto(&chunk, &name),
+                                )),
+                            };
+                            let _sent = chunk_events.try_send(Ok(event));
+                        });
+                        options.on_queued(move |notice| {
+                            let waited_millis =
+                                u64::try_from(notice.waited.as_millis()).unwrap_or(u64::MAX);
+                            logging::emit_job_queued(
+                                Some(&queued_span),
+                                &wire::queued_reason_text(&notice.reason),
+                                notice.position,
+                                waited_millis,
+                            );
+                            let event = pb::RunJobEvent {
+                                event: Some(pb::run_job_event::Event::Queued(
+                                    wire::job_queued_to_proto(&notice),
+                                )),
+                            };
+                            let _sent = queued_events.try_send(Ok(event));
+                        });
+                        options.cancel_token(job_cancel);
+                        options.progress(progress);
+                        options
+                    })
                     .await;
                 if let Ok(mut slot) = live.lock() {
                     *slot = None;
@@ -1289,13 +1280,14 @@ impl CakweService for Service {
                 let manager = cakwe.with_progress(progress);
                 let pulled = match request.platform {
                     Some(platform) => match crate::convert::parse_platform(&platform) {
-                        Ok(platform) => manager
-                            .pull_with(
-                                &reference,
-                                cakwe_core::PullOptions::new().platform(platform),
-                            )
-                            .await
-                            .map_err(Error::from),
+                        Ok(platform) => {
+                            let mut pull_options = cakwe_core::PullOptions::new();
+                            pull_options.platform(platform);
+                            manager
+                                .pull_with(&reference, pull_options)
+                                .await
+                                .map_err(Error::from)
+                        }
                         Err(error) => Err(error),
                     },
                     None => manager.pull(&reference).await.map_err(Error::from),

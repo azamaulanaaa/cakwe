@@ -50,12 +50,12 @@ async fn run() -> anyhow::Result<()> {
     // write a formatter change, a cache file, or a generated file in the
     // working copy. The write and the read back succeed in this job. The
     // host directory never changes.
-    let job = Job::new("alpine:3.20")
-        .snapshot(SnapshotMount::new(spool.clone(), "/data"))
-        .step(Step::sh("cat /data/hello.txt"))
-        .step(Step::sh(
-            "echo temp > /data/scratch.txt && cat /data/scratch.txt",
-        ));
+    let mut job = Job::new("alpine:3.20");
+    job = job.snapshot(SnapshotMount::new(spool.clone(), "/data"));
+    job = job.step(Step::sh("cat /data/hello.txt"));
+    job = job.step(Step::sh(
+        "echo temp > /data/scratch.txt && cat /data/scratch.txt",
+    ));
     let outcome = manager.run(&job).await?;
     for step in &outcome.steps {
         print_result("writable", &step.result);
@@ -85,12 +85,12 @@ async fn run() -> anyhow::Result<()> {
     // The next job gets a fresh copy, so the file from the first job is
     // gone.
     let mount = SnapshotMount::new(spool.clone(), "/data");
-    let listed = manager
-        .run_with(
-            &Job::new("").snapshot(mount).step(Step::sh("ls /data")),
-            RunOptions::new().image_id(image.id.clone()),
-        )
-        .await?;
+    let mut listed_job = Job::new("");
+    listed_job = listed_job.snapshot(mount);
+    listed_job = listed_job.step(Step::sh("ls /data"));
+    let mut options = RunOptions::new();
+    options = options.image_id(image.id.clone());
+    let listed = manager.run_with(&listed_job, options).await?;
     for step in &listed.steps {
         print_result("reset", &step.result);
     }

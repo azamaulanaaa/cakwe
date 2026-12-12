@@ -89,10 +89,10 @@ async fn run() -> anyhow::Result<()> {
 
     // A recipe that writes to the volume. run() saves the volume after a
     // successful job.
-    let writer = Job::new("alpine:3.20").step(
-        Step::sh("echo PERSISTED > /cache/file")
-            .volume(VolumeMount::new(volume_name.clone(), "/cache")),
-    );
+    let mut writer_step = Step::sh("echo PERSISTED > /cache/file");
+    writer_step = writer_step.volume(VolumeMount::new(volume_name.clone(), "/cache"));
+    let mut writer = Job::new("alpine:3.20");
+    writer = writer.step(writer_step);
     let written = manager.run(&writer).await?;
     println!(
         "run write: image={} success={}",
@@ -124,8 +124,8 @@ async fn run() -> anyhow::Result<()> {
 
     let session_volume = volume_name.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let step = Step::sh("echo SESSION-OK; cat /cache/file")
-            .volume(VolumeMount::new(session_volume, "/cache"));
+        let mut step = Step::sh("echo SESSION-OK; cat /cache/file");
+        step = step.volume(VolumeMount::new(session_volume, "/cache"));
         let result = session.exec(&step)?;
         print_result("session exec", &result);
 
@@ -134,8 +134,8 @@ async fn run() -> anyhow::Result<()> {
         session.resume()?;
         println!("resume: status={:?}", session.status());
 
-        let slow = Step::sh("echo BEFORE-TIMEOUT; sleep 30; echo AFTER-TIMEOUT")
-            .timeout(std::time::Duration::from_secs(2));
+        let mut slow = Step::sh("echo BEFORE-TIMEOUT; sleep 30; echo AFTER-TIMEOUT");
+        slow = slow.timeout(std::time::Duration::from_secs(2));
         let result = session.exec(&slow)?;
         print_result("timeout exec", &result);
 
@@ -149,12 +149,13 @@ async fn run() -> anyhow::Result<()> {
 
     // Offline path: the image is already indexed, so no registry request. The
     // reader proves that the writer's volume was saved.
-    let reader =
-        Step::sh("cat /cache/file").volume(VolumeMount::new(volume_name.clone(), "/cache"));
-    let job = Job::new("").step(reader);
-    let read = manager
-        .run_with(&job, RunOptions::new().image_id(info.id.clone()))
-        .await?;
+    let mut reader = Step::sh("cat /cache/file");
+    reader = reader.volume(VolumeMount::new(volume_name.clone(), "/cache"));
+    let mut job = Job::new("");
+    job = job.step(reader);
+    let mut options = RunOptions::new();
+    options = options.image_id(info.id.clone());
+    let read = manager.run_with(&job, options).await?;
     println!(
         "run_with read: image={} success={}",
         read.image_id,

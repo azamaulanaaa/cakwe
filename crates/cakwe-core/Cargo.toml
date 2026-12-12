@@ -5,13 +5,17 @@ edition = "2024"
 rust-version = "1.89"
 description = "Turns OCI images into booted libkrun VMs and manages images, volumes, directory snapshots, and VM sessions"
 license = "MIT OR Apache-2.0"
+authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
+repository = "https://github.com/azamaulanaaa/cakwe"
+keywords = ["virtualization", "oci"]
+categories = ["command-line-utilities"]
 
 [lints]
 workspace = true
 
 [dependencies]
 object_store = "0.14"
-cakwe-disk = { path = "../cakwe-disk" }
+cakwe-disk.workspace = true
 cakwe-image.workspace = true
 cakwe-platform.workspace = true
 cakwe-progress.workspace = true

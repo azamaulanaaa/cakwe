@@ -27,7 +27,7 @@ use crate::resource::{ImageId, VolumeName};
 /// The core crate defines the enum. The VM crate defines a matching enum
 /// for the VM builder. The manager converts the value at the crate boundary.
 /// The job module keeps no dependency on the VM crate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Network {
     /// Guest network access is enabled.
@@ -39,6 +39,7 @@ pub enum Network {
 
 impl Network {
     /// Return `true` when guest network access is enabled.
+    #[must_use]
     pub fn is_enabled(&self) -> bool {
         matches!(self, Self::Enabled)
     }
@@ -107,7 +108,7 @@ impl Default for Resources {
 ///
 /// A job runs in one VM. The image becomes the base disk, the VM writes to a
 /// per-job overlay, and every step runs in the same guest.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Job {
     /// The OCI image reference, for example `alpine:3.20`.
@@ -153,6 +154,30 @@ pub struct Job {
     /// network access for every job. That setting also wins against an
     /// enabled step value.
     pub network: Network,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Job")
+            .field("image", &self.image)
+            .field("platform", &self.platform)
+            .field("steps", &self.steps)
+            .field(
+                "env_keys",
+                &self
+                    .env
+                    .iter()
+                    .map(|(name, _value)| name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("env_unset", &self.env_unset)
+            .field("snapshots", &self.snapshots)
+            .field("volumes", &self.volumes)
+            .field("resources", &self.resources)
+            .field("network", &self.network)
+            .finish()
+    }
 }
 
 impl Default for Job {
@@ -278,7 +303,7 @@ impl Job {
 ///
 /// Build a step with [`Step::new`] and the chained setters. The executable does
 /// not need to be a shell; any absolute path in the image works.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct Step {
     /// The executable path inside the guest.
@@ -331,6 +356,30 @@ pub struct Step {
     pub network: Option<Network>,
 }
 
+impl std::fmt::Debug for Step {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Step")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("name", &self.name)
+            .field(
+                "env_keys",
+                &self
+                    .env
+                    .iter()
+                    .map(|(name, _value)| name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("env_unset", &self.env_unset)
+            .field("cwd", &self.cwd)
+            .field("timeout", &self.timeout)
+            .field("volumes", &self.volumes)
+            .field("network", &self.network)
+            .finish()
+    }
+}
+
 impl Step {
     /// Create a step that runs `program`.
     pub fn new(program: impl Into<String>) -> Self {
@@ -357,6 +406,7 @@ impl Step {
     /// Return the label for messages and reports.
     ///
     /// The label is the name when it is set, or the program.
+    #[must_use]
     pub fn label(&self) -> &str {
         if self.name.is_empty() {
             &self.program
@@ -546,6 +596,7 @@ pub struct StepResult {
 
 impl StepResult {
     /// Return `true` when the step exited with code zero before its deadline.
+    #[must_use]
     pub fn success(&self) -> bool {
         self.code == 0 && !self.timed_out
     }
@@ -600,7 +651,7 @@ impl StartedStep {
 /// One guest stream that a step writes to.
 ///
 /// The enum is `#[non_exhaustive]`. The crate can add a stream later.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum OutputStream {
     /// The guest standard output stream.
@@ -660,11 +711,13 @@ pub struct Outcome {
 
 impl Outcome {
     /// Return `true` when every step that ran exited with code zero.
+    #[must_use]
     pub fn success(&self) -> bool {
         self.steps.iter().all(|step| step.result.success())
     }
 
     /// Return the first failing step result, if any.
+    #[must_use]
     pub fn failed(&self) -> Option<&StepResult> {
         self.steps
             .iter()
@@ -702,9 +755,9 @@ mod tests {
 
     #[test]
     fn job_sets_and_unsets_environment_variables() {
-        let job = Job::new("alpine:3.20")
-            .env("CARGO_TERM_COLOR", "always")
-            .env_unset("PATH");
+        let mut job = Job::new("alpine:3.20");
+        job = job.env("CARGO_TERM_COLOR", "always");
+        job = job.env_unset("PATH");
 
         assert_eq!(
             job.env,
@@ -712,7 +765,7 @@ mod tests {
         );
         assert_eq!(job.env_unset, ["PATH"]);
 
-        let job = job.env("PATH", "/bin");
+        job = job.env("PATH", "/bin");
 
         assert_eq!(job.env_unset, Vec::<String>::new());
         assert_eq!(job.env[1], ("PATH".to_owned(), "/bin".to_owned()));
@@ -720,12 +773,14 @@ mod tests {
 
     #[test]
     fn a_step_unset_removes_the_step_value() {
-        let step = Step::sh("true").env("FOO", "bar").env_unset("FOO");
+        let mut step = Step::sh("true");
+        step = step.env("FOO", "bar");
+        step = step.env_unset("FOO");
 
         assert_eq!(step.env, Vec::<(String, String)>::new());
         assert_eq!(step.env_unset, ["FOO"]);
 
-        let step = step.env("FOO", "baz");
+        step = step.env("FOO", "baz");
 
         assert_eq!(step.env_unset, Vec::<String>::new());
         assert_eq!(step.env, [("FOO".to_owned(), "baz".to_owned())]);
@@ -734,7 +789,8 @@ mod tests {
     #[test]
     fn step_mounts_a_volume() -> crate::error::Result<()> {
         let name: VolumeName = "build-cache".parse()?;
-        let step = Step::sh("echo").volume(VolumeMount::new(name.clone(), "/cache"));
+        let mut step = Step::sh("echo");
+        step = step.volume(VolumeMount::new(name.clone(), "/cache"));
 
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume, name);
@@ -744,10 +800,10 @@ mod tests {
 
     #[test]
     fn a_step_label_is_the_name_or_the_program() {
-        let step = Step::new("zig");
+        let mut step = Step::new("zig");
         assert_eq!(step.label(), "zig");
 
-        let step = step.name("build");
+        step = step.name("build");
         assert_eq!(step.name, "build");
         assert_eq!(step.label(), "build");
     }
@@ -755,9 +811,11 @@ mod tests {
     #[test]
     fn job_mounts_a_volume_for_every_step() -> crate::error::Result<()> {
         let name: VolumeName = "job-cache".parse()?;
-        let job = Job::new("alpine:3.20")
-            .volume(VolumeMount::new(name.clone(), "/cache"))
-            .volume(VolumeMount::new(name.clone(), "/sized").size(2 * cakwe_disk::MIN_IMAGE_SIZE));
+        let mut sized = VolumeMount::new(name.clone(), "/sized");
+        sized = sized.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
+        let mut job = Job::new("alpine:3.20");
+        job = job.volume(VolumeMount::new(name.clone(), "/cache"));
+        job = job.volume(sized);
 
         assert_eq!(job.volumes.len(), 2);
         assert_eq!(job.volumes[0].volume, name);
@@ -778,10 +836,10 @@ mod tests {
 
     #[test]
     fn job_resources_default_and_set() {
-        let job = Job::new("alpine:3.20");
+        let mut job = Job::new("alpine:3.20");
         assert_eq!(job.resources, Resources::default());
 
-        let job = job.resources(Resources::new(4, 4096));
+        job = job.resources(Resources::new(4, 4096));
         assert_eq!(job.resources, Resources::new(4, 4096));
     }
 
@@ -878,6 +936,41 @@ mod tests {
                 .network(Network::Enabled)
                 .network,
             Network::Enabled
+        );
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{Job, Step};
+
+    #[test]
+    fn job_debug_output_redacts_environment_values() {
+        let mut job = Job::new("alpine");
+        job = job.env("TOKEN", "super-secret-value");
+        let text = format!("{job:?}");
+        assert!(
+            !text.contains("super-secret-value"),
+            "the debug output must not contain the secret: {text}"
+        );
+        assert!(
+            text.contains("TOKEN"),
+            "the debug output keeps the key: {text}"
+        );
+    }
+
+    #[test]
+    fn step_debug_output_redacts_environment_values() {
+        let mut step = Step::new("/bin/echo");
+        step = step.env("TOKEN", "super-secret-value");
+        let text = format!("{step:?}");
+        assert!(
+            !text.contains("super-secret-value"),
+            "the debug output must not contain the secret: {text}"
+        );
+        assert!(
+            text.contains("TOKEN"),
+            "the debug output keeps the key: {text}"
         );
     }
 }

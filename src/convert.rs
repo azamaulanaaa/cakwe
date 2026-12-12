@@ -61,16 +61,16 @@ pub(crate) fn job_from_config(
 
     let mut job = Job::new(image);
     if let Some(platform) = platform {
-        job = job.platform(parse_platform(&platform)?);
+        job.platform(parse_platform(&platform)?);
     }
     for (name, value) in env {
-        job = job.env(name, value);
+        job.env(name, value);
     }
     for name in env_unset {
-        job = job.env_unset(name);
+        job.env_unset(name);
     }
     for volume in volumes {
-        job = job.volume(volume_from_config(volume)?);
+        job.volume(volume_from_config(volume)?);
     }
     let mut spool_requests = Vec::with_capacity(data.len());
     for disk in data {
@@ -79,20 +79,18 @@ pub(crate) fn job_from_config(
     }
     let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
     for mount in snapshots {
-        job = job.snapshot(mount);
+        job.snapshot(mount);
     }
     for step in steps {
-        job = job.step(step_from_config(step, cwd.as_deref(), timeout)?);
+        job.step(step_from_config(step, cwd.as_deref(), timeout)?);
     }
 
-    Ok((
-        job.resources(
-            cakwe_core::Resources::new(resources.vcpus, resources.memory_mib)
-                .with_disk_mib(resources.disk_mib),
-        )
-        .network(Network::from_enabled(network)),
-        spools,
-    ))
+    let disk_mib = resources.disk_mib;
+    let mut converted = cakwe_core::Resources::new(resources.vcpus, resources.memory_mib);
+    converted.with_disk_mib(disk_mib);
+    job.resources(converted);
+    job.network(Network::from_enabled(network));
+    Ok((job, spools))
 }
 
 /// Convert one config step to a core step.
@@ -111,7 +109,7 @@ fn step_from_config(
             let program = values.next().ok_or(Error::MissingRunCommand)?;
             let mut core_step = Step::new(program);
             for arg in values {
-                core_step = core_step.arg(arg);
+                core_step.arg(arg);
             }
             core_step
         }
@@ -121,24 +119,24 @@ fn step_from_config(
     };
 
     for (name, value) in step.env {
-        core_step = core_step.env(name, value);
+        core_step.env(name, value);
     }
-    core_step = core_step.name(step.name);
+    core_step.name(step.name);
     for name in step.env_unset {
-        core_step = core_step.env_unset(name);
+        core_step.env_unset(name);
     }
 
     if let Some(cwd) = step.cwd.as_deref().or(default_cwd) {
-        core_step = core_step.cwd(cwd.to_owned());
+        core_step.cwd(cwd.to_owned());
     }
     if let Some(timeout) = step.timeout.or(default_timeout) {
-        core_step = core_step.timeout(timeout);
+        core_step.timeout(timeout);
     }
     for volume in step.volumes {
-        core_step = core_step.volume(volume_from_config(volume)?);
+        core_step.volume(volume_from_config(volume)?);
     }
     if let Some(enabled) = step.network {
-        core_step = core_step.network(Network::from_enabled(enabled));
+        core_step.network(Network::from_enabled(enabled));
     }
 
     Ok(core_step)
@@ -150,11 +148,11 @@ fn step_from_config(
 /// A size sets the virtual size of a new volume.
 fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> {
     let name: VolumeName = volume.name.parse()?;
-    let mount = VolumeMount::new(name, volume.path);
-    Ok(match volume.size {
-        Some(size) => mount.size(size),
-        None => mount,
-    })
+    let mut mount = VolumeMount::new(name, volume.path);
+    if let Some(size) = volume.size {
+        mount.size(size);
+    }
+    Ok(mount)
 }
 
 /// Convert the ad-hoc run arguments to a job and spool each snapshot.
@@ -188,40 +186,41 @@ pub(crate) fn job_from_run_args(
         let (program, rest) = args.command.split_first().ok_or(Error::MissingRunCommand)?;
         let mut step = Step::new(program.clone());
         for arg in rest {
-            step = step.arg(arg.clone());
+            step.arg(arg.clone());
         }
         step
     };
 
     for path in &args.env_file {
         for (name, value) in read_env_file(path)? {
-            step = step.env(name, value);
+            step.env(name, value);
         }
     }
     for spec in &args.env {
         let (name, value) = parse_env_spec(spec)?;
-        step = step.env(name, value);
+        step.env(name, value);
     }
     for name in &args.env_unset {
         validate_env_name(name)?;
-        step = step.env_unset(name.clone());
+        step.env_unset(name.clone());
     }
     if let Some(workdir) = &args.workdir {
         validate_cwd(workdir)?;
-        step = step.cwd(workdir.clone());
+        step.cwd(workdir.clone());
     }
     if let Some(timeout) = args.timeout {
-        step = step.timeout(timeout);
+        step.timeout(timeout);
     }
     for spec in &args.volumes {
         let (name, path) = parse_volume_spec(spec)?;
-        step = step.volume(VolumeMount::new(name, path));
+        step.volume(VolumeMount::new(name, path));
     }
 
     let network = args.network_enabled();
-    let mut job = Job::new(image.clone()).step(step);
+    let mut job = Job::new(image.clone());
+    job.step(step);
     if let Some(platform) = &args.platform {
-        job = job.platform(parse_platform(platform)?);
+        job.platform(parse_platform(platform)?);
     }
     let mut spool_requests = Vec::with_capacity(args.data_dir.len());
     for spec in &args.data_dir {
@@ -231,10 +230,11 @@ pub(crate) fn job_from_run_args(
     }
     let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
     for mount in snapshots {
-        job = job.snapshot(mount);
+        job.snapshot(mount);
     }
 
-    Ok((job.network(Network::from_enabled(network)), spools))
+    job.network(Network::from_enabled(network));
+    Ok((job, spools))
 }
 
 /// Parse a workload platform with the shared platform parser.
@@ -632,10 +632,9 @@ steps:
             &Progress::noop(),
         )?;
 
-        assert_eq!(
-            job.resources,
-            cakwe_core::Resources::new(4, 4096).with_disk_mib(8192)
-        );
+        let mut expected = cakwe_core::Resources::new(4, 4096);
+        expected.with_disk_mib(8192);
+        assert_eq!(job.resources, expected);
         assert!(!job.network.is_enabled());
         Ok(())
     }
