@@ -2,6 +2,9 @@
 //!
 //! The writer formats an empty image at creation.
 //! File data blocks are written during the build.
+//! Regular files larger than 60 bytes are stored inline at finish
+//! when the remaining bytes fit in the inode extended attribute area.
+//! All other regular files use extents.
 //! Directory, symlink, xattr, and metadata blocks are
 //! materialised at finish.
 //! Bitmaps derive from allocator state at finish.
@@ -30,12 +33,15 @@ use crate::format::{
     FormatError, build_descriptor, primary_superblock, write_descriptors, write_superblocks,
 };
 use crate::geometry::{Geometry, GeometryError};
-use crate::inode::{BLOCK_FIELD_SIZE, Inode, encode_extra_time};
+use crate::inode::{
+    BLOCK_FIELD_SIZE, INLINE_XATTR_MAGIC, Inode, XATTR_AREA_OFFSET, XATTR_INDEX_SYSTEM,
+    encode_extra_time,
+};
 use crate::parse::ParseError;
 use crate::spec::{
-    FIRST_INODE, INODE_FLAG_EXTENTS, INODE_FLAG_INDEX, MODE_BLOCK_DEVICE, MODE_CHAR_DEVICE,
-    MODE_DIRECTORY, MODE_FIFO, MODE_PERMISSIONS_MASK, MODE_REGULAR_FILE, MODE_SOCKET,
-    MODE_SYMBOLIC_LINK, ROOT_INODE,
+    FIRST_INODE, INODE_FLAG_EXTENTS, INODE_FLAG_INDEX, INODE_FLAG_INLINE_DATA, MODE_BLOCK_DEVICE,
+    MODE_CHAR_DEVICE, MODE_DIRECTORY, MODE_FIFO, MODE_PERMISSIONS_MASK, MODE_REGULAR_FILE,
+    MODE_SOCKET, MODE_SYMBOLIC_LINK, ROOT_INODE,
 };
 use crate::storage::{BlockStorage, FileStorage, StorageError};
 
@@ -292,10 +298,21 @@ struct Run {
 /// The kind state of one node.
 #[derive(Clone, Debug)]
 enum Kind {
-    Directory { entries: BTreeMap<Vec<u8>, u32> },
-    Regular { extents: Vec<Run>, size: u64 },
-    SymbolicLink { target: Vec<u8> },
-    Special { kind: SpecialKind, rdev: u64 },
+    Directory {
+        entries: BTreeMap<Vec<u8>, u32>,
+    },
+    Regular {
+        extents: Vec<Run>,
+        size: u64,
+        head: Vec<u8>,
+    },
+    SymbolicLink {
+        target: Vec<u8>,
+    },
+    Special {
+        kind: SpecialKind,
+        rdev: u64,
+    },
 }
 
 /// One node under construction.
@@ -627,11 +644,17 @@ impl<S: BlockStorage> Writer<S> {
             if is_regular {
                 let old_runs = match self.nodes.get_mut(&existing) {
                     Some(Node {
-                        kind: Kind::Regular { extents, size },
+                        kind:
+                            Kind::Regular {
+                                extents,
+                                size,
+                                head,
+                            },
                         meta: node_meta,
                     }) => {
                         let runs = std::mem::take(extents);
                         *size = 0;
+                        head.clear();
                         *node_meta = meta;
                         runs
                     }
@@ -677,6 +700,7 @@ impl<S: BlockStorage> Writer<S> {
                 kind: Kind::Regular {
                     extents: Vec::new(),
                     size: 0,
+                    head: Vec::new(),
                 },
                 meta,
             },
@@ -933,7 +957,8 @@ impl<S: BlockStorage> Writer<S> {
     /// storage with [`Writer::into_storage`] after a successful
     /// finish.
     ///
-    /// On error the allocator state from before the call is restored.
+    /// On error the allocator state and nodes from before the call
+    /// are restored.
     /// Blocks written during the failed pass stay in storage as free
     /// blocks and are reused by a retry.
     ///
@@ -954,6 +979,7 @@ impl<S: BlockStorage> Writer<S> {
             return Ok(self.geometry);
         }
         let saved_allocator = self.allocator.clone();
+        let saved_nodes = self.nodes.clone();
         match self.finish_inner() {
             Ok(()) => {
                 self.finished = true;
@@ -961,6 +987,7 @@ impl<S: BlockStorage> Writer<S> {
             }
             Err(error) => {
                 self.allocator = saved_allocator;
+                self.nodes = saved_nodes;
                 self.finished = false;
                 Err(error)
             }
@@ -981,8 +1008,9 @@ impl<S: BlockStorage> Writer<S> {
     fn finish_inner(&mut self) -> std::result::Result<(), WriteError> {
         let directory_runs = self.prepare_directories()?;
         let symlink_runs = self.prepare_symlinks()?;
-        let xattrs = self.prepare_xattrs()?;
-        let snapshots = self.snapshots(&directory_runs, &symlink_runs);
+        self.restore_extent_runs()?;
+        let (xattrs, inline_heads) = self.prepare_xattrs()?;
+        let snapshots = self.snapshots(&directory_runs, &symlink_runs, &inline_heads);
         let path_counts = self.path_counts();
         let dir_child_counts = self.dir_child_counts();
 
@@ -1452,7 +1480,69 @@ impl<S: BlockStorage> Writer<S> {
         Ok(result)
     }
 
-    /// Encode each node xattr set and write each external block.
+    /// Rebuild extent runs for inline-converted files from captured heads.
+    ///
+    /// A later finish can fall back to extents when a mutation (such
+    /// as adding a large extended attribute) makes the combined set
+    /// too large for the inline area.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::OutOfSpace`] when no block is free.
+    /// Returns [`StorageError::Io`] when a storage operation fails.
+    fn restore_extent_runs(&mut self) -> std::result::Result<(), WriteError> {
+        let block_size = self.geometry.block_size().bytes() as usize;
+        let targets: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter_map(|(number, node)| match &node.kind {
+                Kind::Regular {
+                    extents,
+                    size,
+                    head,
+                } if extents.is_empty() && *size > 0 && head.len() as u64 == *size => Some(*number),
+                _ => None,
+            })
+            .collect();
+        for number in targets {
+            let head = match self.nodes.get(&number).map(|node| &node.kind) {
+                Some(Kind::Regular { head, .. }) => head.clone(),
+                _ => continue,
+            };
+            let mut runs = Vec::new();
+            for (index, chunk) in head.chunks(block_size).enumerate() {
+                if chunk.iter().all(|byte| *byte == 0) {
+                    continue;
+                }
+                let block = self.alloc_block()?;
+                let mut bytes = vec![0_u8; block_size];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                self.write_block(block, &bytes)?;
+                push_run(
+                    &mut runs,
+                    Run {
+                        logical: u32::try_from(index).unwrap_or(u32::MAX),
+                        start: block,
+                        blocks: 1,
+                    },
+                );
+            }
+            if let Some(Node {
+                kind: Kind::Regular { extents, .. },
+                ..
+            }) = self.nodes.get_mut(&number)
+            {
+                *extents = runs;
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode each node xattr set.
+    /// The function stores each regular file larger than the inode
+    /// block field as inline data if the remaining bytes fit in the
+    /// inode extended attribute area.
+    /// The function writes each external xattr block.
     ///
     /// # Errors
     ///
@@ -1460,20 +1550,63 @@ impl<S: BlockStorage> Writer<S> {
     /// Returns [`ParseError::InvalidLength`] when one set needs more than
     /// one block.
     /// Returns [`StorageError::Io`] when a storage operation fails.
-    fn prepare_xattrs(&mut self) -> std::result::Result<PreparedXattrs, WriteError> {
+    fn prepare_xattrs(
+        &mut self,
+    ) -> std::result::Result<(PreparedXattrs, BTreeMap<u32, Vec<u8>>), WriteError> {
         let block_size = self.geometry.block_size().bytes() as usize;
         let inline_capacity = if self.geometry.inode_size().bytes() > 128 {
-            self.geometry.inode_size().bytes() as usize - 160
+            self.geometry.inode_size().bytes() as usize - XATTR_AREA_OFFSET
         } else {
             0
         };
-        let sets: Vec<(u32, Vec<Xattr>)> = self
+        let sets: Vec<XattrSet> = self
             .nodes
             .iter()
-            .map(|(number, node)| (*number, node.meta.xattrs.clone()))
+            .map(|(number, node)| {
+                let regular = match &node.kind {
+                    Kind::Regular { size, head, .. } => Some((*size, head.clone())),
+                    _ => None,
+                };
+                (*number, node.meta.xattrs.clone(), regular)
+            })
             .collect();
         let mut result = BTreeMap::new();
-        for (number, xattrs) in sets {
+        let mut inline_heads: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        for (number, xattrs, regular) in sets {
+            let mut inline_candidate: Option<(Vec<u8>, Vec<Xattr>)> = None;
+            // Only files larger than the inode block field are
+            // inlined. e2fsck requires a system.data entry on every
+            // INLINE_DATA inode, so a file that fits in the block
+            // field alone would need an empty system.data attribute.
+            // Such files stay on extent trees instead.
+            if let Some((size, head)) = &regular
+                && *size > BLOCK_FIELD_SIZE as u64
+                && head.len() as u64 == *size
+            {
+                let remainder = head[BLOCK_FIELD_SIZE..].to_vec();
+                let mut combined = xattrs.clone();
+                combined.push(Xattr::new(b"system.data".to_vec(), remainder));
+                if xattr_needed(&combined, 4)? < inline_capacity {
+                    let head_len = (*size).min(BLOCK_FIELD_SIZE as u64) as usize;
+                    inline_candidate = Some((head[..head_len].to_vec(), combined));
+                }
+            }
+            if let Some((head60, combined)) = inline_candidate {
+                let bytes = encode_xattr_set(&combined, inline_capacity, 4)?;
+                result.insert(number, (None, bytes));
+                inline_heads.insert(number, head60);
+                if let Some(Node {
+                    kind: Kind::Regular { extents, .. },
+                    ..
+                }) = self.nodes.get_mut(&number)
+                {
+                    let runs = std::mem::take(extents);
+                    for run in runs {
+                        self.allocator.free_run(run.start, run.blocks);
+                    }
+                }
+                continue;
+            }
             if xattrs.is_empty() {
                 result.insert(number, (None, vec![0_u8; inline_capacity]));
                 continue;
@@ -1493,13 +1626,13 @@ impl<S: BlockStorage> Writer<S> {
             }
             let block_number = self.alloc_block()?;
             let mut bytes = encode_xattr_set(&xattrs, block_size, 32)?;
-            write_u32(&mut bytes, 0, 0xEA02_0000);
+            write_u32(&mut bytes, 0, INLINE_XATTR_MAGIC);
             write_u32(&mut bytes, 4, 1);
             write_u32(&mut bytes, 8, 1);
             self.write_block(block_number, &bytes)?;
             result.insert(number, (Some(block_number), vec![0_u8; inline_capacity]));
         }
-        Ok(result)
+        Ok((result, inline_heads))
     }
 
     /// Snapshot each node for the finish pass.
@@ -1507,6 +1640,7 @@ impl<S: BlockStorage> Writer<S> {
         &self,
         directory_runs: &BTreeMap<u32, PreparedDir>,
         symlink_runs: &BTreeMap<u32, Vec<Run>>,
+        inline_heads: &BTreeMap<u32, Vec<u8>>,
     ) -> Vec<FinishNode> {
         let mut snapshots = Vec::new();
         for (number, node) in &self.nodes {
@@ -1518,9 +1652,10 @@ impl<S: BlockStorage> Writer<S> {
                         indexed: prepared.is_some_and(|prepared| prepared.indexed),
                     }
                 }
-                Kind::Regular { extents, size } => FinishKind::Regular {
+                Kind::Regular { extents, size, .. } => FinishKind::Regular {
                     runs: extents.clone(),
                     size: *size,
+                    inline_head: inline_heads.get(number).cloned(),
                 },
                 Kind::SymbolicLink { target } => {
                     if target.len() < BLOCK_FIELD_SIZE {
@@ -1574,17 +1709,33 @@ impl<S: BlockStorage> Writer<S> {
                     dir_blocks * u64::from(self.geometry.block_size().bytes() / 512),
                 )
             }
-            FinishKind::Regular { runs, size } => {
-                let (area, index_blocks) = self.build_extent_tree(runs)?;
-                let data_blocks: u64 = runs.iter().map(|run| u64::from(run.blocks)).sum();
-                (
-                    MODE_REGULAR_FILE,
-                    *size,
-                    path_counts.get(&snapshot.number).copied().unwrap_or(1),
-                    area,
-                    (data_blocks + index_blocks)
-                        * u64::from(self.geometry.block_size().bytes() / 512),
-                )
+            FinishKind::Regular {
+                runs,
+                size,
+                inline_head,
+            } => {
+                if let Some(head) = inline_head {
+                    let mut area = [0_u8; BLOCK_FIELD_SIZE];
+                    area[..head.len()].copy_from_slice(head);
+                    (
+                        MODE_REGULAR_FILE,
+                        *size,
+                        path_counts.get(&snapshot.number).copied().unwrap_or(1),
+                        area,
+                        0,
+                    )
+                } else {
+                    let (area, index_blocks) = self.build_extent_tree(runs)?;
+                    let data_blocks: u64 = runs.iter().map(|run| u64::from(run.blocks)).sum();
+                    (
+                        MODE_REGULAR_FILE,
+                        *size,
+                        path_counts.get(&snapshot.number).copied().unwrap_or(1),
+                        area,
+                        (data_blocks + index_blocks)
+                            * u64::from(self.geometry.block_size().bytes() / 512),
+                    )
+                }
             }
             FinishKind::FastSymlink { target } => {
                 let mut area = [0_u8; BLOCK_FIELD_SIZE];
@@ -1639,13 +1790,16 @@ impl<S: BlockStorage> Writer<S> {
             blocks_count += u64::from(self.geometry.block_size().bytes() / 512);
         }
         inode.try_set_blocks_count(blocks_count)?;
-        let has_extents = matches!(
-            snapshot.kind,
+        let mut flags = match &snapshot.kind {
+            FinishKind::Regular {
+                inline_head: Some(_),
+                ..
+            } => INODE_FLAG_INLINE_DATA,
             FinishKind::Directory { .. }
-                | FinishKind::Regular { .. }
-                | FinishKind::SlowSymlink { .. }
-        );
-        let mut flags = if has_extents { INODE_FLAG_EXTENTS } else { 0 };
+            | FinishKind::Regular { .. }
+            | FinishKind::SlowSymlink { .. } => INODE_FLAG_EXTENTS,
+            _ => 0,
+        };
         if matches!(snapshot.kind, FinishKind::Directory { indexed: true, .. }) {
             flags |= INODE_FLAG_INDEX;
         }
@@ -1871,6 +2025,9 @@ impl<S: BlockStorage> Writer<S> {
 /// Prepared xattr data by inode number.
 type PreparedXattrs = BTreeMap<u32, (Option<u32>, Vec<u8>)>;
 
+/// One xattr set with optional regular-file data by inode number.
+type XattrSet = (u32, Vec<Xattr>, Option<(u64, Vec<u8>)>);
+
 /// One prepared directory from the finish pass.
 struct PreparedDir {
     runs: Vec<Run>,
@@ -2084,11 +2241,26 @@ struct FinishNode {
 
 /// The finish-pass form of one node kind.
 enum FinishKind {
-    Directory { runs: Vec<Run>, indexed: bool },
-    Regular { runs: Vec<Run>, size: u64 },
-    FastSymlink { target: Vec<u8> },
-    SlowSymlink { runs: Vec<Run>, size: u64 },
-    Special { kind: SpecialKind, rdev: u64 },
+    Directory {
+        runs: Vec<Run>,
+        indexed: bool,
+    },
+    Regular {
+        runs: Vec<Run>,
+        size: u64,
+        inline_head: Option<Vec<u8>>,
+    },
+    FastSymlink {
+        target: Vec<u8>,
+    },
+    SlowSymlink {
+        runs: Vec<Run>,
+        size: u64,
+    },
+    Special {
+        kind: SpecialKind,
+        rdev: u64,
+    },
 }
 
 /// Append one run, coalescing with the last run when contiguous.
@@ -2154,6 +2326,9 @@ fn display_path(path: &[u8]) -> String {
 /// Validate one metadata value before a mutation.
 fn validate_meta(meta: &Meta) -> std::result::Result<(), WriteError> {
     for attr in &meta.xattrs {
+        if attr.name == b"system.data" {
+            return Err(WriteError::UnsupportedXattr(display_path(&attr.name)));
+        }
         encode_xattr_name(&attr.name)?;
     }
     Ok(())
@@ -2192,7 +2367,7 @@ fn encode_xattr_name(name: &[u8]) -> std::result::Result<(u8, Vec<u8>), WriteErr
         (&b"user."[..], 1_u8),
         (&b"trusted."[..], 4_u8),
         (&b"security."[..], 6_u8),
-        (&b"system."[..], 7_u8),
+        (&b"system."[..], XATTR_INDEX_SYSTEM),
     ] {
         if let Some(suffix) = name.strip_prefix(prefix)
             && suffix.len() > 255
@@ -2291,7 +2466,7 @@ fn encode_xattr_set(
     }
     let mut area = vec![0_u8; capacity];
     if header == 4 {
-        write_u32(&mut area, 0, 0xEA02_0000);
+        write_u32(&mut area, 0, INLINE_XATTR_MAGIC);
     }
     // Values grow down from the area end in reverse entry order.
     let mut value_offsets: Vec<usize> = vec![0; encoded.len()];
@@ -2425,6 +2600,25 @@ impl<S: BlockStorage> FileWriter<'_, S> {
         Ok(())
     }
 
+    /// Capture the leading bytes of the file for inline conversion.
+    fn capture_head(&mut self, taken: &[u8]) {
+        let inode_bytes = self.writer.geometry.inode_size().bytes() as usize;
+        let capacity = if inode_bytes > 128 {
+            BLOCK_FIELD_SIZE + (inode_bytes - XATTR_AREA_OFFSET)
+        } else {
+            BLOCK_FIELD_SIZE
+        };
+        if let Some(Node {
+            kind: Kind::Regular { head, .. },
+            ..
+        }) = self.writer.nodes.get_mut(&self.inode)
+        {
+            let room = capacity.saturating_sub(head.len());
+            let count = room.min(taken.len());
+            head.extend_from_slice(&taken[..count]);
+        }
+    }
+
     /// Append one physical block to the node extent runs.
     fn add_run(&mut self, block: u32) {
         let logical = u32::try_from(self.logical_block).unwrap_or(u32::MAX);
@@ -2472,6 +2666,7 @@ impl<S: BlockStorage> std::io::Write for FileWriter<'_, S> {
             let space = self.buffer.len() - self.filled;
             let take = space.min(buf.len());
             self.buffer[self.filled..self.filled + take].copy_from_slice(&buf[..take]);
+            self.capture_head(&buf[..take]);
             self.filled += take;
             self.total_bytes = self.total_bytes.saturating_add(take as u64);
             buf = &buf[take..];

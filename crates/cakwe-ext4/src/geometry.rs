@@ -19,9 +19,9 @@
 use crate::spec::{
     BYTES_PER_INODE, BlockSize, FEATURE_COMPAT_DIR_INDEX, FEATURE_COMPAT_EXT_ATTR,
     FEATURE_INCOMPAT_EXTENTS, FEATURE_INCOMPAT_FILETYPE, FEATURE_INCOMPAT_FLEX_BG,
-    FEATURE_RO_COMPAT_EXTRA_ISIZE, FEATURE_RO_COMPAT_HUGE_FILE, FEATURE_RO_COMPAT_LARGE_FILE,
-    FEATURE_RO_COMPAT_SPARSE_SUPER, GROUP_DESCRIPTOR_SIZE, InodeSize, InvalidInodeSize,
-    MAX_LOG_GROUPS_PER_FLEX,
+    FEATURE_INCOMPAT_INLINE_DATA, FEATURE_RO_COMPAT_EXTRA_ISIZE, FEATURE_RO_COMPAT_HUGE_FILE,
+    FEATURE_RO_COMPAT_LARGE_FILE, FEATURE_RO_COMPAT_SPARSE_SUPER, GROUP_DESCRIPTOR_SIZE, InodeSize,
+    InvalidInodeSize, MAX_LOG_GROUPS_PER_FLEX,
 };
 use crate::superblock::{Superblock, SuperblockField};
 
@@ -284,8 +284,10 @@ impl Geometry {
                 u64::from(superblock.feature_compat()),
             ));
         }
-        let allowed_incompat =
-            FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS | FEATURE_INCOMPAT_FLEX_BG;
+        let allowed_incompat = FEATURE_INCOMPAT_FILETYPE
+            | FEATURE_INCOMPAT_EXTENTS
+            | FEATURE_INCOMPAT_FLEX_BG
+            | FEATURE_INCOMPAT_INLINE_DATA;
         if superblock.feature_incompat() & !allowed_incompat != 0 {
             return Err(unsupported(
                 SuperblockField::FeatureIncompat,
