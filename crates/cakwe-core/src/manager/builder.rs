@@ -111,7 +111,7 @@ impl CakweBuilder {
     ///
     /// The first element is the executable. It must exist in the image.
     ///
-    /// The default is the injected agent at `/.cakwe/agent` with `serve`. The
+    /// The default is the injected agent at `/.cakwe/agent` with `idle`. The
     /// agent is in every base image, so the default works without a shell. Use
     /// this method when the image must run a different entrypoint. The setting
     /// applies to every job that the manager runs, so use a separate manager
@@ -277,7 +277,7 @@ impl CakweBuilder {
 
         std::fs::create_dir_all(&cache_dir)?;
         let agent = Arc::new(Agent::new()?);
-        let idle = idle.or_else(|| Some(vec![super::agent::PATH.to_owned(), "serve".to_owned()]));
+        let idle = idle.or_else(|| Some(vec![super::agent::PATH.to_owned(), "idle".to_owned()]));
         let network = network.unwrap_or_default();
         let host_info = crate::host::HostInfo::probe();
         let admission = Arc::new(AdmissionScheduler::new(

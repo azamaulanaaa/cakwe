@@ -15,15 +15,13 @@ use std::os::fd::AsFd;
 use std::os::windows::io::AsHandle;
 use std::path::Path;
 
+use crate::config::VmConfig;
+use crate::control::Control;
+use crate::error::{Error, Result};
 use krun::{
     BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, NetDevice,
     NetFlags, Payload, TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
 };
-#[cfg(unix)]
-use krun_init_blob::Config as InitConfig;
-
-use crate::config::VmConfig;
-use crate::control::Control;
 use crate::vm::WorkerError;
 
 /// A result with [`WorkerError`] as the error type.
@@ -47,16 +45,11 @@ const VSOCK_CID: u64 = 3;
 /// The device name for the root disk.
 const ROOT_DEVICE: &str = "/dev/vda";
 
-/// The idle argv that selects agent serve mode.
-const AGENT_SERVE_IDLE: [&str; 2] = ["/.cakwe/agent", "serve"];
+/// The guest init path inside the initial root.
+const INIT_PATH: &str = "/init.krun";
 
-/// Return `true` when `idle` selects agent serve mode.
-///
-/// Agent serve mode is exactly the injected agent with the `serve` argument.
-/// Any other idle argv keeps the upstream control server.
-fn is_agent_serve(idle: &[&str]) -> bool {
-    idle == AGENT_SERVE_IDLE
-}
+/// The kernel command line argument that selects the guest init.
+const KERNEL_INIT_ARG: &str = "init=/init.krun";
 
 /// Return `true` when the current process should run as a worker.
 pub fn is_worker() -> bool {
@@ -166,7 +159,7 @@ fn run(config: VmConfig) -> Result<()> {
     // The default level is Error. A caller sets `RUST_LOG=debug` in
     // the environment to get libkrun debug records (for example vCPU
     // exit handling) in that file when a boot fails. The guest boot
-    // log is enabled with `loglevel=8` in `apply_init_windows`.
+    // log is enabled with `loglevel=8` in `apply_init`.
     #[cfg(windows)]
     let _ = krun::init_log(
         None,
@@ -180,8 +173,6 @@ fn run(config: VmConfig) -> Result<()> {
         Control::UnixSocket(path) => path_str(path)?,
     };
     let idle: Vec<&str> = config.idle.iter().map(String::as_str).collect();
-    #[cfg(any(unix, windows))]
-    let agent_serve = is_agent_serve(&idle);
 
     let mut payload = Payload::load_krunfw()?;
     // On aarch64 Linux the guest boots fast and quietly: the default
@@ -197,49 +188,11 @@ fn run(config: VmConfig) -> Result<()> {
     let network_socket = config.network_socket.as_deref();
     let mut vsock = VsockDevice::new(VSOCK_CID, TsiFlags::empty())?;
 
-    #[cfg(unix)]
-    let mut init_builder =
-        InitConfig::builder()
-            .args(&idle)
-            .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None);
-    #[cfg(unix)]
-    if !agent_serve {
-        init_builder = init_builder.control_socket(socket);
-    }
-    #[cfg(unix)]
-    if network_socket.is_some() {
-        init_builder = init_builder.dhcp(true);
-    }
-    #[cfg(unix)]
-    if !config.dns_servers.is_empty() {
-        let joined = config
-            .dns_servers
-            .iter()
-            .map(std::net::IpAddr::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        init_builder = init_builder.env_var(&format!("CAKWE_DNS_SERVERS={joined}"));
-    }
-    #[cfg(unix)]
-    let init = init_builder.build();
-    #[cfg(windows)]
-    let guest_config = guest_config_json(
-        &idle,
-        &config.dns_servers,
-        network_socket.is_some(),
-        agent_serve,
-    )?;
+    let guest_config = guest_config_json(&idle, &config.dns_servers, network_socket.is_some())?;
 
     let mut overlay = FsOverlay::new();
     add_mount_points(&mut overlay)?;
-    #[cfg(unix)]
-    init.apply_with_vsock(&mut overlay, &mut payload, &mut vsock)?;
-    #[cfg(unix)]
-    if agent_serve {
-        vsock.add_unix_port(krun_init_common::control::DEFAULT_VSOCK_PORT, socket, true);
-    }
-    #[cfg(windows)]
-    apply_init_windows(
+    apply_init(
         &mut overlay,
         &mut payload,
         &mut vsock,
@@ -386,17 +339,16 @@ fn add_mount_points(overlay: &mut FsOverlay<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Apply the guest init on a Windows host.
+/// Apply the guest init to the initial root.
 ///
-/// Upstream's `Builder::control_socket` and `Config::apply_with_vsock`
-/// are `#[cfg(unix)]`, so a Windows host cannot ask the builder for a
-/// control server. The guest-side contract is only files plus a vsock
-/// port mapping, both public: add the embedded init binary and a
-/// hand-built `/.krun_config.json` to the overlay, append the init
-/// kernel argument, and map the control vsock port to the host AF_UNIX
-/// socket (libkrun's Windows vsock proxy binds it with WinSock AF_UNIX).
-#[cfg(windows)]
-fn apply_init_windows<'a>(
+/// The function maps the control vsock port to the host socket. On
+/// a Windows host, libkrun's vsock proxy binds that socket with
+/// WinSock AF_UNIX. The function adds the embedded agent at
+/// [`INIT_PATH`]. The function adds the guest configuration file.
+/// The function appends the init kernel argument. A Windows host
+/// also gets `loglevel=8` for the guest boot log. The default
+/// `quiet` cmdline hides early boot failures.
+fn apply_init<'a>(
     overlay: &mut FsOverlay<'a>,
     payload: &mut Payload,
     vsock: &mut VsockDevice,
@@ -404,34 +356,26 @@ fn apply_init_windows<'a>(
     socket: &str,
 ) -> Result<()> {
     vsock.add_unix_port(krun_init_common::control::DEFAULT_VSOCK_PORT, socket, true);
-    overlay.add_file(
-        krun_init_blob::INIT_PATH,
-        krun_init_blob::INIT_BINARY,
-        0o755,
-        true,
-    )?;
+    overlay.add_file(INIT_PATH, crate::AGENT_BINARY, 0o755, true)?;
     overlay.add_file("/.krun_config.json", guest_config, 0o644, true)?;
-    payload.append_cmdline(krun_init_blob::KERNEL_INIT_ARG);
-    // Show the guest boot log. The default `quiet` cmdline hides early
-    // boot failures and leaves an empty console tail. This setting
-    // mirrors the aarch64 Linux `loglevel=8` in `run`.
+    payload.append_cmdline(KERNEL_INIT_ARG);
+    #[cfg(windows)]
     payload.append_cmdline("loglevel=8");
     Ok(())
 }
 
-/// Build the guest config JSON for the Windows worker path.
+/// Build the guest config JSON for the worker path.
 ///
-/// The JSON sets the idle workload as the process args.
-/// The JSON sets the root disk remount env for `/dev/vda` with ext4.
-/// The JSON sets the control server unless `agent_serve` is `true`.
-/// The agent binds the control server in agent serve mode.
-/// When `dhcp` is `true`, the JSON sets `dhcp` to `true`.
-#[cfg(windows)]
+/// The JSON sets the workload as the process args. The JSON sets
+/// the root disk remount env for `/dev/vda` with ext4. The JSON
+/// sets the control server on the default vsock port. The guest
+/// init binds the control server. When the server list is not
+/// empty, the JSON adds the servers as one env entry. When `dhcp`
+/// is `true`, the JSON sets `dhcp` to `true`.
 fn guest_config_json(
     idle: &[&str],
     dns_servers: &[std::net::IpAddr],
     dhcp: bool,
-    agent_serve: bool,
 ) -> Result<Vec<u8>> {
     let mut env = vec![
         format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
@@ -451,11 +395,9 @@ fn guest_config_json(
             "env": env,
         },
     });
-    if !agent_serve {
-        json["control_server"] = serde_json::json!({
-            "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,
-        });
-    }
+    json["control_server"] = serde_json::json!({
+        "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,
+    });
     if dhcp {
         json["dhcp"] = serde_json::json!(true);
     }
@@ -627,10 +569,13 @@ mod tests {
         assert!(!line.trim_end().contains('\n'));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_guest_config_carries_idle_root_and_control() -> Result<()> {
-        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"], &[], true, false)?;
+    fn guest_config_carries_idle_root_and_control() -> Result<()> {
+        let dns_servers = [
+            std::net::IpAddr::from([1, 1, 1, 1]),
+            std::net::IpAddr::from([8, 8, 8, 8]),
+        ];
+        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"], &dns_servers, true)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             value["process"]["args"][0], "/bin/sh",
@@ -650,56 +595,23 @@ mod tests {
             "root disk remount env names the filesystem"
         );
         assert_eq!(
+            value["process"]["env"][2], "CAKWE_DNS_SERVERS=1.1.1.1,8.8.8.8",
+            "the DNS servers join into one env entry"
+        );
+        assert_eq!(
             value["control_server"]["vsock_port"],
             krun_init_common::control::DEFAULT_VSOCK_PORT,
             "control server listens on the default vsock port"
         );
         assert_eq!(value["dhcp"], true, "the virtio-net interface uses DHCP");
-        Ok(())
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_guest_config_drops_control_for_agent_serve() -> Result<()> {
-        let bytes = guest_config_json(&AGENT_SERVE_IDLE, &[], true, true)?;
+        let bytes = guest_config_json(&["/bin/sh"], &[], false)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        assert_eq!(
-            value["process"]["args"][0], "/.cakwe/agent",
-            "the agent is the first arg"
-        );
-        assert_eq!(
-            value["process"]["args"][1], "serve",
-            "serve is the second arg"
-        );
-        assert_eq!(
-            value["process"]["env"][0],
-            format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
-            "root disk remount env names the root device"
-        );
         assert!(
-            value.get("control_server").is_none(),
-            "the agent binds the control server"
+            value.get("dhcp").is_none(),
+            "no dhcp key without guest networking"
         );
-        assert_eq!(value["dhcp"], true, "the virtio-net interface uses DHCP");
         Ok(())
-    }
-
-    #[test]
-    fn only_exact_agent_serve_idle_selects_agent_serve() {
-        assert!(is_agent_serve(&AGENT_SERVE_IDLE), "serve selects the agent");
-        assert!(
-            !is_agent_serve(&["/.cakwe/agent", "idle"]),
-            "idle does not select serve"
-        );
-        assert!(
-            !is_agent_serve(&["/bin/sh", "-c", "exec sleep 3600"]),
-            "the shell idle does not select serve"
-        );
-        assert!(
-            !is_agent_serve(&["/.cakwe/agent", "serve", "extra"]),
-            "extra args do not select serve"
-        );
-        assert!(!is_agent_serve(&[]), "an empty idle does not select serve");
     }
 
     #[test]

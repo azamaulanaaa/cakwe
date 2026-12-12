@@ -16,8 +16,8 @@
 //! soname, or a directory that the application sets at runtime.
 //!
 //! The script also builds the guest agent for the musl target of the host
-//! architecture and embeds it in this crate. A later cycle will apply
-//! the agent bytes as the guest init in the worker. `cakwe-core` reuses
+//! architecture and embeds it in this crate. The worker applies
+//! the agent bytes as the guest init. `cakwe-core` reuses
 //! the same bytes for the agent layer in every base image. Set
 //! `CAKWE_AGENT_BIN` to a static binary to skip the nested build. A
 //! docs.rs build without `CAKWE_AGENT_BIN` embeds an empty file.

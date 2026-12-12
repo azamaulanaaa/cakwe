@@ -3,7 +3,7 @@
 //! The crate wraps one job VM:
 //!
 //! - the root disk is a local qcow2 image
-//! - libkrun's init blob runs as the guest init
+//! - the embedded guest agent runs as PID 1
 //! - a vsock control socket starts processes inside the guest
 //!
 //! The caller supplies the qcow2 path. Building the base disk and the job

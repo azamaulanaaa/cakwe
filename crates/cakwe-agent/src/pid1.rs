@@ -2,8 +2,8 @@
 //!
 //! The kernel runs this binary as PID 1 only when the host sets
 //! `init=/init.krun` and supplies this binary as the init program.
-//! The host does not deliver this binary as init yet. A later cycle
-//! changes the worker delivery.
+//! The worker supplies this binary as the init program. The worker
+//! sets `init=/init.krun` at boot.
 //!
 //! This module is the one place in this crate with unsafe code.
 //! The crate lint set denies unsafe code. The inner attribute
