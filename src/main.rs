@@ -129,14 +129,21 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Run(args) => run(cli, args).await,
         Command::Pull { image, platform } => {
             let cakwe = cakwe(cli)?;
-            let image = match platform {
+            let parsed_platform = match platform {
+                Some(platform) => Some(convert::parse_platform(platform)?),
+                None => None,
+            };
+            let pulled = match parsed_platform {
                 Some(platform) => {
                     let mut options = PullOptions::new();
-                    options.platform(convert::parse_platform(platform)?);
-                    cakwe.pull_with(image, options).await?
+                    options.platform(platform);
+                    cakwe.pull_with(image, options).await
                 }
-                None => cakwe.pull(image).await?,
+                None => cakwe.pull(image).await,
             };
+            // Clear active bars before the result line or the error line.
+            logging::emit_progress_finish(None);
+            let image = pulled?;
             line(format!(
                 "pulled image {} {} {} {}",
                 image.id,

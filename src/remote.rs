@@ -40,7 +40,14 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                 .map_err(remote_error)?
                 .into_inner();
             while let Some(item) = stream.next().await {
-                let event = item.map_err(remote_error)?;
+                let event = match item {
+                    Ok(event) => event,
+                    Err(error) => {
+                        // Clear active bars before the error line.
+                        logging::emit_progress_finish(None);
+                        return Err(remote_error(error));
+                    }
+                };
                 match event.event {
                     Some(pb::pull_image_event::Event::Progress(wire_event)) => {
                         if let Some(progress_event) = wire::progress_from_proto(wire_event) {
@@ -48,6 +55,8 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                         }
                     }
                     Some(pb::pull_image_event::Event::Completed(reply)) => {
+                        // Clear active bars before the result line.
+                        logging::emit_progress_finish(None);
                         let image = reply.image.ok_or_else(|| remote_missing("image"))?;
                         crate::line(format!(
                             "pulled image {} {} {} {}",
@@ -59,11 +68,15 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                         return Ok(0);
                     }
                     Some(pb::pull_image_event::Event::Error(info)) => {
+                        // Clear active bars before the error line.
+                        logging::emit_progress_finish(None);
                         return Err(remote_info(info));
                     }
                     None => {}
                 }
             }
+            // Clear active bars before the error line.
+            logging::emit_progress_finish(None);
             Err(remote_missing("pull completion"))
         }
         Command::Image { command } => match command {

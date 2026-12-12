@@ -2320,6 +2320,47 @@ mod tests {
     }
 
     #[test]
+    fn finish_clears_bars_before_the_result_line() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::LayerDownloadStarted {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+        });
+        let handle = bar(&renderer, &BarKey::LayerDownload(LAYER.to_owned()));
+        assert!(
+            handle.is_some(),
+            "the download bar must exist before finish"
+        );
+        assert!(
+            !matches!(handle, Some(ref progress_bar) if progress_bar.is_finished()),
+            "the bar must still run before finish"
+        );
+
+        renderer.finish();
+
+        assert!(
+            matches!(handle, Some(ref progress_bar) if progress_bar.is_finished()),
+            "finish must mark the bar finished before any result line prints"
+        );
+        assert_eq!(bar_count(&renderer), 0, "finish must drop every bar");
+
+        renderer.report_progress(&UiProgress::PullFinished {
+            reference: "alpine:3.20".to_owned(),
+            manifest_digest: "sha256:abc".to_owned(),
+            downloaded: 0,
+            cached: 1,
+            image_existed: true,
+        });
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] pull alpine:3.20: digest sha256:abc"],
+            "the result line prints after the clear on a clean line"
+        );
+    }
+
+    #[test]
     fn plain_mode_creates_no_bars() {
         let renderer = super::TerminalProgress::with_mode(super::Mode::Plain, false);
         renderer.report_progress(&UiProgress::LayerDownloadProgress {
