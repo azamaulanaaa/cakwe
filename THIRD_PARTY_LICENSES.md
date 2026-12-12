@@ -71,6 +71,25 @@ under `target/gvproxy-cache`. The pinned version is `v0.9.1` from
 build for a mapped target fails when it cannot obtain gvproxy. Docs.rs
 builds embed none.
 
+## libkrun guest init and control protocol
+
+The `cakwe-vm` library embeds the upstream `krun-init` guest init
+binary through the `krun-init-blob` crate. The init binary boots the
+guest, mounts the root disk, and starts the workload. It is licensed
+under **Apache-2.0**. The source is in the libkrun repository at the
+revision pinned in `crates/cakwe-vm/Cargo.toml`.
+
+The `krun-init-common` library at the same revision provides the
+guest control protocol: the host client, the guest server, and the
+protocol types. `cakwe-vm` uses the host client and the default
+vsock port. `cakwe-agent` uses the guest server in its `serve`
+mode. It is licensed under **Apache-2.0**. The pinned revision is in
+`crates/cakwe-vm/Cargo.toml` and `crates/cakwe-agent/Cargo.toml`.
+
+A release that ships `cakwe-vm`, `cakwe-core`, the `cakwe` CLI, or a
+guest disk with the agent must include the Apache-2.0 license text
+and notices for these components.
+
 ## cargo-deny scope
 
 `cargo deny check` scans Cargo dependencies. It does not scan
