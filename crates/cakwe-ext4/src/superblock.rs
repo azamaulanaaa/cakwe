@@ -6,7 +6,7 @@
 //! Reserved bytes stay zero in images this crate creates.
 //! The parse function validates the length and the magic.
 //! The parse function does not validate the feature set.
-//! The reader validates the feature set in milestone M3.
+//! The reader validates the feature set.
 //! The superblock type is a deliberate byte-backed on-disk type.
 //! The type crosses the on-disk protocol boundary.
 //! Each field stays private.
@@ -53,6 +53,55 @@ const OFF_BLOCKS_COUNT_HI: usize = 0x150;
 const OFF_FREE_BLOCKS_COUNT_HI: usize = 0x158;
 const OFF_MIN_EXTRA_ISIZE: usize = 0x15C;
 const OFF_WANT_EXTRA_ISIZE: usize = 0x15E;
+
+/// One superblock field name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum SuperblockField {
+    /// The revision level field.
+    RevLevel,
+    /// The log block size field.
+    LogBlockSize,
+    /// The first data block field.
+    FirstDataBlock,
+    /// The blocks per group field.
+    BlocksPerGroup,
+    /// The clusters per group field.
+    ClustersPerGroup,
+    /// The descriptor size field.
+    DescSize,
+    /// The compatible features field.
+    FeatureCompat,
+    /// The incompatible features field.
+    FeatureIncompat,
+    /// The read-only compatible features field.
+    FeatureRoCompat,
+    /// The inodes per group field.
+    InodesPerGroup,
+    /// The inode count field.
+    InodesCount,
+    /// The block count field.
+    BlocksCount,
+}
+
+impl std::fmt::Display for SuperblockField {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::RevLevel => "rev_level",
+            Self::LogBlockSize => "log_block_size",
+            Self::FirstDataBlock => "first_data_block",
+            Self::BlocksPerGroup => "blocks_per_group",
+            Self::ClustersPerGroup => "clusters_per_group",
+            Self::DescSize => "desc_size",
+            Self::FeatureCompat => "feature_compat",
+            Self::FeatureIncompat => "feature_incompat",
+            Self::FeatureRoCompat => "feature_ro_compat",
+            Self::InodesPerGroup => "inodes_per_group",
+            Self::InodesCount => "inodes_count",
+            Self::BlocksCount => "blocks_count",
+        })
+    }
+}
 
 /// One superblock as 1024 on-disk bytes.
 ///
