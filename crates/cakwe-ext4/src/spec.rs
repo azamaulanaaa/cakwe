@@ -1,0 +1,312 @@
+//! Fixed ext4 subset constants.
+//!
+//! The values in this module come from the Linux kernel ext4 documentation.
+//! The format code in this crate uses only these values.
+//! A value outside this module needs a new subset rule first.
+
+/// One block size value from the ext4 specification.
+///
+/// The enum names each power-of-two value from 1024 to 65536 bytes.
+/// Geometry formulas use each value directly.
+/// The default is the common 4096-byte block.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum BlockSize {
+    /// A 1024-byte block.
+    Size1024,
+    /// A 2048-byte block.
+    Size2048,
+    /// A 4096-byte block.
+    #[default]
+    Size4096,
+    /// An 8192-byte block.
+    Size8192,
+    /// A 16384-byte block.
+    Size16384,
+    /// A 32768-byte block.
+    Size32768,
+    /// A 65536-byte block.
+    Size65536,
+}
+
+impl BlockSize {
+    /// Return the block size in bytes.
+    #[must_use]
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::Size1024 => 1024,
+            Self::Size2048 => 2048,
+            Self::Size4096 => 4096,
+            Self::Size8192 => 8192,
+            Self::Size16384 => 16384,
+            Self::Size32768 => 32768,
+            Self::Size65536 => 65536,
+        }
+    }
+}
+
+/// One inode size value from the ext4 specification.
+///
+/// The enum names each power-of-two value from 128 to 4096 bytes.
+/// A builder rejects an inode size larger than the block size.
+/// The default is the common 256-byte inode.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum InodeSize {
+    /// A 128-byte inode.
+    Size128,
+    /// A 256-byte inode.
+    #[default]
+    Size256,
+    /// A 512-byte inode.
+    Size512,
+    /// A 1024-byte inode.
+    Size1024,
+    /// A 2048-byte inode.
+    Size2048,
+    /// A 4096-byte inode.
+    Size4096,
+}
+
+impl InodeSize {
+    /// Return the inode size in bytes.
+    #[must_use]
+    pub const fn bytes(self) -> u16 {
+        match self {
+            Self::Size128 => 128,
+            Self::Size256 => 256,
+            Self::Size512 => 512,
+            Self::Size1024 => 1024,
+            Self::Size2048 => 2048,
+            Self::Size4096 => 4096,
+        }
+    }
+
+    /// Return the inode size for one byte length.
+    ///
+    /// The function returns `None` for an unsupported length.
+    pub(crate) const fn from_length(length: usize) -> Option<Self> {
+        match length {
+            128 => Some(Self::Size128),
+            256 => Some(Self::Size256),
+            512 => Some(Self::Size512),
+            1024 => Some(Self::Size1024),
+            2048 => Some(Self::Size2048),
+            4096 => Some(Self::Size4096),
+            _ => None,
+        }
+    }
+}
+
+/// An unsupported block size value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct InvalidBlockSize(u32);
+
+impl InvalidBlockSize {
+    /// Return the unsupported block size in bytes.
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+
+    /// Return a stable code for this error.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        "ext4.spec.invalid_block_size"
+    }
+}
+
+impl std::fmt::Display for InvalidBlockSize {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the block size `{}` in bytes is not supported",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidBlockSize {}
+
+/// An unsupported inode size value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct InvalidInodeSize(u16);
+
+impl InvalidInodeSize {
+    /// Return the unsupported inode size in bytes.
+    #[must_use]
+    pub const fn value(self) -> u16 {
+        self.0
+    }
+
+    /// Return a stable code for this error.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        "ext4.spec.invalid_inode_size"
+    }
+}
+
+impl std::fmt::Display for InvalidInodeSize {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the inode size `{}` in bytes is not a supported inode size",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidInodeSize {}
+
+impl TryFrom<u32> for BlockSize {
+    type Error = InvalidBlockSize;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            1024 => Ok(Self::Size1024),
+            2048 => Ok(Self::Size2048),
+            4096 => Ok(Self::Size4096),
+            8192 => Ok(Self::Size8192),
+            16384 => Ok(Self::Size16384),
+            32768 => Ok(Self::Size32768),
+            65536 => Ok(Self::Size65536),
+            _ => Err(InvalidBlockSize(value)),
+        }
+    }
+}
+
+impl TryFrom<u16> for InodeSize {
+    type Error = InvalidInodeSize;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::from_length(usize::from(value)).ok_or(InvalidInodeSize(value))
+    }
+}
+
+/// The default block size in bytes.
+pub const BLOCK_SIZE: u32 = BlockSize::Size4096.bytes();
+
+/// The number of blocks in one group with the default block size.
+pub const BLOCKS_PER_GROUP: u32 = 8 * BLOCK_SIZE;
+
+/// The size of one group with the default block size in bytes.
+pub const GROUP_SIZE: u64 = BLOCKS_PER_GROUP as u64 * BLOCK_SIZE as u64;
+
+/// The default inode size in bytes.
+pub const INODE_SIZE: u16 = InodeSize::Size256.bytes();
+
+/// The group bytes that reserve one inode.
+pub const BYTES_PER_INODE: u64 = 16384;
+
+/// The number of inodes in one group with 4096-byte blocks.
+pub const INODES_PER_GROUP: u32 = 8192;
+
+/// The size of one group descriptor in bytes.
+pub const GROUP_DESCRIPTOR_SIZE: u16 = 32;
+
+/// The offset of the superblock in the first block in bytes.
+pub const SUPERBLOCK_OFFSET: u64 = 1024;
+
+/// The magic value of the superblock.
+pub const SUPERBLOCK_MAGIC: u16 = 0xEF53;
+
+/// The magic value of an extent header.
+pub const EXTENT_HEADER_MAGIC: u16 = 0xF30A;
+
+/// The first inode number for regular use.
+pub const FIRST_INODE: u32 = 11;
+
+/// The inode number of the root directory.
+pub const ROOT_INODE: u32 = 2;
+
+/// The compatible feature flag for extended attributes.
+pub const FEATURE_COMPAT_EXT_ATTR: u32 = 0x0008;
+
+/// The incompatible feature flag for file types in directory entries.
+pub const FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
+
+/// The incompatible feature flag for extents.
+pub const FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
+
+/// The read-only compatible feature flag for sparse superblock backups.
+pub const FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
+
+/// The read-only compatible feature flag for large files.
+pub const FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
+
+/// The read-only compatible feature flag.
+/// Regular-file block counts use block units.
+pub const FEATURE_RO_COMPAT_HUGE_FILE: u32 = 0x0008;
+
+/// The read-only compatible feature flag for extra inode fields.
+pub const FEATURE_RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
+
+/// The compatible features of an image in this subset.
+pub const FEATURE_COMPAT: u32 = FEATURE_COMPAT_EXT_ATTR;
+
+/// The incompatible features of an image in this subset.
+pub const FEATURE_INCOMPAT: u32 = FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS;
+
+/// The read-only compatible features of an image in this subset.
+pub const FEATURE_RO_COMPAT: u32 = FEATURE_RO_COMPAT_SPARSE_SUPER
+    | FEATURE_RO_COMPAT_LARGE_FILE
+    | FEATURE_RO_COMPAT_HUGE_FILE
+    | FEATURE_RO_COMPAT_EXTRA_ISIZE;
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<InvalidBlockSize>();
+    assert_send_sync::<InvalidInodeSize>();
+};
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockSize, InodeSize, InvalidBlockSize, InvalidInodeSize};
+
+    #[test]
+    fn block_size_try_from_accepts_each_spec_value() {
+        for (value, expected) in [
+            (1024, BlockSize::Size1024),
+            (2048, BlockSize::Size2048),
+            (4096, BlockSize::Size4096),
+            (8192, BlockSize::Size8192),
+            (16384, BlockSize::Size16384),
+            (32768, BlockSize::Size32768),
+            (65536, BlockSize::Size65536),
+        ] {
+            assert_eq!(BlockSize::try_from(value), Ok(expected), "value {value}");
+        }
+        assert_eq!(
+            BlockSize::try_from(1000),
+            Err(InvalidBlockSize(1000)),
+            "value 1000 must fail"
+        );
+        assert_eq!(
+            InvalidBlockSize(1000).to_string(),
+            "the block size `1000` in bytes is not supported"
+        );
+    }
+
+    #[test]
+    fn inode_size_try_from_accepts_each_spec_value() {
+        for (value, expected) in [
+            (128, InodeSize::Size128),
+            (256, InodeSize::Size256),
+            (512, InodeSize::Size512),
+            (1024, InodeSize::Size1024),
+            (2048, InodeSize::Size2048),
+            (4096, InodeSize::Size4096),
+        ] {
+            assert_eq!(InodeSize::try_from(value), Ok(expected), "value {value}");
+        }
+        assert_eq!(
+            InodeSize::try_from(100),
+            Err(InvalidInodeSize(100)),
+            "value 100 must fail"
+        );
+        assert_eq!(
+            InvalidInodeSize(100).to_string(),
+            "the inode size `100` in bytes is not a supported inode size"
+        );
+    }
+}

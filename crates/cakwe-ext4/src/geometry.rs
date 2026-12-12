@@ -1,0 +1,739 @@
+//! Image size and block group layout.
+//!
+//! One group holds eight times the block size in blocks.
+//! The image size is a multiple of one group.
+//!
+//! A group with a superblock also holds one group descriptor table.
+//! Sparse superblock backups live in group 0, group 1, and groups with
+//! power-of-three, power-of-five, or power-of-seven group numbers.
+//! Each group then holds one block bitmap, one inode bitmap, and one
+//! inode table. The remaining blocks hold file data.
+//!
+//! The superblock sits at byte offset 1024 of the image.
+//! A 1024-byte block size puts the superblock in block 1.
+//! A larger block size puts the superblock in block 0.
+
+use crate::spec::{BYTES_PER_INODE, BlockSize, GROUP_DESCRIPTOR_SIZE, InodeSize};
+
+/// An error from geometry construction and group layout.
+///
+/// This is the geometry situation only. Storage, parse, format, reader,
+/// and writer failures use their own error types and wrap this type
+/// where sound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum GeometryError {
+    /// The block size is outside this subset.
+    #[error("the block size `{0}` in bytes is not supported")]
+    UnsupportedBlockSize(u32),
+
+    /// The inode size is larger than the block size.
+    #[error(
+        "the inode size `{inode_size}` in bytes is larger than the block size `{block_size}` in bytes"
+    )]
+    InodeSizeTooLarge {
+        /// The inode size in bytes.
+        inode_size: u16,
+        /// The block size in bytes.
+        block_size: u32,
+    },
+
+    /// The size is smaller than one block group.
+    #[error("the size `{0}` in bytes is smaller than one block group")]
+    SizeTooSmall(u64),
+
+    /// The size is not a multiple of one block group.
+    #[error("the size `{0}` in bytes is not a multiple of one block group")]
+    InvalidSize(u64),
+
+    /// The size needs more than 32-bit block numbers.
+    #[error("the size `{0}` in bytes is larger than the 32-bit block limit")]
+    SizeTooLarge(u64),
+
+    /// The group metadata fills one whole group.
+    #[error(
+        "the metadata block count `{metadata_blocks}` is not less than the block count `{blocks_per_group}` of one group"
+    )]
+    MetadataTooLarge {
+        /// The metadata block count of one superblock group.
+        metadata_blocks: u32,
+        /// The block count of one group.
+        blocks_per_group: u32,
+    },
+
+    /// The block group number has no group.
+    #[error("the block group `{group}` is not less than the group count `{groups}`")]
+    InvalidGroup {
+        /// The block group number from the caller.
+        group: u32,
+        /// The group count of the image.
+        groups: u32,
+    },
+}
+
+impl GeometryError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedBlockSize(_) => "ext4.geometry.unsupported_block_size",
+            Self::InodeSizeTooLarge { .. } => "ext4.geometry.inode_size_too_large",
+            Self::SizeTooSmall(_) => "ext4.geometry.size_too_small",
+            Self::InvalidSize(_) => "ext4.geometry.invalid_size",
+            Self::SizeTooLarge(_) => "ext4.geometry.size_too_large",
+            Self::MetadataTooLarge { .. } => "ext4.geometry.metadata_too_large",
+            Self::InvalidGroup { .. } => "ext4.geometry.invalid_group",
+        }
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<GeometryError>();
+};
+
+/// The size and layout of one image.
+///
+/// The builder computes every count from the byte size and the spec values.
+/// Each layout method takes one group number.
+/// Each layout method returns an error for a group past the image end.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Geometry {
+    blocks: u32,
+    groups: u32,
+    inodes: u32,
+    inodes_per_group: u32,
+    inode_table_blocks: u32,
+    descriptor_table_blocks: u32,
+    block_size: BlockSize,
+    inode_size: InodeSize,
+}
+
+impl Geometry {
+    /// Return the block count of the image.
+    #[must_use]
+    pub fn blocks(&self) -> u32 {
+        self.blocks
+    }
+
+    /// Return the group count of the image.
+    #[must_use]
+    pub fn groups(&self) -> u32 {
+        self.groups
+    }
+
+    /// Return the inode count of the image.
+    #[must_use]
+    pub fn inodes(&self) -> u32 {
+        self.inodes
+    }
+
+    /// Return the number of inodes in one group.
+    #[must_use]
+    pub fn inodes_per_group(&self) -> u32 {
+        self.inodes_per_group
+    }
+
+    /// Return the group descriptor table size in blocks.
+    #[must_use]
+    pub fn descriptor_table_blocks(&self) -> u32 {
+        self.descriptor_table_blocks
+    }
+
+    /// Return the block size of the image.
+    #[must_use]
+    pub fn block_size(&self) -> BlockSize {
+        self.block_size
+    }
+
+    /// Return the inode size of the image.
+    #[must_use]
+    pub fn inode_size(&self) -> InodeSize {
+        self.inode_size
+    }
+
+    /// Return the inode table size of one group in blocks.
+    #[must_use]
+    pub fn inode_table_blocks(&self) -> u32 {
+        self.inode_table_blocks
+    }
+
+    /// Return the supported inodes-per-group value for one block size.
+    pub(crate) fn expected_inodes_per_group(block_size: BlockSize) -> u32 {
+        let block_bytes = u64::from(block_size.bytes());
+        let group_bytes = 8 * block_bytes * block_bytes;
+        let ratio = group_bytes / BYTES_PER_INODE;
+        u32::try_from(ratio.min(block_bytes * 8)).unwrap_or(u32::MAX)
+    }
+
+    /// Return the first data block number of the image.
+    ///
+    /// A 1024-byte block size reserves block 0 for boot sectors.
+    /// A larger block size starts data at block 0.
+    #[must_use]
+    pub fn first_data_block(&self) -> u32 {
+        if self.block_size.bytes() == BlockSize::Size1024.bytes() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Return the number of blocks in one group.
+    #[must_use]
+    fn blocks_per_group(&self) -> u32 {
+        8 * self.block_size.bytes()
+    }
+
+    /// Return the first block of group `group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn group_start_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
+        self.validate_group(group)?;
+        Ok(group * self.blocks_per_group() + self.first_data_block())
+    }
+
+    /// Return true when group `group` holds a superblock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn has_superblock(&self, group: u32) -> std::result::Result<bool, GeometryError> {
+        self.validate_group(group)?;
+        Ok(is_superblock_group(group))
+    }
+
+    /// Return the superblock block of group `group`.
+    ///
+    /// The result is `None` for a group without a superblock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn superblock_block(&self, group: u32) -> std::result::Result<Option<u32>, GeometryError> {
+        let start = self.group_start_block(group)?;
+        Ok(is_superblock_group(group).then_some(start))
+    }
+
+    /// Return the first descriptor table block of group `group`.
+    ///
+    /// The result is `None` for a group without a superblock.
+    /// The table follows the superblock block in the same group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn descriptor_table_block(
+        &self,
+        group: u32,
+    ) -> std::result::Result<Option<u32>, GeometryError> {
+        let superblock = self.superblock_block(group)?;
+        Ok(superblock.map(|block| block + 1))
+    }
+
+    /// Return the block bitmap block of group `group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn block_bitmap_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
+        Ok(self.group_start_block(group)? + self.metadata_offset(group)?)
+    }
+
+    /// Return the inode bitmap block of group `group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn inode_bitmap_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
+        Ok(self.block_bitmap_block(group)? + 1)
+    }
+
+    /// Return the first inode table block of group `group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn inode_table_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
+        Ok(self.inode_bitmap_block(group)? + 1)
+    }
+
+    /// Return the first data block of group `group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn data_start_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
+        Ok(self.inode_table_block(group)? + self.inode_table_blocks())
+    }
+
+    /// Return the number of metadata blocks before the block bitmap.
+    ///
+    /// A superblock group holds the superblock blocks and one descriptor
+    /// table. A group without a superblock holds no leading metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    fn metadata_offset(&self, group: u32) -> std::result::Result<u32, GeometryError> {
+        self.validate_group(group)?;
+        if is_superblock_group(group) {
+            Ok(1 + self.descriptor_table_blocks)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Validate one group number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    fn validate_group(&self, group: u32) -> std::result::Result<(), GeometryError> {
+        if group >= self.groups {
+            return Err(GeometryError::InvalidGroup {
+                group,
+                groups: self.groups,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A builder for one [`Geometry`].
+///
+/// The constructor takes the image size in bytes.
+/// Each setter takes `&mut self` and returns `&mut Self`.
+/// The last call to one setter wins.
+/// The [`GeometryBuilder::build`] method validates every value and
+/// takes `&self`, so the builder stays usable after a build.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GeometryBuilder {
+    total_bytes: u64,
+    block_size: BlockSize,
+    inode_size: InodeSize,
+}
+
+impl GeometryBuilder {
+    /// Create a builder for an image with `total_bytes` bytes.
+    ///
+    /// The default block size is 4096 bytes.
+    /// The default inode size is 256 bytes.
+    #[must_use]
+    pub fn new(total_bytes: u64) -> Self {
+        Self {
+            total_bytes,
+            block_size: BlockSize::default(),
+            inode_size: InodeSize::default(),
+        }
+    }
+
+    /// Set the block size.
+    ///
+    /// The default is [`BlockSize::Size4096`].
+    /// The last call wins.
+    pub fn block_size(&mut self, block_size: BlockSize) -> &mut Self {
+        self.block_size = block_size;
+        self
+    }
+
+    /// Set the inode size.
+    ///
+    /// The default is [`InodeSize::Size256`].
+    /// The last call wins.
+    /// The [`GeometryBuilder::build`] method rejects an inode size
+    /// larger than the block size.
+    pub fn inode_size(&mut self, inode_size: InodeSize) -> &mut Self {
+        self.inode_size = inode_size;
+        self
+    }
+
+    /// Build the geometry for the image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::UnsupportedBlockSize`] when the block size is
+    /// larger than 4096 bytes.
+    /// Returns [`GeometryError::InodeSizeTooLarge`] when the inode size is larger
+    /// than the block size.
+    /// Returns [`GeometryError::SizeTooSmall`] when the size is below one block group.
+    /// Returns [`GeometryError::InvalidSize`] when the size is not a multiple of
+    /// one block group.
+    /// Returns [`GeometryError::SizeTooLarge`] when the size needs more than 32-bit
+    /// block numbers.
+    /// Returns [`GeometryError::MetadataTooLarge`] when the group metadata fills
+    /// one whole group.
+    pub fn build(&self) -> std::result::Result<Geometry, GeometryError> {
+        if self.block_size.bytes() > BlockSize::Size4096.bytes() {
+            return Err(GeometryError::UnsupportedBlockSize(self.block_size.bytes()));
+        }
+        if u32::from(self.inode_size.bytes()) > self.block_size.bytes() {
+            return Err(GeometryError::InodeSizeTooLarge {
+                inode_size: self.inode_size.bytes(),
+                block_size: self.block_size.bytes(),
+            });
+        }
+        let block_bytes = u64::from(self.block_size.bytes());
+        let blocks_per_group = 8 * block_bytes;
+        let group_bytes = blocks_per_group * block_bytes;
+        if self.total_bytes < group_bytes {
+            return Err(GeometryError::SizeTooSmall(self.total_bytes));
+        }
+        if !self.total_bytes.is_multiple_of(group_bytes) {
+            return Err(GeometryError::InvalidSize(self.total_bytes));
+        }
+        let blocks = u32::try_from(self.total_bytes / block_bytes)
+            .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+        let groups = blocks
+            / u32::try_from(blocks_per_group)
+                .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+        let inodes_per_group = Geometry::expected_inodes_per_group(self.block_size);
+        let inodes = groups
+            .checked_mul(inodes_per_group)
+            .ok_or(GeometryError::SizeTooLarge(self.total_bytes))?;
+        let descriptor_bytes = u64::from(groups) * u64::from(GROUP_DESCRIPTOR_SIZE);
+        let descriptor_table_blocks = u32::try_from(descriptor_bytes.div_ceil(block_bytes))
+            .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+        let inode_table_blocks =
+            u64::from(inodes_per_group) * u64::from(self.inode_size.bytes()) / block_bytes;
+        // Metadata within one group excludes the boot block counted by
+        // `group_start_block` through `first_data_block`.
+        let metadata_blocks = 1 + u64::from(descriptor_table_blocks) + 2 + inode_table_blocks;
+        if metadata_blocks >= blocks_per_group {
+            return Err(GeometryError::MetadataTooLarge {
+                metadata_blocks: u32::try_from(metadata_blocks).unwrap_or(u32::MAX),
+                blocks_per_group: u32::try_from(blocks_per_group).unwrap_or(u32::MAX),
+            });
+        }
+        let stored_inode_table_blocks = u32::try_from(inode_table_blocks)
+            .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+        Ok(Geometry {
+            blocks,
+            groups,
+            inodes,
+            inodes_per_group,
+            inode_table_blocks: stored_inode_table_blocks,
+            descriptor_table_blocks,
+            block_size: self.block_size,
+            inode_size: self.inode_size,
+        })
+    }
+}
+
+/// Return true when group `group` holds a superblock.
+///
+/// Group 0 holds the primary superblock. Group 1 holds a backup. A group
+/// holds a backup when its number is a power of 3, 5, or 7. The public
+/// entry point is [`Geometry::has_superblock`]; this helper is the one
+/// implementation behind it.
+fn is_superblock_group(group: u32) -> bool {
+    group <= 1 || is_power(group, 3) || is_power(group, 5) || is_power(group, 7)
+}
+
+/// Return true when the group number is a positive power of `base`.
+fn is_power(group: u32, base: u32) -> bool {
+    if group == 0 {
+        return false;
+    }
+    let mut rest = group;
+    while rest.is_multiple_of(base) {
+        rest /= base;
+    }
+    rest == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Geometry, GeometryBuilder, GeometryError};
+    use crate::spec::{BlockSize, GROUP_SIZE, INODES_PER_GROUP, InodeSize};
+
+    fn geometry(total_bytes: u64) -> std::result::Result<Geometry, GeometryError> {
+        GeometryBuilder::new(total_bytes).build()
+    }
+
+    fn group_bytes(block_size: BlockSize) -> u64 {
+        let bytes = u64::from(block_size.bytes());
+        8 * bytes * bytes
+    }
+
+    #[test]
+    fn the_builder_defaults_to_the_supported_spec() -> std::result::Result<(), GeometryError> {
+        let geometry = geometry(GROUP_SIZE)?;
+        assert_eq!(geometry.block_size(), BlockSize::Size4096);
+        assert_eq!(geometry.inode_size(), InodeSize::Size256);
+        Ok(())
+    }
+
+    #[test]
+    fn every_supported_block_size_builds_a_geometry() -> std::result::Result<(), GeometryError> {
+        for block_size in [
+            BlockSize::Size1024,
+            BlockSize::Size2048,
+            BlockSize::Size4096,
+        ] {
+            let geometry = GeometryBuilder::new(group_bytes(block_size))
+                .block_size(block_size)
+                .build()?;
+            assert_eq!(geometry.block_size(), block_size);
+            assert_eq!(geometry.blocks(), 8 * block_size.bytes());
+            assert_eq!(geometry.groups(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_inode_size_builds_at_the_default_block_size() -> std::result::Result<(), GeometryError>
+    {
+        for inode_size in [
+            InodeSize::Size128,
+            InodeSize::Size256,
+            InodeSize::Size512,
+            InodeSize::Size1024,
+            InodeSize::Size2048,
+            InodeSize::Size4096,
+        ] {
+            let geometry = GeometryBuilder::new(GROUP_SIZE)
+                .inode_size(inode_size)
+                .build()?;
+            assert_eq!(geometry.inode_size(), inode_size);
+            assert_eq!(geometry.inodes_per_group(), INODES_PER_GROUP);
+            assert_eq!(
+                geometry.inode_table_blocks(),
+                INODES_PER_GROUP * u32::from(inode_size.bytes()) / 4096
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_builder_blocks_an_inode_larger_than_the_block() {
+        let result = GeometryBuilder::new(group_bytes(BlockSize::Size1024))
+            .block_size(BlockSize::Size1024)
+            .inode_size(InodeSize::Size2048)
+            .build();
+        assert!(matches!(
+            result,
+            Err(GeometryError::InodeSizeTooLarge {
+                inode_size: 2048,
+                block_size: 1024
+            })
+        ));
+    }
+
+    #[test]
+    fn the_builder_blocks_metadata_that_fills_a_group() {
+        let result = GeometryBuilder::new(262_145 * group_bytes(BlockSize::Size1024))
+            .block_size(BlockSize::Size1024)
+            .build();
+        assert!(matches!(
+            result,
+            Err(GeometryError::MetadataTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn the_largest_supported_sizes_do_not_overflow() -> std::result::Result<(), GeometryError> {
+        let geometry = GeometryBuilder::new(GROUP_SIZE)
+            .block_size(BlockSize::Size4096)
+            .inode_size(InodeSize::Size4096)
+            .build()?;
+        assert_eq!(geometry.inode_table_blocks(), 8192);
+        assert_eq!(geometry.data_start_block(0)?, 8196);
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_inode_size_call_wins() -> std::result::Result<(), GeometryError> {
+        let geometry = GeometryBuilder::new(GROUP_SIZE)
+            .inode_size(InodeSize::Size128)
+            .inode_size(InodeSize::Size256)
+            .build()?;
+        assert_eq!(geometry.inode_size(), InodeSize::Size256);
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_block_size_call_wins() -> std::result::Result<(), GeometryError> {
+        let geometry = GeometryBuilder::new(GROUP_SIZE)
+            .block_size(BlockSize::Size1024)
+            .block_size(BlockSize::Size4096)
+            .build()?;
+        assert_eq!(geometry.block_size(), BlockSize::Size4096);
+        Ok(())
+    }
+
+    #[test]
+    fn one_group_geometry_counts_blocks_groups_and_inodes() -> std::result::Result<(), GeometryError>
+    {
+        let geometry = geometry(GROUP_SIZE)?;
+        assert_eq!(geometry.blocks(), 32768);
+        assert_eq!(geometry.groups(), 1);
+        assert_eq!(geometry.inodes(), INODES_PER_GROUP);
+        assert_eq!(geometry.descriptor_table_blocks(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn group_zero_layout_places_metadata_before_data() -> std::result::Result<(), GeometryError> {
+        let geometry = geometry(GROUP_SIZE)?;
+        assert_eq!(geometry.superblock_block(0)?, Some(0));
+        assert_eq!(geometry.descriptor_table_block(0)?, Some(1));
+        assert_eq!(geometry.block_bitmap_block(0)?, 2);
+        assert_eq!(geometry.inode_bitmap_block(0)?, 3);
+        assert_eq!(geometry.inode_table_block(0)?, 4);
+        assert_eq!(
+            geometry.data_start_block(0)?,
+            4 + geometry.inode_table_blocks()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_1024_byte_block_layout_puts_the_superblock_in_block_one()
+    -> std::result::Result<(), GeometryError> {
+        let geometry = GeometryBuilder::new(group_bytes(BlockSize::Size1024))
+            .block_size(BlockSize::Size1024)
+            .build()?;
+        assert_eq!(geometry.first_data_block(), 1);
+        assert_eq!(geometry.superblock_block(0)?, Some(1));
+        assert_eq!(geometry.descriptor_table_block(0)?, Some(2));
+        assert_eq!(geometry.block_bitmap_block(0)?, 3);
+        assert_eq!(geometry.inode_bitmap_block(0)?, 4);
+        assert_eq!(geometry.inode_table_block(0)?, 5);
+        assert_eq!(geometry.data_start_block(0)?, 133);
+        Ok(())
+    }
+
+    #[test]
+    fn group_one_holds_a_superblock_backup() -> std::result::Result<(), GeometryError> {
+        let geometry = geometry(2 * GROUP_SIZE)?;
+        assert_eq!(geometry.superblock_block(1)?, Some(32768));
+        assert_eq!(geometry.descriptor_table_block(1)?, Some(32769));
+        assert_eq!(geometry.block_bitmap_block(1)?, 32770);
+        Ok(())
+    }
+
+    #[test]
+    fn group_two_holds_no_superblock() -> std::result::Result<(), GeometryError> {
+        let geometry = geometry(3 * GROUP_SIZE)?;
+        assert_eq!(geometry.superblock_block(2)?, None);
+        assert_eq!(geometry.descriptor_table_block(2)?, None);
+        assert_eq!(geometry.block_bitmap_block(2)?, 65536);
+        assert_eq!(geometry.inode_bitmap_block(2)?, 65537);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_superblock_groups_follow_the_power_rule() -> std::result::Result<(), GeometryError> {
+        let geometry = geometry(128 * GROUP_SIZE)?;
+        for group in [0, 1, 3, 5, 7, 9, 25, 27, 49, 125] {
+            assert!(
+                geometry.has_superblock(group)?,
+                "group {group} must hold a superblock"
+            );
+        }
+        for group in [2, 4, 6, 8, 10, 12, 24, 26] {
+            assert!(
+                !geometry.has_superblock(group)?,
+                "group {group} must hold no superblock"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_below_one_group_is_too_small() {
+        let result = geometry(GROUP_SIZE - 1);
+        assert!(matches!(result, Err(GeometryError::SizeTooSmall(_))));
+    }
+
+    #[test]
+    fn a_size_off_the_group_boundary_is_invalid() {
+        let result = geometry(GROUP_SIZE + 4096);
+        assert!(matches!(result, Err(GeometryError::InvalidSize(_))));
+    }
+
+    #[test]
+    fn a_size_past_the_block_limit_is_too_large() {
+        let result = geometry((u64::from(u32::MAX) + 1) * GROUP_SIZE);
+        assert!(matches!(result, Err(GeometryError::SizeTooLarge(_))));
+    }
+
+    #[test]
+    fn a_group_past_the_image_end_is_invalid() -> std::result::Result<(), GeometryError> {
+        let geometry = geometry(GROUP_SIZE)?;
+        let result = geometry.block_bitmap_block(1);
+        assert!(matches!(result, Err(GeometryError::InvalidGroup { .. })));
+        Ok(())
+    }
+    #[test]
+    fn the_builder_blocks_a_block_size_larger_than_4096() {
+        let result = GeometryBuilder::new(group_bytes(BlockSize::Size8192))
+            .block_size(BlockSize::Size8192)
+            .build();
+        assert!(matches!(
+            result,
+            Err(GeometryError::UnsupportedBlockSize(8192))
+        ));
+    }
+
+    #[test]
+    fn a_1024_byte_block_groups_start_after_the_boot_block()
+    -> std::result::Result<(), GeometryError> {
+        let geometry = GeometryBuilder::new(2 * group_bytes(BlockSize::Size1024))
+            .block_size(BlockSize::Size1024)
+            .build()?;
+        assert_eq!(geometry.first_data_block(), 1);
+        assert_eq!(geometry.group_start_block(0)?, 1);
+        assert_eq!(geometry.group_start_block(1)?, 8193);
+        assert_eq!(geometry.superblock_block(0)?, Some(1));
+        assert_eq!(geometry.superblock_block(1)?, Some(8193));
+        assert_eq!(geometry.data_start_block(0)?, 133);
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_error_messages_match_the_exact_text() {
+        assert_eq!(
+            GeometryError::SizeTooLarge(1024).to_string(),
+            "the size `1024` in bytes is larger than the 32-bit block limit"
+        );
+        assert_eq!(
+            GeometryError::InodeSizeTooLarge {
+                inode_size: 2048,
+                block_size: 1024,
+            }
+            .to_string(),
+            "the inode size `2048` in bytes is larger than the block size `1024` in bytes"
+        );
+        assert_eq!(
+            GeometryError::InvalidGroup {
+                group: 3,
+                groups: 3,
+            }
+            .to_string(),
+            "the block group `3` is not less than the group count `3`"
+        );
+        assert_eq!(
+            GeometryError::UnsupportedBlockSize(8192).code(),
+            "ext4.geometry.unsupported_block_size"
+        );
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<GeometryError>();
+    }
+
+    #[test]
+    fn the_builder_is_reusable_after_build() -> std::result::Result<(), GeometryError> {
+        let mut builder = GeometryBuilder::new(GROUP_SIZE);
+        let first = builder.build()?;
+        assert_eq!(first.block_size(), BlockSize::Size4096);
+        builder.block_size(BlockSize::Size1024);
+        let second = builder.build()?;
+        assert_eq!(second.block_size(), BlockSize::Size1024);
+        assert_eq!(first.block_size(), BlockSize::Size4096);
+        assert_eq!(builder.build()?, second);
+        Ok(())
+    }
+}
