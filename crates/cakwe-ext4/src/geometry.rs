@@ -61,6 +61,10 @@ pub enum GeometryError {
         blocks_per_group: u32,
     },
 
+    /// The group count is outside this subset.
+    #[error("the group count `{0}` is not supported")]
+    UnsupportedGroupCount(u32),
+
     /// The block group number has no group.
     #[error("the block group `{group}` is not less than the group count `{groups}`")]
     InvalidGroup {
@@ -82,6 +86,7 @@ impl GeometryError {
             Self::InvalidSize(_) => "ext4.geometry.invalid_size",
             Self::SizeTooLarge(_) => "ext4.geometry.size_too_large",
             Self::MetadataTooLarge { .. } => "ext4.geometry.metadata_too_large",
+            Self::UnsupportedGroupCount(_) => "ext4.geometry.unsupported_group_count",
             Self::InvalidGroup { .. } => "ext4.geometry.invalid_group",
         }
     }
@@ -181,7 +186,7 @@ impl Geometry {
 
     /// Return the number of blocks in one group.
     #[must_use]
-    fn blocks_per_group(&self) -> u32 {
+    pub fn blocks_per_group(&self) -> u32 {
         8 * self.block_size.bytes()
     }
 
@@ -193,6 +198,18 @@ impl Geometry {
     pub fn group_start_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
         self.validate_group(group)?;
         Ok(group * self.blocks_per_group() + self.first_data_block())
+    }
+
+    /// Return the valid block count of group `group`.
+    ///
+    /// The last group can hold fewer blocks than one full group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
+    pub fn blocks_in_group(&self, group: u32) -> std::result::Result<u32, GeometryError> {
+        let start = self.group_start_block(group)?;
+        Ok(self.blocks_per_group().min(self.blocks - start))
     }
 
     /// Return true when group `group` holds a superblock.
@@ -363,6 +380,8 @@ impl GeometryBuilder {
     /// one block group.
     /// Returns [`GeometryError::SizeTooLarge`] when the size needs more than 32-bit
     /// block numbers.
+    /// Returns [`GeometryError::UnsupportedGroupCount`] when the group count
+    /// is larger than 65536.
     /// Returns [`GeometryError::MetadataTooLarge`] when the group metadata fills
     /// one whole group.
     pub fn build(&self) -> std::result::Result<Geometry, GeometryError> {
@@ -389,6 +408,9 @@ impl GeometryBuilder {
         let groups = blocks
             / u32::try_from(blocks_per_group)
                 .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+        if groups > 65536 {
+            return Err(GeometryError::UnsupportedGroupCount(groups));
+        }
         let inodes_per_group = Geometry::expected_inodes_per_group(self.block_size);
         let inodes = groups
             .checked_mul(inodes_per_group)
@@ -523,13 +545,14 @@ mod tests {
     }
 
     #[test]
-    fn the_builder_blocks_metadata_that_fills_a_group() {
+    fn the_builder_blocks_a_group_count_that_would_fill_metadata() {
+        // The group-count limit fires before the metadata check.
         let result = GeometryBuilder::new(262_145 * group_bytes(BlockSize::Size1024))
             .block_size(BlockSize::Size1024)
             .build();
         assert!(matches!(
             result,
-            Err(GeometryError::MetadataTooLarge { .. })
+            Err(GeometryError::UnsupportedGroupCount(262_145))
         ));
     }
 
@@ -690,6 +713,8 @@ mod tests {
         assert_eq!(geometry.group_start_block(1)?, 8193);
         assert_eq!(geometry.superblock_block(0)?, Some(1));
         assert_eq!(geometry.superblock_block(1)?, Some(8193));
+        assert_eq!(geometry.blocks_in_group(0)?, 8192);
+        assert_eq!(geometry.blocks_in_group(1)?, 8191);
         assert_eq!(geometry.data_start_block(0)?, 133);
         Ok(())
     }
@@ -735,5 +760,15 @@ mod tests {
         assert_eq!(first.block_size(), BlockSize::Size4096);
         assert_eq!(builder.build()?, second);
         Ok(())
+    }
+    #[test]
+    fn the_builder_blocks_a_group_count_past_the_limit() {
+        let result = GeometryBuilder::new(65_537 * group_bytes(BlockSize::Size1024))
+            .block_size(BlockSize::Size1024)
+            .build();
+        assert!(matches!(
+            result,
+            Err(GeometryError::UnsupportedGroupCount(65_537))
+        ));
     }
 }
