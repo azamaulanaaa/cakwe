@@ -1,30 +1,36 @@
 //! Progress events for `cakwe` work.
 //!
 //! The crates that do slow work emit events. The sink receives each event.
-//! The sink must not panic. The sink must not block for long. A sink may
-//! drop an event. The work always uses a no-op sink by default.
+//! A sink may drop an event. Text payload fields are plain `String`
+//! values by design. The crate stays dependency-free and opaque to sinks.
 //!
-//! # Example
+//! # Examples
 //!
 //! ```rust
 //! use std::sync::{Arc, Mutex};
 //!
 //! use cakwe_progress::{Progress, ProgressEvent};
 //!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let seen = Arc::new(Mutex::new(Vec::new()));
 //! let sink_seen = seen.clone();
-//! let progress = Progress::from_fn(move |event| {
-//!     if let Ok(mut events) = sink_seen.lock() {
-//!         events.push(event.clone());
-//!     }
+//! let progress = Progress::from_closure(move |event| {
+//!     sink_seen
+//!         .lock()
+//!         .expect("progress sink lock poisoned")
+//!         .push(event.clone());
 //! });
 //! progress.report(&ProgressEvent::PullStarted {
 //!     reference: "alpine:3.20".to_owned(),
 //! });
 //!
-//! if let Ok(events) = seen.lock() {
-//!     assert_eq!(events.len(), 1);
-//! }
+//! let count = match seen.lock() {
+//!     Ok(events) => events.len(),
+//!     Err(_) => return Err("progress sink lock poisoned".into()),
+//! };
+//! assert_eq!(count, 1);
+//! # Ok(())
+//! # }
 //! ```
 
 use std::sync::Arc;
@@ -34,18 +40,32 @@ use std::time::{Duration, Instant};
 ///
 /// # Contract
 ///
-/// [`Progress::report`] calls the receiver on the work thread.
-/// The receiver must not panic. The receiver must not block for long.
-/// The receiver may ignore an event.
+/// [`Progress::report`] may call the receiver concurrently from
+/// multiple threads. The receiver must synchronize its own state.
+/// The receiver must not block for long. The receiver may ignore
+/// an event. No ordering guarantee exists across concurrent calls.
+/// Reporting is infallible by design. This crate does no I/O on
+/// the reporting path. The sink owns the failure policy for its
+/// own writes.
+///
+/// # Panics
+///
+/// A panic in the receiver propagates to the [`Progress::report`]
+/// caller. This crate does not catch it.
 pub trait ProgressSink: Send + Sync + 'static {
     /// Receive one progress event.
-    fn progress(&self, event: &ProgressEvent);
+    ///
+    /// # Panics
+    ///
+    /// The receiver may panic. A panic propagates to the
+    /// [`Progress::report`] caller.
+    fn report(&self, event: &ProgressEvent);
 }
 
 /// A cloneable handle to one progress sink.
 ///
 /// Clone the handle to share one sink across threads and stages.
-/// The default handle drops every event.
+/// Use [`Progress::noop`] for a handle that drops every event.
 #[derive(Clone)]
 pub struct Progress {
     sink: Arc<dyn ProgressSink>,
@@ -57,14 +77,9 @@ impl std::fmt::Debug for Progress {
     }
 }
 
-impl Default for Progress {
-    fn default() -> Self {
-        Self::new(NoopSink)
-    }
-}
-
 impl Progress {
     /// Create a handle for `sink`.
+    #[must_use]
     pub fn new<S>(sink: S) -> Self
     where
         S: ProgressSink,
@@ -75,21 +90,33 @@ impl Progress {
     }
 
     /// Create a handle for a closure.
-    pub fn from_fn<F>(function: F) -> Self
+    ///
+    /// The closure receives each event.
+    #[must_use]
+    pub fn from_closure<F>(closure: F) -> Self
     where
         F: Fn(&ProgressEvent) + Send + Sync + 'static,
     {
-        Self::new(ClosureSink(function))
+        Self::new(ClosureSink(closure))
     }
 
     /// Create a handle that drops every event.
+    #[must_use]
     pub fn noop() -> Self {
-        Self::default()
+        Self::new(NoopSink)
     }
 
     /// Send `event` to the sink.
+    ///
+    /// Reporting is infallible by design. This crate does no I/O.
+    /// The sink owns the failure policy for its own writes.
+    ///
+    /// # Panics
+    ///
+    /// A panic in the sink propagates to the caller. This crate
+    /// does not catch it.
     pub fn report(&self, event: &ProgressEvent) {
-        self.sink.progress(event);
+        self.sink.report(event);
     }
 }
 
@@ -98,30 +125,31 @@ impl Progress {
 struct NoopSink;
 
 impl ProgressSink for NoopSink {
-    fn progress(&self, _event: &ProgressEvent) {}
+    fn report(&self, _event: &ProgressEvent) {}
 }
 
-/// The byte step for periodic snapshot progress reports.
+/// The byte step for periodic progress reports.
 ///
 /// A report is due after this many new bytes. The value is 16 MiB.
-pub const SNAPSHOT_PROGRESS_STEP_BYTES: u64 = 16 * 1024 * 1024;
+pub const PROGRESS_STEP_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The time step for periodic snapshot progress reports.
+/// The time step for periodic progress reports.
 ///
 /// A report is due after this time interval. The value is one second.
-pub const SNAPSHOT_PROGRESS_STEP_INTERVAL: Duration = Duration::from_secs(1);
+pub const PROGRESS_STEP_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The gate for periodic snapshot progress reports.
+/// The gate for periodic progress reports.
 ///
 /// The gate reports progress after a byte step or a time step.
 /// The byte step bounds the line count for a fast transfer.
 /// The time step bounds the silence for a slow transfer.
-/// A small snapshot reports no periodic progress. The start report
+/// A small transfer reports no periodic progress. The start report
 /// and the finish report still show.
 /// The gate does not detect the finish. The caller suppresses a
 /// progress report at the total. The finish report follows.
-#[derive(Debug)]
-pub struct SnapshotProgressThrottle {
+/// The time step counts from construction or the last report.
+#[derive(Clone, Debug)]
+pub struct ProgressThrottle {
     /// The byte step for one report.
     step_bytes: u64,
     /// The time step for one report.
@@ -132,22 +160,24 @@ pub struct SnapshotProgressThrottle {
     last_reported_at: Instant,
 }
 
-impl SnapshotProgressThrottle {
+impl ProgressThrottle {
     /// Create a gate with the default steps.
+    #[must_use]
     pub fn new() -> Self {
-        Self::with_steps(
-            SNAPSHOT_PROGRESS_STEP_BYTES,
-            SNAPSHOT_PROGRESS_STEP_INTERVAL,
-        )
+        Self::new_with_steps_at(PROGRESS_STEP_BYTES, PROGRESS_STEP_INTERVAL, Instant::now())
     }
 
     /// Create a gate with one byte step and one time step.
-    pub(crate) fn with_steps(step_bytes: u64, step_interval: Duration) -> Self {
+    pub(crate) fn new_with_steps_at(
+        step_bytes: u64,
+        step_interval: Duration,
+        now: Instant,
+    ) -> Self {
         Self {
             step_bytes,
             step_interval,
             last_done_bytes: 0,
-            last_reported_at: Instant::now(),
+            last_reported_at: now,
         }
     }
 
@@ -155,15 +185,24 @@ impl SnapshotProgressThrottle {
     ///
     /// The gate records a report when the gate returns `true`.
     /// The gate returns `false` when `done_bytes` does not grow.
+    /// The time step counts from construction or the last report.
+    #[must_use]
     pub fn should_report(&mut self, done_bytes: u64) -> bool {
+        self.should_report_at(done_bytes, Instant::now())
+    }
+
+    /// Return `true` when a report is due for `done_bytes` at `now`.
+    fn should_report_at(&mut self, done_bytes: u64, now: Instant) -> bool {
         if done_bytes <= self.last_done_bytes {
             return false;
         }
         let bytes_due = done_bytes - self.last_done_bytes >= self.step_bytes;
-        let time_due = self.last_reported_at.elapsed() >= self.step_interval;
+        let time_due = now
+            .checked_duration_since(self.last_reported_at)
+            .is_some_and(|elapsed| elapsed >= self.step_interval);
         if bytes_due || time_due {
             self.last_done_bytes = done_bytes;
-            self.last_reported_at = Instant::now();
+            self.last_reported_at = now;
             true
         } else {
             false
@@ -171,8 +210,7 @@ impl SnapshotProgressThrottle {
     }
 }
 
-impl Default for SnapshotProgressThrottle {
-    /// Create a gate with the default steps.
+impl Default for ProgressThrottle {
     fn default() -> Self {
         Self::new()
     }
@@ -185,13 +223,13 @@ impl<F> ProgressSink for ClosureSink<F>
 where
     F: Fn(&ProgressEvent) + Send + Sync + 'static,
 {
-    fn progress(&self, event: &ProgressEvent) {
+    fn report(&self, event: &ProgressEvent) {
         (self.0)(event);
     }
 }
 
 /// One progress step in a pull, a rootfs build, or a cache step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ProgressEvent {
     /// The pull starts. `reference` is the normalized image reference.
@@ -221,7 +259,7 @@ pub enum ProgressEvent {
         /// The compressed layer digest in OCI text form.
         digest: String,
         /// The compressed layer size in bytes.
-        size: u64,
+        total_bytes: u64,
     },
 
     /// The download of one layer made progress.
@@ -247,7 +285,7 @@ pub enum ProgressEvent {
         /// The compressed layer digest in OCI text form.
         digest: String,
         /// The compressed layer size in bytes.
-        size: u64,
+        total_bytes: u64,
         /// The time the download took.
         elapsed: Duration,
     },
@@ -261,7 +299,7 @@ pub enum ProgressEvent {
         /// The compressed layer digest in OCI text form.
         digest: String,
         /// The compressed layer size in bytes.
-        size: u64,
+        total_bytes: u64,
     },
 
     /// The pull ends. The manifest and all layers are in the store.
@@ -271,9 +309,9 @@ pub enum ProgressEvent {
         /// The platform manifest digest in OCI text form.
         manifest_digest: String,
         /// The number of layers that this pull downloaded.
-        downloaded: usize,
+        downloaded_layers: usize,
         /// The number of layers that were already in the store.
-        cached: usize,
+        cached_layers: usize,
         /// The manifest was in the store before this pull started.
         image_existed: bool,
     },
@@ -426,18 +464,26 @@ pub enum ProgressEvent {
     },
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<Progress>();
+    assert_send_sync::<ProgressEvent>();
+    assert_send_sync::<ProgressThrottle>();
+    assert_send_sync::<dyn ProgressSink>();
+};
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{Progress, ProgressEvent, SnapshotProgressThrottle};
+    use super::{Progress, ProgressEvent, ProgressThrottle};
 
     #[test]
     fn a_closure_receives_each_event() -> Result<(), Box<dyn std::error::Error>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = seen.clone();
-        let progress = Progress::from_fn(move |event| {
+        let progress = Progress::from_closure(move |event| {
             if let Ok(mut events) = recorded.lock() {
                 events.push(event.clone());
             }
@@ -459,37 +505,116 @@ mod tests {
     }
 
     #[test]
-    fn the_default_progress_drops_each_event() {
-        let progress = Progress::default();
-        progress.report(&ProgressEvent::PullStarted {
-            reference: "alpine:3.20".to_owned(),
-        });
-    }
-
-    #[test]
     fn throttle_reports_after_the_byte_step() {
-        let mut throttle = SnapshotProgressThrottle::with_steps(1024, Duration::from_secs(3600));
+        let baseline = Instant::now();
+        let mut throttle =
+            ProgressThrottle::new_with_steps_at(1024, Duration::from_secs(3600), baseline);
 
-        assert!(!throttle.should_report(512), "512 bytes must not report");
-        assert!(throttle.should_report(1024), "1024 bytes must report");
-        assert!(!throttle.should_report(1025), "one byte must not report");
-        assert!(throttle.should_report(2048), "2048 bytes must report");
+        assert!(
+            !throttle.should_report_at(512, baseline),
+            "512 bytes must not report"
+        );
+        assert!(
+            throttle.should_report_at(1024, baseline),
+            "1024 bytes must report"
+        );
+        assert!(
+            !throttle.should_report_at(1025, baseline),
+            "one byte must not report"
+        );
+        assert!(
+            throttle.should_report_at(2048, baseline),
+            "2048 bytes must report"
+        );
     }
 
     #[test]
     fn throttle_reports_after_the_time_step() {
-        let mut throttle = SnapshotProgressThrottle::with_steps(u64::MAX, Duration::ZERO);
+        let baseline = Instant::now();
+        let mut throttle = ProgressThrottle::new_with_steps_at(u64::MAX, Duration::ZERO, baseline);
 
-        assert!(throttle.should_report(1), "one byte must report");
-        assert!(!throttle.should_report(1), "no growth must not report");
-        assert!(throttle.should_report(2), "new growth must report");
+        assert!(
+            throttle.should_report_at(1, baseline),
+            "one byte must report"
+        );
+        assert!(
+            !throttle.should_report_at(1, baseline),
+            "no growth must not report"
+        );
+        assert!(
+            throttle.should_report_at(2, baseline),
+            "new growth must report"
+        );
+    }
+
+    #[test]
+    fn throttle_reports_at_the_fabricated_time_step() {
+        let baseline = Instant::now();
+        let step = Duration::from_secs(10);
+        let mut throttle = ProgressThrottle::new_with_steps_at(u64::MAX, step, baseline);
+
+        assert!(
+            !throttle.should_report_at(1, baseline + step - Duration::from_nanos(1)),
+            "below the time step must not report"
+        );
+        assert!(
+            throttle.should_report_at(1, baseline + step),
+            "at the time step must report"
+        );
+    }
+
+    #[test]
+    fn throttle_never_reports_a_regression() {
+        let baseline = Instant::now();
+        let later = baseline + Duration::from_secs(3600);
+        let mut throttle = ProgressThrottle::new_with_steps_at(1024, Duration::ZERO, baseline);
+
+        assert!(
+            throttle.should_report_at(2048, baseline),
+            "growth past the byte step must report"
+        );
+        assert!(
+            !throttle.should_report_at(1024, later),
+            "a regression must not report even when time is due"
+        );
+        assert!(
+            !throttle.should_report_at(2048, later),
+            "no growth must not report"
+        );
+    }
+
+    #[test]
+    fn throttle_first_zero_call_never_reports() {
+        let baseline = Instant::now();
+        let mut throttle = ProgressThrottle::new_with_steps_at(1024, Duration::ZERO, baseline);
+
+        assert!(
+            !throttle.should_report_at(0, baseline + Duration::from_secs(3600)),
+            "a first call at zero bytes must not report"
+        );
+    }
+
+    #[test]
+    fn throttle_accepts_the_maximum_byte_count() {
+        let baseline = Instant::now();
+        let mut throttle =
+            ProgressThrottle::new_with_steps_at(1024, Duration::from_secs(3600), baseline);
+
+        assert!(
+            throttle.should_report_at(u64::MAX, baseline),
+            "the maximum byte count must report"
+        );
+        assert!(
+            !throttle.should_report_at(u64::MAX, baseline),
+            "no growth at the maximum must not report"
+        );
     }
 
     #[test]
     fn clones_share_one_sink() -> Result<(), Box<dyn std::error::Error>> {
         let seen = Arc::new(Mutex::new(0_u32));
         let counted = seen.clone();
-        let progress = Progress::from_fn(move |_event| {
+        let progress = Progress::from_closure(move |_event| {
             if let Ok(mut count) = counted.lock() {
                 *count += 1;
             }

@@ -94,7 +94,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cakwe_core::{HostDiskUsage, JobReport, MountStepReport, StepReport};
-use cakwe_progress::{Progress, ProgressEvent, SnapshotProgressThrottle};
+use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use tracing::Span;
 use tracing_subscriber::filter::Filtered;
 use tracing_subscriber::fmt::MakeWriter;
@@ -993,14 +993,14 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             index,
             total,
             digest,
-            size,
+            total_bytes,
         } => tracing::info!(
             name: "progress", target: UI_TARGET, parent: parent,
             progress_kind = "layer_download_started",
             index = u64::try_from(*index).unwrap_or(u64::MAX),
             total = u64::try_from(*total).unwrap_or(u64::MAX),
             digest = %sanitize(digest),
-            size_bytes = size,
+            size_bytes = total_bytes,
             "progress"
         ),
         ProgressEvent::LayerDownloadProgress {
@@ -1023,7 +1023,7 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             index,
             total,
             digest,
-            size,
+            total_bytes,
             elapsed,
         } => tracing::info!(
             name: "progress", target: UI_TARGET, parent: parent,
@@ -1031,7 +1031,7 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             index = u64::try_from(*index).unwrap_or(u64::MAX),
             total = u64::try_from(*total).unwrap_or(u64::MAX),
             digest = %sanitize(digest),
-            size_bytes = size,
+            size_bytes = total_bytes,
             elapsed_ms = duration_ms(*elapsed),
             "progress"
         ),
@@ -1039,29 +1039,29 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             index,
             total,
             digest,
-            size,
+            total_bytes,
         } => tracing::info!(
             name: "progress", target: UI_TARGET, parent: parent,
             progress_kind = "layer_cached",
             index = u64::try_from(*index).unwrap_or(u64::MAX),
             total = u64::try_from(*total).unwrap_or(u64::MAX),
             digest = %sanitize(digest),
-            size_bytes = size,
+            size_bytes = total_bytes,
             "progress"
         ),
         ProgressEvent::PullFinished {
             reference,
             manifest_digest,
-            downloaded,
-            cached,
+            downloaded_layers,
+            cached_layers,
             image_existed,
         } => tracing::info!(
             name: "progress", target: UI_TARGET, parent: parent,
             progress_kind = "pull_finished",
             reference = %sanitize(reference),
             manifest_digest = %sanitize(manifest_digest),
-            downloaded = u64::try_from(*downloaded).unwrap_or(u64::MAX),
-            cached = u64::try_from(*cached).unwrap_or(u64::MAX),
+            downloaded = u64::try_from(*downloaded_layers).unwrap_or(u64::MAX),
+            cached = u64::try_from(*cached_layers).unwrap_or(u64::MAX),
             image_existed = image_existed,
             "progress"
         ),
@@ -1238,7 +1238,7 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
 /// The caller passes the run span for events in callback closures.
 /// The sink passes the span as the parent of each event.
 pub(crate) fn progress_sink(parent: Option<Span>) -> Progress {
-    Progress::from_fn(move |event| emit_progress(event, parent.as_ref()))
+    Progress::from_closure(move |event| emit_progress(event, parent.as_ref()))
 }
 
 /// The gate state for periodic server progress logs.
@@ -1247,7 +1247,7 @@ pub(crate) struct ProgressLogState {
     /// The stage key of the last byte progress event.
     stage: String,
     /// The byte and time gate for periodic reports.
-    throttle: SnapshotProgressThrottle,
+    throttle: ProgressThrottle,
 }
 
 impl ProgressLogState {
@@ -1255,7 +1255,7 @@ impl ProgressLogState {
     pub(crate) fn new() -> Self {
         Self {
             stage: String::new(),
-            throttle: SnapshotProgressThrottle::new(),
+            throttle: ProgressThrottle::new(),
         }
     }
 }
@@ -1300,7 +1300,7 @@ pub(crate) fn emit_server_progress(
     };
     if progress_is_boundary(event) {
         state.stage = String::new();
-        state.throttle = SnapshotProgressThrottle::new();
+        state.throttle = ProgressThrottle::new();
         emit_progress(event, parent);
         return;
     }
@@ -1313,7 +1313,7 @@ pub(crate) fn emit_server_progress(
     let key = progress_stage_key(event);
     if state.stage != key {
         state.stage = key;
-        state.throttle = SnapshotProgressThrottle::new();
+        state.throttle = ProgressThrottle::new();
     }
     if state.throttle.should_report(done) {
         emit_progress(event, parent);
@@ -2281,7 +2281,7 @@ mod tests {
                     digest:
                         "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                             .to_owned(),
-                    size: 10,
+                    total_bytes: 10,
                     elapsed: Duration::ZERO,
                 },
                 None,

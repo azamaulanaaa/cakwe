@@ -13,7 +13,7 @@ workspace = true
 cakwe-ext4.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 imago = { version = "0.2.6", default-features = false, features = ["sync"] }
-cakwe-progress = { path = "../cakwe-progress" }
+cakwe-progress.workspace = true
 cakwe-store.workspace = true
 ruzstd = "0.9"
 sha2 = "0.10"

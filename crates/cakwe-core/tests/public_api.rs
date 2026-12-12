@@ -19,7 +19,7 @@ struct CollectSink {
 }
 
 impl ProgressSink for CollectSink {
-    fn progress(&self, event: &ProgressEvent) {
+    fn report(&self, event: &ProgressEvent) {
         if let Ok(mut events) = self.events.lock() {
             events.push(event.clone());
         }

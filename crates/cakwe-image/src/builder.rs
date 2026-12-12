@@ -200,8 +200,8 @@ impl ImageBuilder {
         self.progress.report(&ProgressEvent::PullFinished {
             reference,
             manifest_digest: metadata.manifest_digest.to_string(),
-            downloaded,
-            cached,
+            downloaded_layers: downloaded,
+            cached_layers: cached,
             image_existed,
         });
 
@@ -228,7 +228,7 @@ impl ImageBuilder {
                 index,
                 total,
                 digest: layer.digest.to_string(),
-                size: layer.size,
+                total_bytes: layer.size,
             });
             return Ok(LayerOutcome::Cached);
         }
@@ -251,7 +251,7 @@ impl ImageBuilder {
             index,
             total,
             digest: digest.clone(),
-            size: layer.size,
+            total_bytes: layer.size,
         });
         let started = Instant::now();
         let writer = CountingWriter::new(
@@ -272,7 +272,7 @@ impl ImageBuilder {
             index,
             total,
             digest,
-            size: layer.size,
+            total_bytes: layer.size,
             elapsed: started.elapsed(),
         });
         Ok(())

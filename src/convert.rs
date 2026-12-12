@@ -516,7 +516,7 @@ steps:
         std::fs::write(base.path().join("fixtures/hello.txt"), "hello")?;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = seen.clone();
-        let progress = Progress::from_fn(move |event| {
+        let progress = Progress::from_closure(move |event| {
             if let Ok(mut events) = recorded.lock() {
                 events.push(event.clone());
             }

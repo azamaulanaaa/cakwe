@@ -8,7 +8,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use cakwe_progress::{ProgressEvent, SnapshotProgressThrottle};
+use cakwe_progress::{ProgressEvent, ProgressThrottle};
 use cakwe_proto::CakweClient;
 use cakwe_proto::pb;
 use tokio_stream::StreamExt;
@@ -542,7 +542,7 @@ fn job_request_stream(
                     event_parent.as_ref(),
                 );
                 let mut done_bytes = 0_u64;
-                let mut throttle = SnapshotProgressThrottle::new();
+                let mut throttle = ProgressThrottle::new();
                 let mut buffer = vec![0_u8; 64 * 1024];
                 loop {
                     match file.read(&mut buffer).await {

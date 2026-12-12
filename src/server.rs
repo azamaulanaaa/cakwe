@@ -17,7 +17,7 @@ use cakwe_core::{
     AdmissionPolicy, Cakwe as CoreCakwe, CancelToken, ImageId, Network, Progress, RunOptions,
     VolumeName,
 };
-use cakwe_progress::SnapshotProgressThrottle;
+use cakwe_progress::ProgressThrottle;
 use cakwe_proto::pb;
 use cakwe_proto::{Cakwe as CakweService, CakweServer};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
@@ -756,7 +756,7 @@ impl CakweService for Service {
         let mut files: HashMap<String, tokio::fs::File> = HashMap::new();
         let mut spools: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
         let mut received_bytes: HashMap<String, u64> = HashMap::new();
-        let mut spool_throttles: HashMap<String, SnapshotProgressThrottle> = HashMap::new();
+        let mut spool_throttles: HashMap<String, ProgressThrottle> = HashMap::new();
         while let Some(item) = stream.next().await {
             let message = match item {
                 Ok(message) => message,
@@ -833,8 +833,7 @@ impl CakweService for Service {
                         spools.insert(chunk.snapshot_id.clone(), path);
                         files.insert(chunk.snapshot_id.clone(), file);
                         received_bytes.insert(chunk.snapshot_id.clone(), 0);
-                        spool_throttles
-                            .insert(chunk.snapshot_id.clone(), SnapshotProgressThrottle::new());
+                        spool_throttles.insert(chunk.snapshot_id.clone(), ProgressThrottle::new());
                         logging::emit_snapshot_receive_started(
                             Some(&span),
                             &chunk.snapshot_id,
@@ -967,7 +966,7 @@ impl CakweService for Service {
                 let progress_events = events.clone();
                 let progress_span = inner_span.clone();
                 let progress_state = progress_log_state.clone();
-                let progress = Progress::from_fn(move |event| {
+                let progress = Progress::from_closure(move |event| {
                     let wire_event = pb::RunJobEvent {
                         event: Some(pb::run_job_event::Event::Progress(wire::progress_to_proto(
                             event,
@@ -1278,7 +1277,7 @@ impl CakweService for Service {
                 let progress_events = events.clone();
                 let progress_span = task_parent.clone();
                 let progress_state = progress_log_state.clone();
-                let progress = Progress::from_fn(move |event| {
+                let progress = Progress::from_closure(move |event| {
                     let wire_event = pb::PullImageEvent {
                         event: Some(pb::pull_image_event::Event::Progress(
                             wire::progress_to_proto(event),
@@ -1409,7 +1408,7 @@ impl CakweService for Service {
                 let progress_events = events.clone();
                 let progress_span = task_parent.clone();
                 let progress_state = progress_log_state.clone();
-                let progress = Progress::from_fn(move |event| {
+                let progress = Progress::from_closure(move |event| {
                     let wire_event = pb::ExportVolumeEvent {
                         event: Some(pb::export_volume_event::Event::Progress(
                             wire::progress_to_proto(event),
