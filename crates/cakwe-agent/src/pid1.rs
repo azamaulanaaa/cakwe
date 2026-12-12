@@ -9,9 +9,10 @@
 //! The crate lint set denies unsafe code. The inner attribute
 //! below turns that deny off for this file only. Audit scope:
 //! the stdio constructor, the environment application, the
-//! controlling-terminal ioctl, the fork, the exec, the stdio
-//! redirects, the loopback ioctl, and the sync and reboot calls
-//! in this file.
+//! controlling-terminal ioctl, the interface ioctls, the
+//! device-bound socket option, the netlink socket and messages,
+//! the fork, the exec, the stdio redirects, and the sync and
+//! reboot calls in this file.
 //!
 //! The personality does not read `KRUN_INIT`. The host never sets
 //! `KRUN_INIT`. The personality does not set the hostname. The
@@ -20,12 +21,17 @@
 //! from the configuration. The host sets none of these today.
 //! The personality does not report the exit code to the virtiofs
 //! device. The block-root delivery makes that report a no-op.
-//! DHCP on the guest network interface lands in a later cycle.
+//! The personality configures the guest network interface with
+//! DHCP when the configuration asks for it. The personality sets
+//! no renewal timer. The DHCP installation is fresh-boot only.
+//! The installation removes nothing. A route failure during the
+//! installation can leave the address and earlier routes
+//! installed.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char};
-use std::io;
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::io::{self, Read as _};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use krun_init_common::server::Server;
 
@@ -124,7 +130,8 @@ pub(crate) fn run() -> ! {
 /// The function mounts the boot filesystems. The function reads
 /// the guest configuration. The function applies the configuration
 /// environment. The function mounts the block root and pivots into
-/// it. The function binds the control server. The function forks
+/// it. The function sets up the guest network. The function binds
+/// the control server. The function forks
 /// the workload. The function starts the control server with the
 /// workload pid. The function reaps children until the workload
 /// exits. The function returns the workload exit code. A workload
@@ -153,7 +160,7 @@ fn boot_and_serve() -> io::Result<i32> {
     // the controlling terminal for the session.
     let _ctty = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) };
 
-    bring_up_loopback();
+    setup_network(&config);
 
     let args = workload_args(&config.args, &command_line_args());
     let port = config
@@ -223,30 +230,591 @@ fn workload_args(config_args: &[String], command_line_args: &[String]) -> Vec<St
     vec!["/bin/sh".to_owned()]
 }
 
-/// Bring up the loopback interface.
+/// The metric of a DHCP route.
+const ROUTE_METRIC: u32 = 1;
+/// The metric of the connected route for the leased prefix.
+const CONNECTED_ROUTE_METRIC: u32 = ROUTE_METRIC + 1;
+/// The size of one netlink message header in bytes.
+const NLMSG_HEADER_LEN: usize = 16;
+/// The size of one address message body in bytes.
+///
+/// The layout matches the upstream `IfAddrMsg` struct.
+const ADDRESS_BODY_LEN: usize = 8;
+/// The size of one route message body in bytes.
+///
+/// The layout matches the upstream `RtMsg` struct.
+const ROUTE_BODY_LEN: usize = 12;
+/// The size of one link message body in bytes.
+///
+/// The layout matches the upstream `IfInfoMsg` struct.
+const LINK_BODY_LEN: usize = 16;
+/// The address route priority attribute type.
+///
+/// The value 9 names the upstream `IFA_RT_PRIORITY` attribute.
+const IFA_RT_PRIORITY: u16 = 9;
+
+/// Set up the guest network from the configuration.
+///
+/// The function brings the loopback interface up. A `dhcp` false
+/// configuration stops there. A `dhcp` true configuration runs
+/// DHCP on `eth0`. A missing `eth0` interface is silent. A DHCP
+/// failure does not stop the boot. The guest still boots.
+/// A failure before the address add leaves no configuration. A
+/// failure during the apply can leave the address and earlier
+/// routes installed.
+fn setup_network(config: &crate::guest_config::GuestConfig) {
+    set_interface_up("lo");
+    if !config.dhcp {
+        return;
+    }
+    if let Err(error) = configure_dhcp() {
+        eprintln!("cakwe-agent: DHCP configuration for `eth0` failed: {error}");
+    }
+}
+
+/// Run DHCP on `eth0` and apply the lease.
+///
+/// # Errors
+///
+/// Returns an error when the hardware address read, the DHCP
+/// socket setup, the transaction, or a netlink apply step fails.
+fn configure_dhcp() -> io::Result<()> {
+    if !interface_exists("eth0") {
+        return Ok(());
+    }
+    set_interface_up("eth0");
+    let mac = interface_mac("eth0")?;
+    let xid = transaction_id()?;
+    let socket = dhcp_socket("eth0")?;
+    let Some(lease) = crate::dhcp::run(&socket, xid, mac)? else {
+        return Ok(());
+    };
+    apply_dhcp_config("eth0", &lease)
+}
+
+/// Read a fresh DHCP transaction identifier.
+///
+/// # Errors
+///
+/// Returns an error when `/dev/urandom` does not open or does not
+/// give four bytes.
+fn transaction_id() -> io::Result<u32> {
+    let mut bytes = [0u8; 4];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u32::from_ne_bytes(bytes))
+}
+
+/// Bind the DHCP client socket to `interface`.
+///
+/// # Errors
+///
+/// Returns an error when the bind or the device binding fails.
+fn dhcp_socket(interface: &str) -> io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:68")?;
+    socket.set_broadcast(true)?;
+    let name = crate::cstring(interface)?;
+    // SAFETY: `name` stays alive for the call. The length includes
+    // the trailing NUL byte.
+    let bound = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            (name.count_bytes() + 1) as libc::socklen_t,
+        )
+    };
+    if bound < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(socket)
+}
+
+/// Apply one DHCP lease to `interface`.
+///
+/// The function adds the leased address. The function adds each
+/// route in order. Link routes come first in the list. The
+/// installation is fresh-boot only. The installation removes
+/// nothing. A route failure can leave the address and earlier
+/// routes installed. The MTU failure is silent. An MTU set
+/// failure does not undo the lease.
+///
+/// # Errors
+///
+/// Returns an error when the interface index lookup, the netlink
+/// socket setup, the address add, or a route add fails.
+fn apply_dhcp_config(interface: &str, lease: &crate::dhcp::LeaseConfig) -> io::Result<()> {
+    let index = interface_index(interface)?;
+    let netlink = open_netlink()?;
+    let socket = netlink.as_raw_fd();
+    crate::step("add the DHCP address", add_address(socket, index, lease))?;
+    for route in &lease.routes {
+        let step_name = format!("add route `{}/{}`", route.destination, route.prefix_len);
+        crate::step(&step_name, add_route(socket, index, route))?;
+    }
+    let _mtu = set_mtu(socket, index, u32::from(lease.mtu));
+    Ok(())
+}
+
+/// Return `true` when `interface` exists.
+fn interface_exists(interface: &str) -> bool {
+    let Ok(socket) = interface_socket() else {
+        return false;
+    };
+    let Ok(mut request) = ifreq_for(interface) else {
+        return false;
+    };
+    // SAFETY: the request buffer lives for the ioctl call. The
+    // socket stays open for the call.
+    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut request) };
+    result == 0
+}
+
+/// Bring `interface` up.
 ///
 /// A failed socket or ioctl is silent. The guest still boots
-/// without a loopback route.
-fn bring_up_loopback() {
-    // SAFETY: the request buffer lives for the ioctl call. The
-    // name copy fits the fixed-size name field. The socket closes
-    // before the function returns.
+/// without the interface.
+fn set_interface_up(interface: &str) {
+    let Ok(socket) = interface_socket() else {
+        return;
+    };
+    let Ok(mut request) = ifreq_for(interface) else {
+        return;
+    };
+    // SAFETY: the request buffer lives for the ioctl calls. The
+    // socket stays open for the calls.
     unsafe {
-        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
-        if socket < 0 {
-            return;
-        }
-        let mut request: libc::ifreq = std::mem::zeroed();
-        let name = b"lo\0";
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr().cast::<libc::c_char>(),
-            request.ifr_name.as_mut_ptr(),
-            name.len(),
-        );
+        let _flags = libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut request);
         request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-        let _flags = libc::ioctl(socket, libc::SIOCSIFFLAGS as _, &request);
-        let _closed = libc::close(socket);
+        let _set = libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS as _, &request);
     }
+}
+
+/// Read the hardware address of `interface`.
+///
+/// # Errors
+///
+/// Returns an error when the ioctl fails.
+fn interface_mac(interface: &str) -> io::Result<[u8; 6]> {
+    let socket = interface_socket()?;
+    let mut request = ifreq_for(interface)?;
+    // SAFETY: the request buffer lives for the ioctl call. The
+    // socket stays open for the call.
+    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFHWADDR as _, &mut request) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful ioctl filled the hardware address
+    // union member.
+    let data = unsafe { request.ifr_ifru.ifru_hwaddr.sa_data };
+    Ok([
+        data[0] as u8,
+        data[1] as u8,
+        data[2] as u8,
+        data[3] as u8,
+        data[4] as u8,
+        data[5] as u8,
+    ])
+}
+
+/// Open one datagram socket for interface ioctls.
+///
+/// # Errors
+///
+/// Returns an error when the socket creation fails.
+fn interface_socket() -> io::Result<OwnedFd> {
+    // SAFETY: the call creates a new descriptor, or returns an
+    // error without creating one.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh open descriptor. The returned
+    // handle owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Build one interface request for `interface`.
+///
+/// # Errors
+///
+/// Returns an error when `interface` contains a NUL byte.
+fn ifreq_for(interface: &str) -> io::Result<libc::ifreq> {
+    // SAFETY: `ifreq` is plain data. The zeroed value is valid
+    // before the name copy below.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    let _name = crate::cstring(interface)?;
+    let bytes = interface.as_bytes();
+    let copied = bytes.len().min(libc::IFNAMSIZ - 1);
+    // SAFETY: the `cstring` check above rejects a NUL byte in
+    // `interface`. The zeroed request keeps a NUL terminator
+    // after the copied prefix. The copy fits the fixed-size name
+    // field.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr().cast::<libc::c_char>(),
+            request.ifr_name.as_mut_ptr(),
+            copied,
+        );
+    }
+    Ok(request)
+}
+
+/// Return the index of `interface`.
+///
+/// # Errors
+///
+/// Returns an error when `interface` contains a NUL byte, when
+/// the interface has no index, or when the index does not fit an
+/// `i32`.
+fn interface_index(interface: &str) -> io::Result<i32> {
+    let name = crate::cstring(interface)?;
+    // SAFETY: `name` is NUL terminated and stays alive for the
+    // call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no such interface `{interface}`"),
+        ));
+    }
+    i32::try_from(index).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the index of interface `{interface}` is too large"),
+        )
+    })
+}
+
+/// Open one netlink route socket and bind it.
+///
+/// # Errors
+///
+/// Returns an error when the socket creation or the bind fails.
+fn open_netlink() -> io::Result<OwnedFd> {
+    // SAFETY: the call creates a new descriptor, or returns an
+    // error without creating one.
+    let raw = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the address buffer is zeroed plain data. The bind
+    // call reads it while it stays alive.
+    let bound = unsafe {
+        let mut address: libc::sockaddr_nl = std::mem::zeroed();
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        address.nl_pid = rustix::process::getpid().as_raw_pid() as u32;
+        libc::bind(
+            raw,
+            &address as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of_val(&address) as u32,
+        )
+    };
+    if bound < 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: `raw` is open and no handle owns it yet.
+        let _closed = unsafe { libc::close(raw) };
+        return Err(error);
+    }
+    // SAFETY: `raw` is a fresh open descriptor. The returned
+    // handle owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Add the leased address to `interface` over netlink.
+///
+/// # Errors
+///
+/// Returns an error when the send, the receive, or the
+/// acknowledgement check fails.
+fn add_address(netlink: i32, index: i32, lease: &crate::dhcp::LeaseConfig) -> io::Result<()> {
+    netlink_request(netlink, &build_address_message(index, lease))
+}
+
+/// Build the netlink message that adds the leased address.
+fn build_address_message(index: i32, lease: &crate::dhcp::LeaseConfig) -> Vec<u8> {
+    let mut buf = [0u8; 4096];
+    let base = NLMSG_HEADER_LEN + ADDRESS_BODY_LEN;
+    let mut msg_len = base;
+    write_netlink_header(
+        &mut buf,
+        base,
+        libc::RTM_NEWADDR,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE) as u16,
+    );
+    buf[NLMSG_HEADER_LEN] = libc::AF_INET as u8;
+    buf[NLMSG_HEADER_LEN + 1] = lease.prefix_len;
+    buf[NLMSG_HEADER_LEN + 3] = libc::RT_SCOPE_UNIVERSE;
+    buf[NLMSG_HEADER_LEN + 4..NLMSG_HEADER_LEN + 8].copy_from_slice(&(index as u32).to_ne_bytes());
+    let address = lease.address.octets();
+    add_attribute(&mut buf, &mut msg_len, libc::IFA_LOCAL, &address);
+    add_attribute(&mut buf, &mut msg_len, libc::IFA_ADDRESS, &address);
+    add_attribute(
+        &mut buf,
+        &mut msg_len,
+        IFA_RT_PRIORITY,
+        &CONNECTED_ROUTE_METRIC.to_ne_bytes(),
+    );
+    buf[..msg_len].to_vec()
+}
+
+/// Add one route to `interface` over netlink.
+///
+/// # Errors
+///
+/// Returns an error when the send, the receive, or the
+/// acknowledgement check fails.
+fn add_route(netlink: i32, index: i32, route: &crate::dhcp::Route4) -> io::Result<()> {
+    netlink_request(netlink, &build_route_message(index, route))
+}
+
+/// Build the netlink message that adds one route.
+fn build_route_message(index: i32, route: &crate::dhcp::Route4) -> Vec<u8> {
+    let mut buf = [0u8; 4096];
+    let base = NLMSG_HEADER_LEN + ROUTE_BODY_LEN;
+    let mut msg_len = base;
+    write_netlink_header(
+        &mut buf,
+        base,
+        libc::RTM_NEWROUTE,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE) as u16,
+    );
+    buf[NLMSG_HEADER_LEN] = libc::AF_INET as u8;
+    buf[NLMSG_HEADER_LEN + 1] = route.prefix_len;
+    buf[NLMSG_HEADER_LEN + 4] = libc::RT_TABLE_MAIN;
+    buf[NLMSG_HEADER_LEN + 5] = libc::RTPROT_BOOT;
+    buf[NLMSG_HEADER_LEN + 6] = if route.gateway.is_some() {
+        libc::RT_SCOPE_UNIVERSE
+    } else {
+        libc::RT_SCOPE_LINK
+    };
+    buf[NLMSG_HEADER_LEN + 7] = libc::RTN_UNICAST;
+    add_attribute(
+        &mut buf,
+        &mut msg_len,
+        libc::RTA_OIF,
+        &(index as u32).to_ne_bytes(),
+    );
+    add_attribute(
+        &mut buf,
+        &mut msg_len,
+        libc::RTA_DST,
+        &route.destination.octets(),
+    );
+    if let Some(gateway) = route.gateway {
+        add_attribute(&mut buf, &mut msg_len, libc::RTA_GATEWAY, &gateway.octets());
+    }
+    add_attribute(
+        &mut buf,
+        &mut msg_len,
+        libc::RTA_PRIORITY,
+        &ROUTE_METRIC.to_ne_bytes(),
+    );
+    buf[..msg_len].to_vec()
+}
+
+/// Set the MTU of `interface` over netlink.
+///
+/// # Errors
+///
+/// Returns an error when the send, the receive, or the
+/// acknowledgement check fails.
+fn set_mtu(netlink: i32, index: i32, mtu: u32) -> io::Result<()> {
+    netlink_request(netlink, &build_mtu_message(index, mtu))
+}
+
+/// Build the netlink message that sets the interface MTU.
+fn build_mtu_message(index: i32, mtu: u32) -> Vec<u8> {
+    let mut buf = [0u8; 4096];
+    let base = NLMSG_HEADER_LEN + LINK_BODY_LEN;
+    let mut msg_len = base;
+    write_netlink_header(
+        &mut buf,
+        base,
+        libc::RTM_NEWLINK,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
+    );
+    buf[NLMSG_HEADER_LEN] = libc::AF_UNSPEC as u8;
+    buf[NLMSG_HEADER_LEN + 2..NLMSG_HEADER_LEN + 4]
+        .copy_from_slice(&libc::ARPHRD_ETHER.to_ne_bytes());
+    buf[NLMSG_HEADER_LEN + 4..NLMSG_HEADER_LEN + 8].copy_from_slice(&index.to_ne_bytes());
+    add_attribute(&mut buf, &mut msg_len, libc::IFLA_MTU, &mtu.to_ne_bytes());
+    buf[..msg_len].to_vec()
+}
+
+/// Write one netlink message header into `buf`.
+///
+/// # Panics
+///
+/// Panics when `buf` holds fewer than 16 bytes. Callers pass a
+/// 4096-byte buffer.
+fn write_netlink_header(buf: &mut [u8], msg_len: usize, msg_type: u16, flags: u16) {
+    buf[0..4].copy_from_slice(&(msg_len as u32).to_ne_bytes());
+    buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+    buf[6..8].copy_from_slice(&flags.to_ne_bytes());
+    buf[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    buf[12..16].copy_from_slice(
+        &rustix::process::getpid()
+            .as_raw_pid()
+            .cast_unsigned()
+            .to_ne_bytes(),
+    );
+}
+
+/// Append one routing attribute to a netlink message in `buf`.
+///
+/// # Panics
+///
+/// Panics when the attribute data does not fit the attribute
+/// length field. Panics when the attribute does not fit in `buf`.
+/// Callers pass fixed small attributes and a 4096-byte buffer.
+fn add_attribute(buf: &mut [u8], msg_len: &mut usize, attr_type: u16, data: &[u8]) {
+    assert!(
+        data.len() <= usize::from(u16::MAX) - 4,
+        "the netlink attribute data is too large: `{}` bytes",
+        data.len()
+    );
+    let attr_len = (4 + data.len()) as u16;
+    let aligned_start = (*msg_len + 3) & !3;
+    let end = aligned_start + ((usize::from(attr_len) + 3) & !3);
+    assert!(
+        end <= buf.len(),
+        "the netlink buffer is too small: end `{end}` exceeds buffer `{}` bytes",
+        buf.len()
+    );
+    if aligned_start > *msg_len {
+        buf[*msg_len..aligned_start].fill(0);
+    }
+
+    buf[aligned_start..aligned_start + 2].copy_from_slice(&attr_len.to_ne_bytes());
+    buf[aligned_start + 2..aligned_start + 4].copy_from_slice(&attr_type.to_ne_bytes());
+    buf[aligned_start + 4..aligned_start + 4 + data.len()].copy_from_slice(data);
+    buf[aligned_start + 4 + data.len()..end].fill(0);
+
+    *msg_len = end;
+    buf[0..4].copy_from_slice(&(*msg_len as u32).to_ne_bytes());
+}
+
+/// Send one netlink request and check its acknowledgement.
+///
+/// # Errors
+///
+/// Returns an error when the send, the receive, or the
+/// acknowledgement check fails.
+fn netlink_request(socket: i32, buf: &[u8]) -> io::Result<()> {
+    send_netlink(socket, buf)?;
+    let mut response = [0u8; 4096];
+    let len = recv_netlink(socket, &mut response)?;
+    check_netlink_ack(&response, len)
+}
+
+/// Send one netlink message.
+///
+/// # Errors
+///
+/// Returns an error when the send fails.
+fn send_netlink(socket: i32, buf: &[u8]) -> io::Result<()> {
+    // SAFETY: the address, message, and iovec values stay alive
+    // until `sendmsg` returns. `sendmsg` reads `buf` synchronously
+    // during the call. The `cast_mut` only drops the shared
+    // reference for the C call. The buffer is not used through a
+    // Rust reference during the call. The caller owns the socket
+    // descriptor for the call duration. The zeroed message header
+    // covers platform padding fields that a struct literal cannot
+    // name.
+    unsafe {
+        let mut address: libc::sockaddr_nl = std::mem::zeroed();
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        let mut data = libc::iovec {
+            iov_base: buf.as_ptr().cast_mut().cast::<std::ffi::c_void>(),
+            iov_len: buf.len(),
+        };
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_name = &address as *const libc::sockaddr_nl as *mut libc::c_void;
+        message.msg_namelen = std::mem::size_of_val(&address) as u32;
+        message.msg_iov = &mut data;
+        message.msg_iovlen = 1;
+        if libc::sendmsg(socket, &message, 0) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Receive one netlink reply.
+///
+/// # Errors
+///
+/// Returns an error when the receive fails.
+fn recv_netlink(socket: i32, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: the address, message, and iovec values stay alive
+    // until `recvmsg` returns. `recvmsg` writes the address and
+    // the buffer within the stated lengths during the
+    // synchronous call. The caller owns the socket descriptor
+    // for the call duration and lends the buffer mutably. The
+    // zeroed message header covers platform padding fields that
+    // a struct literal cannot name.
+    let received = unsafe {
+        let mut address: libc::sockaddr_nl = std::mem::zeroed();
+        let mut data = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_name = &mut address as *mut libc::sockaddr_nl as *mut libc::c_void;
+        message.msg_namelen = std::mem::size_of_val(&address) as u32;
+        message.msg_iov = &mut data;
+        message.msg_iovlen = 1;
+        libc::recvmsg(socket, &mut message, 0)
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(received as usize)
+}
+
+/// Check one netlink acknowledgement reply.
+///
+/// # Errors
+///
+/// Returns an error when the reply is too short, when the reply
+/// is not an acknowledgement, or when the acknowledgement carries
+/// an errno.
+fn check_netlink_ack(buf: &[u8], len: usize) -> io::Result<()> {
+    if len > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the netlink reply length exceeds the buffer",
+        ));
+    }
+    if len < 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the netlink reply is too short",
+        ));
+    }
+    let buf = &buf[..len];
+    let msg_type = u16::from_ne_bytes([buf[4], buf[5]]);
+    if msg_type != libc::NLMSG_ERROR as u16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected a netlink acknowledgement, got type `{msg_type}`"),
+        ));
+    }
+    let error = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    if error < 0 {
+        return Err(match error.checked_neg() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the netlink reply has an invalid error code",
+            ),
+        });
+    }
+    if error > 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    Ok(())
 }
 
 /// Fork the workload process.
@@ -403,8 +971,12 @@ fn wait_for_workload(child: i32) -> i32 {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "the tests check known error replies")]
 mod tests {
-    use super::workload_args;
+    use super::{
+        add_attribute, build_address_message, build_mtu_message, build_route_message,
+        check_netlink_ack, workload_args, write_netlink_header,
+    };
     use crate::guest_config::GuestConfig;
 
     #[test]
@@ -424,5 +996,144 @@ mod tests {
     fn workload_args_falls_back_to_the_shell() {
         let config = GuestConfig::default();
         assert_eq!(workload_args(&config.args, &[]), vec!["/bin/sh".to_owned()]);
+    }
+
+    /// Build one acknowledgement reply buffer with errno `error`.
+    fn ack_reply(error: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; 36];
+        buf[0..4].copy_from_slice(&36u32.to_ne_bytes());
+        buf[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+        buf[16..20].copy_from_slice(&error.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn check_netlink_ack_accepts_a_success_reply() {
+        let reply = ack_reply(0);
+        assert!(
+            check_netlink_ack(&reply, reply.len()).is_ok(),
+            "input {reply:?}"
+        );
+    }
+
+    #[test]
+    fn check_netlink_ack_rejects_a_short_reply() {
+        let reply = ack_reply(0);
+        let error = check_netlink_ack(&reply, 10).unwrap_err();
+        assert_eq!(error.to_string(), "the netlink reply is too short");
+        let error = check_netlink_ack(&reply, reply.len() + 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the netlink reply length exceeds the buffer"
+        );
+    }
+
+    #[test]
+    fn check_netlink_ack_rejects_a_wrong_reply_type() {
+        let mut reply = ack_reply(0);
+        reply[4..6].copy_from_slice(&20u16.to_ne_bytes());
+        let error = check_netlink_ack(&reply, reply.len()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "expected a netlink acknowledgement, got type `20`"
+        );
+    }
+
+    #[test]
+    fn check_netlink_ack_maps_the_errno() {
+        let reply = ack_reply(-101);
+        let error = check_netlink_ack(&reply, reply.len()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(101), "input {reply:?}");
+    }
+
+    #[test]
+    fn check_netlink_ack_rejects_the_minimum_errno() {
+        let reply = ack_reply(i32::MIN);
+        let error = check_netlink_ack(&reply, reply.len()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the netlink reply has an invalid error code"
+        );
+    }
+
+    #[test]
+    fn add_attribute_updates_the_length_and_aligns() {
+        let mut buf = [0u8; 64];
+        let mut msg_len = 28usize;
+        add_attribute(&mut buf, &mut msg_len, 4, &[1, 2, 3]);
+        assert_eq!(msg_len, 36, "input {buf:?}");
+        assert_eq!(&buf[0..4], &36u32.to_ne_bytes(), "input {buf:?}");
+        assert_eq!(&buf[28..30], &7u16.to_ne_bytes(), "input {buf:?}");
+        assert_eq!(&buf[30..32], &4u16.to_ne_bytes(), "input {buf:?}");
+        assert_eq!(&buf[32..35], &[1, 2, 3], "input {buf:?}");
+        assert_eq!(buf[35], 0, "input {buf:?}");
+    }
+
+    #[test]
+    fn add_attribute_zeroes_the_alignment_gap() {
+        let mut buf = [0xffu8; 64];
+        let mut msg_len = 29usize;
+        add_attribute(&mut buf, &mut msg_len, 4, &[9]);
+        assert_eq!(&buf[29..32], &[0, 0, 0], "input {buf:?}");
+        assert_eq!(msg_len, 40, "input {buf:?}");
+    }
+
+    #[test]
+    fn build_address_message_carries_the_address_in_network_order() {
+        let lease = crate::dhcp::LeaseConfig {
+            address: std::net::Ipv4Addr::new(192, 168, 127, 3),
+            prefix_len: 24,
+            routes: Vec::new(),
+            mtu: 1500,
+        };
+        let message = build_address_message(3, &lease);
+        assert_eq!(&message[4..6], &20u16.to_ne_bytes(), "input {message:?}");
+        assert_eq!(message[17], 24, "input {message:?}");
+        // IFA_LOCAL attribute data starts after the header, the
+        // 8-byte body, and the 4-byte attribute header.
+        assert_eq!(&message[28..32], &[192, 168, 127, 3], "input {message:?}");
+    }
+
+    #[test]
+    fn build_route_message_carries_destination_and_gateway() {
+        let route = crate::dhcp::Route4 {
+            destination: std::net::Ipv4Addr::UNSPECIFIED,
+            prefix_len: 0,
+            gateway: Some(std::net::Ipv4Addr::new(192, 168, 127, 1)),
+        };
+        let message = build_route_message(3, &route);
+        assert_eq!(&message[4..6], &24u16.to_ne_bytes(), "input {message:?}");
+        assert!(
+            message.windows(4).any(|bytes| bytes == [192, 168, 127, 1]),
+            "input {message:?}"
+        );
+    }
+
+    #[test]
+    fn build_mtu_message_carries_the_mtu_value() {
+        let message = build_mtu_message(3, 1500);
+        assert_eq!(&message[4..6], &16u16.to_ne_bytes(), "input {message:?}");
+        assert!(
+            message
+                .windows(2)
+                .any(|bytes| bytes == 1500u16.to_ne_bytes()),
+            "input {message:?}"
+        );
+    }
+
+    #[test]
+    fn write_netlink_header_writes_each_field() {
+        let mut buf = [0u8; 64];
+        write_netlink_header(&mut buf, 28, 20, 0x401);
+        assert_eq!(&buf[0..4], &28u32.to_ne_bytes(), "input {buf:?}");
+        assert_eq!(&buf[4..6], &20u16.to_ne_bytes(), "input {buf:?}");
+        assert_eq!(&buf[6..8], &0x401u16.to_ne_bytes(), "input {buf:?}");
+        assert_eq!(&buf[8..12], &1u32.to_ne_bytes(), "input {buf:?}");
+        let pid = rustix::process::getpid().as_raw_pid();
+        assert_eq!(
+            &buf[12..16],
+            &pid.cast_unsigned().to_ne_bytes(),
+            "input {buf:?}"
+        );
     }
 }

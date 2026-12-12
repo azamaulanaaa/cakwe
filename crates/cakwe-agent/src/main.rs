@@ -30,6 +30,7 @@ use rustix::mount::{
 };
 use serde::Serialize;
 
+mod dhcp;
 mod guest_config;
 mod mounts;
 mod pid1;
