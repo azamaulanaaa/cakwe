@@ -7,6 +7,11 @@ package cakwe.v1;
 // The server runs jobs on the host that holds the store, the cache, and
 // the VM worker. The client sends a job description and reads step
 // results as the server produces the results.
+//
+// Compatibility: a field number or type is never reused. Additions are
+// appended, preferably optional. A deleted number is reserved in the
+// same change. Unknown fields are discarded by prost. Unknown enum
+// values are preserved by the open enums.
 service Cakwe {
   // Return the server version and the protocol version.
   rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfoReply);
@@ -128,6 +133,7 @@ message Job {
   repeated EnvEntry env = 3;
   repeated string env_unset = 4;
   repeated SnapshotMount snapshots = 5;
+  // Guest network access for the job. False sends no network device.
   bool network = 6;
   repeated VolumeMount volumes = 7;
   Resources resources = 8;
@@ -138,12 +144,19 @@ message Job {
 
 // The result of one step.
 message StepResult {
+  // The program that ran. The first step argument is the program.
   string program = 1;
+  // The exit code of the program. Zero means success.
   int32 code = 2;
+  // True when the guest killed the process on timeout.
   bool timed_out = 3;
+  // The captured standard output bytes.
   bytes stdout = 4;
+  // The captured standard error bytes.
   bytes stderr = 5;
+  // True when more standard output existed than the capture kept.
   bool stdout_truncated = 6;
+  // True when more standard error existed than the capture kept.
   bool stderr_truncated = 7;
 }
 
@@ -273,22 +286,41 @@ enum ProgressKind {
 // One progress step for a pull or a base disk build. Fields that the
 // kind does not use stay at the zero value. Durations use milliseconds.
 message ProgressEvent {
+  // The step that the event reports. The client ignores an unknown kind.
   ProgressKind kind = 1;
+  // The normalized image reference. Pull and base disk build events use it.
   string reference = 2;
+  // The platform manifest digest in OCI text form.
   string manifest_digest = 3;
+  // The selected platform, for example `linux/amd64`.
   string platform = 4;
+  // The layer digest in OCI text form. Layer events use it.
   string digest = 5;
+  // The zero-based layer index. Layer events use it.
   uint32 index = 6;
+  // The total number of layers. Layer events use it.
   uint32 total = 7;
+  // The bytes completed for the current operation.
   uint64 done_bytes = 8;
+  // The total bytes of the current operation. A resolved manifest
+  // carries the sum of the compressed layer sizes here.
   uint64 total_bytes = 9;
+  // The compressed layer size in bytes. Layer download events use it.
+  // The client reads the value as the layer total.
   uint64 size = 10;
+  // The elapsed time of the step in milliseconds.
   uint64 elapsed_millis = 11;
+  // The number of layers in the image.
   uint32 layers = 12;
+  // The number of layers that the pull downloaded.
   uint32 downloaded = 13;
+  // The number of layers that were already in the store.
   uint32 cached = 14;
+  // True when the manifest was in the store before the pull started.
   bool image_existed = 15;
+  // The virtual disk size in bytes.
   uint64 virtual_bytes = 16;
+  // The stored artifact size in bytes.
   uint64 stored_bytes = 17;
 }
 
