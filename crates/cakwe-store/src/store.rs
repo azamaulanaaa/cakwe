@@ -12,14 +12,157 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use sha2::Digest as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::digest::Digest;
-use crate::error::{Error, Result};
+use crate::digest::{BUFFER_SIZE, Digest};
 
 /// A buffered writer for one object.
 ///
 /// The caller writes the object and calls `shutdown` to publish it. The writer
 /// does not verify the digest.
-pub type Writer = object_store::buffered::BufWriter;
+pub struct Writer {
+    inner: object_store::buffered::BufWriter,
+}
+
+impl Writer {
+    /// Create a buffered writer for one object path.
+    pub(crate) fn new(objects: Arc<dyn ObjectStore>, path: ObjectPath) -> Self {
+        Self {
+            inner: object_store::buffered::BufWriter::new(objects, path),
+        }
+    }
+
+    /// Publish the object and consume the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the backend fails to publish the object.
+    pub async fn shutdown(mut self) -> std::io::Result<()> {
+        tokio::io::AsyncWriteExt::shutdown(&mut self).await
+    }
+
+    /// Abort the object and consume the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the backend fails to abort the upload.
+    pub async fn abort(mut self) -> std::io::Result<()> {
+        self.inner.abort().await.map_err(std::io::Error::other)
+    }
+}
+
+impl AsyncWrite for Writer {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Writer").finish_non_exhaustive()
+    }
+}
+
+/// The kind of one object stream operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum StreamOperation {
+    /// A read from the stream.
+    Read,
+    /// A write to the stream.
+    Write,
+    /// A flush of the stream.
+    Flush,
+    /// A close of the stream.
+    Close,
+    /// A copy through the stream.
+    Copy,
+}
+
+impl std::fmt::Display for StreamOperation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Flush => "flush",
+            Self::Close => "close",
+            Self::Copy => "copy",
+        })
+    }
+}
+
+/// An error from object store operations.
+///
+/// This is the store situation only. Digest parsing and hashing
+/// failures use [`crate::DigestError`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// The object store returned an error.
+    #[error("the object store returned an error: {0}")]
+    ObjectStore(#[from] object_store::Error),
+
+    /// The object stream could not complete an operation.
+    #[error("the object stream could not complete a {operation}: {source}")]
+    Stream {
+        /// The operation that failed.
+        operation: StreamOperation,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The bytes do not match the digest.
+    #[error("the digest `{expected}` does not match the actual digest `{actual}`")]
+    DigestMismatch {
+        /// The expected digest.
+        expected: Digest,
+        /// The digest of the received bytes.
+        actual: Digest,
+    },
+
+    /// The object is not in the store.
+    #[error("the object `{key}` is not in the object store")]
+    NotFound {
+        /// The object key.
+        key: String,
+    },
+
+    /// A named object name is not valid.
+    #[error(
+        "`{0}` is not a valid object name: use 1 to 200 letters, digits, `-`, `_`, `.`, or `:`"
+    )]
+    InvalidName(String),
+
+    /// A named object prefix is not valid.
+    #[error("`{0}` is not a valid object name prefix: use letters, digits, `-`, `_`, `.`, or `:`")]
+    InvalidPrefix(String),
+}
+
+impl StoreError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ObjectStore(_) => "store.object_store",
+            Self::Stream { .. } => "store.stream",
+            Self::DigestMismatch { .. } => "store.digest_mismatch",
+            Self::NotFound { .. } => "store.not_found",
+            Self::InvalidName(_) => "store.invalid_name",
+            Self::InvalidPrefix(_) => "store.invalid_prefix",
+        }
+    }
+}
 
 /// A reader for one object.
 ///
@@ -41,6 +184,16 @@ impl Reader {
             offset: 0,
             done: false,
         }
+    }
+}
+
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Reader")
+            .field("offset", &self.offset)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
     }
 }
 
@@ -89,17 +242,20 @@ pub struct Store {
     objects: Arc<dyn ObjectStore>,
 }
 
+impl std::fmt::Debug for Store {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Store").finish_non_exhaustive()
+    }
+}
+
 impl Store {
     /// Create a store from an object store.
     ///
     /// The caller chooses the backend and its location.
-    pub fn new(objects: Arc<dyn ObjectStore>) -> Self {
-        Self { objects }
-    }
-
-    /// Return the object store.
-    pub fn objects(&self) -> &Arc<dyn ObjectStore> {
-        &self.objects
+    pub fn new(objects: impl ObjectStore + 'static) -> Self {
+        Self {
+            objects: Arc::new(objects),
+        }
     }
 
     /// Copy an object into the store.
@@ -109,21 +265,25 @@ impl Store {
     /// uses one PUT for a small object and a multipart upload for a large one.
     /// # Errors
     ///
-    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match `digest`.
-    /// Returns [`crate::Error::Stream`] when a read, write, or close fails.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn put(&self, digest: &Digest, mut reader: impl AsyncRead + Unpin) -> Result<()> {
+    /// Returns [`StoreError::DigestMismatch`] when the bytes do not match `digest`.
+    /// Returns [`StoreError::Stream`] when a read, write, or close fails.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn put(
+        &self,
+        digest: &Digest,
+        mut reader: impl AsyncRead + Unpin,
+    ) -> std::result::Result<(), StoreError> {
         let mut writer = self.writer(digest);
         let mut hasher = sha2::Sha256::new();
-        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; BUFFER_SIZE];
 
         loop {
             let read = match reader.read(&mut buffer).await {
                 Ok(read) => read,
                 Err(source) => {
                     let _ = writer.abort().await;
-                    return Err(Error::Stream {
-                        operation: "read",
+                    return Err(StoreError::Stream {
+                        operation: StreamOperation::Read,
                         source,
                     });
                 }
@@ -134,8 +294,8 @@ impl Store {
             hasher.update(&buffer[..read]);
             if let Err(source) = writer.write_all(&buffer[..read]).await {
                 let _ = writer.abort().await;
-                return Err(Error::Stream {
-                    operation: "write",
+                return Err(StoreError::Stream {
+                    operation: StreamOperation::Write,
                     source,
                 });
             }
@@ -144,16 +304,19 @@ impl Store {
         let actual = Digest::from_sha256(&hasher.finalize());
         if actual != *digest {
             let _ = writer.abort().await;
-            return Err(Error::DigestMismatch {
-                expected: digest.to_string(),
-                actual: actual.to_string(),
+            return Err(StoreError::DigestMismatch {
+                expected: digest.clone(),
+                actual,
             });
         }
 
-        writer.shutdown().await.map_err(|source| Error::Stream {
-            operation: "close",
-            source,
-        })?;
+        writer
+            .shutdown()
+            .await
+            .map_err(|source| StoreError::Stream {
+                operation: StreamOperation::Close,
+                source,
+            })?;
         Ok(())
     }
 
@@ -163,14 +326,18 @@ impl Store {
     /// [`Store::put`] for a large object.
     /// # Errors
     ///
-    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match `digest`.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn put_bytes(&self, digest: &Digest, bytes: &[u8]) -> Result<()> {
-        let actual = Digest::from_bytes(bytes);
+    /// Returns [`StoreError::DigestMismatch`] when the bytes do not match `digest`.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn put_bytes(
+        &self,
+        digest: &Digest,
+        bytes: &[u8],
+    ) -> std::result::Result<(), StoreError> {
+        let actual = Digest::hash_bytes(bytes);
         if actual != *digest {
-            return Err(Error::DigestMismatch {
-                expected: digest.to_string(),
-                actual: actual.to_string(),
+            return Err(StoreError::DigestMismatch {
+                expected: digest.clone(),
+                actual,
             });
         }
         self.objects
@@ -186,21 +353,25 @@ impl Store {
     /// output when the function returns an error.
     /// # Errors
     ///
-    /// Returns [`crate::Error::NotFound`] when the object is absent.
-    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match `digest`.
-    /// Returns [`crate::Error::Stream`] when a read, write, or flush fails.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn get(&self, digest: &Digest, mut writer: impl AsyncWrite + Unpin) -> Result<()> {
+    /// Returns [`StoreError::NotFound`] when the object is absent.
+    /// Returns [`StoreError::DigestMismatch`] when the bytes do not match `digest`.
+    /// Returns [`StoreError::Stream`] when a read, write, or flush fails.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn get(
+        &self,
+        digest: &Digest,
+        mut writer: impl AsyncWrite + Unpin,
+    ) -> std::result::Result<(), StoreError> {
         let mut reader = self.reader(digest).await?;
         let mut hasher = sha2::Sha256::new();
-        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; BUFFER_SIZE];
 
         loop {
             let read = reader
                 .read(&mut buffer)
                 .await
-                .map_err(|source| Error::Stream {
-                    operation: "read",
+                .map_err(|source| StoreError::Stream {
+                    operation: StreamOperation::Read,
                     source,
                 })?;
             if read == 0 {
@@ -210,21 +381,21 @@ impl Store {
             writer
                 .write_all(&buffer[..read])
                 .await
-                .map_err(|source| Error::Stream {
-                    operation: "write",
+                .map_err(|source| StoreError::Stream {
+                    operation: StreamOperation::Write,
                     source,
                 })?;
         }
-        writer.flush().await.map_err(|source| Error::Stream {
-            operation: "flush",
+        writer.flush().await.map_err(|source| StoreError::Stream {
+            operation: StreamOperation::Flush,
             source,
         })?;
 
         let actual = Digest::from_sha256(&hasher.finalize());
         if actual != *digest {
-            return Err(Error::DigestMismatch {
-                expected: digest.to_string(),
-                actual: actual.to_string(),
+            return Err(StoreError::DigestMismatch {
+                expected: digest.clone(),
+                actual,
             });
         }
         Ok(())
@@ -235,14 +406,17 @@ impl Store {
     /// The function returns `None` when the object is absent.
     /// # Errors
     ///
-    /// Returns [`crate::Error::DigestMismatch`] when the bytes do not match the digest.
-    /// Returns [`crate::Error::Stream`] when a read, write, or flush fails.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+    /// Returns [`StoreError::DigestMismatch`] when the bytes do not match the digest.
+    /// Returns [`StoreError::Stream`] when a read fails.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn get_bytes(
+        &self,
+        digest: &Digest,
+    ) -> std::result::Result<Option<Vec<u8>>, StoreError> {
         let mut bytes = Vec::new();
         match self.get(digest, &mut bytes).await {
             Ok(()) => Ok(Some(bytes)),
-            Err(Error::NotFound { .. }) => Ok(None),
+            Err(StoreError::NotFound { .. }) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -250,8 +424,8 @@ impl Store {
     /// Return `true` when the object is in the store.
     /// # Errors
     ///
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn has(&self, digest: &Digest) -> Result<bool> {
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn has(&self, digest: &Digest) -> std::result::Result<bool, StoreError> {
         let object = content_path(digest);
         match self.objects.head(&object).await {
             Ok(_) => Ok(true),
@@ -266,8 +440,8 @@ impl Store {
     /// not check references.
     /// # Errors
     ///
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn delete(&self, digest: &Digest) -> Result<()> {
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn delete(&self, digest: &Digest) -> std::result::Result<(), StoreError> {
         match self.objects.delete(&content_path(digest)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
@@ -288,14 +462,14 @@ impl Store {
     /// copy.
     /// # Errors
     ///
-    /// Returns [`crate::Error::NotFound`] when the object is absent.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn reader(&self, digest: &Digest) -> Result<Reader> {
+    /// Returns [`StoreError::NotFound`] when the object is absent.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn reader(&self, digest: &Digest) -> std::result::Result<Reader, StoreError> {
         let object = content_path(digest);
         let result = match self.objects.get(&object).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => {
-                return Err(Error::NotFound {
+                return Err(StoreError::NotFound {
                     key: digest.to_string(),
                 });
             }
@@ -311,20 +485,24 @@ impl Store {
     /// objects for mutable caches, not for image content.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
-    /// Returns [`crate::Error::Stream`] when a read, write, or close fails.
-    pub async fn put_named(&self, name: &str, mut reader: impl AsyncRead + Unpin) -> Result<()> {
+    /// Returns [`StoreError::InvalidName`] when the name is not valid.
+    /// Returns [`StoreError::Stream`] when a read, write, or close fails.
+    pub async fn put_named(
+        &self,
+        name: &str,
+        mut reader: impl AsyncRead + Unpin,
+    ) -> std::result::Result<(), StoreError> {
         let object = named_path(name)?;
         let mut writer = Writer::new(self.objects.clone(), object);
-        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; BUFFER_SIZE];
 
         loop {
             let read = match reader.read(&mut buffer).await {
                 Ok(read) => read,
                 Err(source) => {
                     let _ = writer.abort().await;
-                    return Err(Error::Stream {
-                        operation: "read",
+                    return Err(StoreError::Stream {
+                        operation: StreamOperation::Read,
                         source,
                     });
                 }
@@ -332,19 +510,22 @@ impl Store {
             if read == 0 {
                 break;
             }
-            writer
-                .write_all(&buffer[..read])
-                .await
-                .map_err(|source| Error::Stream {
-                    operation: "write",
+            if let Err(source) = writer.write_all(&buffer[..read]).await {
+                let _ = writer.abort().await;
+                return Err(StoreError::Stream {
+                    operation: StreamOperation::Write,
                     source,
-                })?;
+                });
+            }
         }
 
-        writer.shutdown().await.map_err(|source| Error::Stream {
-            operation: "close",
-            source,
-        })
+        writer
+            .shutdown()
+            .await
+            .map_err(|source| StoreError::Stream {
+                operation: StreamOperation::Close,
+                source,
+            })
     }
 
     /// Copy a named object to a writer.
@@ -352,10 +533,14 @@ impl Store {
     /// The function returns `false` when the object is absent.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    /// Returns [`crate::Error::Stream`] when a copy or flush fails.
-    pub async fn get_named(&self, name: &str, mut writer: impl AsyncWrite + Unpin) -> Result<bool> {
+    /// Returns [`StoreError::InvalidName`] when the name is not valid.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    /// Returns [`StoreError::Stream`] when a copy or flush fails.
+    pub async fn get_named(
+        &self,
+        name: &str,
+        mut writer: impl AsyncWrite + Unpin,
+    ) -> std::result::Result<bool, StoreError> {
         let object = named_path(name)?;
         let result = match self.objects.get(&object).await {
             Ok(result) => result,
@@ -366,12 +551,12 @@ impl Store {
         let mut reader = Reader::new(result.into_stream());
         tokio::io::copy(&mut reader, &mut writer)
             .await
-            .map_err(|source| Error::Stream {
-                operation: "copy",
+            .map_err(|source| StoreError::Stream {
+                operation: StreamOperation::Copy,
                 source,
             })?;
-        writer.flush().await.map_err(|source| Error::Stream {
-            operation: "flush",
+        writer.flush().await.map_err(|source| StoreError::Stream {
+            operation: StreamOperation::Flush,
             source,
         })?;
         Ok(true)
@@ -380,9 +565,9 @@ impl Store {
     /// Return `true` when the named object is in the store.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn has_named(&self, name: &str) -> Result<bool> {
+    /// Returns [`StoreError::InvalidName`] when the name is not valid.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn has_named(&self, name: &str) -> std::result::Result<bool, StoreError> {
         let object = named_path(name)?;
         match self.objects.head(&object).await {
             Ok(_) => Ok(true),
@@ -396,9 +581,9 @@ impl Store {
     /// The function does nothing when the object is absent.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn delete_named(&self, name: &str) -> Result<()> {
+    /// Returns [`StoreError::InvalidName`] when the name is not valid.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn delete_named(&self, name: &str) -> std::result::Result<(), StoreError> {
         let object = named_path(name)?;
         match self.objects.delete(&object).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
@@ -411,9 +596,9 @@ impl Store {
     /// The function returns `None` when the object is absent.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidName`] when the name is not valid.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn size_named(&self, name: &str) -> Result<Option<u64>> {
+    /// Returns [`StoreError::InvalidName`] when the name is not valid.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn size_named(&self, name: &str) -> std::result::Result<Option<u64>, StoreError> {
         let object = named_path(name)?;
         match self.objects.head(&object).await {
             Ok(meta) => Ok(Some(meta.size)),
@@ -433,14 +618,11 @@ impl Store {
     /// manager keeps that set small.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidPrefix`] when the prefix is not valid.
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn list_named(&self, prefix: &str) -> Result<Vec<String>> {
-        if !prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-        {
-            return Err(Error::InvalidPrefix(prefix.to_owned()));
+    /// Returns [`StoreError::InvalidPrefix`] when the prefix is not valid.
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn list_named(&self, prefix: &str) -> std::result::Result<Vec<String>, StoreError> {
+        if !validate_name_chars(prefix) {
+            return Err(StoreError::InvalidPrefix(prefix.to_owned()));
         }
 
         let root = ObjectPath::from("named");
@@ -464,10 +646,13 @@ impl Store {
     ///
     /// Content objects are the blobs under `blobs/sha256/`. Named objects are
     /// not content and do not appear in the list.
+    ///
+    /// Objects whose names are not valid digests, or whose names are
+    /// outside the `blobs/sha256/` prefix, are skipped.
     /// # Errors
     ///
-    /// Returns [`crate::Error::ObjectStore`] when the backend fails.
-    pub async fn list_content(&self) -> Result<Vec<(Digest, u64)>> {
+    /// Returns [`StoreError::ObjectStore`] when the backend fails.
+    pub async fn list_content(&self) -> std::result::Result<Vec<(Digest, u64)>, StoreError> {
         let root = ObjectPath::from("blobs/sha256");
         let mut stream = self.objects.list(Some(&root));
         let mut objects = Vec::new();
@@ -494,17 +679,117 @@ fn content_path(digest: &Digest) -> ObjectPath {
     ObjectPath::from(format!("blobs/sha256/{}", digest.hex()))
 }
 
-/// Return the object path for a named object.
-fn named_path(name: &str) -> Result<ObjectPath> {
-    if name.is_empty() || name.len() > 200 {
-        return Err(Error::InvalidName(name.to_owned()));
-    }
-    if !name
-        .bytes()
+/// Return true when every byte of `name` is a valid name character.
+///
+/// The valid characters are letters, digits, `-`, `_`, `.`, and `:`.
+/// An empty name passes this check. Callers that require a non-empty
+/// name check the length separately.
+fn validate_name_chars(name: &str) -> bool {
+    name.bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(Error::InvalidName(name.to_owned()));
+}
+
+/// Return the object path for a named object.
+fn named_path(name: &str) -> std::result::Result<ObjectPath, StoreError> {
+    if name.is_empty() || name.len() > 200 || !validate_name_chars(name) {
+        return Err(StoreError::InvalidName(name.to_owned()));
     }
 
     Ok(ObjectPath::from(format!("named/{name}")))
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    const fn assert_send<T: Send + 'static>() {}
+    assert_send_sync::<Store>();
+    assert_send_sync::<StoreError>();
+    // Writer is Send but not Sync: the buffered writer holds a
+    // multipart upload future that is not Sync.
+    assert_send::<Writer>();
+    // Reader is Send but not Sync: its boxed object stream is not Sync.
+    assert_send::<Reader>();
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn all_errors() -> Vec<StoreError> {
+        vec![
+            StoreError::ObjectStore(object_store::Error::Generic {
+                store: "test",
+                source: Box::new(std::io::Error::other("test failure")),
+            }),
+            StoreError::Stream {
+                operation: StreamOperation::Read,
+                source: std::io::Error::other("example stream failure"),
+            },
+            StoreError::DigestMismatch {
+                expected: Digest::hash_bytes(b"expected"),
+                actual: Digest::hash_bytes(b"actual"),
+            },
+            StoreError::NotFound {
+                key: "key".to_owned(),
+            },
+            StoreError::InvalidName("bad/name".to_owned()),
+            StoreError::InvalidPrefix("bad/prefix".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn codes_are_unique() {
+        let errors = all_errors();
+        assert_eq!(errors.len(), 6);
+        let codes: BTreeSet<_> = errors.iter().map(StoreError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_have_no_trailing_period() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn digest_mismatch_keeps_the_expected_digest_first() {
+        let expected = Digest::hash_bytes(b"expected");
+        let actual = Digest::hash_bytes(b"actual");
+        let error = StoreError::DigestMismatch {
+            expected: expected.clone(),
+            actual: actual.clone(),
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("the digest `{expected}` does not match the actual digest `{actual}`")
+        );
+        assert_eq!(error.code(), "store.digest_mismatch");
+    }
+
+    #[test]
+    fn invalid_name_states_the_limit() {
+        let error = StoreError::InvalidName("bad/name".to_owned());
+        assert_eq!(
+            error.to_string(),
+            "`bad/name` is not a valid object name: use 1 to 200 letters, digits, `-`, `_`, `.`, or `:`"
+        );
+        assert_eq!(error.code(), "store.invalid_name");
+    }
 }

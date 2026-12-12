@@ -1591,7 +1591,7 @@ mod tests {
 
     #[test]
     fn build_requires_a_cache_dir() {
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let store = Store::new(object_store::memory::InMemory::new());
         let result = Cakwe::builder().store(store).build();
         assert!(matches!(
             result,
@@ -1862,7 +1862,7 @@ mod tests {
             reference: "test:image".to_owned(),
             platform: Platform::linux_amd64(),
             base_key: None,
-            manifest: cakwe_store::Digest::from_bytes(b"image"),
+            manifest: cakwe_store::Digest::hash_bytes(b"image"),
             layers: Vec::new(),
             size: 0,
             env: Vec::new(),
@@ -1901,7 +1901,7 @@ mod tests {
             reference: "docker.io/library/alpine:3.22".to_owned(),
             platform,
             base_key: None,
-            manifest: cakwe_store::Digest::from_bytes(b"foreign"),
+            manifest: cakwe_store::Digest::hash_bytes(b"foreign"),
             layers: Vec::new(),
             size: 0,
             env: Vec::new(),
@@ -2112,7 +2112,7 @@ mod tests {
         std::fs::create_dir_all(&bases)?;
         let base = bases.join(format!("{}.qcow2", "a".repeat(64)));
         std::fs::write(&base, b"disk")?;
-        let orphan = cakwe_store::Digest::from_bytes(b"orphan");
+        let orphan = cakwe_store::Digest::hash_bytes(b"orphan");
         manager
             .store()
             .put_bytes(&orphan, b"orphan")
@@ -2145,7 +2145,7 @@ mod tests {
             .store_dir(root.path().join("objects"))
             .cache_dir(root.path().join("cache"))
             .build()?;
-        let orphan = cakwe_store::Digest::from_bytes(b"orphan");
+        let orphan = cakwe_store::Digest::hash_bytes(b"orphan");
         manager
             .store()
             .put_bytes(&orphan, b"orphan")
@@ -2203,7 +2203,7 @@ mod tests {
             reference: "docker.io/library/alpine:3.22".to_owned(),
             platform: Platform::linux_amd64(),
             base_key: None,
-            manifest: cakwe_store::Digest::from_bytes(b"manifest"),
+            manifest: cakwe_store::Digest::hash_bytes(b"manifest"),
             layers: Vec::new(),
             size: 0,
             env: Vec::new(),

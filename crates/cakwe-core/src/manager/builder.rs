@@ -276,5 +276,5 @@ impl CakweBuilder {
 fn local_store(store_dir: &Path) -> Result<Store> {
     std::fs::create_dir_all(store_dir)?;
     let objects = LocalFileSystem::new_with_prefix(store_dir).map_err(std::io::Error::other)?;
-    Ok(Store::new(Arc::new(objects)))
+    Ok(Store::new(objects))
 }

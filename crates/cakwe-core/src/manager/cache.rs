@@ -53,7 +53,7 @@ pub(crate) fn base_key(image: &ImageId, agent: &Digest) -> String {
     material.extend_from_slice(agent.hex().as_bytes());
     material.push(b':');
     material.extend_from_slice(&cakwe_disk::PLAN_SLACK_MIN.to_le_bytes());
-    Digest::from_bytes(material).hex().to_owned()
+    Digest::hash_bytes(material).hex().to_owned()
 }
 
 /// Return the base qcow2 for `image`, building and publishing it once.
@@ -252,12 +252,12 @@ mod tests {
     fn the_base_key_follows_the_agent() -> Result<()> {
         let image: ImageId = "a".repeat(64).parse()?;
 
-        let first = base_key(&image, &Digest::from_bytes(b"one"));
-        let second = base_key(&image, &Digest::from_bytes(b"two"));
+        let first = base_key(&image, &Digest::hash_bytes(b"one"));
+        let second = base_key(&image, &Digest::hash_bytes(b"two"));
 
         assert_eq!(first.len(), 64);
         assert_ne!(first, second);
-        assert_eq!(first, base_key(&image, &Digest::from_bytes(b"one")));
+        assert_eq!(first, base_key(&image, &Digest::hash_bytes(b"one")));
         Ok(())
     }
 }

@@ -370,6 +370,7 @@ dependencies = [
  "hex",
  "object_store",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

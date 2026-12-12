@@ -177,7 +177,7 @@ pub fn build_snapshot_qcow2(tar_path: &Path, qcow_path: &Path, progress: &Progre
     let measured = measure_file(tar_path)?;
     let size = plan_snapshot_size(measured);
 
-    let mut seed = Digest::from_reader(File::open(tar_path)?)?
+    let mut seed = Digest::hash_reader(File::open(tar_path)?)?
         .hex()
         .as_bytes()
         .to_vec();

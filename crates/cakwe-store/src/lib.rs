@@ -32,18 +32,17 @@
 //! ```no_run
 //! use cakwe_store::{Digest, Store};
 //!
-//! # async fn example(store: Store) -> Result<(), cakwe_store::Error> {
+//! # async fn example(store: Store) -> Result<(), cakwe_store::StoreError> {
 //! let bytes = b"{}";
-//! let digest = Digest::from_bytes(bytes);
+//! let digest = Digest::hash_bytes(bytes);
 //! store.put_bytes(&digest, bytes).await?;
 //! # Ok(())
 //! # }
 //! ```
 
-pub mod digest;
-pub mod error;
-pub mod store;
+pub(crate) mod digest;
+pub(crate) mod store;
 
-pub use digest::Digest;
-pub use error::{Error, Result};
-pub use store::{Reader, Store, Writer};
+pub use digest::{Digest, DigestError};
+pub use object_store;
+pub use store::{Reader, Store, StoreError, StreamOperation, Writer};

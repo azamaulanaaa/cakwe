@@ -211,7 +211,7 @@ pub fn create_blank_upper(
     agent_tar: &[u8],
     agent_digest: &Digest,
 ) -> Result<UpperDisk> {
-    let actual = Digest::from_bytes(agent_tar);
+    let actual = Digest::hash_bytes(agent_tar);
     if actual != *agent_digest {
         return Err(Error::LayerDigest {
             expected: agent_digest.clone(),
@@ -344,7 +344,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("upper.qcow2");
         let (agent_tar, _digest) = agent_layer()?;
-        let wrong = cakwe_store::Digest::from_bytes(b"other agent");
+        let wrong = cakwe_store::Digest::hash_bytes(b"other agent");
 
         let error = create_blank_upper(&path, GROUP_ALIGN, &agent_tar, &wrong)
             .err()

@@ -221,7 +221,7 @@ mod tests {
                 events.push(event.clone());
             }
         });
-        let store = Store::new(Arc::new(InMemory::new()));
+        let store = Store::new(InMemory::new());
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("cache.qcow2");
 
