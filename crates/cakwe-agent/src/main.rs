@@ -30,10 +30,9 @@ use rustix::mount::{
 };
 use serde::Serialize;
 
-#[expect(dead_code, reason = "the PID 1 personality is not wired in yet")]
 mod guest_config;
-#[expect(dead_code, reason = "the PID 1 personality is not wired in yet")]
 mod mounts;
+mod pid1;
 
 /// Mount volumes and keep a VM alive without guest tools.
 #[derive(Debug, Parser)]
@@ -116,6 +115,12 @@ enum BinfmtCommand {
 }
 
 fn main() -> ExitCode {
+    // The kernel gives PID 1 no subcommand. The personality check
+    // runs before the argument parse.
+    if rustix::process::getpid().as_raw_pid() == 1 {
+        pid1::run();
+    }
+
     let cli = Cli::parse();
 
     let result = match cli.command {

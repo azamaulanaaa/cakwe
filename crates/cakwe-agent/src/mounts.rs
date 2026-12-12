@@ -2,8 +2,7 @@
 //!
 //! The functions mount the standard filesystems of the guest. The
 //! functions also mount the block root device and pivot into it.
-//! The PID 1 personality will call the functions during guest boot.
-//! A later cycle wires the calls into the agent entry point.
+//! The PID 1 personality calls the functions during guest boot.
 
 use std::ffi::CStr;
 use std::io;
