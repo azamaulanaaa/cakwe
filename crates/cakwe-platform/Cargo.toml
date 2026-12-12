@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 description = "CPU architectures, OCI platforms, qemu-user targets, and binfmt_misc entries"
 license = "MIT OR Apache-2.0"
+authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
+repository = "https://github.com/azamaulanaaa/cakwe"
+keywords = ["platform", "oci"]
+categories = ["command-line-utilities"]
 
 [lints]
 workspace = true

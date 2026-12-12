@@ -34,6 +34,7 @@ pub enum Error {
 
 impl Error {
     /// Return a stable code for this error.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidPlatform { .. } => "platform.invalid",
@@ -68,6 +69,7 @@ pub enum PlatformError {
 
 impl PlatformError {
     /// Return a stable code for this error.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::PartCount { .. } => "platform.part_count",
@@ -81,7 +83,7 @@ impl PlatformError {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// An operating system in OCI spelling.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Os {
     /// Linux.
     Linux,
@@ -89,12 +91,17 @@ pub enum Os {
     Windows,
     /// Darwin.
     Darwin,
-    /// Another operating system.
+    /// Another operating system, in unchecked form.
+    ///
+    /// Direct construction skips the normalization that [`Os::other`]
+    /// applies. Prefer [`Os::other`]. The constructor normalizes the
+    /// value the same way parsing does.
     Other(String),
 }
 
 impl Os {
     /// Return the OCI spelling.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
             Self::Linux => "linux",
@@ -105,6 +112,13 @@ impl Os {
     }
 
     /// Convert a string in OCI spelling to an operating system.
+    ///
+    /// The input is ASCII-lowercased before matching. An unknown
+    /// spelling returns `Other` with the lowercased input. The
+    /// function does not return an error for an unknown spelling.
+    /// Empty input returns `Other` with an empty value. The platform
+    /// parser rejects empty parts. The standalone function does not.
+    #[must_use]
     pub fn parse(text: &str) -> Self {
         match text.to_ascii_lowercase().as_str() {
             "linux" => Self::Linux,
@@ -112,6 +126,16 @@ impl Os {
             "darwin" => Self::Darwin,
             other => Self::Other(other.to_owned()),
         }
+    }
+
+    /// Create an operating system from a value in OCI spelling.
+    ///
+    /// The constructor normalizes the value the same way parsing
+    /// does. A known spelling returns the known variant. An unknown
+    /// spelling returns `Other` with the lowercased value.
+    #[must_use]
+    pub fn other(value: impl Into<String>) -> Self {
+        Self::parse(&value.into())
     }
 }
 
@@ -122,7 +146,7 @@ impl fmt::Display for Os {
 }
 
 /// A CPU architecture in OCI spelling.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Architecture {
     /// 64-bit x86.
     Amd64,
@@ -140,12 +164,18 @@ pub enum Architecture {
     Ppc64le,
     /// IBM System/390.
     S390x,
-    /// Another architecture.
+    /// Another architecture, in unchecked form.
+    ///
+    /// Direct construction skips the normalization that
+    /// [`Architecture::other`] applies. Prefer
+    /// [`Architecture::other`]. The constructor normalizes the value
+    /// the same way parsing does.
     Other(String),
 }
 
 impl Architecture {
     /// Return the OCI spelling.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
             Self::Amd64 => "amd64",
@@ -161,6 +191,13 @@ impl Architecture {
     }
 
     /// Convert a string in OCI spelling to an architecture.
+    ///
+    /// The input is ASCII-lowercased before matching. An unknown
+    /// spelling returns `Other` with the lowercased input. The
+    /// function does not return an error for an unknown spelling.
+    /// Empty input returns `Other` with an empty value. The platform
+    /// parser rejects empty parts. The standalone function does not.
+    #[must_use]
     pub fn parse(text: &str) -> Self {
         match text.to_ascii_lowercase().as_str() {
             "amd64" => Self::Amd64,
@@ -175,11 +212,22 @@ impl Architecture {
         }
     }
 
+    /// Create an architecture from a value in OCI spelling.
+    ///
+    /// The constructor normalizes the value the same way parsing
+    /// does. A known spelling returns the known variant. An unknown
+    /// spelling returns `Other` with the lowercased value.
+    #[must_use]
+    pub fn other(value: impl Into<String>) -> Self {
+        Self::parse(&value.into())
+    }
+
     /// Return the qemu-user target name for this architecture.
     ///
     /// The value is the suffix of the `qemu-<target>` program and of the
     /// `binfmt_misc` entry. The value is `None` when qemu-user has no target
     /// for the architecture, or when cakwe does not support one.
+    #[must_use]
     pub fn qemu_target(&self) -> Option<&'static str> {
         match self {
             Self::Amd64 => Some("x86_64"),
@@ -202,7 +250,7 @@ impl fmt::Display for Architecture {
 }
 
 /// How a workload platform runs in the guest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Execution {
     /// The workload uses the guest architecture and runs natively.
@@ -218,7 +266,7 @@ pub enum Execution {
 /// The magic is the byte prefix that identifies an executable. The mask marks
 /// the bytes of the magic that must match. The values come from qemu's
 /// `src/scripts/qemu-binfmt-conf.sh` in the qemu source tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct Binfmt {
     target: &'static str,
@@ -228,16 +276,19 @@ pub struct Binfmt {
 
 impl Binfmt {
     /// Return the qemu target name, for example `aarch64`.
+    #[must_use]
     pub fn target(&self) -> &'static str {
         self.target
     }
 
     /// Return the bytes that the executable must contain.
+    #[must_use]
     pub fn magic(&self) -> &'static [u8] {
         self.magic
     }
 
     /// Return the mask that selects the bytes to compare.
+    #[must_use]
     pub fn mask(&self) -> &'static [u8] {
         self.mask
     }
@@ -298,7 +349,7 @@ fn binfmt(architecture: &Architecture) -> Option<Binfmt> {
 /// example, `arm64` uses `v8`, `amd64` uses `v1` to `v4`, and `ppc64le` uses
 /// `power8`. The OCI specification lists the valid values for each
 /// architecture.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Platform {
     os: Os,
     architecture: Architecture,
@@ -307,6 +358,7 @@ pub struct Platform {
 
 impl Platform {
     /// Create a platform without a variant.
+    #[must_use]
     pub fn new(os: Os, architecture: Architecture) -> Self {
         Self {
             os,
@@ -317,21 +369,31 @@ impl Platform {
 
     /// Create a platform with a variant.
     ///
-    /// The function converts the variant to lowercase.
+    /// The function converts the variant to lowercase. An empty
+    /// variant creates a platform with no variant. A
+    /// whitespace-only variant creates no variant.
+    #[must_use]
     pub fn with_variant(os: Os, architecture: Architecture, variant: impl Into<String>) -> Self {
+        let lowered = variant.into().to_ascii_lowercase();
         Self {
             os,
             architecture,
-            variant: Some(variant.into().to_ascii_lowercase()),
+            variant: if lowered.trim().is_empty() {
+                None
+            } else {
+                Some(lowered)
+            },
         }
     }
 
     /// Create the `linux/amd64` platform.
+    #[must_use]
     pub fn linux_amd64() -> Self {
         Self::new(Os::Linux, Architecture::Amd64)
     }
 
     /// Create the `linux/arm64` platform.
+    #[must_use]
     pub fn linux_arm64() -> Self {
         Self::new(Os::Linux, Architecture::Arm64)
     }
@@ -339,6 +401,7 @@ impl Platform {
     /// Create the guest platform.
     ///
     /// The guest uses the host CPU. The operating system is Linux.
+    #[must_use]
     pub fn guest() -> Self {
         Self::new(Os::Linux, host_architecture())
     }
@@ -347,6 +410,7 @@ impl Platform {
     ///
     /// A native platform is `linux/<host architecture>`. The guest kernel is
     /// always Linux, so a non-Linux platform is never native.
+    #[must_use]
     pub fn is_guest(&self) -> bool {
         self.os == Os::Linux && self.architecture == host_architecture()
     }
@@ -357,6 +421,7 @@ impl Platform {
     /// without a qemu-user target. A native Linux platform still has a target.
     /// Use [`Platform::is_guest`] or [`Platform::execution`] to separate the
     /// native and emulated cases.
+    #[must_use]
     pub fn qemu_target(&self) -> Option<&'static str> {
         if self.os != Os::Linux {
             return None;
@@ -365,6 +430,7 @@ impl Platform {
     }
 
     /// Classify how this platform runs in the guest.
+    #[must_use]
     pub fn execution(&self) -> Execution {
         if self.os != Os::Linux {
             return Execution::Unsupported;
@@ -383,6 +449,12 @@ impl Platform {
     /// The function accepts a native platform and an emulated platform. A
     /// non-Linux platform, or an architecture without a qemu-user target, is
     /// an error.
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidPlatform`] when the text is not a valid
+    /// platform.
+    /// Returns [`Error::UnsupportedPlatform`] when the platform is not
+    /// Linux with a qemu-user target.
     pub fn parse_workload(text: &str) -> Result<Self> {
         let platform: Self = text.parse()?;
         if platform.execution() == Execution::Unsupported {
@@ -394,11 +466,13 @@ impl Platform {
     }
 
     /// Return the operating system.
+    #[must_use]
     pub fn os(&self) -> &Os {
         &self.os
     }
 
     /// Return the CPU architecture.
+    #[must_use]
     pub fn architecture(&self) -> &Architecture {
         &self.architecture
     }
@@ -408,6 +482,7 @@ impl Platform {
     /// The variant depends on the architecture. For example, `arm64` uses
     /// `v8`, and `amd64` uses `v1` to `v4`. The value is `None` when the
     /// platform has no variant.
+    #[must_use]
     pub fn variant(&self) -> Option<&str> {
         self.variant.as_deref()
     }
@@ -416,6 +491,7 @@ impl Platform {
     ///
     /// A missing variant matches each variant. For example, `linux/arm64`
     /// matches `linux/arm64/v8`. A requested variant must match exactly.
+    #[must_use]
     pub fn matches(&self, candidate: &Self) -> bool {
         self.os == candidate.os
             && self.architecture == candidate.architecture
@@ -494,6 +570,17 @@ fn host_architecture() -> Architecture {
         other => Architecture::Other(other.to_owned()),
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<Platform>();
+    assert_send_sync::<Os>();
+    assert_send_sync::<Architecture>();
+    assert_send_sync::<Execution>();
+    assert_send_sync::<Binfmt>();
+    assert_send_sync::<Error>();
+    assert_send_sync::<PlatformError>();
+};
 
 #[cfg(test)]
 mod tests {
@@ -735,5 +822,144 @@ mod tests {
             .to_string(),
             "`linux` is not a valid platform: the platform does not have two or three parts: it has 1"
         );
+    }
+
+    fn error_samples() -> Vec<super::Error> {
+        vec![
+            super::Error::InvalidPlatform {
+                text: "linux".to_owned(),
+                reason: super::PlatformError::PartCount { parts: 1 },
+            },
+            super::Error::UnsupportedPlatform {
+                text: "windows/amd64".to_owned(),
+            },
+        ]
+    }
+
+    fn reason_samples() -> Vec<super::PlatformError> {
+        vec![
+            super::PlatformError::PartCount { parts: 1 },
+            super::PlatformError::EmptyPart { part: 2 },
+            super::PlatformError::Whitespace { part: 1 },
+        ]
+    }
+
+    #[test]
+    fn codes_are_unique_across_both_enums() {
+        let errors = error_samples();
+        let reasons = reason_samples();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(reasons.len(), 3);
+        let mut codes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for error in &errors {
+            codes.insert(error.code());
+        }
+        for reason in &reasons {
+            codes.insert(reason.code());
+        }
+        assert_eq!(codes.len(), 5);
+        assert!(codes.contains("platform.invalid"));
+        assert!(codes.contains("platform.unsupported"));
+        assert!(codes.contains("platform.part_count"));
+        assert!(codes.contains("platform.empty_part"));
+        assert!(codes.contains("platform.whitespace"));
+    }
+
+    #[test]
+    fn messages_have_no_trailing_period() {
+        // `UnsupportedPlatform` ends with a fix sentence. The documented
+        // exception keeps its trailing period. Every other message has
+        // no trailing period.
+        for error in error_samples() {
+            if matches!(error, super::Error::UnsupportedPlatform { .. }) {
+                continue;
+            }
+            let message = error.to_string();
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+        for reason in reason_samples() {
+            let message = reason.to_string();
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_constructors_normalize_like_parse() {
+        assert_eq!(Os::other("LINUX"), Os::Linux);
+        assert_eq!(Os::other("FreeBSD"), Os::Other("freebsd".to_owned()));
+        assert_eq!(Architecture::other("AMD64"), Architecture::Amd64);
+        assert_eq!(
+            Architecture::other("LoongArch64"),
+            Architecture::Other("loongarch64".to_owned())
+        );
+    }
+
+    #[test]
+    fn empty_variant_is_no_variant() {
+        let platform = Platform::with_variant(Os::Linux, Architecture::Amd64, "");
+        assert_eq!(platform.variant(), None);
+        assert_eq!(platform, Platform::new(Os::Linux, Architecture::Amd64));
+        assert_eq!(platform.to_string(), "linux/amd64");
+
+        let platform = Platform::with_variant(Os::Linux, Architecture::Amd64, " ");
+        assert_eq!(platform.variant(), None);
+        assert_eq!(platform, Platform::new(Os::Linux, Architecture::Amd64));
+        assert_eq!(platform.to_string(), "linux/amd64");
+    }
+
+    #[test]
+    fn known_spellings_round_trip() -> Result<(), super::Error> {
+        for spelling in ["linux", "windows", "darwin"] {
+            let os = Os::parse(spelling);
+            assert_eq!(
+                os.to_string(),
+                spelling,
+                "the canonical os spelling differs"
+            );
+            assert_eq!(Os::parse(&os.to_string()), os);
+        }
+        for spelling in [
+            "amd64", "arm64", "arm", "386", "riscv64", "ppc64", "ppc64le", "s390x",
+        ] {
+            let architecture = Architecture::parse(spelling);
+            assert_eq!(
+                architecture.to_string(),
+                spelling,
+                "the canonical architecture spelling differs"
+            );
+            assert_eq!(Architecture::parse(&architecture.to_string()), architecture);
+        }
+        for text in [
+            "linux/amd64",
+            "windows/arm64",
+            "darwin/ppc64le",
+            "linux/386",
+            "linux/s390x/v2",
+        ] {
+            let platform: Platform = text.parse()?;
+            assert_eq!(platform.to_string(), text, "the platform display differs");
+            assert_eq!(platform.to_string().parse::<Platform>()?, platform);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_os_spelling_normalizes_to_other() {
+        assert_eq!(Os::parse("FreeBSD"), Os::Other("freebsd".to_owned()));
+    }
+
+    #[test]
+    fn multibyte_variant_round_trips() -> Result<(), super::Error> {
+        let text = "linux/amd64/\u{1F600}";
+        let platform: Platform = text.parse()?;
+        assert_eq!(platform.variant(), Some("\u{1F600}"));
+        assert_eq!(platform.to_string(), text);
+        Ok(())
     }
 }
