@@ -639,6 +639,7 @@ mod superblock {
         superblock.set_hash_seed([9; 16]);
         superblock.set_def_hash_version(1);
         superblock.set_flags(2);
+        superblock.set_log_groups_per_flex(4);
         assert_eq!(superblock.free_blocks_count(), 123);
         assert_eq!(superblock.free_inodes_count(), 8000);
         assert_eq!(superblock.first_data_block(), 1);
@@ -665,6 +666,7 @@ mod superblock {
         assert_eq!(superblock.hash_seed(), [9; 16]);
         assert_eq!(superblock.def_hash_version(), 1);
         assert_eq!(superblock.flags(), 2);
+        assert_eq!(superblock.log_groups_per_flex(), 4);
     }
 
     #[test]

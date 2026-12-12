@@ -242,6 +242,7 @@ pub(crate) fn primary_superblock(
     superblock.set_def_hash_version(1);
     superblock.set_flags(SUPERBLOCK_FLAG_UNSIGNED_HASH);
     superblock.set_desc_size(0);
+    superblock.set_log_groups_per_flex(geometry.log_groups_per_flex());
     superblock.set_min_extra_isize(min_extra);
     superblock.set_want_extra_isize(want_extra);
     Ok(superblock)

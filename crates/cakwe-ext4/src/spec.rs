@@ -324,6 +324,12 @@ pub const FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 /// The incompatible feature flag for extents.
 pub const FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 
+/// The incompatible feature flag for flexible block groups.
+pub const FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
+
+/// The largest supported log2 groups per flex value.
+pub const MAX_LOG_GROUPS_PER_FLEX: u8 = 4;
+
 /// The read-only compatible feature flag for sparse superblock backups.
 pub const FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 
@@ -342,7 +348,8 @@ pub const FEATURE_RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
 pub const FEATURE_COMPAT: u32 = FEATURE_COMPAT_EXT_ATTR | FEATURE_COMPAT_DIR_INDEX;
 
 /// The incompatible features of an image in this subset.
-pub const FEATURE_INCOMPAT: u32 = FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS;
+pub const FEATURE_INCOMPAT: u32 =
+    FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS | FEATURE_INCOMPAT_FLEX_BG;
 
 /// The read-only compatible features of an image in this subset.
 pub const FEATURE_RO_COMPAT: u32 = FEATURE_RO_COMPAT_SPARSE_SUPER

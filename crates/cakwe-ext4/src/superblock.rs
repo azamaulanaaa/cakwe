@@ -56,6 +56,7 @@ const OFF_FREE_BLOCKS_COUNT_HI: usize = 0x158;
 const OFF_MIN_EXTRA_ISIZE: usize = 0x15C;
 const OFF_WANT_EXTRA_ISIZE: usize = 0x15E;
 const OFF_FLAGS: usize = 0x160;
+const OFF_LOG_GROUPS_PER_FLEX: usize = 0x174;
 
 /// One superblock field name.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -85,6 +86,8 @@ pub enum SuperblockField {
     InodesCount,
     /// The block count field.
     BlocksCount,
+    /// The log groups per flex field.
+    LogGroupsPerFlex,
 }
 
 impl std::fmt::Display for SuperblockField {
@@ -102,6 +105,7 @@ impl std::fmt::Display for SuperblockField {
             Self::InodesPerGroup => "inodes_per_group",
             Self::InodesCount => "inodes_count",
             Self::BlocksCount => "blocks_count",
+            Self::LogGroupsPerFlex => "log_groups_per_flex",
         })
     }
 }
@@ -542,6 +546,17 @@ impl Superblock {
     /// Set the superblock flags.
     pub fn set_flags(&mut self, value: u32) {
         write_u32(&mut self.bytes, OFF_FLAGS, value);
+    }
+
+    /// Return the log base two of the groups per flex.
+    #[must_use]
+    pub fn log_groups_per_flex(&self) -> u8 {
+        self.bytes[OFF_LOG_GROUPS_PER_FLEX]
+    }
+
+    /// Set the log base two of the groups per flex.
+    pub fn set_log_groups_per_flex(&mut self, value: u8) {
+        self.bytes[OFF_LOG_GROUPS_PER_FLEX] = value;
     }
 }
 
