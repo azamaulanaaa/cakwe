@@ -17,12 +17,11 @@ use std::path::Path;
 
 use crate::config::VmConfig;
 use crate::control::Control;
-use crate::error::{Error, Result};
+use crate::vm::WorkerError;
 use krun::{
     BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, NetDevice,
     NetFlags, Payload, TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
 };
-use crate::vm::WorkerError;
 
 /// A result with [`WorkerError`] as the error type.
 type Result<T> = std::result::Result<T, WorkerError>;

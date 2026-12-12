@@ -381,7 +381,6 @@ dependencies = [
 name = "cakwe-vm"
 version = "0.1.0"
 dependencies = [
- "krun-init-blob",
  "krun-init-common",
  "libc",
  "libkrun",
@@ -820,60 +819,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "ffier"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
-dependencies = [
- "ffier-bridge",
- "ffier-builtins",
- "ffier-impl",
- "ffier-rt",
-]
-
-[[package]]
-name = "ffier-bridge"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
-dependencies = [
- "ffier-rt",
-]
-
-[[package]]
-name = "ffier-builtins"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
-dependencies = [
- "ffier-impl",
- "ffier-rt",
-]
-
-[[package]]
-name = "ffier-impl"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
-dependencies = [
- "ffier-schema",
- "proc-macro2",
- "quote",
- "serde_json",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "ffier-rt"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
-
-[[package]]
-name = "ffier-schema"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
-dependencies = [
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "filetime"
@@ -1645,19 +1590,6 @@ dependencies = [
  "krun-arch",
  "libloading",
  "log",
-]
-
-[[package]]
-name = "krun-init-blob"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
-dependencies = [
- "ffier",
- "krun-init-common",
- "libkrun",
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

@@ -1,11 +1,8 @@
 //! A process to start in the guest.
 //!
-//! This crate owns the request type instead of re-exporting the one from
-//! `krun-init-blob`: upstream's host controller (and its `ExecRequest`) is
-//! `#[cfg(unix)]`, so a Windows build has no upstream type to re-export.
-//! The fields mirror the guest exec spec. On Unix the request converts to
-//! the upstream type for `Controller::exec_pipes`; on Windows it converts
-//! to the `krun-init-common` wire type directly.
+//! This crate owns the request type. The fields mirror the guest
+//! exec spec. The `to_spec` conversion produces the
+//! `krun-init-common` wire type for `Controller::exec_pipes`.
 
 use std::sync::Arc;
 
@@ -140,40 +137,6 @@ impl ExecRequest {
     }
 }
 
-#[cfg(unix)]
-impl ExecRequest {
-    /// Convert to the upstream request type for `Controller::exec_pipes`.
-    pub(crate) fn to_upstream(&self) -> krun_init_blob::ExecRequest {
-        let mut request = krun_init_blob::ExecRequest::new(&self.program);
-        for arg in &self.args {
-            request = request.arg(arg);
-        }
-        for var in &self.env {
-            request = request.env_var(var);
-        }
-        if let Some(cwd) = &self.cwd {
-            request = request.cwd(cwd);
-        }
-        if let Some(uid) = self.uid {
-            request = request.uid(uid);
-        }
-        if let Some(gid) = self.gid {
-            request = request.gid(gid);
-        }
-        for gid in &self.additional_gids {
-            request = request.additional_gid(*gid);
-        }
-        if let Some(umask) = self.umask {
-            request = request.umask(umask);
-        }
-        if let Some(size) = self.tty {
-            request = request.window_size(size.rows, size.cols);
-        }
-        request
-    }
-}
-
-#[cfg(windows)]
 impl ExecRequest {
     /// Convert to the wire exec spec of the guest control protocol.
     pub(crate) fn to_spec(&self) -> krun_init_common::control::ExecSpec {

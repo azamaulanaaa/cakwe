@@ -1,17 +1,15 @@
-//! Host-side guest control client for Windows hosts.
+//! Host-side guest control client for every host.
 //!
-//! Upstream `krun-init-blob`'s host controller is `#[cfg(unix)]`: it talks
-//! to the guest control server through `std::os::unix::net::UnixStream`
-//! and relays stdio with `poll(2)` over raw file descriptors. Neither
-//! exists on Windows. This module speaks the same private wire protocol
-//! (`krun-init-common`'s `control` module, protocol version shared with
-//! the guest init binary) over a `socket2` AF_UNIX stream: WinSock has
-//! had AF_UNIX since Windows 10 1809, and libkrun's Windows vsock proxy
-//! already maps the guest control vsock port to that same AF_UNIX path.
+//! The client speaks the private wire protocol
+//! (`krun-init-common`'s `control` module) over a `socket2` AF_UNIX
+//! stream. Unix hosts connect to the libkrun vsock-to-socket mapping
+//! directly. Windows hosts reach the same mapping through libkrun's
+//! Windows vsock proxy. WinSock has had AF_UNIX since Windows 10 1809.
 //!
-//! Stdio relay differs from the Unix `poll` loop: Windows cannot poll
-//! arbitrary pipe/file handles, so stdin, signal, and socket-write each
-//! get a thread and the response reader runs on the calling thread.
+//! Stdio relay differs from a `poll(2)` loop: Windows cannot poll
+//! arbitrary pipe and file handles, so stdin, signal, and
+//! socket-write each get a thread and the response reader runs on
+//! the calling thread. The same threaded relay runs on Unix hosts.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,7 +25,7 @@ use crate::exec::ExecRequest;
 /// How long to wait between connect retries while the guest starts.
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-/// An error from the guest control channel on a Windows host.
+/// An error from the guest control channel.
 ///
 /// The variants mirror upstream's `ControlError` so callers see the same
 /// shapes on every host.
@@ -72,11 +70,10 @@ impl From<control::Failure> for ControlError {
     }
 }
 
-/// The control server of a running guest init, reached over AF_UNIX.
+/// The control server of a running guest, reached over AF_UNIX.
 ///
 /// Each operation opens its own connection, so one controller serves any
-/// number of processes. This is the Windows counterpart of upstream's
-/// Unix-only `Controller`.
+/// number of processes.
 pub struct Controller {
     socket_path: PathBuf,
     timeout: Duration,
@@ -111,8 +108,8 @@ impl Controller {
 
     /// Start `request` with its stdio connected to the given streams.
     ///
-    /// The streams are owned by the returned [`Process`] and relayed
-    /// while [`Process::wait`] runs. Pass `None` stdin for an empty one.
+    /// The streams are owned by the returned `Process` and relayed
+    /// while `Process::wait` runs. Pass `None` stdin for an empty one.
     pub fn exec_pipes(
         &self,
         request: &ExecRequest,
@@ -136,12 +133,12 @@ impl Controller {
         };
         Ok(Process {
             pid,
-            session: Some(Session {
+            session: Mutex::new(Some(Session {
                 stream,
                 stdin,
                 stdout,
                 stderr,
-            }),
+            })),
         })
     }
 
@@ -269,7 +266,7 @@ fn not_ready_yet(error: &std::io::Error) -> bool {
 /// Its I/O is only relayed while [`wait`](Self::wait) runs.
 pub struct Process {
     pid: i32,
-    session: Option<Session>,
+    session: Mutex<Option<Session>>,
 }
 
 struct Session {
@@ -291,8 +288,16 @@ impl Process {
     /// `signals`, if given, delivers signal numbers as single bytes from
     /// its [`Receiver`] while the relay runs; each byte becomes one
     /// signal request to the guest process.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned state can lose the session"
+    )]
     pub fn wait(&mut self, signals: Option<mpsc::Receiver<u8>>) -> Result<i32, ControlError> {
-        let session = self.session.take().ok_or(ControlError::AlreadyWaited())?;
+        let mut locked = self
+            .session
+            .lock()
+            .expect("the guest control session lock is poisoned");
+        let session = locked.take().ok_or(ControlError::AlreadyWaited())?;
         Ok(session.run(signals)?.shell_code())
     }
 }

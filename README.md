@@ -296,7 +296,7 @@ The `apt` package names below are Debian 13 names. Debian 13 is the reference sy
 - Use `cargo-zigbuild` instead of `cargo` for every compiling command you run (`build`, `test`, `clippy`, `doc`, …). No `.cargo/config` enforces this; the command choice is the policy.
 - With an explicit `--target <rust-triple>`, it puts Zig (`zig cc` and `zig ld.lld`) in as the linker and C compiler for the Rust crates in that outer build — one Zig toolchain covers those cross-builds, with no per-target gcc or sysroot to install for the outer build. That is also the way Zig reaches `libkrun` itself, which cakwe consumes as an external Rust crate whose build script only sets link arguments.
 - Without `--target`, `cargo-zigbuild` delegates to plain `cargo build` for the implicit host triple and Zig is not engaged for the Rust crates, so a native (host-triple) build behaves as plain `cargo`.
-- `cargo-zigbuild` builds the Rust crates only; it does not build `libkrunfw` or its guest kernel — that remains the separate `zig build` driver (see below). In that driver, Kbuild/`make` compiles the guest kernel through a Zig dispatcher (`cc`/`ld`/`ar` plus the `nm`/`objcopy`/`objdump`/`readelf`/`strip` binutils roles), while `gcc` builds the kernel host tools. The guest agent and the upstream guest init are exceptions to the outer-build rule: build scripts spawn nested `cargo build` invocations for them, for the `{target-arch}-unknown-linux-musl` guest target. You normally do not run those nested builds yourself — the exception is the wrapper-generation recipe for the `aarch64-unknown-linux-gnu` cross-build below.
+- `cargo-zigbuild` builds the Rust crates only; it does not build `libkrunfw` or its guest kernel — that remains the separate `zig build` driver (see below). In that driver, Kbuild/`make` compiles the guest kernel through a Zig dispatcher (`cc`/`ld`/`ar` plus the `nm`/`objcopy`/`objdump`/`readelf`/`strip` binutils roles), while `gcc` builds the kernel host tools. The guest agent is the exception to the outer-build rule: the `cakwe-vm` build script spawns a nested `cargo build` invocation for it, for the `{target-arch}-unknown-linux-musl` guest target. You normally do not run those nested builds yourself — the exception is the wrapper-generation recipe for the `aarch64-unknown-linux-gnu` cross-build below.
 - `cargo fmt` and `cargo deny` stay plain `cargo`: they do not compile or link, and `cargo-zigbuild` has no such subcommands.
 
 ### Prerequisites: system packages for libkrunfw
@@ -316,12 +316,12 @@ Then install the versioned tools. `mise install` provides them from `mise.toml`:
 
 ```sh
 mise install
-rustup target add x86_64-unknown-linux-musl   # guest agent + guest init targets; replace x86_64 with the arch of your --target triple
+rustup target add x86_64-unknown-linux-musl   # guest agent target; replace x86_64 with the arch of your --target triple
 ```
 
-That install is for the nested guest builds, not for the outer host target: `crates/cakwe-vm/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`, and the upstream `krun-init-blob` build script (a `crates/cakwe-vm` dependency) independently builds the guest init for the same musl target and panics if its stdlib is missing — so even a plain `x86_64-unknown-linux-gnu` build asks for the `x86_64-unknown-linux-musl` stdlib. This is the Rust stdlib install, separate from the `musl-tools` apt package above.
+That install is for the nested guest build, not for the outer host target: `crates/cakwe-vm/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl` — so even a plain `x86_64-unknown-linux-gnu` build asks for the `x86_64-unknown-linux-musl` stdlib. This is the Rust stdlib install, separate from the `musl-tools` apt package above.
 
-Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary to skip the nested agent build, or `KRUN_INIT_BINARY_PATH` to a prebuilt guest-init binary to skip the nested init build. You need Rust 1.89 or newer. No system `protoc` is needed (the build uses a vendored one), and neither is `qemu-img` or `mke2fs`.
+Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary to skip the nested agent build. You need Rust 1.89 or newer. No system `protoc` is needed (the build uses a vendored one), and neither is `qemu-img` or `mke2fs`.
 
 Runtime requirements are the same as in the [Quickstart](#quickstart): Linux with KVM, or macOS with HVF. These name the host hypervisor, not the guest OS — the guest is always Linux. The `cakwe-vm` and `cakwe-core` libraries do not build or embed libkrunfw; they load the system library or a runtime directory the application sets.
 
@@ -366,7 +366,7 @@ Rust triples in root `build.rs`'s libkrunfw source-build list (an acceptance lis
 - `crates/cakwe-image/` — OCI reference resolution and layer pulling
 - `crates/cakwe-progress/` — progress events for pull, rootfs build, and cache steps
 - `crates/cakwe-store/` — object store keyed by SHA-256 digest
-- `crates/cakwe-agent/` — static in-guest agent for mounting volumes and idling
+- `crates/cakwe-agent/` — static in-guest agent: guest init, volume mounts, and the guest control server
 
 ### Checks
 
@@ -433,11 +433,11 @@ CAKWE_LIBKRUNFW_BIN=/path/to/libkrunfw-aarch64-macos.dylib \
 
 In driver terms, that Linux step is still a Linux-target kernel build: every variant compiles the kernel with an `aarch64-linux-musl` Zig `cc` target, and only the final libkrunfw wrapper links for a macOS host (`aarch64-macos`). Calling the whole dylib “cross-built on Linux” is correct for the driver/library, not component-by-component.
 
-The musl host targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` are in the libkrunfw source-build list and are marked blocked by `crates/cakwe-vm/build.rs` — the build warns and proceeds. They cannot run as the default static musl build: libkrun loads libkrunfw dynamically with `dlopen`, and a fully static musl binary cannot load a shared library that way, so the VM cannot start. That block is about musl for the *host* binary only. Musl is still required for the *guest binaries*: `crates/cakwe-vm/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`, and the upstream `krun-init-blob` build script (a `crates/cakwe-vm` dependency) builds the guest init for the same musl target and panics if that stdlib is missing. Both are static guest binaries that never load libkrunfw. Alpine OCI images are unaffected. A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
+The musl host targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` are in the libkrunfw source-build list and are marked blocked by `crates/cakwe-vm/build.rs` — the build warns and proceeds. They cannot run as the default static musl build: libkrun loads libkrunfw dynamically with `dlopen`, and a fully static musl binary cannot load a shared library that way, so the VM cannot start. That block is about musl for the *host* binary only. Musl is still required for the *guest binary*: `crates/cakwe-vm/build.rs` builds the guest agent for `{target-arch}-unknown-linux-musl`. The agent is a static guest binary that never loads libkrunfw. Alpine OCI images are unaffected. A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
 
 The Windows libkrunfw artifacts are not published either.
 
-The `aarch64-unknown-linux-gnu` cross-build (exercised from the `x86_64-unknown-linux-gnu` reference host) also triggers nested builds of the static `aarch64-unknown-linux-musl` guest binaries: the guest agent (`crates/cakwe-agent`, spawned by `crates/cakwe-vm/build.rs`) and the guest init (the upstream `krun-init-blob` dependency of `crates/cakwe-vm`, spawned by that dependency's build script). Point those nested builds' linker and compiler at the musl wrapper that `cargo-zigbuild` generates (the path is local to the cargo-zigbuild cache and version; rerun the musl wrapper build after upgrading cargo-zigbuild):
+The `aarch64-unknown-linux-gnu` cross-build (exercised from the `x86_64-unknown-linux-gnu` reference host) also triggers a nested build of the static `aarch64-unknown-linux-musl` guest agent (spawned by `crates/cakwe-vm/build.rs`). Point that nested build's linker and compiler at the musl wrapper that `cargo-zigbuild` generates (the path is local to the cargo-zigbuild cache and version; rerun the musl wrapper build after upgrading cargo-zigbuild):
 
 ```sh
 cargo-zigbuild build --target aarch64-unknown-linux-musl -p cakwe-agent   # generates the wrapper

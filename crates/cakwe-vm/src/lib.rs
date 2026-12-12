@@ -55,12 +55,10 @@
 //! Use [`VmBuilder::new`] with [`VmBuilder::control`] to choose the
 //! control endpoint. The builder is transport-agnostic.
 //!
-//! The host client behind [`Vm::exec`] differs by host: on Unix it is
-//! upstream's `krun-init-blob` controller; on Windows it is this
-//! crate's own client speaking the same wire protocol over `socket2`
-//! AF_UNIX, because upstream's controller is `#[cfg(unix)]`. Both are
-//! re-exported as [`Controller`], and [`ExecRequest`] is this crate's
-//! own type on every host.
+//! The host client behind [`Vm::exec`] is this crate's own client on
+//! every host. It speaks the wire protocol over `socket2` AF_UNIX
+//! and is re-exported as [`Controller`]. [`ExecRequest`] is this
+//! crate's own type on every host.
 //!
 //! # Lifecycle
 //!
@@ -149,6 +147,7 @@ pub const LIBKRUNFW_PLATFORM_STATUS: &str = match option_env!("CAKWE_LIBKRUNFW_P
 /// embeds an empty file.
 pub const AGENT_BINARY: &[u8] = include_bytes!(env!("CAKWE_AGENT_BIN"));
 
+pub(crate) mod client;
 pub(crate) mod config;
 pub(crate) mod console;
 pub(crate) mod control;
@@ -159,20 +158,15 @@ pub(crate) mod state;
 #[cfg(windows)]
 mod suspend;
 pub(crate) mod vm;
-#[cfg(windows)]
-pub(crate) mod winclient;
 pub(crate) mod worker;
 
+pub use client::{ControlError as ControllerError, Controller};
 pub use config::ConfigError;
 pub use config::{Network, VmBuilder, VmConfig};
 pub use console::{Console, ConsoleOutput};
 pub use control::Control;
 pub use disk::DiskAttachment;
 pub use exec::{ExecRequest, OutputSink, OutputStream, WindowSize};
-#[cfg(unix)]
-pub use krun_init_blob::ControlError as ControllerError;
-#[cfg(unix)]
-pub use krun_init_blob::Controller;
 pub use network_proxy::NetworkProxyError;
 pub use state::VmState;
 pub use vm::{
@@ -180,8 +174,4 @@ pub use vm::{
     exec_capture_with, exec_capture_with_output, run,
 };
 pub use vm::{Result, VmError, WorkerError};
-#[cfg(windows)]
-pub use winclient::ControlError as ControllerError;
-#[cfg(windows)]
-pub use winclient::Controller;
 pub use worker::{is_worker, worker_main};

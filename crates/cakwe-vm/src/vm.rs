@@ -4,16 +4,11 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
-#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-#[cfg(unix)]
-use krun_init_blob::Process;
 
 use crate::config::{ConfigError, VmBuilder, VmConfig};
 use crate::console::ConsoleOutput;
@@ -120,20 +115,9 @@ pub enum WorkerError {
     /// The libkrun VM failed.
     #[error("libkrun returned an error: {0}")]
     Krun(#[from] krun::VmmError),
-    /// The guest init configuration failed.
-    #[error("the guest init configuration returned an error: {0}")]
-    Init(#[from] krun_init_blob::ConfigError),
-    /// The guest init overlay failed.
-    #[error("the guest init overlay returned an error: {0}")]
-    Apply(#[from] krun_init_blob::ApplyError),
     /// The guest control channel failed.
-    #[cfg(unix)]
     #[error("the guest control channel returned an error: {0}")]
-    Control(#[from] krun_init_blob::ControlError),
-    /// The guest control channel failed.
-    #[cfg(windows)]
-    #[error("the guest control channel returned an error: {0}")]
-    Control(#[from] crate::winclient::ControlError),
+    Control(#[from] crate::client::ControlError),
     /// The VM is in the wrong state for this operation.
     #[error("the VM is not in the required state: expected {expected}, found {actual}")]
     InvalidState {
@@ -166,8 +150,6 @@ impl WorkerError {
             Self::StartupTimeout(_) => "vm.startup_timeout",
             Self::WorkerExit(_) => "vm.worker_exit",
             Self::Krun(_) => "vm.krun",
-            Self::Init(_) => "vm.init",
-            Self::Apply(_) => "vm.apply",
             Self::Control(_) => "vm.control",
             Self::InvalidState { .. } => "vm.invalid_state",
             Self::Io(_) => "vm.io",
@@ -190,16 +172,8 @@ impl WorkerError {
     }
 }
 
-#[cfg(unix)]
-impl From<krun_init_blob::ControlError> for VmError {
-    fn from(error: krun_init_blob::ControlError) -> Self {
-        Self::Worker(WorkerError::Control(error))
-    }
-}
-
-#[cfg(windows)]
-impl From<crate::winclient::ControlError> for VmError {
-    fn from(error: crate::winclient::ControlError) -> Self {
+impl From<crate::client::ControlError> for VmError {
+    fn from(error: crate::client::ControlError) -> Self {
         Self::Worker(WorkerError::Control(error))
     }
 }
@@ -492,13 +466,12 @@ impl Vm {
 
     /// Start a guest process with pipe stdio.
     ///
-    /// The returned [`GuestProcess`] carries a signal pipe. Use
+    /// The returned [`GuestProcess`] carries a signal channel. Use
     /// [`GuestProcess::signaler`] from another thread to deliver `SIGINT` or
     /// another signal while [`GuestProcess::wait`] is running.
     /// # Errors
     ///
     /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     #[cfg(unix)]
     pub fn exec(
@@ -510,15 +483,30 @@ impl Vm {
     ) -> Result<GuestProcess> {
         self.ensure(VmState::Running, "running")?;
 
-        let (signals, sender) = UnixStream::pair().map_err(WorkerError::SignalWrite)?;
-        let process = self
-            .controller
-            .exec_pipes(&request.to_upstream(), stdin, stdout, stderr)?;
+        let stdin: Option<Box<dyn Read + Send>> = match stdin {
+            Some(fd) => Some(Box::new(std::fs::File::from(
+                fd.try_clone_to_owned()
+                    .map_err(|error| WorkerError::Control(error.into()))?,
+            ))),
+            None => None,
+        };
+        let stdout: Box<dyn Write + Send> = Box::new(std::fs::File::from(
+            stdout
+                .try_clone_to_owned()
+                .map_err(|error| WorkerError::Control(error.into()))?,
+        ));
+        let stderr: Box<dyn Write + Send> = Box::new(std::fs::File::from(
+            stderr
+                .try_clone_to_owned()
+                .map_err(|error| WorkerError::Control(error.into()))?,
+        ));
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
+        let process = self.controller.exec_pipes(request, stdin, stdout, stderr)?;
 
         Ok(GuestProcess {
             process,
-            signals,
-            sender,
+            signal_tx,
+            signal_rx: std::sync::Mutex::new(Some(signal_rx)),
             waited: false,
         })
     }
@@ -533,7 +521,6 @@ impl Vm {
     /// # Errors
     ///
     /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     #[cfg(windows)]
     pub fn exec(
@@ -551,7 +538,7 @@ impl Vm {
         Ok(GuestProcess {
             process,
             signal_tx,
-            signal_rx: Some(signal_rx),
+            signal_rx: std::sync::Mutex::new(Some(signal_rx)),
             waited: false,
         })
     }
@@ -949,18 +936,9 @@ fn console_stdio(output: &ConsoleOutput) -> Result<Stdio> {
 /// Signal delivery happens while [`wait`](GuestProcess::wait) is running.
 /// Clone a [`Signaler`] from another thread to deliver a signal.
 pub struct GuestProcess {
-    #[cfg(unix)]
-    process: Process,
-    #[cfg(windows)]
-    process: crate::winclient::Process,
-    #[cfg(unix)]
-    signals: UnixStream,
-    #[cfg(unix)]
-    sender: UnixStream,
-    #[cfg(windows)]
+    process: crate::client::Process,
     signal_tx: std::sync::mpsc::Sender<u8>,
-    #[cfg(windows)]
-    signal_rx: Option<std::sync::mpsc::Receiver<u8>>,
+    signal_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<u8>>>,
     waited: bool,
 }
 
@@ -979,15 +957,10 @@ impl GuestProcess {
     }
 
     /// Return a cloneable handle for sending signals.
-    /// # Errors
-    ///
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe cannot be cloned.
     pub fn signaler(&self) -> Result<Signaler> {
-        #[cfg(unix)]
-        let sender = self.sender.try_clone().map_err(WorkerError::SignalWrite)?;
-        #[cfg(windows)]
-        let sender = self.signal_tx.clone();
-        Ok(Signaler { sender })
+        Ok(Signaler {
+            sender: self.signal_tx.clone(),
+        })
     }
 
     /// Send `signal` to this process.
@@ -1002,9 +975,6 @@ impl GuestProcess {
         if self.waited {
             return Err(WorkerError::AlreadyWaited.into());
         }
-        #[cfg(unix)]
-        write_signal(&self.sender, signal)?;
-        #[cfg(windows)]
         write_signal(&self.signal_tx, signal)?;
         Ok(())
     }
@@ -1050,19 +1020,21 @@ impl GuestProcess {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned state can lose the signal receiver"
+    )]
     pub fn wait(&mut self) -> Result<i32> {
         if self.waited {
             return Err(WorkerError::AlreadyWaited.into());
         }
         self.waited = true;
-        #[cfg(unix)]
-        {
-            Ok(self.process.wait(Some(self.signals.as_fd()))?)
-        }
-        #[cfg(windows)]
-        {
-            Ok(self.process.wait(self.signal_rx.take())?)
-        }
+        let mut locked = self
+            .signal_rx
+            .lock()
+            .expect("the guest process signal lock is poisoned");
+        let signal_rx = locked.take();
+        Ok(self.process.wait(signal_rx)?)
     }
 
     /// Relay stdio and wait for the process, killing it after `timeout`.
@@ -1101,32 +1073,26 @@ impl GuestProcess {
     /// Returns [`crate::WorkerError::InvalidSignal`] when the kill signal is outside 0 to 255.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     /// Returns [`crate::WorkerError::WaitTaskEnded`] when the wait task ends without a status.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; resuming on poisoned state can lose buffered signals"
+    )]
     pub fn wait_with_options(self, options: WaitOptions<'_>) -> Result<GuestExit> {
         if self.waited {
             return Err(WorkerError::AlreadyWaited.into());
         }
 
         let signaler = self.signaler()?;
-        #[cfg(unix)]
-        let GuestProcess {
-            mut process,
-            signals,
-            ..
-        } = self;
-        #[cfg(windows)]
         let GuestProcess {
             mut process,
             signal_rx,
             ..
         } = self;
+        let signal_rx = signal_rx
+            .into_inner()
+            .expect("the guest process signal lock is poisoned");
         let (sender, receiver) = std::sync::mpsc::channel();
 
-        #[cfg(unix)]
-        std::thread::spawn(move || {
-            let result = process.wait(Some(signals.as_fd()));
-            let _ = sender.send(result);
-        });
-        #[cfg(windows)]
         std::thread::spawn(move || {
             let result = process.wait(signal_rx);
             let _ = sender.send(result);
@@ -1389,12 +1355,22 @@ fn start_with_controller(
     stdout: BorrowedFd<'_>,
     stderr: BorrowedFd<'_>,
 ) -> Result<GuestProcess> {
-    let (signals, sender) = UnixStream::pair().map_err(WorkerError::SignalWrite)?;
-    let process = controller.exec_pipes(&request.to_upstream(), None, stdout, stderr)?;
+    let stdout: Box<dyn Write + Send> = Box::new(std::fs::File::from(
+        stdout
+            .try_clone_to_owned()
+            .map_err(|error| WorkerError::Control(error.into()))?,
+    ));
+    let stderr: Box<dyn Write + Send> = Box::new(std::fs::File::from(
+        stderr
+            .try_clone_to_owned()
+            .map_err(|error| WorkerError::Control(error.into()))?,
+    ));
+    let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
+    let process = controller.exec_pipes(request, None, stdout, stderr)?;
     Ok(GuestProcess {
         process,
-        signals,
-        sender,
+        signal_tx,
+        signal_rx: std::sync::Mutex::new(Some(signal_rx)),
         waited: false,
     })
 }
@@ -1412,7 +1388,7 @@ fn start_with_controller(
     Ok(GuestProcess {
         process,
         signal_tx,
-        signal_rx: Some(signal_rx),
+        signal_rx: std::sync::Mutex::new(Some(signal_rx)),
         waited: false,
     })
 }
@@ -1538,9 +1514,6 @@ impl GuestExit {
 
 /// A cloneable handle for signaling a [`GuestProcess`].
 pub struct Signaler {
-    #[cfg(unix)]
-    sender: UnixStream,
-    #[cfg(windows)]
     sender: std::sync::mpsc::Sender<u8>,
 }
 
@@ -1592,17 +1565,7 @@ impl Signaler {
     }
 }
 
-/// Write one signal number to the process signal pipe.
-#[cfg(unix)]
-fn write_signal(mut stream: &UnixStream, signal: i32) -> std::result::Result<(), WorkerError> {
-    let signal = u8::try_from(signal).map_err(|_| WorkerError::InvalidSignal(signal))?;
-    stream
-        .write_all(&[signal])
-        .map_err(WorkerError::SignalWrite)
-}
-
 /// Write one signal number to the process signal channel.
-#[cfg(windows)]
 fn write_signal(
     sender: &std::sync::mpsc::Sender<u8>,
     signal: i32,
@@ -1804,21 +1767,19 @@ mod tests {
 
     #[test]
     fn writes_signal_bytes() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (mut reader, writer) = UnixStream::pair()?;
-        write_signal(&writer, SIGINT)?;
+        let (sender, receiver) = std::sync::mpsc::channel::<u8>();
+        write_signal(&sender, SIGINT)?;
 
-        let mut byte = [0_u8; 1];
-        reader.read_exact(&mut byte)?;
-        assert_eq!(byte[0], SIGINT as u8);
+        assert_eq!(receiver.recv()?, SIGINT as u8);
         Ok(())
     }
 
     #[test]
     fn rejects_signal_outside_the_wire_range() -> std::result::Result<(), Box<dyn std::error::Error>>
     {
-        let (_reader, writer) = UnixStream::pair()?;
+        let (sender, _receiver) = std::sync::mpsc::channel::<u8>();
         assert!(matches!(
-            write_signal(&writer, 300),
+            write_signal(&sender, 300),
             Err(WorkerError::InvalidSignal(300))
         ));
         Ok(())
@@ -1976,37 +1937,14 @@ mod error_tests {
         .ok_or("the payload load must fail".into())
     }
 
-    fn init_error() -> Result<krun_init_blob::ConfigError, Box<dyn std::error::Error>> {
-        krun_init_blob::Builder::from_oci_json("{")
-            .err()
-            .ok_or("the init parse must fail".into())
-    }
-
-    #[cfg(unix)]
-    fn apply_error() -> Result<krun_init_blob::ApplyError, Box<dyn std::error::Error>> {
-        let config = krun_init_blob::Config::builder()
-            .control_socket("/tmp/cakwe.sock")
-            .build();
-        let mut overlay = krun::FsOverlay::new();
-        let mut payload = krun::Payload::load_firmware("/missing/firmware", "")?;
-        config
-            .apply(&mut overlay, &mut payload)
-            .err()
-            .ok_or("the apply must fail".into())
-    }
-
     fn control_error() -> Result<crate::ControllerError, Box<dyn std::error::Error>> {
         crate::Controller::open("/missing/cakwe.sock", 1)
             .err()
             .ok_or("the control open must fail".into())
     }
 
-    #[cfg_attr(
-        not(unix),
-        expect(unused_mut, reason = "the Apply entry is only pushed on Unix")
-    )]
     fn all_worker_errors() -> Result<Vec<WorkerError>, Box<dyn std::error::Error>> {
-        let mut errors = vec![
+        let errors = vec![
             WorkerError::MissingWorkerStdin,
             WorkerError::MissingWorkerConfig,
             WorkerError::Validation(ConfigError::InvalidVcpus),
@@ -2024,7 +1962,6 @@ mod error_tests {
             WorkerError::StartupTimeout(Duration::from_secs(1)),
             WorkerError::WorkerExit(exited_status()?),
             WorkerError::Krun(krun_error()?),
-            WorkerError::Init(init_error()?),
             WorkerError::Control(control_error()?),
             WorkerError::InvalidState {
                 expected: "running",
@@ -2032,8 +1969,6 @@ mod error_tests {
             },
             WorkerError::Io(std::io::Error::other("test failure")),
         ];
-        #[cfg(unix)]
-        errors.push(WorkerError::Apply(apply_error()?));
         Ok(errors)
     }
 
@@ -2047,7 +1982,7 @@ mod error_tests {
     #[test]
     fn worker_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
         let errors = all_worker_errors()?;
-        let expected = 18 + usize::from(cfg!(unix));
+        let expected = 17;
         assert_eq!(errors.len(), expected);
         let codes: BTreeSet<_> = errors.iter().map(WorkerError::code).collect();
         assert_eq!(codes.len(), errors.len());
