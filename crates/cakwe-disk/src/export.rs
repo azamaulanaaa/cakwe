@@ -15,13 +15,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use arcbox_ext4::Reader;
-use arcbox_ext4::file_tree::InodeNumber;
-use arcbox_ext4::types::Inode;
+use cakwe_ext4::{FileStorage, Inode, Reader, decode_extra_time};
 use cakwe_progress::{Progress, ProgressEvent};
+
+/// The reader type for one raw volume image file.
+type ImageReader = Reader<FileStorage>;
 use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::{Error, Result};
@@ -169,8 +170,10 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
     let raw = directory.path().join("volume.ext4");
     crate::qcow2::convert_to_raw_with_progress(qcow2, &raw, progress)?;
 
-    let mut reader = Reader::new(&raw)?;
-    let (root_inode_number, root_inode) = reader.stat_no_follow("/")?;
+    let mut reader = ImageReader::open(FileStorage::open(&raw)?)
+        .map_err(|error| Error::read(error.into_parts().1))?;
+    let root_inode_number = 2_u32;
+    let root_inode = reader.read_inode(root_inode_number).map_err(Error::read)?;
 
     let parent = target
         .parent()
@@ -185,7 +188,6 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
     let total_bytes = archive_file_bytes(&mut reader, root_inode_number, true, &mut seen)?;
     let mut writer = ArchiveWriter {
         reader: &mut reader,
-        raw: &raw,
         progress: progress.clone(),
         total_bytes,
         done_bytes: 0,
@@ -209,7 +211,7 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
 fn write_archive<W: Write>(
     writer: W,
     archive: &mut ArchiveWriter<'_>,
-    root_inode_number: InodeNumber,
+    root_inode_number: u32,
     root_inode: &Inode,
 ) -> Result<W> {
     let mut builder = Builder::new(writer);
@@ -221,9 +223,7 @@ fn write_archive<W: Write>(
 /// The state of one archive walk.
 struct ArchiveWriter<'a> {
     /// The open ext4 image.
-    reader: &'a mut Reader,
-    /// The raw image path. Slow symbolic links read their target here.
-    raw: &'a Path,
+    reader: &'a mut ImageReader,
     /// The progress sink for file data written.
     progress: Progress,
     /// The total regular file bytes in the archive.
@@ -236,7 +236,7 @@ struct ArchiveWriter<'a> {
     skipped: u64,
     /// The first archive name for each regular file inode. The map turns
     /// each next name for the inode into a hard link entry.
-    seen: HashMap<InodeNumber, String>,
+    seen: HashMap<u32, String>,
 }
 
 impl ArchiveWriter<'_> {
@@ -247,7 +247,7 @@ impl ArchiveWriter<'_> {
     fn write_root<W: Write>(
         &mut self,
         builder: &mut Builder<W>,
-        inode_number: InodeNumber,
+        inode_number: u32,
         inode: &Inode,
     ) -> Result<()> {
         append_directory(builder, ".", inode)?;
@@ -258,22 +258,24 @@ impl ArchiveWriter<'_> {
     fn walk_children<W: Write>(
         &mut self,
         builder: &mut Builder<W>,
-        directory: InodeNumber,
+        directory: u32,
         entry_prefix: &str,
         guest_prefix: &str,
     ) -> Result<()> {
-        for (name, child) in self.reader.children_of(directory)? {
+        for child_entry in self.reader.read_dir(directory).map_err(Error::read)? {
+            let name = String::from_utf8_lossy(child_entry.name()).into_owned();
             if name == "." || name == ".." {
                 continue;
             }
             if guest_prefix.is_empty() && name == "lost+found" {
                 continue;
             }
-            let inode = self.reader.get_inode(child)?;
+            let child = child_entry.inode();
+            let inode = self.reader.read_inode(child).map_err(Error::read)?;
             let entry = join(entry_prefix, &name);
             let guest = format!("{guest_prefix}/{name}");
-            self.write_entry(builder, &entry, &guest, child, &inode)?;
-            if inode.is_dir() {
+            self.write_entry(builder, &entry, child, &inode)?;
+            if inode.is_directory() {
                 self.walk_children(builder, child, &entry, &guest)?;
             }
         }
@@ -286,22 +288,25 @@ impl ArchiveWriter<'_> {
         &mut self,
         builder: &mut Builder<W>,
         entry: &str,
-        guest: &str,
-        inode_number: InodeNumber,
+        inode_number: u32,
         inode: &Inode,
     ) -> Result<()> {
-        if inode.is_dir() {
+        if inode.is_directory() {
             append_directory(builder, entry, inode)?;
-        } else if inode.is_reg() {
+        } else if inode.is_regular_file() {
             if let Some(first) = self.seen.get(&inode_number) {
                 let first = first.clone();
                 append_link_entry(builder, entry, inode, EntryType::Link, &first)?;
             } else {
-                self.append_file(builder, entry, guest, inode)?;
+                self.append_file(builder, entry, inode_number, inode)?;
                 self.seen.insert(inode_number, entry.to_owned());
             }
-        } else if inode.is_link() {
-            let target = symlink_target(self.reader, inode, self.raw)?;
+        } else if inode.is_symbolic_link() {
+            let target = self
+                .reader
+                .read_symlink_target(inode_number)
+                .map_err(Error::read)?;
+            let target = String::from_utf8_lossy(&target).into_owned();
             append_link_entry(builder, entry, inode, EntryType::Symlink, &target)?;
         } else {
             self.skipped += 1;
@@ -316,18 +321,18 @@ impl ArchiveWriter<'_> {
         &mut self,
         builder: &mut Builder<W>,
         entry: &str,
-        guest: &str,
+        inode_number: u32,
         inode: &Inode,
     ) -> Result<()> {
-        let mut header = header(inode, EntryType::Regular, inode.file_size());
+        let mut header = header(inode, EntryType::Regular, inode.size());
         let data = Ext4File {
             reader: self.reader,
-            path: guest.to_owned(),
+            inode: inode_number,
             offset: 0,
-            remaining: inode.file_size(),
+            remaining: inode.size(),
         };
         builder.append_data(&mut header, entry, data)?;
-        self.done_bytes = self.done_bytes.saturating_add(inode.file_size());
+        self.done_bytes = self.done_bytes.saturating_add(inode.size());
         self.progress.report(&ProgressEvent::ExportProgress {
             done_bytes: self.done_bytes,
             total_bytes: self.total_bytes,
@@ -342,25 +347,27 @@ impl ArchiveWriter<'_> {
 /// the same entry. The two walks must agree on the total. The walk
 /// counts each regular file inode one time.
 fn archive_file_bytes(
-    reader: &mut Reader,
-    directory: InodeNumber,
+    reader: &mut ImageReader,
+    directory: u32,
     is_root: bool,
-    seen: &mut HashSet<InodeNumber>,
+    seen: &mut HashSet<u32>,
 ) -> Result<u64> {
     let mut total = 0_u64;
-    for (name, child) in reader.children_of(directory)? {
+    for child_entry in reader.read_dir(directory).map_err(Error::read)? {
+        let name = String::from_utf8_lossy(child_entry.name()).into_owned();
         if name == "." || name == ".." {
             continue;
         }
         if is_root && name == "lost+found" {
             continue;
         }
-        let inode = reader.get_inode(child)?;
-        if inode.is_reg() {
+        let child = child_entry.inode();
+        let inode = reader.read_inode(child).map_err(Error::read)?;
+        if inode.is_regular_file() {
             if seen.insert(child) {
-                total = total.saturating_add(inode.file_size());
+                total = total.saturating_add(inode.size());
             }
-        } else if inode.is_dir() {
+        } else if inode.is_directory() {
             total = total.saturating_add(archive_file_bytes(reader, child, false, seen)?);
         }
     }
@@ -402,50 +409,22 @@ fn append_link_entry<W: Write>(
 /// Build a tar header from one ext4 inode.
 fn header(inode: &Inode, entry_type: EntryType, size: u64) -> Header {
     let mut header = Header::new_gnu();
-    header.set_mode(u32::from(inode.mode & 0o7777));
-    header.set_mtime(u64::from(inode.mtime));
-    header.set_uid(u64::from(inode.uid_full()));
-    header.set_gid(u64::from(inode.gid_full()));
+    header.set_mode(u32::from(inode.mode() & 0o7777));
+    let decoded = decode_extra_time(inode.mtime(), inode.mtime_extra().unwrap_or(0));
+    header.set_mtime(u64::try_from(decoded.seconds).unwrap_or(0));
+    header.set_uid(u64::from(inode.uid()));
+    header.set_gid(u64::from(inode.gid()));
     header.set_entry_type(entry_type);
     header.set_size(size);
     header
 }
 
-/// Read one symbolic link target from the image.
-///
-/// A short target sits in the inode block field. A long target sits in
-/// data blocks, so the function reads the blocks from the raw image.
-fn symlink_target(reader: &mut Reader, inode: &Inode, raw: &Path) -> Result<String> {
-    let size = inode.file_size();
-    if size < inode.block.len() as u64 {
-        let target = &inode.block[..size as usize];
-        return Ok(String::from_utf8_lossy(target).into_owned());
-    }
-
-    let block_size = 1024_u64 << reader.superblock().log_block_size;
-    let mut file = File::open(raw)?;
-    let extents = arcbox_ext4::extent::parse_extents(inode, block_size, &mut file)?;
-    let mut target = Vec::with_capacity(size as usize);
-    for (start, end) in extents {
-        file.seek(SeekFrom::Start(u64::from(start) * block_size))?;
-        let block_bytes = u64::from(end - start) * block_size;
-        let wanted = block_bytes.min(size - target.len() as u64);
-        let filled = target.len();
-        target.resize(filled + wanted as usize, 0);
-        file.read_exact(&mut target[filled..])?;
-        if target.len() as u64 >= size {
-            break;
-        }
-    }
-    Ok(String::from_utf8_lossy(&target).into_owned())
-}
-
-/// A regular file reader over one ext4 path.
+/// A regular file reader over one ext4 inode.
 struct Ext4File<'a> {
     /// The open ext4 image.
-    reader: &'a mut Reader,
-    /// The guest path of the file.
-    path: String,
+    reader: &'a mut ImageReader,
+    /// The inode number of the file.
+    inode: u32,
     /// The offset of the next read.
     offset: u64,
     /// The number of bytes left to read.
@@ -461,14 +440,13 @@ impl Read for Ext4File<'_> {
             .len()
             .min(FILE_CHUNK)
             .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
-        let data = self
+        let read = self
             .reader
-            .read_file(&self.path, self.offset, Some(wanted))
+            .read_file(self.inode, self.offset, &mut buffer[..wanted])
             .map_err(io::Error::other)?;
-        buffer[..data.len()].copy_from_slice(&data);
-        self.offset += data.len() as u64;
-        self.remaining -= data.len() as u64;
-        Ok(data.len())
+        self.offset += read as u64;
+        self.remaining -= read as u64;
+        Ok(read)
     }
 }
 
@@ -787,7 +765,7 @@ fn set_times(file: &File, mtime_secs: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Read as _};
+    use std::io::{Cursor, Read as _, Write as _};
     use std::path::{Path, PathBuf};
 
     use tar::{Archive, Builder, EntryType, Header};
@@ -797,6 +775,7 @@ mod tests {
     use crate::ext4::Ext4Disk;
     use crate::qcow2::convert;
     use crate::size::MIN_IMAGE_SIZE;
+    use cakwe_ext4::{FileStorage, GeometryBuilder, Meta, Writer};
     use cakwe_progress::Progress;
 
     /// Add one directory entry to a test tar stream.
@@ -876,12 +855,15 @@ mod tests {
     /// Build one volume image with a formatter rule and return its qcow2 path.
     fn volume_qcow2_with(
         directory: &Path,
-        build: impl FnOnce(&mut arcbox_ext4::Formatter) -> Result<()>,
+        build: impl FnOnce(&mut Writer<FileStorage>) -> Result<()>,
     ) -> Result<PathBuf> {
         let raw = directory.join("volume.ext4");
-        let mut formatter = arcbox_ext4::Formatter::new(&raw, 4096, MIN_IMAGE_SIZE)?;
-        build(&mut formatter)?;
-        formatter.close()?;
+        let geometry = GeometryBuilder::new(MIN_IMAGE_SIZE).build()?;
+        let storage = FileStorage::create(&raw, MIN_IMAGE_SIZE)?;
+        let mut writer = Writer::create(storage, geometry, [0; 16])?;
+        build(&mut writer)?;
+        writer.finish()?;
+        drop(writer.into_storage());
 
         let qcow2 = directory.join("volume.qcow2");
         convert(&raw, &qcow2)?;
@@ -1092,20 +1074,13 @@ mod tests {
     #[test]
     fn exports_hard_links_as_files_with_one_inode() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let qcow2 = volume_qcow2_with(directory.path(), |formatter| {
-            let data = b"hello\n";
-            let mut cursor = Cursor::new(&data[..]);
-            formatter.create(
-                "/hello.txt",
-                0o100644,
-                None,
-                None,
-                Some(&mut cursor),
-                None,
-                None,
-                None,
-            )?;
-            formatter.link("/hello-copy.txt", "/hello.txt")?;
+        let qcow2 = volume_qcow2_with(directory.path(), |writer| {
+            {
+                let mut file = writer.create_file(b"/hello.txt", Meta::new(0o644))?;
+                file.write_all(b"hello\n")?;
+                file.finish()?;
+            }
+            writer.link(b"/hello.txt", b"/hello-copy.txt")?;
             Ok(())
         })?;
         let target = directory.path().join("out");
@@ -1136,30 +1111,13 @@ mod tests {
     fn exports_a_long_symlink_target() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let link_target = format!("{}/deep/target.txt", "a".repeat(90));
-        let qcow2 = volume_qcow2_with(directory.path(), |formatter| {
-            let data = b"hello\n";
-            let mut cursor = Cursor::new(&data[..]);
-            formatter.create(
-                "/hello.txt",
-                0o100644,
-                None,
-                None,
-                Some(&mut cursor),
-                None,
-                None,
-                None,
-            )?;
-            // Mode bits are S_IFLNK plus 0777.
-            formatter.create(
-                "/long-link",
-                0o120777,
-                Some(&link_target),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
+        let qcow2 = volume_qcow2_with(directory.path(), |writer| {
+            {
+                let mut file = writer.create_file(b"/hello.txt", Meta::new(0o644))?;
+                file.write_all(b"hello\n")?;
+                file.finish()?;
+            }
+            writer.symlink(b"/long-link", link_target.as_bytes(), Meta::new(0o777))?;
             Ok(())
         })?;
         let target = directory.path().join("out");
@@ -1179,19 +1137,10 @@ mod tests {
     #[test]
     fn export_masks_setuid_from_the_file_mode() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let qcow2 = volume_qcow2_with(directory.path(), |formatter| {
-            let data = b"tool\n";
-            let mut cursor = Cursor::new(&data[..]);
-            formatter.create(
-                "/tool",
-                0o104755,
-                None,
-                None,
-                Some(&mut cursor),
-                None,
-                None,
-                None,
-            )?;
+        let qcow2 = volume_qcow2_with(directory.path(), |writer| {
+            let mut file = writer.create_file(b"/tool", Meta::new(0o4755))?;
+            file.write_all(b"tool\n")?;
+            file.finish()?;
             Ok(())
         })?;
         let target = directory.path().join("out");
@@ -1206,45 +1155,20 @@ mod tests {
 
     #[test]
     fn export_skips_a_special_file_and_counts_it() -> Result<()> {
-        use std::io::{Seek as _, SeekFrom, Write as _};
-
         let directory = tempfile::tempdir()?;
-        // The formatter cannot create a FIFO inode. The test creates
-        // an empty regular file and patches the inode mode in the raw
-        // image to a FIFO mode. The export walk then sees a special
-        // file.
         let raw = directory.path().join("volume.ext4");
         {
-            let mut formatter = arcbox_ext4::Formatter::new(&raw, 4096, MIN_IMAGE_SIZE)?;
-            let data = b"hello\n";
-            let mut cursor = Cursor::new(&data[..]);
-            formatter.create(
-                "/hello.txt",
-                0o100644,
-                None,
-                None,
-                Some(&mut cursor),
-                None,
-                None,
-                None,
-            )?;
-            formatter.create("/pipe", 0o100644, None, None, None, None, None, None)?;
-            formatter.close()?;
-        }
-        {
-            let mut reader = arcbox_ext4::Reader::new(&raw)?;
-            let (pipe_inode, _) = reader.stat_no_follow("/pipe")?;
-            let group = reader.get_group_descriptor(0)?;
-            let superblock = reader.superblock();
-            let block_size = 1024_u64 << superblock.log_block_size;
-            let index = (u64::from(pipe_inode) - 1) % u64::from(superblock.inodes_per_group);
-            let offset = u64::from(group.inode_table_lo) * block_size
-                + index * u64::from(superblock.inode_size);
-            drop(reader);
-            let fifo_mode: u16 = 0o010644;
-            let mut file = std::fs::OpenOptions::new().write(true).open(&raw)?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.write_all(&fifo_mode.to_le_bytes())?;
+            let geometry = GeometryBuilder::new(MIN_IMAGE_SIZE).build()?;
+            let storage = FileStorage::create(&raw, MIN_IMAGE_SIZE)?;
+            let mut writer = Writer::create(storage, geometry, [0; 16])?;
+            {
+                let mut file = writer.create_file(b"/hello.txt", Meta::new(0o644))?;
+                file.write_all(b"hello\n")?;
+                file.finish()?;
+            }
+            writer.create_special(b"/pipe", cakwe_ext4::SpecialKind::Fifo, 0, Meta::new(0o644))?;
+            writer.finish()?;
+            drop(writer.into_storage());
         }
         let qcow2 = directory.path().join("volume.qcow2");
         convert(&raw, &qcow2)?;

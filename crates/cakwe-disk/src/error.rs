@@ -1,4 +1,12 @@
 //! Error and result types.
+//!
+//! Most messages in this file follow the two-sentence style that
+//! states the problem and then the fix. The ext4 wrapper messages
+//! follow the concise lowercase style with no trailing period,
+//! matching the wrapped cakwe-ext4 messages. That split is
+//! deliberate: the pre-existing messages are pinned by tests in
+//! this file, and the wrapper messages must not double the periods
+//! of the messages they wrap.
 
 use std::path::PathBuf;
 
@@ -16,9 +24,9 @@ pub enum Error {
     #[error("the disk builder could not read or write a file: {0}")]
     Io(#[from] std::io::Error),
 
-    /// The ext4 formatter failed.
-    #[error("the ext4 formatter stopped with an error: {0}")]
-    Format(#[from] arcbox_ext4::error::FormatError),
+    /// The ext4 writer failed.
+    #[error("the ext4 writer stopped with an error: {0}")]
+    Format(#[from] cakwe_ext4::WriteError),
 
     /// A zstd layer is not valid.
     #[error("the zstd decoder stopped with an error: {0}")]
@@ -84,7 +92,23 @@ pub enum Error {
 
     /// The ext4 reader failed.
     #[error("the ext4 reader stopped with an error: {0}")]
-    Read(#[from] arcbox_ext4::error::ReadError),
+    Read(#[from] cakwe_ext4::ReadError),
+
+    /// The ext4 block storage returned an error.
+    #[error("the ext4 storage stopped with an error: {0}")]
+    Storage(#[from] cakwe_ext4::StorageError),
+
+    /// The ext4 geometry is outside the supported subset.
+    #[error("the ext4 geometry stopped with an error: {0}")]
+    Geometry(#[from] cakwe_ext4::GeometryError),
+
+    /// A symlink tar entry has no target.
+    #[error("the symlink `{0}` has no target")]
+    SymlinkWithoutTarget(String),
+
+    /// Hard links in a tar stream form a cycle.
+    #[error("the hard link `{0}` forms a cycle")]
+    CircularHardLinks(String),
 
     /// The export target does not satisfy the target policy.
     #[error("`{path}` is not a valid export target. {detail}")]
@@ -131,6 +155,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// Wrap one ext4 reader error.
+    pub(crate) fn read(source: cakwe_ext4::ReadError) -> Self {
+        Self::Read(source)
+    }
+
     /// Return a stable code for this error.
     pub fn code(&self) -> &'static str {
         match self {
@@ -148,6 +177,10 @@ impl Error {
             Self::EmptyLayer => "disk.empty_layer",
             Self::LayerDigest { .. } => "disk.layer_digest",
             Self::Read(_) => "disk.read",
+            Self::Storage(_) => "disk.storage",
+            Self::Geometry(_) => "disk.geometry",
+            Self::SymlinkWithoutTarget(_) => "disk.symlink_without_target",
+            Self::CircularHardLinks(_) => "disk.circular_hard_links",
             Self::InvalidExportTarget { .. } => "disk.invalid_export_target",
             Self::InvalidExportEntry(_) => "disk.invalid_export_entry",
             Self::RootDiskMissing(_) => "disk.root_disk_missing",
@@ -175,9 +208,7 @@ mod tests {
         Ok(vec![
             Error::Store(store),
             Error::Io(std::io::Error::other("test failure")),
-            Error::Format(arcbox_ext4::error::FormatError::NotFound(
-                std::path::PathBuf::from("missing"),
-            )),
+            Error::Format(cakwe_ext4::WriteError::OutOfSpace),
             Error::Zstd(ruzstd::decoding::errors::FrameDecoderError::NotYetInitialized),
             Error::DiskNotFound(Digest::from_bytes(b"disk")),
             Error::InvalidSnapshotDir(std::path::PathBuf::from("missing")),
@@ -194,7 +225,16 @@ mod tests {
                 expected: Digest::from_bytes(b"expected"),
                 actual: Digest::from_bytes(b"actual"),
             },
-            Error::Read(arcbox_ext4::error::ReadError::InvalidSuperBlock),
+            Error::Read(cakwe_ext4::ReadError::Parse(
+                cakwe_ext4::ParseError::InvalidSuperblockMagic(0),
+            )),
+            Error::Storage(cakwe_ext4::StorageError::SizeTooLarge(1024)),
+            Error::Geometry(cakwe_ext4::GeometryError::InvalidGroup {
+                group: 3,
+                groups: 3,
+            }),
+            Error::SymlinkWithoutTarget("link".to_owned()),
+            Error::CircularHardLinks("link".to_owned()),
             Error::InvalidExportTarget {
                 path: std::path::PathBuf::from("out"),
                 detail: "The target directory is not empty.".to_owned(),
@@ -207,6 +247,21 @@ mod tests {
                 limit: 16,
             },
         ])
+    }
+
+    #[test]
+    fn a_read_error_keeps_its_source() {
+        let error = Error::read(cakwe_ext4::ReadError::Parse(
+            cakwe_ext4::ParseError::InvalidSuperblockMagic(0),
+        ));
+        let source = std::error::Error::source(&error)
+            .and_then(|inner| inner.downcast_ref::<cakwe_ext4::ReadError>());
+        assert!(matches!(
+            source,
+            Some(cakwe_ext4::ReadError::Parse(
+                cakwe_ext4::ParseError::InvalidSuperblockMagic(0)
+            ))
+        ));
     }
 
     #[test]
@@ -250,6 +305,14 @@ mod tests {
             Error::DuplicateRootDisk(std::path::PathBuf::from("upper.qcow2")).to_string(),
             "the disk path `upper.qcow2` is a duplicate in one root. \
              Use each disk path once."
+        );
+        assert_eq!(
+            Error::SymlinkWithoutTarget("link".to_owned()).to_string(),
+            "the symlink `link` has no target"
+        );
+        assert_eq!(
+            Error::CircularHardLinks("link".to_owned()).to_string(),
+            "the hard link `link` forms a cycle"
         );
     }
 

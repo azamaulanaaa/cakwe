@@ -13,6 +13,9 @@ workspace = true
 [workspace]
 members = ["crates/*"]
 
+[workspace.dependencies]
+cakwe-ext4 = { path = "crates/cakwe-ext4" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"

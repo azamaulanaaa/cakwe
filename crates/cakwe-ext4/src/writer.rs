@@ -719,6 +719,52 @@ impl<S: BlockStorage> Writer<S> {
         Ok(number)
     }
 
+    /// List the child entries of one directory.
+    ///
+    /// The entries are in sorted order by name. Listing the root
+    /// includes `lost+found`. Each entry carries its inode number
+    /// and file type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::InvalidPath`] when the path is not valid.
+    /// Returns [`WriteError::NotFound`] when the path has no node.
+    /// Returns [`WriteError::NotDirectory`] when the node is not a
+    /// directory.
+    pub fn list(&self, path: &[u8]) -> std::result::Result<Vec<DirEntry>, WriteError> {
+        let components = normalize_path(path)?;
+        let display = display_path(path);
+        let Some(number) = self.lookup(&components) else {
+            return Err(WriteError::NotFound(display));
+        };
+        match self.nodes.get(&number).map(|node| &node.kind) {
+            Some(Kind::Directory { entries }) => {
+                let mut result = Vec::with_capacity(entries.len());
+                for (name, child) in entries {
+                    let file_type = match self.nodes.get(child) {
+                        Some(node) => file_type_of(&node.kind),
+                        None => {
+                            debug_assert!(
+                                self.nodes.contains_key(child),
+                                "directory entry child inode {child} has no node"
+                            );
+                            // A missing child is an internal
+                            // inconsistency. The assertion above
+                            // catches it in debug builds. In release
+                            // builds, fall back to Unknown(0) so the
+                            // entry is still listed without being
+                            // mislabelled as a real kind.
+                            DirFileType::Unknown(0)
+                        }
+                    };
+                    result.push(DirEntry::try_new(*child, file_type, name.clone())?);
+                }
+                Ok(result)
+            }
+            _ => Err(WriteError::NotDirectory(number)),
+        }
+    }
+
     /// Create one hard link to an existing non-directory node.
     ///
     /// # Errors

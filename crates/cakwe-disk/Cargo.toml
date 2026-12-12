@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
-arcbox-ext4 = { git = "https://github.com/arcboxlabs/ext4-rs", rev = "9e715f6911d31656e960dc1cabe543930de82724" }
+cakwe-ext4.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 imago = { version = "0.2.6", default-features = false, features = ["sync"] }
 cakwe-progress = { path = "../cakwe-progress" }
