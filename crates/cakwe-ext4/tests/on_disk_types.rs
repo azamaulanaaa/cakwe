@@ -414,6 +414,32 @@ mod inode {
         let result = Inode::from_bytes(&[0_u8; 100]);
         assert!(matches!(result, Err(ParseError::InvalidInodeSize(100))));
     }
+    #[test]
+    fn extra_time_round_trips_typical_and_future_times() -> Result<()> {
+        for (seconds, nanos) in [(0, 0), (1_700_000_000, 123), (4_102_444_800, 999)] {
+            let encoded = cakwe_ext4::encode_extra_time(seconds, nanos)?;
+            let decoded = cakwe_ext4::decode_extra_time(encoded.raw_seconds, encoded.extra);
+            assert_eq!(
+                decoded,
+                cakwe_ext4::ExtraTime { seconds, nanos },
+                "seconds {seconds} nanos {nanos}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extra_time_rejects_out_of_range_values() {
+        assert_eq!(
+            cakwe_ext4::encode_extra_time(15_032_385_536, 0),
+            Err(ParseError::TimestampOutOfRange(15_032_385_536))
+        );
+        assert_eq!(
+            cakwe_ext4::encode_extra_time(0, 1_000_000_000),
+            Err(ParseError::InvalidNanos(1_000_000_000))
+        );
+        assert!(cakwe_ext4::encode_extra_time(-2_147_483_649, 0).is_err());
+    }
 }
 
 mod parse {

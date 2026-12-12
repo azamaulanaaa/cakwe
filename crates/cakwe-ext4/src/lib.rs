@@ -47,8 +47,9 @@ pub(crate) mod reader;
 pub(crate) mod spec;
 pub(crate) mod storage;
 pub(crate) mod superblock;
+pub(crate) mod writer;
 
-pub use directory::{DirEntry, DirFileType, build_block, parse_block};
+pub use directory::{DirEntry, DirFileType, build_block, build_entries_block, parse_block};
 pub use extent::{
     ExtentField, ExtentHeader, ExtentIndex, ExtentLeaf, HEADER_SIZE as EXTENT_HEADER_SIZE,
     INDEX_SIZE as EXTENT_INDEX_SIZE, LEAF_SIZE as EXTENT_LEAF_SIZE, MAX_DEPTH as EXTENT_MAX_DEPTH,
@@ -56,7 +57,10 @@ pub use extent::{
 pub use format::{FormatError, format_image};
 pub use geometry::{Geometry, GeometryBuilder, GeometryError};
 pub use group::{GroupDescriptor, SIZE as GROUP_DESCRIPTOR_BYTES};
-pub use inode::{BLOCK_FIELD_SIZE as INODE_BLOCK_FIELD_SIZE, Inode};
+pub use inode::{
+    BLOCK_FIELD_SIZE as INODE_BLOCK_FIELD_SIZE, EncodedExtraTime, ExtraTime, Inode,
+    decode_extra_time, encode_extra_time,
+};
 pub use parse::ParseError;
 pub use reader::{OpenError, ReadError, Reader};
 pub use spec::{
@@ -72,3 +76,4 @@ pub use spec::{
 };
 pub use storage::{BlockStorage, FileStorage, MemoryStorage, StorageError};
 pub use superblock::{SIZE as SUPERBLOCK_SIZE, Superblock, SuperblockField};
+pub use writer::{FileWriter, Meta, SpecialKind, WriteError, Writer, Xattr};

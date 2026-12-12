@@ -47,6 +47,7 @@ const OFF_EXTRA_ISIZE: usize = 0x80;
 const OFF_CTIME_EXTRA: usize = 0x84;
 const OFF_MTIME_EXTRA: usize = 0x88;
 const OFF_ATIME_EXTRA: usize = 0x8C;
+const XATTR_AREA_OFFSET: usize = 160;
 
 /// One inode as on-disk bytes.
 ///
@@ -266,7 +267,7 @@ impl Inode {
     /// Return the stored block count.
     ///
     /// The getter always combines the high half into the stored count.
-    /// The unit depends on the huge-file feature and flag context.
+    /// The unit is 512 bytes.
     #[must_use]
     pub fn blocks_count(&self) -> u64 {
         u64::from(read_u32(&self.bytes, OFF_BLOCKS_COUNT_LO))
@@ -463,6 +464,79 @@ impl Inode {
         }
         write_u32(&mut self.bytes, OFF_CTIME_EXTRA, value);
         Ok(())
+    }
+
+    /// Return the mutable inline extended attribute area.
+    ///
+    /// A 128-byte inode returns an empty slice.
+    pub(crate) fn xattr_area_mut(&mut self) -> &mut [u8] {
+        if self.bytes.len() > 128 {
+            &mut self.bytes[XATTR_AREA_OFFSET..]
+        } else {
+            &mut []
+        }
+    }
+}
+
+/// One timestamp encoded for the stored seconds and extra fields.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EncodedExtraTime {
+    /// The stored seconds field.
+    pub raw_seconds: u32,
+    /// The extra field with epoch bits and nanoseconds.
+    pub extra: u32,
+}
+
+/// One timestamp decoded from the stored seconds and extra fields.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ExtraTime {
+    /// The time in seconds since the Unix epoch.
+    pub seconds: i64,
+    /// The time in nanoseconds within the second, as stored.
+    pub nanos: u32,
+}
+
+/// The smallest representable timestamp in seconds.
+const EXTRA_TIME_MIN_SECONDS: i64 = -2_147_483_648;
+
+/// The largest representable timestamp in seconds.
+const EXTRA_TIME_MAX_SECONDS: i64 = 15_032_385_535;
+
+/// Encode one timestamp into stored seconds and an extra field.
+///
+/// The extra field holds epoch bits and nanoseconds.
+///
+/// # Errors
+///
+/// Returns [`ParseError::TimestampOutOfRange`] when the seconds are
+/// outside the representable range. Returns [`ParseError::InvalidNanos`]
+/// when the nanoseconds exceed 999999999.
+pub fn encode_extra_time(seconds: i64, nanos: u32) -> Result<EncodedExtraTime> {
+    if !(EXTRA_TIME_MIN_SECONDS..=EXTRA_TIME_MAX_SECONDS).contains(&seconds) {
+        return Err(ParseError::TimestampOutOfRange(seconds));
+    }
+    if nanos > 999_999_999 {
+        return Err(ParseError::InvalidNanos(nanos));
+    }
+    let raw = seconds as u32;
+    let delta = seconds.saturating_sub(i64::from(seconds as i32));
+    let epoch = ((delta >> 32) as u32) & 3;
+    let extra = epoch | (nanos << 2);
+    Ok(EncodedExtraTime {
+        raw_seconds: raw,
+        extra,
+    })
+}
+
+/// Decode one timestamp from stored seconds and an extra field.
+///
+/// Nanoseconds above 999999999 are returned as stored.
+#[must_use]
+pub fn decode_extra_time(raw: u32, extra: u32) -> ExtraTime {
+    let seconds = i64::from(raw as i32) + (((extra & 3) as i64) << 32);
+    ExtraTime {
+        seconds,
+        nanos: extra >> 2,
     }
 }
 

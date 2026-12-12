@@ -192,12 +192,34 @@ pub fn parse_block(block: &[u8]) -> Result<Vec<DirEntry>> {
     Ok(entries)
 }
 
+/// Build one directory block from live entries only.
+///
+/// Each given entry follows in slice order.
+/// The last record extends to the block end.
+///
+/// # Errors
+///
+/// Returns [`ParseError::InvalidLength`] when the entries need more than
+/// `block_size` bytes.
+/// Returns [`ParseError::InvalidLength`] when `block_size` is not a multiple
+/// of 4 bytes.
+/// Returns [`ParseError::InvalidLength`] when the last record does not fit
+/// in the record length field.
+/// Returns [`ParseError::InvalidDirectoryEntry`] when one entry has an invalid
+/// name length.
+/// Returns [`ParseError::InvalidLength`] when the entry list is empty.
+pub fn build_entries_block(entries: &[DirEntry], block_size: usize) -> Result<Vec<u8>> {
+    build_combined(&[], entries, block_size)
+}
+
 /// Build one directory block from dot entries and live entries.
 ///
 /// The builder writes the dot entry for the directory itself.
 /// The builder writes the dot-dot entry for the parent directory.
 /// Each given entry follows in slice order.
 /// The last record extends to the block end.
+/// The builder writes the dot entries separately. It does not clone
+/// the given entries.
 ///
 /// # Errors
 ///
@@ -215,14 +237,42 @@ pub fn build_block(
     entries: &[DirEntry],
     block_size: usize,
 ) -> Result<Vec<u8>> {
+    let dots = [
+        DirEntry {
+            inode,
+            file_type: DirFileType::Directory,
+            name: b".".to_vec(),
+        },
+        DirEntry {
+            inode: parent,
+            file_type: DirFileType::Directory,
+            name: b"..".to_vec(),
+        },
+    ];
+    build_combined(&dots, entries, block_size)
+}
+
+/// Build one directory block from a leading entry slice and a following
+/// entry slice, without cloning either slice.
+fn build_combined(
+    leading: &[DirEntry],
+    entries: &[DirEntry],
+    block_size: usize,
+) -> Result<Vec<u8>> {
+    if leading.is_empty() && entries.is_empty() {
+        return Err(ParseError::InvalidLength {
+            expected: block_size,
+            actual: 0,
+        });
+    }
     if !block_size.is_multiple_of(4) {
         return Err(ParseError::InvalidLength {
             expected: block_size - block_size % 4,
             actual: block_size,
         });
     }
-    let mut needed = record_len(1) + record_len(2);
-    for entry in entries {
+    let mut needed = 0_usize;
+    for entry in leading.iter().chain(entries.iter()) {
         if entry.name.is_empty() || entry.name.len() > 255 {
             return Err(ParseError::InvalidDirectoryEntry(
                 u32::try_from(needed).unwrap_or(u32::MAX),
@@ -242,7 +292,11 @@ pub fn build_block(
             actual: needed,
         });
     }
-    let last_name_len = entries.last().map_or(2, |entry| entry.name.len());
+    let total = leading.len() + entries.len();
+    let last_name_len = entries
+        .last()
+        .or_else(|| leading.last())
+        .map_or(0, |entry| entry.name.len());
     let last_len = block_size - (needed - record_len(last_name_len));
     if last_len > usize::from(u16::MAX) {
         return Err(ParseError::InvalidLength {
@@ -252,27 +306,9 @@ pub fn build_block(
     }
     let mut block = vec![0_u8; block_size];
     let mut offset = 0_usize;
-    write_entry(&mut block, offset, inode, DirFileType::Directory, b".", 12);
-    offset += 12;
-    // The dot-dot record is not last here. Extend it only if it ends the block.
-    let dotdot_len = if entries.is_empty() {
-        block_size - offset
-    } else {
-        record_len(2)
-    };
-    write_entry(
-        &mut block,
-        offset,
-        parent,
-        DirFileType::Directory,
-        b"..",
-        dotdot_len,
-    );
-    offset += dotdot_len;
-    for (index, entry) in entries.iter().enumerate() {
-        let remaining = block_size - offset;
-        let len = if index + 1 == entries.len() {
-            remaining
+    for (index, entry) in leading.iter().chain(entries.iter()).enumerate() {
+        let len = if index + 1 == total {
+            block_size - offset
         } else {
             record_len(entry.name.len())
         };
@@ -291,7 +327,7 @@ pub fn build_block(
 
 /// Return the record length for one name length.
 #[must_use]
-fn record_len(name_len: usize) -> usize {
+pub(crate) fn record_len(name_len: usize) -> usize {
     HEADER_SIZE + name_len.div_ceil(4) * 4
 }
 

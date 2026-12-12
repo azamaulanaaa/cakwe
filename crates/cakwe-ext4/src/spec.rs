@@ -325,7 +325,8 @@ pub const FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 pub const FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
 
 /// The read-only compatible feature flag.
-/// Regular-file block counts use block units.
+/// Block counts use 512-byte units.
+/// The flag widens the stored block count field.
 pub const FEATURE_RO_COMPAT_HUGE_FILE: u32 = 0x0008;
 
 /// The read-only compatible feature flag for extra inode fields.

@@ -62,6 +62,14 @@ pub enum ParseError {
     /// The extra inode field is not present in this inode.
     #[error("the extra inode field is not present")]
     ExtraFieldNotPresent,
+
+    /// The timestamp seconds are outside the representable range.
+    #[error("the timestamp seconds `{0}` are outside the representable range")]
+    TimestampOutOfRange(i64),
+
+    /// The timestamp nanoseconds are outside the representable range.
+    #[error("the timestamp nanoseconds `{0}` are outside the representable range")]
+    InvalidNanos(u32),
 }
 
 impl ParseError {
@@ -79,6 +87,8 @@ impl ParseError {
             Self::InvalidExtentField { .. } => "ext4.parse.invalid_extent_field",
             Self::InvalidNameLength(_) => "ext4.parse.invalid_name_length",
             Self::ExtraFieldNotPresent => "ext4.parse.extra_field_not_present",
+            Self::TimestampOutOfRange(_) => "ext4.parse.timestamp_out_of_range",
+            Self::InvalidNanos(_) => "ext4.parse.invalid_nanos",
         }
     }
 }
