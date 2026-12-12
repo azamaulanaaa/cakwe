@@ -83,7 +83,7 @@ pub enum WorkerError {
     /// The VM worker could not start.
     #[error("the VM worker could not start: {0}")]
     WorkerSpawn(#[source] std::io::Error),
-    /// The guest process signal pipe failed.
+    /// The guest process signal channel failed.
     #[error("the guest process signal pipe returned an error: {0}")]
     SignalWrite(#[source] std::io::Error),
     /// The signal number does not fit in the control protocol.
@@ -555,7 +555,7 @@ impl Vm {
     /// # Errors
     ///
     /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     /// Returns [`crate::VmError::Io`] when a stream operation fails.
     pub fn exec_capture_with_output(
@@ -970,7 +970,7 @@ impl GuestProcess {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn signal(&self, signal: i32) -> Result<()> {
         if self.waited {
             return Err(WorkerError::AlreadyWaited.into());
@@ -984,7 +984,7 @@ impl GuestProcess {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn interrupt(&self) -> Result<()> {
         self.signal(SIGINT)
     }
@@ -994,7 +994,7 @@ impl GuestProcess {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn terminate(&self) -> Result<()> {
         self.signal(SIGTERM)
     }
@@ -1004,7 +1004,7 @@ impl GuestProcess {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn kill(&self) -> Result<()> {
         self.signal(SIGKILL)
     }
@@ -1048,7 +1048,7 @@ impl GuestProcess {
     /// # Errors
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the kill signal is outside 0 to 255.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     /// Returns [`crate::WorkerError::WaitTaskEnded`] when the wait task ends without a status.
@@ -1069,7 +1069,7 @@ impl GuestProcess {
     /// # Errors
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the kill signal is outside 0 to 255.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     /// Returns [`crate::WorkerError::WaitTaskEnded`] when the wait task ends without a status.
@@ -1258,7 +1258,7 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// Each exec operation opens a new guest connection.
 /// # Errors
 ///
-/// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+/// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
 /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
 /// Returns [`crate::VmError::Io`] when a stream operation fails.
 pub fn exec_capture_with(
@@ -1280,7 +1280,7 @@ pub fn exec_capture_with(
 /// Each exec operation opens a new guest connection.
 /// # Errors
 ///
-/// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+/// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
 /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
 /// Returns [`crate::VmError::Io`] when a stream operation fails.
 pub fn exec_capture_with_output(
@@ -1529,7 +1529,7 @@ impl Signaler {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn signal(&self, signal: i32) -> Result<()> {
         write_signal(&self.sender, signal).map_err(VmError::from)
     }
@@ -1539,7 +1539,7 @@ impl Signaler {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn interrupt(&self) -> Result<()> {
         self.signal(SIGINT)
     }
@@ -1549,7 +1549,7 @@ impl Signaler {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn terminate(&self) -> Result<()> {
         self.signal(SIGTERM)
     }
@@ -1559,7 +1559,7 @@ impl Signaler {
     ///
     /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
     /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
     pub fn kill(&self) -> Result<()> {
         self.signal(SIGKILL)
     }
