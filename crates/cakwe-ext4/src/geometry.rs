@@ -6,8 +6,11 @@
 //! A group with a superblock also holds one group descriptor table.
 //! Sparse superblock backups live in group 0, group 1, and groups with
 //! power-of-three, power-of-five, or power-of-seven group numbers.
-//! Each group then holds one block bitmap, one inode bitmap, and one
-//! inode table. The remaining blocks hold file data.
+//! The first group of a flex group holds the block bitmaps, inode
+//! bitmaps, and inode tables of every group in the flex group.
+//! A superblock group that is not a flex start holds only its backup
+//! superblock and descriptor table. Data starts after them.
+//! The remaining blocks hold file data.
 //!
 //! The superblock sits at byte offset 1024 of the image.
 //! A 1024-byte block size puts the superblock in block 1.
@@ -15,9 +18,10 @@
 
 use crate::spec::{
     BYTES_PER_INODE, BlockSize, FEATURE_COMPAT_DIR_INDEX, FEATURE_COMPAT_EXT_ATTR,
-    FEATURE_INCOMPAT_EXTENTS, FEATURE_INCOMPAT_FILETYPE, FEATURE_RO_COMPAT_EXTRA_ISIZE,
-    FEATURE_RO_COMPAT_HUGE_FILE, FEATURE_RO_COMPAT_LARGE_FILE, FEATURE_RO_COMPAT_SPARSE_SUPER,
-    GROUP_DESCRIPTOR_SIZE, InodeSize, InvalidInodeSize,
+    FEATURE_INCOMPAT_EXTENTS, FEATURE_INCOMPAT_FILETYPE, FEATURE_INCOMPAT_FLEX_BG,
+    FEATURE_RO_COMPAT_EXTRA_ISIZE, FEATURE_RO_COMPAT_HUGE_FILE, FEATURE_RO_COMPAT_LARGE_FILE,
+    FEATURE_RO_COMPAT_SPARSE_SUPER, GROUP_DESCRIPTOR_SIZE, InodeSize, InvalidInodeSize,
+    MAX_LOG_GROUPS_PER_FLEX,
 };
 use crate::superblock::{Superblock, SuperblockField};
 
@@ -61,7 +65,7 @@ pub enum GeometryError {
         "the metadata block count `{metadata_blocks}` is not less than the block count `{blocks_per_group}` of one group"
     )]
     MetadataTooLarge {
-        /// The metadata block count of one superblock group.
+        /// The metadata block count of the first flex group.
         metadata_blocks: u32,
         /// The block count of one group.
         blocks_per_group: u32,
@@ -83,6 +87,10 @@ pub enum GeometryError {
     /// The group count is outside this subset.
     #[error("the group count `{0}` is not supported")]
     UnsupportedGroupCount(u32),
+
+    /// The log groups per flex value is outside this subset.
+    #[error("the log groups per flex `{0}` is not supported")]
+    UnsupportedLogGroupsPerFlex(u8),
 
     /// The block group number has no group.
     #[error("the block group `{group}` is not less than the group count `{groups}`")]
@@ -108,6 +116,7 @@ impl GeometryError {
             Self::UnsupportedSuperblock { .. } => "ext4.geometry.unsupported_superblock",
             Self::InvalidInodeSize(error) => error.code(),
             Self::UnsupportedGroupCount(_) => "ext4.geometry.unsupported_group_count",
+            Self::UnsupportedLogGroupsPerFlex(_) => "ext4.geometry.unsupported_log_groups_per_flex",
             Self::InvalidGroup { .. } => "ext4.geometry.invalid_group",
         }
     }
@@ -133,6 +142,7 @@ pub struct Geometry {
     descriptor_table_blocks: u32,
     block_size: BlockSize,
     inode_size: InodeSize,
+    log_groups_per_flex: u8,
 }
 
 impl Geometry {
@@ -176,6 +186,28 @@ impl Geometry {
     #[must_use]
     pub fn inode_size(&self) -> InodeSize {
         self.inode_size
+    }
+
+    /// Return the log base two of the groups per flex.
+    #[must_use]
+    pub fn log_groups_per_flex(&self) -> u8 {
+        self.log_groups_per_flex
+    }
+
+    /// Return the groups per flex.
+    fn flex_size(&self) -> u32 {
+        1_u32 << self.log_groups_per_flex
+    }
+
+    /// Return the first group of the flex group that holds `group`.
+    fn flex_start_group(&self, group: u32) -> u32 {
+        group & !(self.flex_size() - 1)
+    }
+
+    /// Return the group count in the flex group that holds `group`.
+    fn flex_group_count(&self, group: u32) -> u32 {
+        self.flex_size()
+            .min(self.groups - self.flex_start_group(group))
     }
 
     /// Return the inode table size of one group in blocks.
@@ -252,11 +284,26 @@ impl Geometry {
                 u64::from(superblock.feature_compat()),
             ));
         }
-        let allowed_incompat = FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS;
+        let allowed_incompat =
+            FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS | FEATURE_INCOMPAT_FLEX_BG;
         if superblock.feature_incompat() & !allowed_incompat != 0 {
             return Err(unsupported(
                 SuperblockField::FeatureIncompat,
                 u64::from(superblock.feature_incompat()),
+            ));
+        }
+        let has_flex_bg = superblock.feature_incompat() & FEATURE_INCOMPAT_FLEX_BG != 0;
+        let log_groups_per_flex = if has_flex_bg {
+            superblock.log_groups_per_flex()
+        } else {
+            0
+        };
+        if (!has_flex_bg && superblock.log_groups_per_flex() != 0)
+            || log_groups_per_flex > MAX_LOG_GROUPS_PER_FLEX
+        {
+            return Err(unsupported(
+                SuperblockField::LogGroupsPerFlex,
+                u64::from(superblock.log_groups_per_flex()),
             ));
         }
         let mut allowed_ro = FEATURE_RO_COMPAT_SPARSE_SUPER
@@ -328,13 +375,38 @@ impl Geometry {
                 / u64::from(block_size.bytes()),
         )
         .map_err(|_| unsupported(SuperblockField::InodesPerGroup, u64::from(inodes_per_group)))?;
-        let metadata_blocks =
-            1_u64 + u64::from(descriptor_table_blocks) + 2 + u64::from(inode_table_blocks);
+        let flex_actual = (1_u64 << log_groups_per_flex).min(u64::from(groups));
+        let metadata_blocks = 1
+            + u64::from(descriptor_table_blocks)
+            + 2 * flex_actual
+            + flex_actual * u64::from(inode_table_blocks);
         if metadata_blocks >= u64::from(blocks_per_group) {
             return Err(GeometryError::MetadataTooLarge {
                 metadata_blocks: u32::try_from(metadata_blocks).unwrap_or(u32::MAX),
                 blocks_per_group,
             });
+        }
+        let flex_size = 1_u64 << log_groups_per_flex;
+        let last_start = (u64::from(groups - 1) / flex_size) * flex_size;
+        if last_start > 0 {
+            let last_actual = flex_size.min(u64::from(groups) - last_start);
+            let last_offset = if is_superblock_group(last_start as u32) {
+                1_u64 + u64::from(descriptor_table_blocks)
+            } else {
+                0
+            };
+            let last_metadata =
+                last_offset + 2 * last_actual + last_actual * u64::from(inode_table_blocks);
+            let last_start_block =
+                last_start * u64::from(blocks_per_group) + u64::from(first_data_block);
+            let last_capacity =
+                (u64::from(blocks) - last_start_block).min(u64::from(blocks_per_group));
+            if last_metadata >= last_capacity {
+                return Err(GeometryError::MetadataTooLarge {
+                    metadata_blocks: u32::try_from(last_metadata).unwrap_or(u32::MAX),
+                    blocks_per_group: u32::try_from(last_capacity).unwrap_or(u32::MAX),
+                });
+            }
         }
         let expected_inodes = u64::from(groups) * u64::from(inodes_per_group);
         if u64::from(superblock.inodes_count()) != expected_inodes {
@@ -352,6 +424,7 @@ impl Geometry {
             descriptor_table_blocks,
             block_size,
             inode_size,
+            log_groups_per_flex,
         })
     }
 
@@ -440,7 +513,11 @@ impl Geometry {
     ///
     /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
     pub fn block_bitmap_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
-        Ok(self.group_start_block(group)? + self.metadata_offset(group)?)
+        self.validate_group(group)?;
+        let flex_start = self.flex_start_group(group);
+        Ok(self.group_start_block(flex_start)?
+            + self.flex_metadata_offset(flex_start)
+            + (group - flex_start))
     }
 
     /// Return the inode bitmap block of group `group`.
@@ -449,7 +526,7 @@ impl Geometry {
     ///
     /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
     pub fn inode_bitmap_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
-        Ok(self.block_bitmap_block(group)? + 1)
+        Ok(self.block_bitmap_block(group)? + self.flex_group_count(group))
     }
 
     /// Return the first inode table block of group `group`.
@@ -458,7 +535,12 @@ impl Geometry {
     ///
     /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
     pub fn inode_table_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
-        Ok(self.inode_bitmap_block(group)? + 1)
+        self.validate_group(group)?;
+        let flex_start = self.flex_start_group(group);
+        Ok(self.group_start_block(flex_start)?
+            + self.flex_metadata_offset(flex_start)
+            + 2 * self.flex_group_count(group)
+            + (group - flex_start) * self.inode_table_blocks())
     }
 
     /// Return the first data block of group `group`.
@@ -467,23 +549,27 @@ impl Geometry {
     ///
     /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
     pub fn data_start_block(&self, group: u32) -> std::result::Result<u32, GeometryError> {
-        Ok(self.inode_table_block(group)? + self.inode_table_blocks())
+        self.validate_group(group)?;
+        if group == self.flex_start_group(group) {
+            Ok(self.inode_table_block(group)?
+                + self.flex_group_count(group) * self.inode_table_blocks())
+        } else if is_superblock_group(group) {
+            Ok(self.group_start_block(group)? + 1 + self.descriptor_table_blocks)
+        } else {
+            self.group_start_block(group)
+        }
     }
 
-    /// Return the number of metadata blocks before the block bitmap.
+    /// Return the number of metadata blocks before the first block bitmap
+    /// of one flex group.
     ///
-    /// A superblock group holds the superblock blocks and one descriptor
+    /// A superblock group holds the superblock block and one descriptor
     /// table. A group without a superblock holds no leading metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
-    fn metadata_offset(&self, group: u32) -> std::result::Result<u32, GeometryError> {
-        self.validate_group(group)?;
-        if is_superblock_group(group) {
-            Ok(1 + self.descriptor_table_blocks)
+    fn flex_metadata_offset(&self, flex_start: u32) -> u32 {
+        if is_superblock_group(flex_start) {
+            1 + self.descriptor_table_blocks
         } else {
-            Ok(0)
+            0
         }
     }
 
@@ -515,6 +601,7 @@ pub struct GeometryBuilder {
     total_bytes: u64,
     block_size: BlockSize,
     inode_size: InodeSize,
+    log_groups_per_flex: u8,
 }
 
 impl GeometryBuilder {
@@ -522,12 +609,14 @@ impl GeometryBuilder {
     ///
     /// The default block size is 4096 bytes.
     /// The default inode size is 256 bytes.
+    /// The default log groups per flex is 4.
     #[must_use]
     pub fn new(total_bytes: u64) -> Self {
         Self {
             total_bytes,
             block_size: BlockSize::default(),
             inode_size: InodeSize::default(),
+            log_groups_per_flex: MAX_LOG_GROUPS_PER_FLEX,
         }
     }
 
@@ -551,6 +640,16 @@ impl GeometryBuilder {
         self
     }
 
+    /// Set the log base two of the groups per flex.
+    ///
+    /// The default is 4.
+    /// The last call wins.
+    /// The [`GeometryBuilder::build`] method rejects values above 4.
+    pub fn log_groups_per_flex(&mut self, log_groups_per_flex: u8) -> &mut Self {
+        self.log_groups_per_flex = log_groups_per_flex;
+        self
+    }
+
     /// Build the geometry for the image.
     ///
     /// # Errors
@@ -566,11 +665,18 @@ impl GeometryBuilder {
     /// block numbers.
     /// Returns [`GeometryError::UnsupportedGroupCount`] when the group count
     /// is larger than 65536.
+    /// Returns [`GeometryError::UnsupportedLogGroupsPerFlex`] when the log
+    /// groups per flex is larger than 4.
     /// Returns [`GeometryError::MetadataTooLarge`] when the group metadata fills
     /// one whole group.
     pub fn build(&self) -> std::result::Result<Geometry, GeometryError> {
         if self.block_size.bytes() > BlockSize::Size4096.bytes() {
             return Err(GeometryError::UnsupportedBlockSize(self.block_size.bytes()));
+        }
+        if self.log_groups_per_flex > MAX_LOG_GROUPS_PER_FLEX {
+            return Err(GeometryError::UnsupportedLogGroupsPerFlex(
+                self.log_groups_per_flex,
+            ));
         }
         if u32::from(self.inode_size.bytes()) > self.block_size.bytes() {
             return Err(GeometryError::InodeSizeTooLarge {
@@ -604,9 +710,13 @@ impl GeometryBuilder {
             .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
         let inode_table_blocks =
             u64::from(inodes_per_group) * u64::from(self.inode_size.bytes()) / block_bytes;
-        // Metadata within one group excludes the boot block counted by
-        // `group_start_block` through `first_data_block`.
-        let metadata_blocks = 1 + u64::from(descriptor_table_blocks) + 2 + inode_table_blocks;
+        // Metadata within the first flex group excludes the boot block
+        // counted by `group_start_block` through `first_data_block`.
+        let flex_actual = (1_u64 << self.log_groups_per_flex).min(u64::from(groups));
+        let metadata_blocks = 1
+            + u64::from(descriptor_table_blocks)
+            + 2 * flex_actual
+            + flex_actual * inode_table_blocks;
         if metadata_blocks >= blocks_per_group {
             return Err(GeometryError::MetadataTooLarge {
                 metadata_blocks: u32::try_from(metadata_blocks).unwrap_or(u32::MAX),
@@ -624,6 +734,7 @@ impl GeometryBuilder {
             descriptor_table_blocks,
             block_size: self.block_size,
             inode_size: self.inode_size,
+            log_groups_per_flex: self.log_groups_per_flex,
         })
     }
 }
@@ -669,6 +780,7 @@ mod tests {
         let geometry = geometry(GROUP_SIZE)?;
         assert_eq!(geometry.block_size(), BlockSize::Size4096);
         assert_eq!(geometry.inode_size(), InodeSize::Size256);
+        assert_eq!(geometry.log_groups_per_flex(), 4);
         Ok(())
     }
 
@@ -818,7 +930,9 @@ mod tests {
         let geometry = geometry(2 * GROUP_SIZE)?;
         assert_eq!(geometry.superblock_block(1)?, Some(32768));
         assert_eq!(geometry.descriptor_table_block(1)?, Some(32769));
-        assert_eq!(geometry.block_bitmap_block(1)?, 32770);
+        assert_eq!(geometry.block_bitmap_block(1)?, 3);
+        assert_eq!(geometry.inode_bitmap_block(1)?, 5);
+        assert_eq!(geometry.data_start_block(1)?, 32770);
         Ok(())
     }
 
@@ -827,8 +941,39 @@ mod tests {
         let geometry = geometry(3 * GROUP_SIZE)?;
         assert_eq!(geometry.superblock_block(2)?, None);
         assert_eq!(geometry.descriptor_table_block(2)?, None);
-        assert_eq!(geometry.block_bitmap_block(2)?, 65536);
-        assert_eq!(geometry.inode_bitmap_block(2)?, 65537);
+        assert_eq!(geometry.block_bitmap_block(2)?, 4);
+        assert_eq!(geometry.inode_bitmap_block(2)?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn flex_groups_place_metadata_in_the_first_group() -> std::result::Result<(), GeometryError> {
+        let geometry = geometry(20 * GROUP_SIZE)?;
+        assert_eq!(geometry.log_groups_per_flex(), 4);
+        assert_eq!(geometry.block_bitmap_block(0)?, 2);
+        assert_eq!(geometry.inode_bitmap_block(0)?, 18);
+        assert_eq!(geometry.inode_table_block(0)?, 34);
+        assert_eq!(
+            geometry.data_start_block(0)?,
+            34 + 16 * geometry.inode_table_blocks()
+        );
+        assert_eq!(geometry.block_bitmap_block(15)?, 17);
+        assert_eq!(
+            geometry.inode_table_block(15)?,
+            34 + 15 * geometry.inode_table_blocks()
+        );
+        assert_eq!(
+            geometry.data_start_block(15)?,
+            geometry.group_start_block(15)?
+        );
+        assert_eq!(
+            geometry.block_bitmap_block(16)?,
+            geometry.group_start_block(16)?
+        );
+        assert_eq!(
+            geometry.data_start_block(16)?,
+            geometry.group_start_block(16)? + 8 + 4 * geometry.inode_table_blocks()
+        );
         Ok(())
     }
 
@@ -887,6 +1032,27 @@ mod tests {
     }
 
     #[test]
+    fn the_builder_blocks_a_log_groups_per_flex_larger_than_4() {
+        let result = GeometryBuilder::new(GROUP_SIZE)
+            .log_groups_per_flex(5)
+            .build();
+        assert!(matches!(
+            result,
+            Err(GeometryError::UnsupportedLogGroupsPerFlex(5))
+        ));
+    }
+
+    #[test]
+    fn the_last_log_groups_per_flex_call_wins() -> std::result::Result<(), GeometryError> {
+        let geometry = GeometryBuilder::new(GROUP_SIZE)
+            .log_groups_per_flex(0)
+            .log_groups_per_flex(4)
+            .build()?;
+        assert_eq!(geometry.log_groups_per_flex(), 4);
+        Ok(())
+    }
+
+    #[test]
     fn a_1024_byte_block_groups_start_after_the_boot_block()
     -> std::result::Result<(), GeometryError> {
         let geometry = GeometryBuilder::new(2 * group_bytes(BlockSize::Size1024))
@@ -899,7 +1065,7 @@ mod tests {
         assert_eq!(geometry.superblock_block(1)?, Some(8193));
         assert_eq!(geometry.blocks_in_group(0)?, 8192);
         assert_eq!(geometry.blocks_in_group(1)?, 8191);
-        assert_eq!(geometry.data_start_block(0)?, 133);
+        assert_eq!(geometry.data_start_block(0)?, 263);
         Ok(())
     }
 
@@ -928,6 +1094,14 @@ mod tests {
         assert_eq!(
             GeometryError::UnsupportedBlockSize(8192).code(),
             "ext4.geometry.unsupported_block_size"
+        );
+        assert_eq!(
+            GeometryError::UnsupportedLogGroupsPerFlex(5).to_string(),
+            "the log groups per flex `5` is not supported"
+        );
+        assert_eq!(
+            GeometryError::UnsupportedLogGroupsPerFlex(5).code(),
+            "ext4.geometry.unsupported_log_groups_per_flex"
         );
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<GeometryError>();

@@ -1092,7 +1092,7 @@ mod tests {
             error.error(),
             ReadError::Geometry(GeometryError::UnsupportedSuperblock {
                 field: SuperblockField::FeatureIncompat,
-                value: 194
+                value: 706
             })
         ));
         Ok(())
@@ -1141,6 +1141,21 @@ mod tests {
                 SuperblockField::InodesCount,
                 1,
                 (|sb: &mut Superblock| sb.set_inodes_count(1)) as Mutate,
+            ),
+            (
+                SuperblockField::LogGroupsPerFlex,
+                5,
+                (|sb: &mut Superblock| sb.set_log_groups_per_flex(5)) as Mutate,
+            ),
+            (
+                SuperblockField::LogGroupsPerFlex,
+                4,
+                (|sb: &mut Superblock| {
+                    sb.set_feature_incompat(
+                        sb.feature_incompat() & !crate::spec::FEATURE_INCOMPAT_FLEX_BG,
+                    );
+                    sb.set_log_groups_per_flex(4);
+                }) as Mutate,
             ),
         ];
         for (field, value, mutate) in cases {

@@ -29,6 +29,11 @@ fn formatted_images_are_clean_under_e2fsck() -> Result<(), Box<dyn std::error::E
     for (index, (block_size, inode_size, total_bytes)) in [
         (BlockSize::Size1024, InodeSize::Size128, 8 * 1024 * 1024),
         (BlockSize::Size1024, InodeSize::Size128, 16 * 1024 * 1024),
+        (
+            BlockSize::Size1024,
+            InodeSize::Size128,
+            20 * 8 * 1024 * 1024,
+        ),
         (BlockSize::Size2048, InodeSize::Size256, 32 * 1024 * 1024),
         (BlockSize::Size4096, InodeSize::Size256, 128 * 1024 * 1024),
         (BlockSize::Size4096, InodeSize::Size4096, 128 * 1024 * 1024),
