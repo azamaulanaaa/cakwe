@@ -6,8 +6,10 @@
 //! the same finished lines without updates. Step lines, report
 //! lines, warnings, and errors are force lines. A force line shows
 //! in each mode.
-//! Pull lines keep the Docker pull facts. Layer states, sizes, digest,
-//! and status all stay. The form is the cakwe form. Each app line
+//! Pull lines keep the Docker pull facts. The digest line stays in
+//! each mode. Downloaded layer states and sizes stay in each mode.
+//! Cached layers and the pull status show only in verbose mode.
+//! The form is the cakwe form. Each app line
 //! starts with `[cakwe]`. Layer lines form one table. The colon after
 //! each layer label sits in the same column on each layer line.
 //! The animated bars use the `indicatif` crate. The library computes
@@ -1245,6 +1247,39 @@ fn short_digest(digest: &str) -> String {
     hex.chars().take(12).collect()
 }
 
+/// Return the noun for one layer count.
+///
+/// The noun is `layer` for a count of one.
+/// The noun is `layers` for each other count.
+fn layer_count_noun(count: usize) -> &'static str {
+    if count == 1 { "layer" } else { "layers" }
+}
+
+/// Format the pull status from the layer counts of one pull.
+///
+/// The layer counts decide the status.
+/// The image flag decides only the status of a pull with no layers.
+/// A pull with cached layers but no downloaded layers reads `cached`.
+/// A pull with no cached layers and no known image reads
+/// `downloaded newer image`.
+/// A pull with downloaded layers and a known image reads
+/// `downloaded` with the count.
+/// A pull with both counts nonzero reads both counts.
+fn pull_finished_status(downloaded: usize, cached: usize, image_existed: bool) -> String {
+    match (downloaded, cached) {
+        (0, 0) if image_existed => "cached".to_owned(),
+        (0, 0) => "downloaded newer image".to_owned(),
+        (0, _) => "cached".to_owned(),
+        (_, 0) if !image_existed => "downloaded newer image".to_owned(),
+        (_, 0) => format!("downloaded {downloaded} {}", layer_count_noun(downloaded)),
+        _ => format!(
+            "downloaded {downloaded} {}, cached {cached} {}",
+            layer_count_noun(downloaded),
+            layer_count_noun(cached)
+        ),
+    }
+}
+
 /// Remove the `docker.io/` prefix from a normalized reference.
 ///
 /// An official image also loses the `library/` prefix. Docker shows
@@ -1332,6 +1367,9 @@ fn event_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Stri
 /// Format the finished lines for one event.
 ///
 /// The function updates the base layer count for agent detection.
+/// The function shows a cached layer only in verbose mode.
+/// The function shows the pull status only in verbose mode.
+/// The function always shows the pull digest line.
 /// Snapshot byte progress returns a line. Layer byte progress,
 /// disk conversion byte progress, and export byte progress return
 /// no lines. The animated bars show those stages in a terminal.
@@ -1349,7 +1387,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             ..
         } => {
             if verbose {
-                let noun = if *layers == 1 { "layer" } else { "layers" };
+                let noun = layer_count_noun(*layers);
                 vec![format!(
                     "[cakwe] pull {}: resolved {layers} {noun} ({})",
                     short_digest(manifest_digest),
@@ -1385,29 +1423,38 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         UiProgress::LayerCached {
             digest, size_bytes, ..
         } => {
-            vec![layer_line(
-                digest,
-                &format!("cached ({})", crate::table::human_bytes(*size_bytes)),
-            )]
+            if verbose {
+                vec![layer_line(
+                    digest,
+                    &format!("cached ({})", crate::table::human_bytes(*size_bytes)),
+                )]
+            } else {
+                Vec::new()
+            }
         }
         UiProgress::PullFinished {
             reference,
             manifest_digest,
+            downloaded,
+            cached,
             image_existed,
-            ..
         } => {
-            let status = if *image_existed {
-                "cached"
+            let digest_line = format!(
+                "[cakwe] pull {}: digest {manifest_digest}",
+                display_reference(reference)
+            );
+            if verbose {
+                vec![
+                    digest_line,
+                    format!(
+                        "[cakwe] pull {}: {}",
+                        display_reference(reference),
+                        pull_finished_status(*downloaded, *cached, *image_existed)
+                    ),
+                ]
             } else {
-                "downloaded newer image"
-            };
-            vec![
-                format!(
-                    "[cakwe] pull {}: digest {manifest_digest}",
-                    display_reference(reference)
-                ),
-                format!("[cakwe] pull {}: {status}", display_reference(reference)),
-            ]
+                vec![digest_line]
+            }
         }
         UiProgress::BaseDiskBuildStarted {
             reference, layers, ..
@@ -1520,9 +1567,9 @@ mod tests {
 
     use super::{
         BarKey, Mode, State, UiProgress, display_reference, event_lines, format_byte_values,
-        format_queued_elapsed, format_queued_final_line, format_queued_line, layer_line, percent,
-        pinned_lines, progress_value, repository, select_mode, short_digest,
-        snapshot_progress_line,
+        format_queued_elapsed, format_queued_final_line, format_queued_line, layer_count_noun,
+        layer_line, percent, pinned_lines, progress_value, pull_finished_status, repository,
+        select_mode, short_digest, snapshot_progress_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1756,7 +1803,7 @@ mod tests {
                 size_bytes: 10,
             },
             &mut state,
-            false,
+            true,
         );
         assert_eq!(cached, ["[cakwe] pull 59e85b249bc5: cached (10B)"]);
 
@@ -1769,7 +1816,7 @@ mod tests {
                 image_existed: false,
             },
             &mut state,
-            false,
+            true,
         );
         assert_eq!(
             finished,
@@ -1781,7 +1828,52 @@ mod tests {
     }
 
     #[test]
-    fn pull_finished_says_cached_for_a_known_manifest() {
+    fn pull_finished_says_cached_when_each_layer_was_cached() {
+        let mut state = State::default();
+        let lines = pinned_lines(
+            &UiProgress::PullFinished {
+                reference: "alpine:3.20".to_owned(),
+                manifest_digest: "sha256:abc".to_owned(),
+                downloaded: 0,
+                cached: 1,
+                image_existed: true,
+            },
+            &mut state,
+            true,
+        );
+        assert_eq!(
+            lines,
+            [
+                "[cakwe] pull alpine:3.20: digest sha256:abc",
+                "[cakwe] pull alpine:3.20: cached"
+            ]
+        );
+    }
+
+    #[test]
+    fn pull_finished_status_uses_the_layer_counts() {
+        assert_eq!(pull_finished_status(0, 1, false), "cached");
+        assert_eq!(pull_finished_status(0, 1, true), "cached");
+        assert_eq!(pull_finished_status(1, 0, false), "downloaded newer image");
+        assert_eq!(pull_finished_status(1, 0, true), "downloaded 1 layer");
+        assert_eq!(pull_finished_status(2, 0, true), "downloaded 2 layers");
+        assert_eq!(
+            pull_finished_status(1, 2, false),
+            "downloaded 1 layer, cached 2 layers"
+        );
+        assert_eq!(
+            pull_finished_status(2, 1, true),
+            "downloaded 2 layers, cached 1 layer"
+        );
+        assert_eq!(pull_finished_status(0, 0, true), "cached");
+        assert_eq!(pull_finished_status(0, 0, false), "downloaded newer image");
+        assert_eq!(layer_count_noun(1), "layer");
+        assert_eq!(layer_count_noun(0), "layers");
+        assert_eq!(layer_count_noun(2), "layers");
+    }
+
+    #[test]
+    fn pull_finished_shows_only_the_digest_without_verbose() {
         let mut state = State::default();
         let lines = pinned_lines(
             &UiProgress::PullFinished {
@@ -1794,7 +1886,26 @@ mod tests {
             &mut state,
             false,
         );
-        assert_eq!(lines[1], "[cakwe] pull alpine:3.20: cached");
+        assert_eq!(lines, ["[cakwe] pull alpine:3.20: digest sha256:abc"]);
+    }
+
+    #[test]
+    fn a_cached_layer_stays_hidden_without_verbose() {
+        let mut state = State::default();
+        let cached = UiProgress::LayerCached {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+        };
+        assert_eq!(
+            pinned_lines(&cached, &mut state, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            pinned_lines(&cached, &mut state, true),
+            ["[cakwe] pull 59e85b249bc5: cached (10B)"]
+        );
     }
 
     #[test]
@@ -2022,7 +2133,8 @@ mod tests {
         ];
 
         for event in &events {
-            let lines = pinned_lines(event, &mut state, false);
+            // Verbose mode pins the cached layer line.
+            let lines = pinned_lines(event, &mut state, true);
             assert_eq!(lines.len(), 1, "one line must pin: {event:?}");
             let colon = lines[0].find(": ").ok_or("layer line must have a colon")?;
             assert_eq!(colon, 25, "colon column must not move: {}", lines[0]);
@@ -2037,7 +2149,7 @@ mod tests {
                 image_existed: true,
             },
             &mut state,
-            false,
+            true,
         );
         let digest_colon = digest_lines[0]
             .find(": ")
