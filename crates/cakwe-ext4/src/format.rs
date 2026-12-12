@@ -115,8 +115,25 @@ pub fn format_image<S: BlockStorage>(
     let root_block = geometry.data_start_block(0)?;
     let lost_found_block = root_block + 1;
 
-    write_superblocks(storage, geometry, uuid)?;
-    write_descriptors(storage, geometry)?;
+    let mut free_blocks_total = 0_u64;
+    let mut free_inodes_total = 0_u64;
+    let mut descriptors = Vec::with_capacity(geometry.groups() as usize);
+    for group in 0..geometry.groups() {
+        let free_blocks = free_block_count(geometry, group)?;
+        let free_inodes = geometry.inodes_per_group() - used_inodes(group);
+        free_blocks_total += u64::from(free_blocks);
+        free_inodes_total += u64::from(free_inodes);
+        descriptors.push(build_descriptor(
+            geometry,
+            group,
+            free_blocks,
+            free_inodes,
+            if group == 0 { 2 } else { 0 },
+        )?);
+    }
+    let primary = primary_superblock(geometry, uuid, free_blocks_total, free_inodes_total)?;
+    write_superblocks(storage, geometry, &primary)?;
+    write_descriptors(storage, geometry, &descriptors)?;
     write_bitmaps(storage, geometry)?;
     write_inode_tables(storage, geometry, root_block, lost_found_block)?;
 
@@ -147,7 +164,7 @@ pub fn format_image<S: BlockStorage>(
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::InvalidGroup`] when the group has no block range.
+/// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
 fn used_blocks(geometry: &Geometry, group: u32) -> std::result::Result<u32, FormatError> {
     let start = geometry.group_start_block(group)?;
     let mut used = geometry.data_start_block(group)? - start;
@@ -161,7 +178,7 @@ fn used_blocks(geometry: &Geometry, group: u32) -> std::result::Result<u32, Form
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::InvalidGroup`] when the group has no block range.
+/// Returns [`GeometryError::InvalidGroup`] when the group has no block range.
 fn free_block_count(geometry: &Geometry, group: u32) -> std::result::Result<u32, FormatError> {
     Ok(geometry.blocks_in_group(group)? - used_blocks(geometry, group)?)
 }
@@ -178,18 +195,14 @@ fn used_inodes(group: u32) -> u32 {
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::InvalidGroup`] when a group has no block range.
-fn primary_superblock(
+/// Returns [`GeometryError::SizeTooLarge`] when the free inode count
+/// does not fit in 32 bits.
+pub(crate) fn primary_superblock(
     geometry: &Geometry,
     uuid: [u8; 16],
+    free_block_count_total: u64,
+    free_inodes_total: u64,
 ) -> std::result::Result<Superblock, FormatError> {
-    let mut free_block_count_total = 0_u64;
-    let mut free_inodes_total = 0_u64;
-    for group in 0..geometry.groups() {
-        free_block_count_total += u64::from(free_block_count(geometry, group)?);
-        free_inodes_total += u64::from(geometry.inodes_per_group() - used_inodes(group));
-    }
-
     let mut feature_ro_compat = FEATURE_RO_COMPAT & !FEATURE_RO_COMPAT_EXTRA_ISIZE;
     let mut min_extra = 0_u16;
     let mut want_extra = 0_u16;
@@ -243,12 +256,18 @@ fn log2_block_size(geometry: &Geometry) -> u32 {
 }
 
 /// Write the primary superblock and each backup superblock.
-fn write_superblocks<S: BlockStorage>(
+///
+/// # Errors
+///
+/// Returns [`GeometryError::InvalidGroup`] when a group has no block
+/// range. Returns [`GeometryError::UnsupportedGroupCount`] when a
+/// backup group number does not fit in 16 bits. Returns
+/// [`StorageError::Io`] when a storage operation fails.
+pub(crate) fn write_superblocks<S: BlockStorage>(
     storage: &mut S,
     geometry: &Geometry,
-    uuid: [u8; 16],
+    primary: &Superblock,
 ) -> std::result::Result<(), FormatError> {
-    let primary = primary_superblock(geometry, uuid)?;
     for group in 0..geometry.groups() {
         if geometry.superblock_block(group)?.is_some() {
             let mut copy = primary.clone();
@@ -266,10 +285,18 @@ fn write_superblocks<S: BlockStorage>(
     Ok(())
 }
 
-/// Build one group descriptor for the empty image.
-fn build_descriptor(
+/// Build one group descriptor from explicit group counts.
+///
+/// # Errors
+///
+/// Returns [`GeometryError::InvalidGroup`] when the group has no
+/// block range.
+pub(crate) fn build_descriptor(
     geometry: &Geometry,
     group: u32,
+    free_blocks_count: u32,
+    free_inodes_count: u32,
+    used_dirs_count: u32,
 ) -> std::result::Result<GroupDescriptor, FormatError> {
     let mut descriptor = GroupDescriptor::new();
     descriptor.set_block_bitmap(geometry.block_bitmap_block(group)?);
@@ -278,8 +305,6 @@ fn build_descriptor(
     // The builder limits the block size to 4096 bytes and the group
     // count to 65536. Each count fits in u16 under those limits. The
     // saturation below is defensive only; the assertions pin the bound.
-    let free_blocks_count = free_block_count(geometry, group)?;
-    let free_inodes_count = geometry.inodes_per_group() - used_inodes(group);
     debug_assert!(
         free_blocks_count <= u32::from(u16::MAX),
         "free block count {free_blocks_count} must fit in u16"
@@ -288,9 +313,13 @@ fn build_descriptor(
         free_inodes_count <= u32::from(u16::MAX),
         "free inode count {free_inodes_count} must fit in u16"
     );
+    debug_assert!(
+        used_dirs_count <= u32::from(u16::MAX),
+        "used directory count {used_dirs_count} must fit in u16"
+    );
     descriptor.set_free_blocks_count(u16::try_from(free_blocks_count).unwrap_or(u16::MAX));
     descriptor.set_free_inodes_count(u16::try_from(free_inodes_count).unwrap_or(u16::MAX));
-    descriptor.set_used_dirs_count(if group == 0 { 2 } else { 0 });
+    descriptor.set_used_dirs_count(u16::try_from(used_dirs_count).unwrap_or(u16::MAX));
     descriptor.set_flags(0);
     descriptor.set_itable_unused(0);
     descriptor.set_checksum(0);
@@ -298,18 +327,26 @@ fn build_descriptor(
 }
 
 /// Write each descriptor table copy.
-fn write_descriptors<S: BlockStorage>(
+///
+/// # Errors
+///
+/// Returns [`GeometryError::SizeTooLarge`] when the table size does
+/// not fit. Returns [`GeometryError::InvalidGroup`] when a group has
+/// no block range. Returns [`StorageError::Io`] when a storage
+/// operation fails.
+pub(crate) fn write_descriptors<S: BlockStorage>(
     storage: &mut S,
     geometry: &Geometry,
+    descriptors: &[GroupDescriptor],
 ) -> std::result::Result<(), FormatError> {
     let block_bytes = u64::from(geometry.block_size().bytes());
     let table_bytes = u64::from(geometry.descriptor_table_blocks()) * block_bytes;
     let table_len =
         usize::try_from(table_bytes).map_err(|_| GeometryError::SizeTooLarge(table_bytes))?;
     let mut table = vec![0_u8; table_len];
-    for group in 0..geometry.groups() {
-        let entry = build_descriptor(geometry, group)?.to_bytes();
-        let start = group as usize * entry.len();
+    for (group, descriptor) in descriptors.iter().enumerate() {
+        let entry = descriptor.to_bytes();
+        let start = group * entry.len();
         table[start..start + entry.len()].copy_from_slice(&entry);
     }
     for group in 0..geometry.groups() {

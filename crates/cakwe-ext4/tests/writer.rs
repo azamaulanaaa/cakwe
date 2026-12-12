@@ -1,0 +1,304 @@
+//! Public-API tests for the image writer.
+//!
+//! These suites use only items exported at the crate root.
+//! They moved here from the in-module test suite in the writer
+//! module so that public behaviour is covered from outside.
+
+use std::io::Write as _;
+
+use cakwe_ext4::BlockSize;
+use cakwe_ext4::GeometryBuilder;
+use cakwe_ext4::MemoryStorage;
+use cakwe_ext4::Reader;
+use cakwe_ext4::{Meta, SpecialKind, WriteError, Writer, Xattr};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn writer(total_bytes: u64) -> Result<Writer<MemoryStorage>> {
+    let geometry = GeometryBuilder::new(total_bytes).build()?;
+    Ok(Writer::create(
+        MemoryStorage::try_new(total_bytes)?,
+        geometry,
+        [8; 16],
+    )?)
+}
+
+#[test]
+fn a_file_round_trips_through_the_reader() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    writer.mkdir(b"/etc", Meta::new(0o755))?;
+    let hostname = {
+        let mut file = writer.create_file(b"/etc/hostname", Meta::new(0o644))?;
+        file.write_all(b"alpine\n")?;
+        file.finish()?
+    };
+    writer.symlink(b"/etc/localtime", b"../zoneinfo/UTC", Meta::new(0o777))?;
+    writer.link(b"/etc/hostname", b"/etc/hostname-link")?;
+    writer.symlink(b"/long", &[b'y'; 100], Meta::new(0o777))?;
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    assert_eq!(reader.lookup(2, b"etc")?, Some(12));
+    assert_eq!(reader.lookup(12, b"hostname")?, Some(hostname));
+    let mut buffer = [0_u8; 7];
+    assert_eq!(reader.read_file(hostname, 0, &mut buffer)?, 7);
+    assert_eq!(&buffer, b"alpine\n");
+    let link_target = reader.lookup(12, b"hostname-link")?;
+    assert_eq!(link_target, Some(hostname));
+    let mut again = [0_u8; 7];
+    assert_eq!(
+        reader.read_file(link_target.unwrap_or(0), 0, &mut again)?,
+        7
+    );
+    assert_eq!(&again, b"alpine\n");
+    let link_inode = reader.lookup(12, b"localtime")?.unwrap_or(0);
+    assert_eq!(reader.read_symlink_target(link_inode)?, b"../zoneinfo/UTC");
+    let long_inode = reader.lookup(2, b"long")?.unwrap_or(0);
+    assert_eq!(reader.read_symlink_target(long_inode)?, vec![b'y'; 100]);
+    Ok(())
+}
+
+#[test]
+fn overwrite_unlink_and_remove_are_visible_after_finish() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    {
+        let mut file = writer.create_file(b"/a", Meta::new(0o644))?;
+        file.write_all(b"one")?;
+        file.finish()?;
+    }
+    {
+        let mut file = writer.create_file(b"/a", Meta::new(0o644))?;
+        file.write_all(b"two!")?;
+        file.finish()?;
+    }
+    writer.mkdir(b"/d/sub", Meta::new(0o755))?;
+    writer.remove(b"/d")?;
+    writer.unlink(b"/a")?;
+    {
+        let mut file = writer.create_file(b"/b", Meta::new(0o644))?;
+        file.write_all(b"bee")?;
+        file.finish()?;
+    }
+    writer.setattr(b"/b", Meta::new(0o600).with_uid(1234).with_gid(4321))?;
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    let root_entries = reader.read_dir(2)?;
+    let names: Vec<&[u8]> = root_entries.iter().map(|entry| entry.name()).collect();
+    assert!(!names.iter().any(|name| *name == b"a"));
+    assert!(!names.iter().any(|name| *name == b"d"));
+    let bee = reader.lookup(2, b"b")?.unwrap_or(0);
+    let mut buffer = [0_u8; 3];
+    assert_eq!(reader.read_file(bee, 0, &mut buffer)?, 3);
+    assert_eq!(&buffer, b"bee");
+    let bee_inode = reader.read_inode(bee)?;
+    assert_eq!(bee_inode.mode(), 0x8000 | 0o600);
+    assert_eq!(bee_inode.uid(), 1234);
+    assert_eq!(bee_inode.gid(), 4321);
+    Ok(())
+}
+
+#[test]
+fn partial_file_sizes_are_exact() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    {
+        let mut file = writer.create_file(b"/seven", Meta::new(0o644))?;
+        file.write_all(b"1234567")?;
+        file.finish()?;
+    }
+    {
+        let mut file = writer.create_file(b"/zeros", Meta::new(0o644))?;
+        file.write_all(&[0_u8; 10])?;
+        file.finish()?;
+    }
+    {
+        let mut file = writer.create_file(b"/exact", Meta::new(0o644))?;
+        file.write_all(&vec![0xB_u8; 4099])?;
+        file.finish()?;
+    }
+    {
+        let mut file = writer.create_file(b"/dropped", Meta::new(0o644))?;
+        file.write_all(b"abc")?;
+    }
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    for (name, expected) in [
+        (&b"seven"[..], 7_u64),
+        (&b"zeros"[..], 10),
+        (&b"exact"[..], 4099),
+        (&b"dropped"[..], 3),
+    ] {
+        let number = reader.lookup(2, name)?.unwrap_or(0);
+        assert_eq!(reader.read_inode(number)?.size(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_paths_are_rejected() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    assert!(matches!(
+        writer.mkdir(b"/a/../b", Meta::new(0o755)),
+        Err(WriteError::InvalidPath(path)) if path == "/a/../b"
+    ));
+    assert!(matches!(
+        writer.unlink(b"/missing"),
+        Err(WriteError::NotFound(path)) if path == "/missing"
+    ));
+    assert!(matches!(
+        writer.remove(b"/lost+found"),
+        Err(WriteError::InvalidPath(path)) if path == "/lost+found"
+    ));
+    Ok(())
+}
+
+#[test]
+fn special_nodes_and_xattrs_are_stored() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    writer.create_special(
+        b"/fifo",
+        SpecialKind::Fifo,
+        0,
+        Meta::new(0o644).with_xattr(b"user.test".to_vec(), b"value".to_vec()),
+    )?;
+    let _ = Xattr::new(b"user.k".to_vec(), b"v".to_vec());
+    writer.create_special(b"/null", SpecialKind::CharDevice, 259, Meta::new(0o666))?;
+    writer.finish()?;
+    let storage = writer.into_storage();
+
+    let mut reader = Reader::open(storage)?;
+    let fifo = reader.lookup(2, b"fifo")?.unwrap_or(0);
+    let inode = reader.read_inode(fifo)?;
+    assert_eq!(inode.mode(), 0x1000 | 0o644);
+    assert_eq!(inode.links_count(), 1);
+    let null_number = reader.lookup(2, b"null")?.unwrap_or(0);
+    let null_inode = reader.read_inode(null_number)?;
+    assert_eq!(null_inode.mode(), 0x2000 | 0o666);
+    assert_eq!(null_inode.size(), 0);
+    assert_eq!(&null_inode.block()[0..4], &259_u32.to_le_bytes());
+    Ok(())
+}
+#[test]
+fn setattr_updates_mode_and_owner_and_rejects_bad_xattr() -> Result<()> {
+    use cakwe_ext4::MODE_REGULAR_FILE;
+    let mut writer = writer(128 * 1024 * 1024)?;
+    {
+        let mut file = writer.create_file(b"/b", Meta::new(0o644))?;
+        file.write_all(b"bee")?;
+        file.finish()?;
+    }
+    writer.setattr(b"/b", Meta::new(0o600).with_uid(1234).with_gid(4321))?;
+    assert!(matches!(
+        writer.setattr(
+            b"/b",
+            Meta::new(0o644).with_xattr(b"bogus.attr".to_vec(), b"v".to_vec())
+        ),
+        Err(WriteError::UnsupportedXattr(_))
+    ));
+    assert!(matches!(
+        writer.setattr(b"/missing", Meta::new(0o644)),
+        Err(WriteError::NotFound(_))
+    ));
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    let bee = reader.lookup(2, b"b")?.unwrap_or(0);
+    let inode = reader.read_inode(bee)?;
+    assert_eq!(inode.mode(), MODE_REGULAR_FILE | 0o600);
+    assert_eq!(inode.uid(), 1234);
+    assert_eq!(inode.gid(), 4321);
+    Ok(())
+}
+
+#[test]
+fn unsupported_xattr_names_are_rejected_on_create() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    assert!(matches!(
+        writer.mkdir(
+            b"/d",
+            Meta::new(0o755).with_xattr(b"bogus.attr".to_vec(), b"v".to_vec())
+        ),
+        Err(WriteError::UnsupportedXattr(_))
+    ));
+    assert!(matches!(
+        writer.create_file(
+            b"/f",
+            Meta::new(0o644).with_xattr(b"bogus.attr".to_vec(), b"v".to_vec())
+        ),
+        Err(WriteError::UnsupportedXattr(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn out_of_inodes_is_reported_when_the_table_fills() -> Result<()> {
+    let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+        .block_size(BlockSize::Size1024)
+        .build()?;
+    let mut writer = Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
+    for index in 0..501 {
+        let path = format!("/f{index}");
+        let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+        file.finish()?;
+    }
+    assert!(matches!(
+        writer.create_file(b"/overflow", Meta::new(0o644)),
+        Err(WriteError::OutOfInodes)
+    ));
+    Ok(())
+}
+
+#[test]
+fn out_of_space_is_reported_when_the_image_fills() -> Result<()> {
+    let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+        .block_size(BlockSize::Size1024)
+        .build()?;
+    let mut writer = Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
+    let mut file = writer.create_file(b"/big", Meta::new(0o644))?;
+    let chunk = [0xA_u8; 1024];
+    let mut failure = None;
+    for _ in 0..9000 {
+        if let Err(error) = file.write_all(&chunk) {
+            failure = Some(error);
+            break;
+        }
+    }
+    let Some(error) = failure else {
+        return Err("writing past the image end must fail".into());
+    };
+    assert!(
+        error.to_string().contains("the image has no free blocks"),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_deep_extent_tree_round_trips_through_the_reader() -> Result<()> {
+    let mut writer = writer(128 * 1024 * 1024)?;
+    {
+        let mut file = writer.create_file(b"/deep", Meta::new(0o644))?;
+        let data_block = vec![0xA_u8; 4096];
+        let zero_block = vec![0_u8; 4096];
+        for _ in 0..12 {
+            file.write_all(&data_block)?;
+            file.write_all(&zero_block)?;
+        }
+        file.finish()?;
+    }
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    let deep = reader.lookup(2, b"deep")?.unwrap_or(0);
+    assert_eq!(reader.read_inode(deep)?.size(), 12 * 8192);
+    let mut buffer = vec![0_u8; 12 * 8192];
+    assert_eq!(reader.read_file(deep, 0, &mut buffer)?, 12 * 8192);
+    assert!(buffer[..4096].iter().all(|byte| *byte == 0xA));
+    assert!(buffer[4096..8192].iter().all(|byte| *byte == 0));
+    assert_eq!(buffer[11 * 8192], 0xA);
+    Ok(())
+}
