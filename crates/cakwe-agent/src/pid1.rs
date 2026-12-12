@@ -11,8 +11,8 @@
 //! the stdio constructor, the environment application, the
 //! controlling-terminal ioctl, the interface ioctls, the
 //! device-bound socket option, the netlink socket and messages,
-//! the fork, the exec, the stdio redirects, and the sync and
-//! reboot calls in this file.
+//! the renewer fork, the workload fork, the exec, the stdio
+//! redirects, and the sync and reboot calls in this file.
 //!
 //! The personality does not read `KRUN_INIT`. The host never sets
 //! `KRUN_INIT`. The personality does not set the hostname. The
@@ -22,11 +22,14 @@
 //! The personality does not report the exit code to the virtiofs
 //! device. The block-root delivery makes that report a no-op.
 //! The personality configures the guest network interface with
-//! DHCP when the configuration asks for it. The personality sets
-//! no renewal timer. The DHCP installation is fresh-boot only.
-//! The installation removes nothing. A route failure during the
-//! installation can leave the address and earlier routes
-//! installed.
+//! DHCP when the configuration asks for it. A forked renewer
+//! child keeps a finite lease alive. The initial installation
+//! is fresh-boot only. A renewal adds or replaces and removes
+//! nothing. A changed address, gateway, or route set can leave
+//! the old address and routes installed beside the new ones. A
+//! failed route add can leave the new address and earlier routes
+//! installed. On NAK the renewer child exits with the address
+//! still installed. The child does not rediscover.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char};
@@ -230,6 +233,9 @@ fn workload_args(config_args: &[String], command_line_args: &[String]) -> Vec<St
     vec!["/bin/sh".to_owned()]
 }
 
+/// The cap of the lease renewal backoff.
+const RENEW_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The metric of a DHCP route.
 const ROUTE_METRIC: u32 = 1;
 /// The metric of the connected route for the leased prefix.
@@ -289,7 +295,11 @@ fn configure_dhcp() -> io::Result<()> {
     let Some(lease) = crate::dhcp::run(&socket, xid, mac)? else {
         return Ok(());
     };
-    apply_dhcp_config("eth0", &lease)
+    apply_dhcp_config("eth0", &lease)?;
+    if lease_is_finite(&lease) {
+        spawn_renewer(socket, mac, lease);
+    }
+    Ok(())
 }
 
 /// Read a fresh DHCP transaction identifier.
@@ -334,10 +344,11 @@ fn dhcp_socket(interface: &str) -> io::Result<std::net::UdpSocket> {
 ///
 /// The function adds the leased address. The function adds each
 /// route in order. Link routes come first in the list. The
-/// installation is fresh-boot only. The installation removes
-/// nothing. A route failure can leave the address and earlier
-/// routes installed. The MTU failure is silent. An MTU set
-/// failure does not undo the lease.
+/// initial installation is fresh-boot only. A renewal
+/// installation adds or replaces and removes nothing. A route
+/// failure can leave the new address and earlier routes
+/// installed. The MTU failure is silent. An MTU set failure does
+/// not undo the lease.
 ///
 /// # Errors
 ///
@@ -354,6 +365,180 @@ fn apply_dhcp_config(interface: &str, lease: &crate::dhcp::LeaseConfig) -> io::R
     }
     let _mtu = set_mtu(socket, index, u32::from(lease.mtu));
     Ok(())
+}
+
+/// Return `true` when `lease` has a finite duration.
+///
+/// A duration of 0 or `u32::MAX` needs no renewal.
+fn lease_is_finite(lease: &crate::dhcp::LeaseConfig) -> bool {
+    lease.lease_secs > 0 && lease.lease_secs != u32::MAX
+}
+
+/// Fork the DHCP renewer child for a finite lease.
+///
+/// The child never returns to the boot flow. The child renews
+/// the lease until the guest reboots or the server rejects it.
+/// PID 1 reaps the child when it exits. The parent copy of the
+/// socket drops when this function returns. The child is the
+/// sole owner of the bound socket after the fork. A failed fork
+/// only loses the renewal. The lease still expires on schedule.
+fn spawn_renewer(socket: std::net::UdpSocket, mac: [u8; 6], lease: crate::dhcp::LeaseConfig) {
+    // SAFETY: no thread runs at this point. The caller runs single
+    // threaded before the control bind and before the workload
+    // fork. The child only calls the renew loop below. Allocations
+    // in the child are safe for the same reason as the workload
+    // fork. The calling thread holds no allocator, environment,
+    // or stderr lock at the fork call.
+    let pid = unsafe { libc::fork() };
+    match pid {
+        0 => {
+            let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                renew_loop(&socket, mac, lease);
+            }));
+            // SAFETY: `_exit` takes no pointers and never returns.
+            unsafe { libc::_exit(0) };
+        }
+        -1 => eprintln!(
+            "cakwe-agent: cannot fork the DHCP renewer: {}",
+            io::Error::last_os_error()
+        ),
+        _ => {}
+    }
+}
+
+/// Renew one lease until the server rejects it or the guest ends.
+///
+/// The loop sleeps until the renew time. The loop then sends
+/// unicast REQUEST attempts to the issuing server until the
+/// rebind time. An unspecified server identifier uses broadcast
+/// for the renew attempts as well. A renew time past the rebind
+/// time saturates the unicast window to zero. The loop then
+/// sends broadcast REQUEST attempts with a doubling sleep,
+/// capped at 60 seconds, until a reply arrives. An
+/// acknowledgement with a changed address, prefix, routes, or
+/// MTU reapplies through netlink. An unchanged acknowledgement
+/// only refreshes the timers. A failed reapply keeps the old
+/// lease as the baseline. A later acknowledgement reapplies the
+/// new configuration. A renewed lease without a finite duration
+/// ends the loop.
+fn renew_loop(socket: &std::net::UdpSocket, mac: [u8; 6], mut lease: crate::dhcp::LeaseConfig) {
+    'renew: loop {
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(
+            lease.renew_secs.max(1),
+        )));
+        let server = if lease.server_id.is_unspecified() {
+            std::net::Ipv4Addr::BROADCAST
+        } else {
+            lease.server_id
+        };
+        let unicast_end = std::time::Instant::now()
+            + std::time::Duration::from_secs(u64::from(
+                lease.rebind_secs.saturating_sub(lease.renew_secs),
+            ));
+        loop {
+            match renew_attempt(socket, mac, &lease, server) {
+                Some(crate::dhcp::RenewReply::Ack(new_lease)) => {
+                    if apply_renewal(&lease, &new_lease) {
+                        lease = new_lease;
+                        if !lease_is_finite(&lease) {
+                            return;
+                        }
+                    }
+                    continue 'renew;
+                }
+                Some(crate::dhcp::RenewReply::Nak) => return,
+                None => {}
+            }
+            if std::time::Instant::now() >= unicast_end {
+                break;
+            }
+            std::thread::sleep(crate::dhcp::RENEW_WAIT);
+        }
+
+        let mut backoff = crate::dhcp::RENEW_WAIT;
+        loop {
+            match renew_attempt(socket, mac, &lease, std::net::Ipv4Addr::BROADCAST) {
+                Some(crate::dhcp::RenewReply::Ack(new_lease)) => {
+                    if apply_renewal(&lease, &new_lease) {
+                        lease = new_lease;
+                        if !lease_is_finite(&lease) {
+                            return;
+                        }
+                    }
+                    continue 'renew;
+                }
+                Some(crate::dhcp::RenewReply::Nak) => return,
+                None => {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(RENEW_BACKOFF_MAX);
+                }
+            }
+        }
+    }
+}
+
+/// Send one renewal REQUEST to `destination` and return the reply.
+///
+/// A missing reply gives `None`. A transaction identifier failure
+/// only writes to standard error and gives `None`.
+fn renew_attempt(
+    socket: &std::net::UdpSocket,
+    mac: [u8; 6],
+    lease: &crate::dhcp::LeaseConfig,
+    destination: std::net::Ipv4Addr,
+) -> Option<crate::dhcp::RenewReply> {
+    let xid = match transaction_id() {
+        Ok(xid) => xid,
+        Err(error) => {
+            eprintln!("cakwe-agent: cannot read a DHCP transaction identifier: {error}");
+            return None;
+        }
+    };
+    match crate::dhcp::renew_once(
+        socket,
+        xid,
+        mac,
+        lease.address,
+        std::net::SocketAddr::from((destination, crate::dhcp::SERVER_PORT)),
+        crate::dhcp::RENEW_WAIT,
+    ) {
+        Ok(reply) => reply,
+        Err(error) => {
+            eprintln!("cakwe-agent: the DHCP renewal attempt failed: {error}");
+            None
+        }
+    }
+}
+
+/// Apply a renewed lease when its configuration changed.
+///
+/// An unchanged address, prefix, routes, and MTU need no netlink
+/// work. A changed configuration reapplies through netlink. The
+/// reapply adds or replaces and removes nothing. A changed
+/// address, gateway, or route set can leave the old address and
+/// routes installed beside the new ones. A failed route add can
+/// leave the new address and earlier routes installed.
+///
+/// Return `true` when the new lease counts as installed. An
+/// unchanged lease counts as installed. Return `false` when the
+/// reapply fails. The caller keeps the old lease as the
+/// baseline after a failure. A later acknowledgement reapplies
+/// the new configuration.
+fn apply_renewal(old: &crate::dhcp::LeaseConfig, new: &crate::dhcp::LeaseConfig) -> bool {
+    if old.address == new.address
+        && old.prefix_len == new.prefix_len
+        && old.routes == new.routes
+        && old.mtu == new.mtu
+    {
+        return true;
+    }
+    match apply_dhcp_config("eth0", new) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("cakwe-agent: cannot apply the renewed DHCP lease: {error}");
+            false
+        }
+    }
 }
 
 /// Return `true` when `interface` exists.
@@ -540,7 +725,7 @@ fn build_address_message(index: i32, lease: &crate::dhcp::LeaseConfig) -> Vec<u8
         &mut buf,
         base,
         libc::RTM_NEWADDR,
-        (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE) as u16,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE) as u16,
     );
     buf[NLMSG_HEADER_LEN] = libc::AF_INET as u8;
     buf[NLMSG_HEADER_LEN + 1] = lease.prefix_len;
@@ -577,7 +762,7 @@ fn build_route_message(index: i32, route: &crate::dhcp::Route4) -> Vec<u8> {
         &mut buf,
         base,
         libc::RTM_NEWROUTE,
-        (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE) as u16,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE) as u16,
     );
     buf[NLMSG_HEADER_LEN] = libc::AF_INET as u8;
     buf[NLMSG_HEADER_LEN + 1] = route.prefix_len;
@@ -1085,9 +1270,20 @@ mod tests {
             prefix_len: 24,
             routes: Vec::new(),
             mtu: 1500,
+            lease_secs: 3600,
+            server_id: std::net::Ipv4Addr::new(192, 168, 127, 1),
+            renew_secs: 1800,
+            rebind_secs: 3150,
         };
         let message = build_address_message(3, &lease);
         assert_eq!(&message[4..6], &20u16.to_ne_bytes(), "input {message:?}");
+        assert_eq!(
+            &message[6..8],
+            &((libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE)
+                as u16)
+                .to_ne_bytes(),
+            "input {message:?}"
+        );
         assert_eq!(message[17], 24, "input {message:?}");
         // IFA_LOCAL attribute data starts after the header, the
         // 8-byte body, and the 4-byte attribute header.
@@ -1103,6 +1299,13 @@ mod tests {
         };
         let message = build_route_message(3, &route);
         assert_eq!(&message[4..6], &24u16.to_ne_bytes(), "input {message:?}");
+        assert_eq!(
+            &message[6..8],
+            &((libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE)
+                as u16)
+                .to_ne_bytes(),
+            "input {message:?}"
+        );
         assert!(
             message.windows(4).any(|bytes| bytes == [192, 168, 127, 1]),
             "input {message:?}"

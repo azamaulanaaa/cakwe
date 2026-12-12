@@ -6,11 +6,14 @@
 //! a fresh deadline passes. No answer in time gives no
 //! configuration. The client
 //! never writes `/etc/resolv.conf`. The fixed DNS servers from the
-//! agent idle path stay in effect. The client sets no renewal
-//! timer. The PID 1 personality installs the configuration on a
-//! fresh boot. The installation removes nothing. A route failure
-//! during installation can leave the address and earlier routes
-//! installed. `Route4` and `LeaseConfig` are plain parsed data.
+//! agent idle path stay in effect. The client renews a finite
+//! lease on request. The renewer runs in a child process. The
+//! child resends REQUEST at the renew time. The child rebinds at
+//! the rebind time. The PID 1 personality installs the
+//! configuration on a fresh boot. A renewal adds or replaces
+//! and removes nothing. A changed configuration can leave the
+//! old address and routes installed beside the new ones.
+//! `Route4` and `LeaseConfig` are plain parsed data.
 //! Their fields stay public to the crate so the PID 1 personality
 //! reads them directly.
 
@@ -35,6 +38,8 @@ const RETRY_WINDOW: Duration = Duration::from_secs(8);
 ///
 /// The base interval is 250 milliseconds.
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// How long one renewal attempt waits for a reply.
+pub(crate) const RENEW_WAIT: Duration = Duration::from_secs(3);
 /// The fixed packet size without options.
 const PACKET_BASE_SIZE: usize = 240;
 /// The full client packet size in bytes.
@@ -55,8 +60,10 @@ const MSG_OFFER: u8 = 2;
 const MSG_REQUEST: u8 = 3;
 /// The DHCPACK message type.
 const MSG_ACK: u8 = 5;
+/// The DHCPNAK message type.
+const MSG_NAK: u8 = 6;
 /// The DHCP server port (RFC 2131).
-const SERVER_PORT: u16 = 67;
+pub(crate) const SERVER_PORT: u16 = 67;
 /// The BOOTREQUEST opcode (RFC 2131).
 const BOOTREQUEST: u8 = 1;
 /// The BOOTREPLY opcode (RFC 2131).
@@ -99,6 +106,35 @@ pub(crate) struct LeaseConfig {
     /// The value is 65520 when the reply has no MTU option. The
     /// value stays within 1280 to 65520.
     pub(crate) mtu: u16,
+    /// The lease duration in seconds.
+    ///
+    /// The value is 0 when the reply has no lease option. The
+    /// value `u32::MAX` means an infinite lease.
+    pub(crate) lease_secs: u32,
+    /// The server identifier from option 54.
+    ///
+    /// The value is unspecified when the reply has no server
+    /// identifier option.
+    pub(crate) server_id: Ipv4Addr,
+    /// The renew time in seconds from the lease start.
+    ///
+    /// The value is half the lease duration when the reply has no
+    /// renew option (option 58).
+    pub(crate) renew_secs: u32,
+    /// The rebind time in seconds from the lease start.
+    ///
+    /// The value is seven eighths of the lease duration when the
+    /// reply has no rebind option (option 59).
+    pub(crate) rebind_secs: u32,
+}
+
+/// The result of one renewal attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RenewReply {
+    /// The server acknowledged the lease with a configuration.
+    Ack(LeaseConfig),
+    /// The server rejected the lease.
+    Nak,
 }
 
 /// Run one DHCP transaction on `socket`.
@@ -158,6 +194,70 @@ pub(crate) fn run(socket: &UdpSocket, xid: u32, mac: [u8; 6]) -> io::Result<Opti
         ));
     };
     config_from_ack(&ack).map(Some)
+}
+
+/// Send one renewal REQUEST and wait for the reply.
+///
+/// The request carries the leased address as `ciaddr`. The
+/// destination is the issuing server for a renew and the
+/// broadcast address for a rebind. One send happens per call.
+/// The wait bounds the total attempt. Non-matching replies do
+/// not extend the wait. A timeout returns `Ok(None)`.
+///
+/// # Errors
+///
+/// Returns an error when the send or receive fails for a reason
+/// other than a timeout, or when the reply does not parse.
+#[must_use = "the renewal reply must not be discarded"]
+pub(crate) fn renew_once(
+    socket: &UdpSocket,
+    xid: u32,
+    mac: [u8; 6],
+    address: Ipv4Addr,
+    destination: SocketAddr,
+    wait: Duration,
+) -> io::Result<Option<RenewReply>> {
+    let packet = renew_packet(xid, mac, address);
+    let deadline = Instant::now() + wait;
+    socket.send_to(&packet, destination)?;
+    let mut response = [0u8; BUFFER_SIZE];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        socket.set_read_timeout(Some(remaining))?;
+        match socket.recv_from(&mut response) {
+            Ok((len, _from)) => {
+                let reply = &response[..len];
+                if !matches_reply(reply, xid, &mac) {
+                    continue;
+                }
+                match message_type(reply) {
+                    MSG_ACK => return Ok(Some(RenewReply::Ack(config_from_ack(reply)?))),
+                    MSG_NAK => return Ok(Some(RenewReply::Nak)),
+                    _ => continue,
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Build a renewal REQUEST packet.
+fn renew_packet(xid: u32, mac: [u8; 6], address: Ipv4Addr) -> [u8; PACKET_SIZE] {
+    let mut packet = base_packet(xid, mac, address.octets());
+    write_options(&mut packet, &[(53, &[MSG_REQUEST][..])]);
+    packet
 }
 
 /// Send one packet and wait for a matching reply type.
@@ -322,7 +422,8 @@ fn jitter(duration: Duration) -> Duration {
 ///
 /// The prefix length is 32 when the reply has no mask option. The
 /// MTU is 65520 when the reply has no MTU option. The MTU stays
-/// within 1280 to 65520.
+/// within 1280 to 65520. The renew time defaults to half the
+/// lease. The rebind time defaults to seven eighths of the lease.
 ///
 /// # Errors
 ///
@@ -336,11 +437,27 @@ fn config_from_ack(response: &[u8]) -> io::Result<LeaseConfig> {
         .map(u16::from_be_bytes)
         .unwrap_or(65520)
         .clamp(1280, 65520);
+    let lease_secs = ack.option_bytes(51).map(u32::from_be_bytes).unwrap_or(0);
+    let renew_secs = ack
+        .option_bytes(58)
+        .map(u32::from_be_bytes)
+        .unwrap_or(lease_secs / 2);
+    let rebind_secs = ack
+        .option_bytes(59)
+        .map(u32::from_be_bytes)
+        .unwrap_or(lease_secs - lease_secs / 8);
     Ok(LeaseConfig {
         address: ack.address,
         prefix_len,
         routes,
         mtu,
+        lease_secs,
+        server_id: ack
+            .option_bytes(54)
+            .map(Ipv4Addr::from)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED),
+        renew_secs,
+        rebind_secs,
     })
 }
 
@@ -945,6 +1062,10 @@ mod tests {
                     gateway: Some(router),
                 }],
                 mtu: 1500,
+                lease_secs: 0,
+                server_id: Ipv4Addr::UNSPECIFIED,
+                renew_secs: 0,
+                rebind_secs: 0,
             }
         );
     }
@@ -1005,6 +1126,169 @@ mod tests {
         let reply = Ack::parse(&response).unwrap();
         assert_eq!(reply.option_bytes(51), Some(lease_secs));
         assert!(reply.option(58).is_none(), "input {response:?}");
+    }
+
+    #[test]
+    fn lease_timers_default_to_rfc_values() {
+        let response = ack(
+            [192, 168, 1, 5],
+            &[(51, &3600u32.to_be_bytes()), (54, &[192, 168, 1, 1])],
+        );
+        let config = config_from_ack(&response).unwrap();
+        assert_eq!(config.lease_secs, 3600, "input {response:?}");
+        assert_eq!(
+            config.server_id,
+            Ipv4Addr::new(192, 168, 1, 1),
+            "input {response:?}"
+        );
+        assert_eq!(
+            (config.renew_secs, config.rebind_secs),
+            (1800, 3150),
+            "input {response:?}"
+        );
+    }
+
+    #[test]
+    fn lease_timers_honour_server_values() {
+        let response = ack(
+            [10, 0, 0, 5],
+            &[
+                (51, &300u32.to_be_bytes()),
+                (58, &150u32.to_be_bytes()),
+                (59, &262u32.to_be_bytes()),
+            ],
+        );
+        let config = config_from_ack(&response).unwrap();
+        assert_eq!(
+            (config.renew_secs, config.rebind_secs),
+            (150, 262),
+            "input {response:?}"
+        );
+    }
+
+    #[test]
+    fn infinite_lease_does_not_overflow() {
+        let response = ack([10, 0, 0, 5], &[(51, &u32::MAX.to_be_bytes())]);
+        let config = config_from_ack(&response).unwrap();
+        assert_eq!(config.lease_secs, u32::MAX, "input {response:?}");
+        assert_eq!(
+            (config.renew_secs, config.rebind_secs),
+            (2147483647, 3758096384),
+            "input {response:?}"
+        );
+    }
+
+    #[test]
+    fn lease_of_one_second_rounds_the_renew_time_to_zero() {
+        let response = ack([10, 0, 0, 5], &[(51, &1u32.to_be_bytes())]);
+        let config = config_from_ack(&response).unwrap();
+        assert_eq!(
+            (config.renew_secs, config.rebind_secs),
+            (0, 1),
+            "input {response:?}"
+        );
+    }
+
+    #[test]
+    fn renew_packet_carries_the_leased_address() {
+        let packet = super::renew_packet(9, [2, 3, 4, 5, 6, 7], Ipv4Addr::new(192, 0, 2, 17));
+        assert_eq!(&packet[12..16], &[192, 0, 2, 17], "input {packet:?}");
+        let options: Vec<(u8, &[u8])> = super::DhcpOptions::new(&packet[240..])
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(options[0], (53, &[super::MSG_REQUEST][..]));
+        let codes: Vec<u8> = options.iter().map(|(code, _)| *code).collect();
+        assert_eq!(codes, vec![53, 55, 57], "input {packet:?}");
+    }
+
+    /// Serve one renewal reply to the next request on a loopback socket.
+    ///
+    /// The reply echoes the request transaction and client address.
+    /// `message` is the reply message type (ACK or NAK).
+    fn serve_one_renewal(server: std::net::UdpSocket, message: u8) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            server
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0u8; 512];
+            let (_len, from) = server.recv_from(&mut request).unwrap();
+            assert_eq!(
+                &request[12..16],
+                &[192, 0, 2, 17],
+                "the renewal carries the leased address"
+            );
+            let mut response = ack([192, 0, 2, 17], &[(53, &[message])]);
+            response[0] = 2;
+            response[1] = 1;
+            response[2] = 6;
+            response[4..8].copy_from_slice(&request[4..8]);
+            response[28..34].copy_from_slice(&request[28..34]);
+            server.send_to(&response, from).unwrap();
+        })
+    }
+
+    #[test]
+    fn renew_once_returns_the_acknowledged_configuration() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let serve = serve_one_renewal(server, super::MSG_ACK);
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let reply = super::renew_once(
+            &client,
+            42,
+            [2, 3, 4, 5, 6, 7],
+            Ipv4Addr::new(192, 0, 2, 17),
+            server_addr,
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
+        serve.join().unwrap();
+        assert!(
+            matches!(reply, Some(super::RenewReply::Ack(_))),
+            "the renewal must acknowledge: {reply:?}"
+        );
+        if let Some(super::RenewReply::Ack(config)) = reply {
+            assert_eq!(config.address, Ipv4Addr::new(192, 0, 2, 17));
+        }
+    }
+
+    #[test]
+    fn renew_once_returns_the_rejection() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let serve = serve_one_renewal(server, super::MSG_NAK);
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let reply = super::renew_once(
+            &client,
+            43,
+            [2, 3, 4, 5, 6, 7],
+            Ipv4Addr::new(192, 0, 2, 17),
+            server_addr,
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
+        serve.join().unwrap();
+        assert_eq!(reply, Some(super::RenewReply::Nak));
+    }
+
+    #[test]
+    fn renew_once_times_out_without_a_reply() {
+        // A bound but silent server receives the request and
+        // never answers. The attempt must end at the deadline
+        // with no reply.
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let reply = super::renew_once(
+            &client,
+            44,
+            [2, 3, 4, 5, 6, 7],
+            Ipv4Addr::new(192, 0, 2, 17),
+            addr,
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap();
+        assert_eq!(reply, None, "no reply must not fabricate a lease");
     }
 
     #[test]
