@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 object_store = "0.14"
 cakwe-disk = { path = "../cakwe-disk" }
-cakwe-image = { path = "../cakwe-image" }
+cakwe-image.workspace = true
 cakwe-platform = { path = "../cakwe-platform" }
 cakwe-progress = { path = "../cakwe-progress" }
 cakwe-store.workspace = true

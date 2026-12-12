@@ -34,7 +34,7 @@
 //! ```no_run
 //! use cakwe_image::{ImageBuilder, Store};
 //!
-//! # async fn example(store: Store) -> Result<(), cakwe_image::Error> {
+//! # async fn example(store: Store) -> Result<(), cakwe_image::PullError> {
 //! let image = ImageBuilder::new("alpine:3.20", store)?
 //!     .pull()
 //!     .await?;
@@ -43,19 +43,18 @@
 //! # }
 //! ```
 
-pub mod builder;
-pub mod error;
-pub mod metadata;
-pub mod platform;
-pub mod resolve;
+pub(crate) mod builder;
+pub(crate) mod metadata;
+pub(crate) mod platform;
+pub(crate) mod resolve;
 
-pub use builder::{ImageBuilder, PulledImage};
+pub use builder::{ImageBuilder, PullError, PulledImage};
 pub use cakwe_progress::{Progress, ProgressEvent};
-pub use cakwe_store::{Digest, Store};
-pub use error::{Error, Result};
+pub use cakwe_store::{Digest, DigestError, Store, StoreError};
 pub use metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
+pub use oci_client::errors::OciDistributionError;
 pub use platform::{Architecture, Binfmt, Execution, Os, Platform, PlatformError, WorkloadError};
-pub use resolve::{ResolvedImage, Resolver};
+pub use resolve::{ResolveError, ResolvedImage, Resolver};
 
 pub use oci_client::Reference;
 pub use oci_client::secrets::RegistryAuth;

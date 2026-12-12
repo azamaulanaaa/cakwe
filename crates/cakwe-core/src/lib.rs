@@ -199,7 +199,7 @@ pub use admission::{AdmissionMode, AdmissionPolicy, CancelToken, QueuedNotice, Q
 pub use cakwe_disk::{
     Error as DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE, spool_dir, spool_dir_with_progress,
 };
-pub use cakwe_image::Error as ImageError;
+pub use cakwe_image::PullError as ImageError;
 pub use cakwe_platform::{
     Architecture, Binfmt, Error as WorkloadError, Execution, Os, Platform, PlatformError,
 };

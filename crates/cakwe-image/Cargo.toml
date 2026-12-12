@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
-cakwe-platform = { path = "../cakwe-platform" }
-cakwe-progress = { path = "../cakwe-progress" }
+cakwe-platform.workspace = true
+cakwe-progress.workspace = true
 cakwe-store.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"
@@ -21,4 +21,5 @@ tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]
 object_store = "0.14"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

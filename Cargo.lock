@@ -335,6 +335,7 @@ dependencies = [
  "object_store",
  "oci-client",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
