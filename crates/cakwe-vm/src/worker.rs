@@ -44,6 +44,17 @@ const VSOCK_CID: u64 = 3;
 /// The device name for the root disk.
 const ROOT_DEVICE: &str = "/dev/vda";
 
+/// The idle argv that selects agent serve mode.
+const AGENT_SERVE_IDLE: [&str; 2] = ["/.cakwe/agent", "serve"];
+
+/// Return `true` when `idle` selects agent serve mode.
+///
+/// Agent serve mode is exactly the injected agent with the `serve` argument.
+/// Any other idle argv keeps the upstream control server.
+fn is_agent_serve(idle: &[&str]) -> bool {
+    idle == AGENT_SERVE_IDLE
+}
+
 /// Return `true` when the current process should run as a worker.
 pub fn is_worker() -> bool {
     std::env::var_os(WORKER_ENV).is_some()
@@ -166,6 +177,8 @@ fn run(config: VmConfig) -> Result<()> {
         Control::UnixSocket(path) => path_str(path)?,
     };
     let idle: Vec<&str> = config.idle.iter().map(String::as_str).collect();
+    #[cfg(any(unix, windows))]
+    let agent_serve = is_agent_serve(&idle);
 
     let mut payload = Payload::load_krunfw()?;
     // On aarch64 Linux the guest boots fast and quietly: the default
@@ -182,10 +195,14 @@ fn run(config: VmConfig) -> Result<()> {
     let mut vsock = VsockDevice::new(VSOCK_CID, TsiFlags::empty())?;
 
     #[cfg(unix)]
-    let mut init_builder = InitConfig::builder()
-        .args(&idle)
-        .control_socket(socket)
-        .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None);
+    let mut init_builder =
+        InitConfig::builder()
+            .args(&idle)
+            .set_root_disk_remount(ROOT_DEVICE, Some("ext4"), None);
+    #[cfg(unix)]
+    if !agent_serve {
+        init_builder = init_builder.control_socket(socket);
+    }
     #[cfg(unix)]
     if network_socket.is_some() {
         init_builder = init_builder.dhcp(true);
@@ -203,12 +220,21 @@ fn run(config: VmConfig) -> Result<()> {
     #[cfg(unix)]
     let init = init_builder.build();
     #[cfg(windows)]
-    let guest_config = guest_config_json(&idle, &config.dns_servers, network_socket.is_some())?;
+    let guest_config = guest_config_json(
+        &idle,
+        &config.dns_servers,
+        network_socket.is_some(),
+        agent_serve,
+    )?;
 
     let mut overlay = FsOverlay::new();
     add_mount_points(&mut overlay)?;
     #[cfg(unix)]
     init.apply_with_vsock(&mut overlay, &mut payload, &mut vsock)?;
+    #[cfg(unix)]
+    if agent_serve {
+        vsock.add_unix_port(krun_init_common::control::DEFAULT_VSOCK_PORT, socket, true);
+    }
     #[cfg(windows)]
     apply_init_windows(
         &mut overlay,
@@ -380,17 +406,19 @@ fn apply_init_windows<'a>(
     Ok(())
 }
 
-/// Build the guest `/.krun_config.json` for the Windows worker path.
+/// Build the guest config JSON for the Windows worker path.
 ///
-/// Mirrors what upstream's builder serializes on Unix: the idle workload
-/// as the process args, the root-disk remount env for `/dev/vda` (ext4),
-/// and the control server on the default vsock port. When `dhcp` is
-/// true, the JSON sets `dhcp` to `true`.
+/// The JSON sets the idle workload as the process args.
+/// The JSON sets the root disk remount env for `/dev/vda` with ext4.
+/// The JSON sets the control server unless `agent_serve` is `true`.
+/// The agent binds the control server in agent serve mode.
+/// When `dhcp` is `true`, the JSON sets `dhcp` to `true`.
 #[cfg(windows)]
 fn guest_config_json(
     idle: &[&str],
     dns_servers: &[std::net::IpAddr],
     dhcp: bool,
+    agent_serve: bool,
 ) -> Result<Vec<u8>> {
     let mut env = vec![
         format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
@@ -409,10 +437,12 @@ fn guest_config_json(
             "args": idle,
             "env": env,
         },
-        "control_server": {
-            "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,
-        },
     });
+    if !agent_serve {
+        json["control_server"] = serde_json::json!({
+            "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,
+        });
+    }
     if dhcp {
         json["dhcp"] = serde_json::json!(true);
     }
@@ -587,7 +617,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_guest_config_carries_idle_root_and_control() -> Result<()> {
-        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"], &[], true)?;
+        let bytes = guest_config_json(&["/bin/sh", "-c", "exec sleep 3600"], &[], true, false)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             value["process"]["args"][0], "/bin/sh",
@@ -613,6 +643,50 @@ mod tests {
         );
         assert_eq!(value["dhcp"], true, "the virtio-net interface uses DHCP");
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_guest_config_drops_control_for_agent_serve() -> Result<()> {
+        let bytes = guest_config_json(&AGENT_SERVE_IDLE, &[], true, true)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            value["process"]["args"][0], "/.cakwe/agent",
+            "the agent is the first arg"
+        );
+        assert_eq!(
+            value["process"]["args"][1], "serve",
+            "serve is the second arg"
+        );
+        assert_eq!(
+            value["process"]["env"][0],
+            format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
+            "root disk remount env names the root device"
+        );
+        assert!(
+            value.get("control_server").is_none(),
+            "the agent binds the control server"
+        );
+        assert_eq!(value["dhcp"], true, "the virtio-net interface uses DHCP");
+        Ok(())
+    }
+
+    #[test]
+    fn only_exact_agent_serve_idle_selects_agent_serve() {
+        assert!(is_agent_serve(&AGENT_SERVE_IDLE), "serve selects the agent");
+        assert!(
+            !is_agent_serve(&["/.cakwe/agent", "idle"]),
+            "idle does not select serve"
+        );
+        assert!(
+            !is_agent_serve(&["/bin/sh", "-c", "exec sleep 3600"]),
+            "the shell idle does not select serve"
+        );
+        assert!(
+            !is_agent_serve(&["/.cakwe/agent", "serve", "extra"]),
+            "extra args do not select serve"
+        );
+        assert!(!is_agent_serve(&[]), "an empty idle does not select serve");
     }
 
     #[test]

@@ -36,6 +36,9 @@ thiserror = "2"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["process", "signal"] }
 
+[target.'cfg(not(windows))'.dependencies]
+krun-init-common = { package = "krun-init-common", git = "https://github.com/libkrun/libkrun", rev = "bf41255c22ae7be2d420354a07d5e8fd549632ef", default-features = false }
+
 # Windows host side: upstream krun-init-blob's host controller is Unix-only,
 # so the Windows client speaks the same wire protocol (krun-init-common)
 # over a socket2 AF_UNIX stream (WinSock AF_UNIX, Windows 10 1809+).
