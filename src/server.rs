@@ -19,7 +19,7 @@ use cakwe_core::{
 };
 use cakwe_progress::ProgressThrottle;
 use cakwe_proto::pb;
-use cakwe_proto::{Cakwe as CakweService, CakweServer};
+use cakwe_proto::pb::cakwe_server::{Cakwe as CakweService, CakweServer};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;

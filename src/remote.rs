@@ -9,8 +9,8 @@ use std::io::Write;
 use std::time::Duration;
 
 use cakwe_progress::{ProgressEvent, ProgressThrottle};
-use cakwe_proto::CakweClient;
 use cakwe_proto::pb;
+use cakwe_proto::pb::cakwe_client::CakweClient;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 

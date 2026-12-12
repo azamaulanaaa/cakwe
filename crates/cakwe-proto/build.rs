@@ -7,6 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("PROTOC").is_none() {
         config.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
     }
+    println!("cargo:rerun-if-env-changed=PROTOC");
     tonic_prost_build::configure().compile_with_config(
         config,
         &["proto/cakwe.proto"],
