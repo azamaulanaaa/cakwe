@@ -32,6 +32,8 @@ use serde::Serialize;
 
 #[expect(dead_code, reason = "the PID 1 personality is not wired in yet")]
 mod guest_config;
+#[expect(dead_code, reason = "the PID 1 personality is not wired in yet")]
+mod mounts;
 
 /// Mount volumes and keep a VM alive without guest tools.
 #[derive(Debug, Parser)]
