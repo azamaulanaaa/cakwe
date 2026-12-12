@@ -312,6 +312,12 @@ impl ModeKind {
 /// The compatible feature flag for extended attributes.
 pub const FEATURE_COMPAT_EXT_ATTR: u32 = 0x0008;
 
+/// The compatible feature flag for indexed directories.
+pub const FEATURE_COMPAT_DIR_INDEX: u32 = 0x0020;
+
+/// The superblock flag for unsigned directory hashes.
+pub const SUPERBLOCK_FLAG_UNSIGNED_HASH: u32 = 0x0002;
+
 /// The incompatible feature flag for file types in directory entries.
 pub const FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 
@@ -333,7 +339,7 @@ pub const FEATURE_RO_COMPAT_HUGE_FILE: u32 = 0x0008;
 pub const FEATURE_RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
 
 /// The compatible features of an image in this subset.
-pub const FEATURE_COMPAT: u32 = FEATURE_COMPAT_EXT_ATTR;
+pub const FEATURE_COMPAT: u32 = FEATURE_COMPAT_EXT_ATTR | FEATURE_COMPAT_DIR_INDEX;
 
 /// The incompatible features of an image in this subset.
 pub const FEATURE_INCOMPAT: u32 = FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS;

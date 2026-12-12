@@ -47,12 +47,15 @@ const OFF_FEATURE_RO_COMPAT: usize = 0x64;
 const OFF_UUID: usize = 0x68;
 const OFF_VOLUME_NAME: usize = 0x78;
 const OFF_RESERVED_GDT_BLOCKS: usize = 0xCE;
+const OFF_HASH_SEED: usize = 0xEC;
+const OFF_DEF_HASH_VERSION: usize = 0xFC;
 const OFF_DESC_SIZE: usize = 0xFE;
 const OFF_MKFS_TIME: usize = 0x108;
 const OFF_BLOCKS_COUNT_HI: usize = 0x150;
 const OFF_FREE_BLOCKS_COUNT_HI: usize = 0x158;
 const OFF_MIN_EXTRA_ISIZE: usize = 0x15C;
 const OFF_WANT_EXTRA_ISIZE: usize = 0x15E;
+const OFF_FLAGS: usize = 0x160;
 
 /// One superblock field name.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -462,6 +465,30 @@ impl Superblock {
         write_u16(&mut self.bytes, OFF_DESC_SIZE, value);
     }
 
+    /// Return the directory hash seed bytes.
+    #[must_use]
+    pub fn hash_seed(&self) -> [u8; 16] {
+        let mut seed = [0_u8; 16];
+        seed.copy_from_slice(&self.bytes[OFF_HASH_SEED..OFF_HASH_SEED + 16]);
+        seed
+    }
+
+    /// Set the directory hash seed bytes.
+    pub fn set_hash_seed(&mut self, value: [u8; 16]) {
+        self.bytes[OFF_HASH_SEED..OFF_HASH_SEED + 16].copy_from_slice(&value);
+    }
+
+    /// Return the default directory hash version.
+    #[must_use]
+    pub fn def_hash_version(&self) -> u8 {
+        self.bytes[OFF_DEF_HASH_VERSION]
+    }
+
+    /// Set the default directory hash version.
+    pub fn set_def_hash_version(&mut self, value: u8) {
+        self.bytes[OFF_DEF_HASH_VERSION] = value;
+    }
+
     /// Return the write time as stored seconds.
     #[must_use]
     pub fn wtime(&self) -> u32 {
@@ -504,6 +531,17 @@ impl Superblock {
     /// Set the wanted extra inode field size.
     pub fn set_want_extra_isize(&mut self, value: u16) {
         write_u16(&mut self.bytes, OFF_WANT_EXTRA_ISIZE, value);
+    }
+
+    /// Return the superblock flags.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        read_u32(&self.bytes, OFF_FLAGS)
+    }
+
+    /// Set the superblock flags.
+    pub fn set_flags(&mut self, value: u32) {
+        write_u32(&mut self.bytes, OFF_FLAGS, value);
     }
 }
 

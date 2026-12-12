@@ -54,6 +54,20 @@ fn a_writer_built_image_is_clean_under_e2fsck() -> Result<(), Box<dyn std::error
         file.finish()?;
     }
 
+    writer.mkdir(b"/many", Meta::new(0o755))?;
+    for index in 0..300_u32 {
+        let path = format!("/many/file_number_{index:04}_with_a_long_name");
+        let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+        file.write_all(b"x")?;
+        file.finish()?;
+    }
+    for index in 0..3_u32 {
+        let path = format!("/many/café_{index}_with_a_long_name");
+        let mut file = writer.create_file(path.as_bytes(), Meta::new(0o644))?;
+        file.write_all(b"y")?;
+        file.finish()?;
+    }
+
     // Alternating data and zero blocks force many extents.
     let data_block = vec![0xA_u8; 4096];
     let zero_block = vec![0_u8; 4096];
@@ -78,6 +92,33 @@ fn a_writer_built_image_is_clean_under_e2fsck() -> Result<(), Box<dyn std::error
     assert!(
         output.status.success(),
         "e2fsck failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // A 1024-byte block image with 255-byte names needs an interior node.
+    let path2 = directory.path().join("image2.ext4");
+    let geometry2 = GeometryBuilder::new(8 * 1024 * 1024)
+        .block_size(cakwe_ext4::BlockSize::Size1024)
+        .build()?;
+    let mut writer2 = Writer::create(
+        cakwe_ext4::FileStorage::create(&path2, 8 * 1024 * 1024)?,
+        geometry2,
+        [4; 16],
+    )?;
+    writer2.mkdir(b"/big", Meta::new(0o755))?;
+    for index in 0..400_u32 {
+        let path = format!("/big/f{index:0>254}");
+        let mut file = writer2.create_file(path.as_bytes(), Meta::new(0o644))?;
+        file.write_all(b"x")?;
+        file.finish()?;
+    }
+    writer2.finish()?;
+    drop(writer2.into_storage());
+
+    let output = Command::new(e2fsck).arg("-fn").arg(&path2).output()?;
+    assert!(
+        output.status.success(),
+        "e2fsck failed for the interior-node image: {}",
         String::from_utf8_lossy(&output.stdout)
     );
     Ok(())

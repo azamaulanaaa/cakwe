@@ -9,7 +9,9 @@ mod directory {
 
     type Result<T> = std::result::Result<T, ParseError>;
 
-    use cakwe_ext4::{DirEntry, DirFileType, build_block, parse_block};
+    use cakwe_ext4::{
+        DirEntry, DirFileType, build_block, build_dx_node, build_dx_root, parse_block,
+    };
 
     #[test]
     fn a_built_block_parses_back_to_the_same_entries() -> Result<()> {
@@ -96,6 +98,77 @@ mod directory {
     }
 
     #[test]
+    fn a_dx_root_block_carries_info_and_countlimit() -> Result<()> {
+        let block = build_dx_root(12, 2, 1, 0, &[(0, 1), (12345, 2)], 4096)?;
+        assert_eq!(&block[0x10..0x12], &(4084_u16).to_le_bytes());
+        assert_eq!(block[0x1C], 1);
+        assert_eq!(block[0x1D], 8);
+        assert_eq!(block[0x1E], 0);
+        assert_eq!(&block[0x20..0x22], &508_u16.to_le_bytes());
+        assert_eq!(&block[0x22..0x24], &2_u16.to_le_bytes());
+        assert_eq!(&block[0x24..0x28], &1_u32.to_le_bytes());
+        assert_eq!(&block[0x28..0x2C], &12345_u32.to_le_bytes());
+        assert_eq!(&block[0x2C..0x30], &2_u32.to_le_bytes());
+        let parsed = parse_block(&block)?;
+        assert_eq!(parsed.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dx_node_block_hides_entries_from_linear_parse() -> Result<()> {
+        let block = build_dx_node(&[(0, 1), (99, 2)], 4096)?;
+        assert_eq!(&block[0x04..0x06], &4096_u16.to_le_bytes());
+        assert_eq!(&block[0x08..0x0A], &511_u16.to_le_bytes());
+        assert_eq!(&block[0x0A..0x0C], &2_u16.to_le_bytes());
+        assert_eq!(&block[0x0C..0x10], &1_u32.to_le_bytes());
+        assert_eq!(&block[0x10..0x14], &99_u32.to_le_bytes());
+        let parsed = parse_block(&block)?;
+        assert!(parsed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_dx_root_block_size_outside_the_supported_range_is_rejected() {
+        let result = build_dx_root(2, 2, 1, 0, &[(0, 1)], 24);
+        assert!(matches!(
+            result,
+            Err(ParseError::InvalidLength {
+                expected: 40,
+                actual: 24
+            })
+        ));
+        let result = build_dx_root(2, 2, 1, 0, &[(0, 1)], 70000);
+        assert!(matches!(
+            result,
+            Err(ParseError::InvalidLength {
+                expected: 65535,
+                actual: 70000
+            })
+        ));
+    }
+
+    #[test]
+    fn dx_entries_that_do_not_fit_report_byte_counts() {
+        let entries = vec![(0_u32, 1_u32); 509];
+        let result = build_dx_root(2, 2, 1, 0, &entries, 4096);
+        assert!(matches!(
+            result,
+            Err(ParseError::InvalidLength {
+                expected: 4096,
+                actual: 4104
+            })
+        ));
+        let result = build_dx_node(&[], 4096);
+        assert!(matches!(
+            result,
+            Err(ParseError::InvalidLength {
+                expected: 16,
+                actual: 0
+            })
+        ));
+    }
+
+    #[test]
     fn try_new_rejects_an_empty_name() {
         assert_eq!(
             DirEntry::try_new(12, DirFileType::Regular, Vec::new()),
@@ -110,6 +183,23 @@ mod directory {
         assert_eq!(DirFileType::Unknown(200).to_byte(), 200);
         assert_eq!(DirFileType::from(9), DirFileType::Unknown(9));
         Ok(())
+    }
+    #[test]
+    fn build_dx_root_rejects_an_unsupported_hash_version() {
+        let result = cakwe_ext4::build_dx_root(2, 2, 2, 0, &[(0, 1)], 4096);
+        assert_eq!(
+            result,
+            Err(ParseError::UnsupportedHashVersion { version: 2 })
+        );
+    }
+
+    #[test]
+    fn build_dx_root_rejects_too_many_indirect_levels() {
+        let result = cakwe_ext4::build_dx_root(2, 2, 1, 3, &[(0, 1)], 4096);
+        assert_eq!(
+            result,
+            Err(ParseError::UnsupportedIndirectLevels { levels: 3 })
+        );
     }
 }
 
@@ -467,6 +557,22 @@ mod parse {
             ParseError::BlockNumberTooLarge(1 << 48).code(),
             "ext4.parse.block_number_too_large"
         );
+        assert_eq!(
+            ParseError::UnsupportedHashVersion { version: 2 }.to_string(),
+            "the directory hash version `2` is not supported"
+        );
+        assert_eq!(
+            ParseError::UnsupportedHashVersion { version: 2 }.code(),
+            "ext4.parse.unsupported_hash_version"
+        );
+        assert_eq!(
+            ParseError::UnsupportedIndirectLevels { levels: 3 }.to_string(),
+            "the directory indirect levels `3` are not supported"
+        );
+        assert_eq!(
+            ParseError::UnsupportedIndirectLevels { levels: 3 }.code(),
+            "ext4.parse.unsupported_indirect_levels"
+        );
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<ParseError>();
     }
@@ -530,6 +636,9 @@ mod superblock {
         superblock.set_mkfs_time(1_700_000_000);
         superblock.set_min_extra_isize(32);
         superblock.set_want_extra_isize(32);
+        superblock.set_hash_seed([9; 16]);
+        superblock.set_def_hash_version(1);
+        superblock.set_flags(2);
         assert_eq!(superblock.free_blocks_count(), 123);
         assert_eq!(superblock.free_inodes_count(), 8000);
         assert_eq!(superblock.first_data_block(), 1);
@@ -553,6 +662,9 @@ mod superblock {
         assert_eq!(superblock.mkfs_time(), 1_700_000_000);
         assert_eq!(superblock.min_extra_isize(), 32);
         assert_eq!(superblock.want_extra_isize(), 32);
+        assert_eq!(superblock.hash_seed(), [9; 16]);
+        assert_eq!(superblock.def_hash_version(), 1);
+        assert_eq!(superblock.flags(), 2);
     }
 
     #[test]

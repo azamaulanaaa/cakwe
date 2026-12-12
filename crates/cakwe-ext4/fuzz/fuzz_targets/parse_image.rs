@@ -7,10 +7,13 @@
 //! ```
 //!
 //! The harness copies the arbitrary input into memory storage and
-//! opens it with the reader. After a successful open it also lists
-//! the root directory and reads the first regular entry it finds.
-//! Every error result is ignored. The harness checks that parsing
-//! arbitrary bytes never panics. A panic is the finding.
+//! opens it with the reader. After a successful open it walks
+//! directories with a bounded worklist (at most 16 directories, so
+//! cyclic corrupt images terminate): it lists each directory, probes
+//! `lookup` with `.`, a found entry name, and a missing name, and
+//! reads regular-file entries at non-zero offsets. Every result is
+//! ignored. The harness checks that parsing arbitrary bytes never
+//! panics. A panic is the finding.
 //!
 //! Verification outcome: cargo-fuzz was not available on the
 //! verification host (`cargo fuzz` reports no such command), so no
@@ -35,15 +38,32 @@ fuzz_target!(|data: &[u8]| {
     let Ok(mut reader) = Reader::open(storage) else {
         return;
     };
-    if let Ok(entries) = reader.read_dir(ROOT_INODE) {
+    let mut worklist: Vec<u32> = vec![ROOT_INODE];
+    let mut visited = 0_usize;
+    while let Some(directory) = worklist.pop() {
+        if visited >= 16 {
+            break;
+        }
+        visited += 1;
+        let Ok(entries) = reader.read_dir(directory) else {
+            continue;
+        };
+        let _ = reader.lookup(directory, b".");
+        let _ = reader.lookup(directory, b"nonexistent-probe-xyz");
+        if let Some(first) = entries.first() {
+            let _ = reader.lookup(directory, first.name());
+        }
         for entry in entries {
             if entry.name() == b"." || entry.name() == b".." {
                 continue;
             }
-            let mut buffer = [0_u8; 64];
-            let _ = reader.read_file(entry.inode(), 0, &mut buffer);
             let _ = reader.read_inode(entry.inode());
-            break;
+            let mut buffer = [0_u8; 64];
+            let _ = reader.read_file(entry.inode(), 1, &mut buffer);
+            let _ = reader.read_file(entry.inode(), 4096, &mut buffer);
+            if entry.file_type() == cakwe_ext4::DirFileType::Directory {
+                worklist.push(entry.inode());
+            }
         }
     }
 });

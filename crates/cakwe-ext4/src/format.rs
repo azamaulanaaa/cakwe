@@ -14,7 +14,7 @@ use crate::parse::ParseError;
 use crate::spec::{
     FEATURE_COMPAT, FEATURE_INCOMPAT, FEATURE_RO_COMPAT, FEATURE_RO_COMPAT_EXTRA_ISIZE,
     FIRST_INODE, INODE_FLAG_EXTENTS, LOST_AND_FOUND_INODE, MODE_DIRECTORY, ROOT_INODE,
-    SUPERBLOCK_OFFSET,
+    SUPERBLOCK_FLAG_UNSIGNED_HASH, SUPERBLOCK_OFFSET,
 };
 use crate::storage::{BlockStorage, StorageError};
 use crate::superblock::Superblock;
@@ -238,6 +238,9 @@ pub(crate) fn primary_superblock(
     superblock.set_feature_incompat(FEATURE_INCOMPAT);
     superblock.set_feature_ro_compat(feature_ro_compat);
     superblock.set_uuid(uuid);
+    superblock.set_hash_seed(uuid);
+    superblock.set_def_hash_version(1);
+    superblock.set_flags(SUPERBLOCK_FLAG_UNSIGNED_HASH);
     superblock.set_desc_size(0);
     superblock.set_min_extra_isize(min_extra);
     superblock.set_want_extra_isize(want_extra);

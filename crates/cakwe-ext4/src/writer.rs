@@ -21,7 +21,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::binary::{write_u16, write_u32};
-use crate::directory::{DirEntry, DirFileType, build_entries_block, record_len};
+use crate::directory::{
+    DX_ENTRY_SIZE, DX_NODE_COUNTLIMIT_OFFSET, DX_ROOT_COUNTLIMIT_OFFSET, DirEntry, DirFileType,
+    build_dx_node, build_dx_root, build_entries_block, record_len,
+};
 use crate::extent::{ExtentHeader, ExtentIndex, ExtentLeaf, HEADER_SIZE, INDEX_SIZE, LEAF_SIZE};
 use crate::format::{
     FormatError, build_descriptor, primary_superblock, write_descriptors, write_superblocks,
@@ -30,9 +33,9 @@ use crate::geometry::{Geometry, GeometryError};
 use crate::inode::{BLOCK_FIELD_SIZE, Inode, encode_extra_time};
 use crate::parse::ParseError;
 use crate::spec::{
-    FIRST_INODE, INODE_FLAG_EXTENTS, MODE_BLOCK_DEVICE, MODE_CHAR_DEVICE, MODE_DIRECTORY,
-    MODE_FIFO, MODE_PERMISSIONS_MASK, MODE_REGULAR_FILE, MODE_SOCKET, MODE_SYMBOLIC_LINK,
-    ROOT_INODE,
+    FIRST_INODE, INODE_FLAG_EXTENTS, INODE_FLAG_INDEX, MODE_BLOCK_DEVICE, MODE_CHAR_DEVICE,
+    MODE_DIRECTORY, MODE_FIFO, MODE_PERMISSIONS_MASK, MODE_REGULAR_FILE, MODE_SOCKET,
+    MODE_SYMBOLIC_LINK, ROOT_INODE,
 };
 use crate::storage::{BlockStorage, FileStorage, StorageError};
 
@@ -429,6 +432,58 @@ impl<S: BlockStorage> std::fmt::Debug for Writer<S> {
             .field("path_count", &self.paths.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Pack hashed entries into leaf blocks without splitting a hash run.
+///
+/// Entries arrive sorted by `(hash, name)`. A leaf break happens only
+/// before a run of equal hashes begins, so no two leaves share a
+/// start hash. The result is `None` when one same-hash run alone
+/// exceeds one leaf block. The caller then falls back to a linear
+/// directory for the whole directory.
+fn pack_dx_leaves(
+    hashed: &[(u32, DirEntry)],
+    block_size: usize,
+) -> Option<(Vec<Vec<DirEntry>>, Vec<u32>)> {
+    let mut runs: Vec<(u32, Vec<DirEntry>, usize)> = Vec::new();
+    for (hash, entry) in hashed {
+        let len = record_len(entry.name().len());
+        match runs.last_mut() {
+            Some((run_hash, entries, total_len)) if *run_hash == *hash => {
+                entries.push(entry.clone());
+                *total_len += len;
+            }
+            _ => runs.push((*hash, vec![entry.clone()], len)),
+        }
+    }
+    if runs
+        .iter()
+        .any(|(_hash, _entries, total_len)| *total_len > block_size)
+    {
+        return None;
+    }
+    let mut leaf_entries: Vec<Vec<DirEntry>> = vec![Vec::new()];
+    let mut leaf_hashes: Vec<u32> = Vec::new();
+    let mut current_len = 0_usize;
+    let mut current_hash = 0_u32;
+    for (hash, entries, total_len) in runs {
+        if leaf_entries.last().is_some_and(|leaf| !leaf.is_empty())
+            && current_len + total_len > block_size
+        {
+            leaf_hashes.push(current_hash);
+            leaf_entries.push(Vec::new());
+            current_len = 0;
+        }
+        if leaf_entries.last().is_some_and(|leaf| leaf.is_empty()) {
+            current_hash = hash;
+        }
+        if let Some(leaf) = leaf_entries.last_mut() {
+            leaf.extend(entries);
+        }
+        current_len += total_len;
+    }
+    leaf_hashes.push(current_hash);
+    Some((leaf_entries, leaf_hashes))
 }
 
 impl<S: BlockStorage> Writer<S> {
@@ -1130,7 +1185,9 @@ impl<S: BlockStorage> Writer<S> {
     /// Returns [`ParseError::InvalidLength`] when a directory block cannot
     /// be built.
     /// Returns [`StorageError::Io`] when a storage operation fails.
-    fn prepare_directories(&mut self) -> std::result::Result<BTreeMap<u32, Vec<Run>>, WriteError> {
+    fn prepare_directories(
+        &mut self,
+    ) -> std::result::Result<BTreeMap<u32, PreparedDir>, WriteError> {
         let block_size = self.geometry.block_size().bytes() as usize;
         let dir_numbers: Vec<u32> = self
             .nodes
@@ -1141,7 +1198,7 @@ impl<S: BlockStorage> Writer<S> {
             .collect();
         let mut result = BTreeMap::new();
         for dir_number in dir_numbers {
-            let entries = {
+            let (parent_number, entries) = {
                 let path = self
                     .paths
                     .iter()
@@ -1170,8 +1227,31 @@ impl<S: BlockStorage> Writer<S> {
                         entries.push(DirEntry::try_new(*child, file_type, name.clone())?);
                     }
                 }
-                entries
+                (parent_number, entries)
             };
+
+            let reserved = match dir_number {
+                ROOT_INODE => Some(self.root_block),
+                FIRST_INODE => Some(self.lost_found_block),
+                _ => None,
+            };
+            let children: Vec<DirEntry> = entries[2..].to_vec();
+            if let Some(runs) = self.try_prepare_indexed(
+                dir_number,
+                parent_number,
+                &children,
+                block_size,
+                reserved,
+            )? {
+                result.insert(
+                    dir_number,
+                    PreparedDir {
+                        runs,
+                        indexed: true,
+                    },
+                );
+                continue;
+            }
 
             let mut chunks: Vec<Vec<DirEntry>> = vec![Vec::new()];
             let mut current_len = 0_usize;
@@ -1189,11 +1269,6 @@ impl<S: BlockStorage> Writer<S> {
                 current_len += len;
             }
 
-            let reserved = match dir_number {
-                ROOT_INODE => Some(self.root_block),
-                FIRST_INODE => Some(self.lost_found_block),
-                _ => None,
-            };
             let mut runs: Vec<Run> = Vec::new();
             for (chunk_index, chunk) in chunks.iter().enumerate() {
                 let block_number = if chunk_index == 0 {
@@ -1215,9 +1290,123 @@ impl<S: BlockStorage> Writer<S> {
                     },
                 );
             }
-            result.insert(dir_number, runs);
+            result.insert(
+                dir_number,
+                PreparedDir {
+                    runs,
+                    indexed: false,
+                },
+            );
         }
         Ok(result)
+    }
+
+    /// Prepare one indexed directory when it needs a second leaf block.
+    ///
+    /// The result is `None` for a directory that fits in one leaf block.
+    /// The result is `None` for a directory too large for at most two
+    /// indirect levels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::OutOfSpace`] when no block is free.
+    /// Returns [`ParseError::InvalidLength`] when a block cannot be built.
+    /// Returns [`StorageError::Io`] when a storage operation fails.
+    fn try_prepare_indexed(
+        &mut self,
+        dir_number: u32,
+        parent_number: u32,
+        children: &[DirEntry],
+        block_size: usize,
+        reserved: Option<u32>,
+    ) -> std::result::Result<Option<Vec<Run>>, WriteError> {
+        let mut hashed: Vec<(u32, DirEntry)> = children
+            .iter()
+            .map(|entry| (dir_hash(self.uuid, entry.name()), entry.clone()))
+            .collect();
+        hashed.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.name().cmp(right.1.name()))
+        });
+
+        let Some((leaf_entries, leaf_hashes)) = pack_dx_leaves(&hashed, block_size) else {
+            return Ok(None);
+        };
+        if leaf_entries.len() <= 1 {
+            return Ok(None);
+        }
+
+        let root_capacity = (block_size - DX_ROOT_COUNTLIMIT_OFFSET) / DX_ENTRY_SIZE;
+        let interior_capacity = (block_size - DX_NODE_COUNTLIMIT_OFFSET) / DX_ENTRY_SIZE;
+        let leaf_count = leaf_entries.len();
+        let levels = if leaf_count <= root_capacity {
+            0_usize
+        } else if leaf_count <= root_capacity * interior_capacity {
+            1
+        } else if leaf_count <= root_capacity * interior_capacity * interior_capacity {
+            2
+        } else {
+            return Ok(None);
+        };
+
+        let mut level: Vec<DxNode> = leaf_entries
+            .into_iter()
+            .zip(leaf_hashes)
+            .enumerate()
+            .map(|(index, (entries, hash))| DxNode::Leaf {
+                hash,
+                logical: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                entries,
+            })
+            .collect();
+        for _ in 0..levels {
+            level = group_dx_nodes(level, interior_capacity);
+        }
+        let mut next_logical = u32::try_from(leaf_count + 1).unwrap_or(u32::MAX);
+        assign_dx_logicals(&mut level, &mut next_logical);
+
+        let root_pointers: Vec<(u32, u32)> = level
+            .iter()
+            .map(|node| (node.hash(), node.logical()))
+            .collect();
+        let mut blocks: Vec<(u32, Vec<u8>)> = vec![(
+            0,
+            build_dx_root(
+                dir_number,
+                parent_number,
+                1,
+                u8::try_from(levels).unwrap_or(u8::MAX),
+                &root_pointers,
+                block_size,
+            )?,
+        )];
+        for node in &level {
+            collect_dx_blocks(node, block_size, &mut blocks)?;
+        }
+        blocks.sort_by_key(|(logical, _bytes)| *logical);
+
+        let mut runs = Vec::new();
+        for (logical, bytes) in blocks {
+            let physical = if logical == 0 {
+                match reserved {
+                    Some(block) => block,
+                    None => self.alloc_block()?,
+                }
+            } else {
+                self.alloc_block()?
+            };
+            self.write_block(physical, &bytes)?;
+            push_run(
+                &mut runs,
+                Run {
+                    logical,
+                    start: physical,
+                    blocks: 1,
+                },
+            );
+        }
+        Ok(Some(runs))
     }
 
     /// Write each slow symlink target and return its runs by inode.
@@ -1316,15 +1505,19 @@ impl<S: BlockStorage> Writer<S> {
     /// Snapshot each node for the finish pass.
     fn snapshots(
         &self,
-        directory_runs: &BTreeMap<u32, Vec<Run>>,
+        directory_runs: &BTreeMap<u32, PreparedDir>,
         symlink_runs: &BTreeMap<u32, Vec<Run>>,
     ) -> Vec<FinishNode> {
         let mut snapshots = Vec::new();
         for (number, node) in &self.nodes {
             let kind = match &node.kind {
-                Kind::Directory { .. } => FinishKind::Directory {
-                    runs: directory_runs.get(number).cloned().unwrap_or_default(),
-                },
+                Kind::Directory { .. } => {
+                    let prepared = directory_runs.get(number);
+                    FinishKind::Directory {
+                        runs: prepared.map_or_else(Vec::new, |prepared| prepared.runs.clone()),
+                        indexed: prepared.is_some_and(|prepared| prepared.indexed),
+                    }
+                }
                 Kind::Regular { extents, size } => FinishKind::Regular {
                     runs: extents.clone(),
                     size: *size,
@@ -1369,7 +1562,7 @@ impl<S: BlockStorage> Writer<S> {
         dir_child_counts: &BTreeMap<u32, u32>,
     ) -> std::result::Result<Inode, WriteError> {
         let (mode_type, size, links_count, area, mut blocks_count) = match &snapshot.kind {
-            FinishKind::Directory { runs } => {
+            FinishKind::Directory { runs, .. } => {
                 let (area, index_blocks) = self.build_extent_tree(runs)?;
                 let data_blocks: u64 = runs.iter().map(|run| u64::from(run.blocks)).sum();
                 let dir_blocks = data_blocks + index_blocks;
@@ -1452,7 +1645,11 @@ impl<S: BlockStorage> Writer<S> {
                 | FinishKind::Regular { .. }
                 | FinishKind::SlowSymlink { .. }
         );
-        inode.set_flags(if has_extents { INODE_FLAG_EXTENTS } else { 0 });
+        let mut flags = if has_extents { INODE_FLAG_EXTENTS } else { 0 };
+        if matches!(snapshot.kind, FinishKind::Directory { indexed: true, .. }) {
+            flags |= INODE_FLAG_INDEX;
+        }
+        inode.set_flags(flags);
         inode.block_mut().copy_from_slice(&area);
         if self.geometry.inode_size().bytes() > 128 {
             inode.try_set_extra_isize(32)?;
@@ -1674,6 +1871,210 @@ impl<S: BlockStorage> Writer<S> {
 /// Prepared xattr data by inode number.
 type PreparedXattrs = BTreeMap<u32, (Option<u32>, Vec<u8>)>;
 
+/// One prepared directory from the finish pass.
+struct PreparedDir {
+    runs: Vec<Run>,
+    indexed: bool,
+}
+
+/// One hash-tree node under construction.
+#[derive(Clone)]
+enum DxNode {
+    Leaf {
+        hash: u32,
+        logical: u32,
+        entries: Vec<DirEntry>,
+    },
+    Interior {
+        hash: u32,
+        logical: u32,
+        children: Vec<DxNode>,
+    },
+}
+
+impl DxNode {
+    /// Return the start hash of the node.
+    fn hash(&self) -> u32 {
+        match self {
+            Self::Leaf { hash, .. } | Self::Interior { hash, .. } => *hash,
+        }
+    }
+
+    /// Return the logical block number of the node.
+    fn logical(&self) -> u32 {
+        match self {
+            Self::Leaf { logical, .. } | Self::Interior { logical, .. } => *logical,
+        }
+    }
+}
+
+/// Group hash-tree nodes into interior nodes.
+fn group_dx_nodes(nodes: Vec<DxNode>, capacity: usize) -> Vec<DxNode> {
+    nodes
+        .into_iter()
+        .collect::<Vec<_>>()
+        .chunks(capacity)
+        .map(|chunk| DxNode::Interior {
+            hash: chunk.first().map_or(0, DxNode::hash),
+            logical: 0,
+            children: chunk.to_vec(),
+        })
+        .collect()
+}
+
+/// Assign logical block numbers to interior nodes in preorder.
+fn assign_dx_logicals(nodes: &mut [DxNode], next: &mut u32) {
+    for node in nodes {
+        if let DxNode::Interior {
+            logical, children, ..
+        } = node
+        {
+            *logical = *next;
+            *next += 1;
+            assign_dx_logicals(children, next);
+        }
+    }
+}
+
+/// Collect each hash-tree block by logical block number.
+fn collect_dx_blocks(
+    node: &DxNode,
+    block_size: usize,
+    blocks: &mut Vec<(u32, Vec<u8>)>,
+) -> std::result::Result<(), WriteError> {
+    match node {
+        DxNode::Leaf {
+            logical, entries, ..
+        } => {
+            blocks.push((*logical, build_entries_block(entries, block_size)?));
+            Ok(())
+        }
+        DxNode::Interior {
+            logical, children, ..
+        } => {
+            let pointers: Vec<(u32, u32)> = children
+                .iter()
+                .map(|child| (child.hash(), child.logical()))
+                .collect();
+            blocks.push((*logical, build_dx_node(&pointers, block_size)?));
+            for child in children {
+                collect_dx_blocks(child, block_size, blocks)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Return the unsigned half-MD4 hash of one directory name.
+fn dir_hash(seed: [u8; 16], name: &[u8]) -> u32 {
+    fn f(x: u32, y: u32, z: u32) -> u32 {
+        z ^ (x & (y ^ z))
+    }
+    fn g(x: u32, y: u32, z: u32) -> u32 {
+        (x & y).wrapping_add((x ^ y) & z)
+    }
+    fn h(x: u32, y: u32, z: u32) -> u32 {
+        x ^ y ^ z
+    }
+    fn round(
+        a: &mut u32,
+        b: u32,
+        c: u32,
+        d: u32,
+        x: u32,
+        shift: u32,
+        function: fn(u32, u32, u32) -> u32,
+    ) {
+        *a = a
+            .wrapping_add(function(b, c, d))
+            .wrapping_add(x)
+            .rotate_left(shift);
+    }
+    fn transform(buf: &mut [u32; 4], input: &[u32; 8]) {
+        let (mut a, mut b, mut c, mut d) = (buf[0], buf[1], buf[2], buf[3]);
+        // Round 1
+        round(&mut a, b, c, d, input[0], 3, f);
+        round(&mut d, a, b, c, input[1], 7, f);
+        round(&mut c, d, a, b, input[2], 11, f);
+        round(&mut b, c, d, a, input[3], 19, f);
+        round(&mut a, b, c, d, input[4], 3, f);
+        round(&mut d, a, b, c, input[5], 7, f);
+        round(&mut c, d, a, b, input[6], 11, f);
+        round(&mut b, c, d, a, input[7], 19, f);
+        // Round 2
+        round(&mut a, b, c, d, input[1].wrapping_add(0x5A82_7999), 3, g);
+        round(&mut d, a, b, c, input[3].wrapping_add(0x5A82_7999), 5, g);
+        round(&mut c, d, a, b, input[5].wrapping_add(0x5A82_7999), 9, g);
+        round(&mut b, c, d, a, input[7].wrapping_add(0x5A82_7999), 13, g);
+        round(&mut a, b, c, d, input[0].wrapping_add(0x5A82_7999), 3, g);
+        round(&mut d, a, b, c, input[2].wrapping_add(0x5A82_7999), 5, g);
+        round(&mut c, d, a, b, input[4].wrapping_add(0x5A82_7999), 9, g);
+        round(&mut b, c, d, a, input[6].wrapping_add(0x5A82_7999), 13, g);
+        // Round 3
+        round(&mut a, b, c, d, input[3].wrapping_add(0x6ED9_EBA1), 3, h);
+        round(&mut d, a, b, c, input[7].wrapping_add(0x6ED9_EBA1), 9, h);
+        round(&mut c, d, a, b, input[2].wrapping_add(0x6ED9_EBA1), 11, h);
+        round(&mut b, c, d, a, input[6].wrapping_add(0x6ED9_EBA1), 15, h);
+        round(&mut a, b, c, d, input[1].wrapping_add(0x6ED9_EBA1), 3, h);
+        round(&mut d, a, b, c, input[5].wrapping_add(0x6ED9_EBA1), 9, h);
+        round(&mut c, d, a, b, input[0].wrapping_add(0x6ED9_EBA1), 11, h);
+        round(&mut b, c, d, a, input[4].wrapping_add(0x6ED9_EBA1), 15, h);
+        buf[0] = buf[0].wrapping_add(a);
+        buf[1] = buf[1].wrapping_add(b);
+        buf[2] = buf[2].wrapping_add(c);
+        buf[3] = buf[3].wrapping_add(d);
+    }
+    fn str2hashbuf(bytes: &[u8], remaining: usize, buf: &mut [u32; 8]) {
+        let length = u32::try_from(remaining).unwrap_or(u32::MAX);
+        let mut pad = length | (length << 8);
+        pad |= pad << 16;
+        let mut value = pad;
+        let mut slot = 0_usize;
+        let mut slots_left = 8_usize;
+        for (index, byte) in bytes.iter().take(32).enumerate() {
+            value = u32::from(*byte).wrapping_add(value << 8);
+            if index % 4 == 3 {
+                buf[slot] = value;
+                slot += 1;
+                value = pad;
+                slots_left -= 1;
+            }
+        }
+        if slots_left > 0 {
+            buf[slot] = value;
+            slot += 1;
+            slots_left -= 1;
+            while slots_left > 0 {
+                buf[slot] = pad;
+                slot += 1;
+                slots_left -= 1;
+            }
+        }
+    }
+
+    let mut buf = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
+    if seed.iter().any(|byte| *byte != 0) {
+        for (index, word) in buf.iter_mut().enumerate() {
+            let start = index * 4;
+            *word = u32::from_le_bytes([
+                seed[start],
+                seed[start + 1],
+                seed[start + 2],
+                seed[start + 3],
+            ]);
+        }
+    }
+    let mut offset = 0_usize;
+    while offset < name.len() {
+        let end = (offset + 32).min(name.len());
+        let mut input = [0_u32; 8];
+        str2hashbuf(&name[offset..end], name.len() - offset, &mut input);
+        transform(&mut buf, &input);
+        offset += 32;
+    }
+    buf[1] & !1
+}
+
 /// One snapshot node for the finish pass.
 struct FinishNode {
     number: u32,
@@ -1683,7 +2084,7 @@ struct FinishNode {
 
 /// The finish-pass form of one node kind.
 enum FinishKind {
-    Directory { runs: Vec<Run> },
+    Directory { runs: Vec<Run>, indexed: bool },
     Regular { runs: Vec<Run>, size: u64 },
     FastSymlink { target: Vec<u8> },
     SlowSymlink { runs: Vec<Run>, size: u64 },
@@ -2092,5 +2493,85 @@ impl<S: BlockStorage> Drop for FileWriter<'_, S> {
             let _ = self.flush_partial();
             self.set_node_size();
         }
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::dir_hash;
+
+    #[test]
+    fn dir_hash_matches_the_reference_vectors() {
+        let seed = [4_u8; 16];
+        assert_eq!(dir_hash(seed, b""), 0x0404_0404);
+        assert_eq!(dir_hash(seed, b"hello.txt"), 0x1A78_B96C);
+        assert_eq!(
+            dir_hash(seed, b"file_number_0000_with_a_long_name"),
+            0xF03E_4DE8
+        );
+        assert_eq!(
+            dir_hash(seed, b"file_number_0299_with_a_long_name"),
+            0xC978_9254
+        );
+        assert_eq!(dir_hash(seed, "café".as_bytes()), 0x7FF9_8FF6);
+        let nonuniform: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        assert_eq!(dir_hash(nonuniform, b"hello.txt"), 0x182E_16B6);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack_dx_leaves;
+    use crate::directory::{DirEntry, DirFileType};
+
+    type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn entry(name: &str) -> TestResult<DirEntry> {
+        Ok(DirEntry::try_new(
+            12,
+            DirFileType::Regular,
+            name.as_bytes().to_vec(),
+        )?)
+    }
+
+    fn names(entries: &[DirEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| String::from_utf8_lossy(entry.name()).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn pack_dx_leaves_never_splits_a_same_hash_run() -> TestResult<()> {
+        // Record lengths are 12 bytes. With 48-byte leaves the second
+        // run (36 bytes) does not fit after the first run (24 bytes),
+        // so it starts a new leaf. No leaf mixes two hashes.
+        let hashed = vec![
+            (4, entry("a")?),
+            (4, entry("b")?),
+            (8, entry("c")?),
+            (8, entry("d")?),
+            (8, entry("e")?),
+        ];
+        let (leaves, hashes) = pack_dx_leaves(&hashed, 48).ok_or("packing must succeed")?;
+        assert_eq!(hashes, vec![4, 8]);
+        assert_eq!(names(&leaves[0]), vec!["a", "b"]);
+        assert_eq!(names(&leaves[1]), vec!["c", "d", "e"]);
+        Ok(())
+    }
+
+    #[test]
+    fn pack_dx_leaves_falls_back_when_one_run_exceeds_a_leaf() -> TestResult<()> {
+        // One hash run of four 12-byte entries needs 48 bytes. A
+        // 36-byte leaf cannot hold it without splitting the run, so
+        // packing reports the linear fallback instead.
+        let hashed = vec![
+            (4, entry("a")?),
+            (4, entry("b")?),
+            (4, entry("c")?),
+            (4, entry("d")?),
+        ];
+        assert!(pack_dx_leaves(&hashed, 36).is_none());
+        Ok(())
     }
 }

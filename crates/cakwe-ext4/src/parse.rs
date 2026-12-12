@@ -70,6 +70,20 @@ pub enum ParseError {
     /// The timestamp nanoseconds are outside the representable range.
     #[error("the timestamp nanoseconds `{0}` are outside the representable range")]
     InvalidNanos(u32),
+
+    /// The directory hash version is not supported.
+    #[error("the directory hash version `{version}` is not supported")]
+    UnsupportedHashVersion {
+        /// The hash version from the directory or the superblock.
+        version: u8,
+    },
+
+    /// The directory indirect levels are not supported.
+    #[error("the directory indirect levels `{levels}` are not supported")]
+    UnsupportedIndirectLevels {
+        /// The indirect level count from the directory root.
+        levels: u8,
+    },
 }
 
 impl ParseError {
@@ -89,6 +103,8 @@ impl ParseError {
             Self::ExtraFieldNotPresent => "ext4.parse.extra_field_not_present",
             Self::TimestampOutOfRange(_) => "ext4.parse.timestamp_out_of_range",
             Self::InvalidNanos(_) => "ext4.parse.invalid_nanos",
+            Self::UnsupportedHashVersion { .. } => "ext4.parse.unsupported_hash_version",
+            Self::UnsupportedIndirectLevels { .. } => "ext4.parse.unsupported_indirect_levels",
         }
     }
 }
