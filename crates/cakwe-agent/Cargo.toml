@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 description = "Static in-guest agent that mounts and unmounts volumes and keeps the VM alive without guest tools"
 license = "MIT OR Apache-2.0"
+authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
+repository = "https://github.com/azamaulanaaa/cakwe"
+keywords = ["virtualization", "guest-agent"]
+categories = ["command-line-utilities"]
 
 # A copy of the workspace lint set with one change: unsafe_code is
 # deny here, not forbid. The PID 1 file (src/pid1.rs) is the one

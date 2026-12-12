@@ -171,7 +171,7 @@ fn try_mount(
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "no supported filesystem found for `{}`",
+            "no supported filesystem found for `{}`. Use a filesystem type from `/proc/filesystems`.",
             source.to_string_lossy()
         ),
     ))

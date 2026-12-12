@@ -223,6 +223,7 @@ fn command_line_args() -> Vec<String> {
 ///
 /// A non-empty configuration list wins. A non-empty command line
 /// list is next. The fallback is `/bin/sh` alone.
+#[must_use]
 fn workload_args(config_args: &[String], command_line_args: &[String]) -> Vec<String> {
     if !config_args.is_empty() {
         return config_args.to_vec();
@@ -235,6 +236,9 @@ fn workload_args(config_args: &[String], command_line_args: &[String]) -> Vec<St
 
 /// The cap of the lease renewal backoff.
 const RENEW_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The buffer size of one netlink message.
+const NETLINK_BUFFER_SIZE: usize = 4096;
 
 /// The metric of a DHCP route.
 const ROUTE_METRIC: u32 = 1;
@@ -370,6 +374,7 @@ fn apply_dhcp_config(interface: &str, lease: &crate::dhcp::LeaseConfig) -> io::R
 /// Return `true` when `lease` has a finite duration.
 ///
 /// A duration of 0 or `u32::MAX` needs no renewal.
+#[must_use]
 fn lease_is_finite(lease: &crate::dhcp::LeaseConfig) -> bool {
     lease.lease_secs > 0 && lease.lease_secs != u32::MAX
 }
@@ -718,7 +723,7 @@ fn add_address(netlink: i32, index: i32, lease: &crate::dhcp::LeaseConfig) -> io
 
 /// Build the netlink message that adds the leased address.
 fn build_address_message(index: i32, lease: &crate::dhcp::LeaseConfig) -> Vec<u8> {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; NETLINK_BUFFER_SIZE];
     let base = NLMSG_HEADER_LEN + ADDRESS_BODY_LEN;
     let mut msg_len = base;
     write_netlink_header(
@@ -755,7 +760,7 @@ fn add_route(netlink: i32, index: i32, route: &crate::dhcp::Route4) -> io::Resul
 
 /// Build the netlink message that adds one route.
 fn build_route_message(index: i32, route: &crate::dhcp::Route4) -> Vec<u8> {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; NETLINK_BUFFER_SIZE];
     let base = NLMSG_HEADER_LEN + ROUTE_BODY_LEN;
     let mut msg_len = base;
     write_netlink_header(
@@ -810,7 +815,7 @@ fn set_mtu(netlink: i32, index: i32, mtu: u32) -> io::Result<()> {
 
 /// Build the netlink message that sets the interface MTU.
 fn build_mtu_message(index: i32, mtu: u32) -> Vec<u8> {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; NETLINK_BUFFER_SIZE];
     let base = NLMSG_HEADER_LEN + LINK_BODY_LEN;
     let mut msg_len = base;
     write_netlink_header(
@@ -832,7 +837,7 @@ fn build_mtu_message(index: i32, mtu: u32) -> Vec<u8> {
 /// # Panics
 ///
 /// Panics when `buf` holds fewer than 16 bytes. Callers pass a
-/// 4096-byte buffer.
+/// [`NETLINK_BUFFER_SIZE`]-byte buffer.
 fn write_netlink_header(buf: &mut [u8], msg_len: usize, msg_type: u16, flags: u16) {
     buf[0..4].copy_from_slice(&(msg_len as u32).to_ne_bytes());
     buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
@@ -852,7 +857,7 @@ fn write_netlink_header(buf: &mut [u8], msg_len: usize, msg_type: u16, flags: u1
 ///
 /// Panics when the attribute data does not fit the attribute
 /// length field. Panics when the attribute does not fit in `buf`.
-/// Callers pass fixed small attributes and a 4096-byte buffer.
+/// Callers pass fixed small attributes and a [`NETLINK_BUFFER_SIZE`]-byte buffer.
 fn add_attribute(buf: &mut [u8], msg_len: &mut usize, attr_type: u16, data: &[u8]) {
     assert!(
         data.len() <= usize::from(u16::MAX) - 4,
@@ -888,7 +893,7 @@ fn add_attribute(buf: &mut [u8], msg_len: &mut usize, attr_type: u16, data: &[u8
 /// acknowledgement check fails.
 fn netlink_request(socket: i32, buf: &[u8]) -> io::Result<()> {
     send_netlink(socket, buf)?;
-    let mut response = [0u8; 4096];
+    let mut response = [0u8; NETLINK_BUFFER_SIZE];
     let len = recv_netlink(socket, &mut response)?;
     check_netlink_ack(&response, len)
 }
@@ -1160,7 +1165,7 @@ fn wait_for_workload(child: i32) -> i32 {
 mod tests {
     use super::{
         add_attribute, build_address_message, build_mtu_message, build_route_message,
-        check_netlink_ack, workload_args, write_netlink_header,
+        check_netlink_ack, lease_is_finite, workload_args, write_netlink_header,
     };
     use crate::guest_config::GuestConfig;
 
@@ -1322,6 +1327,23 @@ mod tests {
                 .any(|bytes| bytes == 1500u16.to_ne_bytes()),
             "input {message:?}"
         );
+    }
+
+    #[test]
+    fn lease_is_finite_only_for_a_bounded_positive_lease() {
+        let lease_with_secs = |lease_secs: u32| crate::dhcp::LeaseConfig {
+            address: std::net::Ipv4Addr::new(192, 168, 127, 3),
+            prefix_len: 24,
+            routes: Vec::new(),
+            mtu: 1500,
+            lease_secs,
+            server_id: std::net::Ipv4Addr::new(192, 168, 127, 1),
+            renew_secs: 1800,
+            rebind_secs: 3150,
+        };
+        assert!(lease_is_finite(&lease_with_secs(3600)));
+        assert!(!lease_is_finite(&lease_with_secs(0)));
+        assert!(!lease_is_finite(&lease_with_secs(u32::MAX)));
     }
 
     #[test]

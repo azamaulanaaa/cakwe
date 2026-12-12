@@ -15,6 +15,7 @@
 //! - `serve` binds the guest control server and keeps the process alive
 //! - `stats [paths...]` prints one JSON monitor snapshot
 //! - `reset-peaks` writes zero to the cgroup peak files
+//! - `binfmt register` registers one qemu-user interpreter. `binfmt status` lists the registered interpreters.
 //!
 //! The binary is statically linked, so it runs in a musl image and in a glibc
 //! image.
@@ -215,7 +216,7 @@ fn compose_root(lowers: &[String]) -> std::io::Result<()> {
     if lowers.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "compose-root needs at least one --lower device",
+            "compose-root needs at least one --lower device. Pass one `--lower` device per disk.",
         ));
     }
 
@@ -257,6 +258,7 @@ fn compose_root(lowers: &[String]) -> std::io::Result<()> {
         let source = format!("/etc/{name}");
         if std::path::Path::new(&source).exists() {
             std::fs::create_dir_all(format!("{UPPER_DIR}/etc"))?;
+            // Best effort: a failed copy keeps the boot working.
             let _ = std::fs::copy(&source, format!("{UPPER_DIR}/etc/{name}"));
         }
     }
@@ -317,6 +319,7 @@ fn compose_root(lowers: &[String]) -> std::io::Result<()> {
         "detach the old root",
         unmount(OLD_DIR, UnmountFlags::DETACH).map_err(std::io::Error::from),
     )?;
+    // Best effort: the empty old-root directory may stay behind.
     let _ = std::fs::remove_dir(OLD_DIR);
     Ok(())
 }
@@ -1050,7 +1053,12 @@ fn write_resolv_conf_at(path: &std::path::Path, servers: &[IpAddr]) -> std::io::
 
 /// Convert `text` into a C string.
 fn cstring(text: &str) -> std::io::Result<CString> {
-    CString::new(text).map_err(|_| std::io::ErrorKind::InvalidInput.into())
+    CString::new(text).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("`{text}` contains a NUL byte. Remove the NUL byte from the value."),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1381,6 +1389,35 @@ mod tests {
     fn rejects_bad_hex_for_the_binfmt_register_file() {
         assert!(escape_hex("7f4").is_err());
         assert!(escape_hex("zz").is_err());
+    }
+
+    #[test]
+    fn cstring_rejects_a_nul_byte_with_context() {
+        let error = super::cstring("a\0b").err();
+        assert!(
+            matches!(error, Some(ref error) if error.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        let message = match &error {
+            Some(error) => error.to_string(),
+            None => String::new(),
+        };
+        assert!(
+            message.contains("contains a NUL byte"),
+            "the error must name the problem: {message}"
+        );
+        assert!(
+            message.contains("a\0b"),
+            "the error must carry the offending value verbatim: {message}"
+        );
+        assert!(super::cstring("plain").is_ok());
+    }
+
+    #[test]
+    fn parse_cgroup_value_reads_one_number() {
+        assert_eq!(super::parse_cgroup_value("4096\n"), Some(4096));
+        assert_eq!(super::parse_cgroup_value(" 42 "), Some(42));
+        assert_eq!(super::parse_cgroup_value(""), None);
+        assert_eq!(super::parse_cgroup_value("nope"), None);
     }
 
     #[test]
