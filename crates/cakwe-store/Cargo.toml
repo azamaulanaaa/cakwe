@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 description = "Provides an object store that addresses objects by SHA-256 digest, plus named mutable objects over a caller-chosen backend"
 license = "MIT OR Apache-2.0"
+authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
+repository = "https://github.com/azamaulanaaa/cakwe"
+keywords = ["object-store", "sha256"]
+categories = ["filesystem"]
 
 [lints]
 workspace = true
@@ -19,4 +23,5 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }

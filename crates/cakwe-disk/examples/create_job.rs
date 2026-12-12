@@ -4,8 +4,6 @@
 //! cargo run -p cakwe-disk --example create_job -- alpine:3.20
 //! ```
 
-use std::sync::Arc;
-
 use cakwe_disk::{DiskBuilder, JobDiskBuilder};
 use cakwe_image::{ImageBuilder, Store};
 use object_store::local::LocalFileSystem;
@@ -19,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
     let cache = std::env::temp_dir().join("cakwe-disk-example-store");
     std::fs::create_dir_all(&cache)?;
     let objects = LocalFileSystem::new_with_prefix(&cache)?;
-    let store = Store::new(Arc::new(objects));
+    let store = Store::new(objects);
 
     let image = ImageBuilder::new(&reference, store)?.pull().await?;
     println!("pulled {} layers", image.metadata().layers.len());

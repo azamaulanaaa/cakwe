@@ -55,7 +55,7 @@ impl StoredDisk {
         let archive = workdir.join("base.qcow2.gz");
         let stored_size = compress(image.path(), &archive)?;
 
-        let digest = Digest::from_reader(BufReader::new(File::open(&archive)?))?;
+        let digest = Digest::hash_reader(BufReader::new(File::open(&archive)?))?;
         let file = tokio::fs::File::open(&archive).await?;
         store.put(&digest, file).await?;
 
@@ -102,7 +102,7 @@ impl StoredDisk {
 
         if let Err(error) = self.store.get(&self.digest, file).await {
             return match error {
-                cakwe_store::Error::NotFound { .. } => {
+                cakwe_store::StoreError::NotFound { .. } => {
                     Err(Error::DiskNotFound(self.digest.clone()))
                 }
                 error => Err(error.into()),

@@ -8,7 +8,6 @@
 
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::sync::Arc;
 
 use anyhow::Result;
 use cakwe_disk::DiskBuilder;
@@ -47,12 +46,12 @@ fn assert_qcow2(path: &std::path::Path) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stores_layer_bytes_and_builds() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
 
     let first = layer_tar("etc/first", b"one")?;
     let second = layer_tar("etc/second", b"two")?;
-    let first_digest = Digest::from_bytes(&first);
-    let second_digest = Digest::from_bytes(&second);
+    let first_digest = Digest::hash_bytes(&first);
+    let second_digest = Digest::hash_bytes(&second);
 
     let base = DiskBuilder::new(store.clone())
         .layer(Cursor::new(first), first_digest.clone())
@@ -77,12 +76,12 @@ async fn stores_layer_bytes_and_builds() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn uses_layers_that_are_already_stored() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
 
     let first = layer_tar("etc/first", b"one")?;
     let second = layer_tar("etc/second", b"two")?;
-    let first_digest = Digest::from_bytes(&first);
-    let second_digest = Digest::from_bytes(&second);
+    let first_digest = Digest::hash_bytes(&first);
+    let second_digest = Digest::hash_bytes(&second);
     store.put_bytes(&first_digest, &first).await?;
     store.put_bytes(&second_digest, &second).await?;
 
@@ -103,9 +102,9 @@ async fn uses_layers_that_are_already_stored() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_layer_bytes_that_do_not_match_the_digest() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let first = layer_tar("etc/first", b"one")?;
-    let wrong = Digest::from_bytes(b"other");
+    let wrong = Digest::hash_bytes(b"other");
 
     let result = DiskBuilder::new(store)
         .layer(Cursor::new(first), wrong)
@@ -120,9 +119,9 @@ async fn rejects_layer_bytes_that_do_not_match_the_digest() -> Result<()> {
 async fn sets_the_disk_size() -> Result<()> {
     use cakwe_disk::GROUP_ALIGN;
 
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let layer = layer_tar("etc/hostname", b"alpine")?;
-    let digest = Digest::from_bytes(&layer);
+    let digest = Digest::hash_bytes(&layer);
     let wanted = 8 * GROUP_ALIGN;
 
     let base = DiskBuilder::new(store)
@@ -147,9 +146,9 @@ async fn sets_the_disk_size() -> Result<()> {
 async fn rejects_a_size_that_is_not_a_block_group() -> Result<()> {
     use cakwe_disk::GROUP_ALIGN;
 
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let layer = layer_tar("etc/hostname", b"alpine")?;
-    let digest = Digest::from_bytes(&layer);
+    let digest = Digest::hash_bytes(&layer);
 
     let result = DiskBuilder::new(store)
         .layer(Cursor::new(layer), digest)
@@ -163,9 +162,9 @@ async fn rejects_a_size_that_is_not_a_block_group() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_a_size_that_is_too_small() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let layer = layer_tar("etc/hostname", b"alpine")?;
-    let digest = Digest::from_bytes(&layer);
+    let digest = Digest::hash_bytes(&layer);
 
     let result = DiskBuilder::new(store)
         .layer(Cursor::new(layer), digest)
@@ -182,7 +181,7 @@ async fn rejects_a_size_that_is_too_small() -> Result<()> {
 async fn builds_and_stores_an_alpine_base() -> Result<()> {
     use cakwe_image::ImageBuilder;
 
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let image = ImageBuilder::new("alpine:3.20", store.clone())?
         .pull()
         .await?;

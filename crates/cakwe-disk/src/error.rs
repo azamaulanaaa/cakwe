@@ -18,7 +18,11 @@ use cakwe_store::Digest;
 pub enum Error {
     /// The object store returned an error.
     #[error("the object store returned an error: {0}")]
-    Store(#[from] cakwe_store::Error),
+    Store(#[from] cakwe_store::StoreError),
+
+    /// A digest operation returned an error.
+    #[error("the object store returned an error: {0}")]
+    Digest(#[from] cakwe_store::DigestError),
 
     /// A file read or write failed.
     #[error("the disk builder could not read or write a file: {0}")]
@@ -164,6 +168,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Store(_) => "disk.store",
+            Self::Digest(_) => "disk.digest",
             Self::Io(_) => "disk.io",
             Self::Format(_) => "disk.format",
             Self::Zstd(_) => "disk.zstd",
@@ -206,11 +211,14 @@ mod tests {
             .err()
             .ok_or("the digest parse must fail")?;
         Ok(vec![
-            Error::Store(store),
+            Error::Store(cakwe_store::StoreError::NotFound {
+                key: "key".to_owned(),
+            }),
+            Error::Digest(store),
             Error::Io(std::io::Error::other("test failure")),
             Error::Format(cakwe_ext4::WriteError::OutOfSpace),
             Error::Zstd(ruzstd::decoding::errors::FrameDecoderError::NotYetInitialized),
-            Error::DiskNotFound(Digest::from_bytes(b"disk")),
+            Error::DiskNotFound(Digest::hash_bytes(b"disk")),
             Error::InvalidSnapshotDir(std::path::PathBuf::from("missing")),
             Error::SnapshotSpecialFile(std::path::PathBuf::from("pipe")),
             Error::InvalidSize(1),
@@ -222,8 +230,8 @@ mod tests {
             Error::InvalidLayerPath(std::path::PathBuf::from("path")),
             Error::EmptyLayer,
             Error::LayerDigest {
-                expected: Digest::from_bytes(b"expected"),
-                actual: Digest::from_bytes(b"actual"),
+                expected: Digest::hash_bytes(b"expected"),
+                actual: Digest::hash_bytes(b"actual"),
             },
             Error::Read(cakwe_ext4::ReadError::Parse(
                 cakwe_ext4::ParseError::InvalidSuperblockMagic(0),
@@ -318,8 +326,8 @@ mod tests {
 
     #[test]
     fn digest_mismatch_names_the_expected_digest_first() {
-        let expected = Digest::from_bytes(b"expected");
-        let actual = Digest::from_bytes(b"actual");
+        let expected = Digest::hash_bytes(b"expected");
+        let actual = Digest::hash_bytes(b"actual");
         let error = Error::LayerDigest {
             expected: expected.clone(),
             actual: actual.clone(),

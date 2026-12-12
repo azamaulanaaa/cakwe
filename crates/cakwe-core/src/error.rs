@@ -259,7 +259,10 @@ pub enum HostError {
     },
     /// The object store failed.
     #[error("the object store returned an error: {0}")]
-    Store(#[from] cakwe_store::Error),
+    StoreObject(#[from] cakwe_store::StoreError),
+    /// A digest operation failed.
+    #[error("the object store returned an error: {0}")]
+    StoreDigest(#[from] cakwe_store::DigestError),
     /// An image record could not be read or written.
     #[error("the image record is not valid JSON: {0}")]
     RecordJson(#[source] serde_json::Error),
@@ -480,7 +483,8 @@ impl HostError {
             Self::Disk(_) => "core.disk",
             Self::Vm(_) => "core.vm",
             Self::VmStart { .. } => "core.vm_start",
-            Self::Store(_) => "core.store",
+            Self::StoreObject(_) => "core.store",
+            Self::StoreDigest(_) => "core.store_digest",
             Self::RecordJson(_) => "core.image_record_json",
             Self::ManifestJson(_) => "core.manifest_json",
             Self::Io(_) => "core.io",
@@ -537,9 +541,15 @@ impl From<cakwe_vm::Error> for Error {
     }
 }
 
-impl From<cakwe_store::Error> for Error {
-    fn from(error: cakwe_store::Error) -> Self {
-        Self::Host(HostError::Store(error))
+impl From<cakwe_store::StoreError> for Error {
+    fn from(error: cakwe_store::StoreError) -> Self {
+        Self::Host(HostError::StoreObject(error))
+    }
+}
+
+impl From<cakwe_store::DigestError> for Error {
+    fn from(error: cakwe_store::DigestError) -> Self {
+        Self::Host(HostError::StoreDigest(error))
     }
 }
 
@@ -614,7 +624,14 @@ mod tests {
     }
 
     /// Build one store error.
-    fn store_error() -> std::result::Result<cakwe_store::Error, Box<dyn std::error::Error>> {
+    fn store_error() -> cakwe_store::StoreError {
+        cakwe_store::StoreError::NotFound {
+            key: "key".to_owned(),
+        }
+    }
+
+    /// Build one digest error.
+    fn digest_error() -> std::result::Result<cakwe_store::DigestError, Box<dyn std::error::Error>> {
         cakwe_store::Digest::parse("bad")
             .err()
             .ok_or("the digest must fail".into())
@@ -712,7 +729,8 @@ mod tests {
                 console_tail: "guest line".to_owned(),
             }
             .into(),
-            HostError::Store(store_error()?).into(),
+            HostError::StoreObject(store_error()).into(),
+            HostError::StoreDigest(digest_error()?).into(),
             HostError::RecordJson(json).into(),
             HostError::ManifestJson(json_error()?).into(),
             HostError::Io(std::io::Error::other("test failure")).into(),

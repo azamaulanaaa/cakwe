@@ -113,7 +113,6 @@ fn manifest_links(bytes: &[u8]) -> Result<ManifestLinks> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
 
     use cakwe_store::{Digest, Store};
     use object_store::memory::InMemory;
@@ -138,14 +137,14 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_reachable_objects_and_removes_the_rest() -> Result<()> {
-        let store = Store::new(Arc::new(InMemory::new()));
-        let layer = Digest::from_bytes(b"layer");
-        let config = Digest::from_bytes(b"config");
-        let orphan = Digest::from_bytes(b"orphan");
+        let store = Store::new(InMemory::new());
+        let layer = Digest::hash_bytes(b"layer");
+        let config = Digest::hash_bytes(b"config");
+        let orphan = Digest::hash_bytes(b"orphan");
         let manifest_bytes =
             format!(r#"{{"config":{{"digest":"{config}"}},"layers":[{{"digest":"{layer}"}}]}}"#)
                 .into_bytes();
-        let manifest = Digest::from_bytes(&manifest_bytes);
+        let manifest = Digest::hash_bytes(&manifest_bytes);
 
         store.put_bytes(&manifest, &manifest_bytes).await?;
         store.put_bytes(&config, b"config").await?;
@@ -166,11 +165,11 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_child_manifests_of_an_index() -> Result<()> {
-        let store = Store::new(Arc::new(InMemory::new()));
+        let store = Store::new(InMemory::new());
         let child_bytes = br#"{"layers":[]}"#.to_vec();
-        let child = Digest::from_bytes(&child_bytes);
+        let child = Digest::hash_bytes(&child_bytes);
         let index_bytes = format!(r#"{{"manifests":[{{"digest":"{child}"}}]}}"#).into_bytes();
-        let index = Digest::from_bytes(&index_bytes);
+        let index = Digest::hash_bytes(&index_bytes);
 
         store.put_bytes(&index, &index_bytes).await?;
         store.put_bytes(&child, &child_bytes).await?;
@@ -185,9 +184,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_bad_manifest_removes_nothing() -> Result<()> {
-        let store = Store::new(Arc::new(InMemory::new()));
+        let store = Store::new(InMemory::new());
         let bad_bytes = b"not json";
-        let bad = Digest::from_bytes(bad_bytes);
+        let bad = Digest::hash_bytes(bad_bytes);
         store.put_bytes(&bad, bad_bytes).await?;
 
         let result = remove_unreachable(&store, &[record(bad.clone(), Vec::new())]).await;

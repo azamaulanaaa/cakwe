@@ -158,7 +158,7 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
 
     let store: Error = StoreError::InvalidName("bad/name".to_owned()).into();
     assert!(
-        matches!(store, Error::Host(HostError::Store(_))),
+        matches!(store, Error::Host(HostError::StoreObject(_))),
         "the store error must stay in the host group, got {store:?}"
     );
     assert_eq!(store.code(), "core.store", "the store code differs");
@@ -213,8 +213,8 @@ fn digest_resolves_at_the_crate_root() -> Result<(), Box<dyn std::error::Error>>
     let digest = Digest::parse(&text)?;
     assert_eq!(digest.to_string(), text, "the digest text differs");
     assert_eq!(
-        Digest::from_bytes(b"cakwe"),
-        Digest::from_bytes(b"cakwe"),
+        Digest::hash_bytes(b"cakwe"),
+        Digest::hash_bytes(b"cakwe"),
         "one input must give one digest"
     );
     Ok(())

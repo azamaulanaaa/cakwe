@@ -204,7 +204,7 @@ pub use cakwe_platform::{
     Architecture, Binfmt, Error as WorkloadError, Execution, Os, Platform, PlatformError,
 };
 pub use cakwe_progress::{Progress, ProgressEvent, ProgressSink};
-pub use cakwe_store::{Digest, Error as StoreError, Reader, Store, Writer};
+pub use cakwe_store::{Digest, DigestError, Reader, Store, StoreError, Writer};
 pub use cakwe_vm::{Error as VmError, VmState, is_worker, worker_main};
 pub use error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 pub use host::HostInfo;

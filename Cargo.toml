@@ -15,6 +15,7 @@ members = ["crates/*"]
 
 [workspace.dependencies]
 cakwe-ext4 = { path = "crates/cakwe-ext4" }
+cakwe-store = { path = "crates/cakwe-store" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

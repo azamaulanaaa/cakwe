@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::sync::Arc;
 
 use anyhow::Result;
 use cakwe_disk::{Ext4Disk, MIN_IMAGE_SIZE, StoredDisk, convert, create_job};
@@ -55,7 +54,7 @@ async fn converts_and_stores_a_disk() -> Result<()> {
     assert_eq!(qcow.size(), MIN_IMAGE_SIZE);
     assert_qcow2(&qcow_path)?;
 
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let stored = StoredDisk::store(store.clone(), &qcow, workdir.path()).await?;
     assert!(store.has(stored.digest()).await?);
     assert_eq!(stored.size(), MIN_IMAGE_SIZE);

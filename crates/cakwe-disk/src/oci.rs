@@ -222,7 +222,7 @@ impl OciLayers {
                     std::io::copy(&mut data, &mut file)?;
                     file.sync_all()?;
 
-                    let actual = Digest::from_reader(std::fs::File::open(&path)?)?;
+                    let actual = Digest::hash_reader(std::fs::File::open(&path)?)?;
                     if actual != digest {
                         return Err(Error::LayerDigest {
                             expected: digest.clone(),
@@ -356,7 +356,7 @@ pub fn files_layer(files: &[LayerFile<'_>]) -> Result<(Digest, Vec<u8>)> {
         builder.finish()?;
     }
 
-    let digest = Digest::from_reader(archive.as_slice())?;
+    let digest = Digest::hash_reader(archive.as_slice())?;
     Ok((digest, archive))
 }
 
@@ -470,7 +470,7 @@ mod tests {
 
         assert_eq!(first.0, second.0);
         assert_eq!(first.1, second.1);
-        assert_eq!(first.0, Digest::from_reader(first.1.as_slice())?);
+        assert_eq!(first.0, Digest::hash_reader(first.1.as_slice())?);
         Ok(())
     }
 

@@ -38,7 +38,11 @@ pub enum Error {
 
     /// The object store returned an error.
     #[error("the object store returned an error: {0}")]
-    Store(#[from] cakwe_store::Error),
+    Store(#[from] cakwe_store::StoreError),
+
+    /// A digest operation returned an error.
+    #[error("the object store returned an error: {0}")]
+    Digest(#[from] cakwe_store::DigestError),
 
     /// The image manifest is not valid JSON.
     #[error("the image manifest is not valid JSON: {0}")]
@@ -83,6 +87,7 @@ impl Error {
             Self::NestedIndex { .. } => "image.nested_index",
             Self::Registry(_) => "image.registry",
             Self::Store(_) => "image.store",
+            Self::Digest(_) => "image.digest",
             Self::ManifestJson(_) => "image.manifest_json",
             Self::ConfigJson(_) => "image.config_json",
             Self::Stream(_) => "image.stream",
@@ -137,7 +142,10 @@ mod tests {
             Error::Registry(Box::new(
                 oci_client::errors::OciDistributionError::GenericError(None),
             )),
-            Error::Store(store),
+            Error::Store(cakwe_store::StoreError::NotFound {
+                key: "key".to_owned(),
+            }),
+            Error::Digest(store),
             Error::ManifestJson(json_error()?),
             Error::ConfigJson(json_error()?),
             Error::Stream(std::io::Error::other("test failure")),

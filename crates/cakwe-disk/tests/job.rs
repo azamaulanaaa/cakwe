@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::sync::Arc;
 
 use anyhow::Result;
 use cakwe_disk::{DiskBuilder, JobDiskBuilder};
@@ -41,9 +40,9 @@ fn assert_qcow2(path: &std::path::Path) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn creates_a_writable_job_overlay() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let layer = layer_tar("etc/hostname", b"alpine")?;
-    let digest = Digest::from_bytes(&layer);
+    let digest = Digest::hash_bytes(&layer);
 
     let base = DiskBuilder::new(store)
         .layer(Cursor::new(layer), digest)

@@ -197,7 +197,7 @@ impl ImageRecord {
         material.extend_from_slice(self.reference.as_bytes());
         material.push(0);
         material.extend_from_slice(platform.as_bytes());
-        let hash = Digest::from_bytes(material);
+        let hash = Digest::hash_bytes(material);
         format!("{PREFIX}{}", hash.hex())
     }
 
@@ -282,7 +282,7 @@ mod tests {
     use super::*;
 
     fn digest(byte: u8) -> Digest {
-        Digest::from_bytes([byte])
+        Digest::hash_bytes([byte])
     }
 
     fn record() -> ImageRecord {

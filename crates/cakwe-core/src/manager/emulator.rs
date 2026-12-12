@@ -315,7 +315,6 @@ fn read_u64(bytes: &[u8], offset: usize, little: bool) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
 
     use super::{BinfmtRegistration, Emulator, guest_path, hex, resolve_with, validate_elf};
     use cakwe_platform::{Execution, Platform};
@@ -404,7 +403,7 @@ mod tests {
         let Some(machine) = super::expected_machine() else {
             return Ok(());
         };
-        let store = Store::new(Arc::new(InMemory::new()));
+        let store = Store::new(InMemory::new());
         let platform = if Platform::guest() == Platform::linux_amd64() {
             Platform::linux_arm64()
         } else {

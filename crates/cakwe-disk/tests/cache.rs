@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::sync::Arc;
 
 use anyhow::Result;
 use cakwe_disk::{DiskCache, GROUP_ALIGN, MIN_IMAGE_SIZE};
@@ -24,7 +23,7 @@ fn assert_qcow2(path: &std::path::Path) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn creates_loads_and_deletes() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let workdir = tempfile::tempdir()?;
     let path = workdir.path().join("cache.qcow2");
     let size = 2 * GROUP_ALIGN;
@@ -57,7 +56,7 @@ async fn creates_loads_and_deletes() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn defaults_to_the_minimum_size() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let workdir = tempfile::tempdir()?;
     let path = workdir.path().join("cache.qcow2");
 
@@ -70,7 +69,7 @@ async fn defaults_to_the_minimum_size() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_an_unaligned_size() -> Result<()> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let workdir = tempfile::tempdir()?;
     let path = workdir.path().join("cache.qcow2");
 

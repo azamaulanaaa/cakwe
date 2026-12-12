@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cakwe_image::{ImageBuilder, Store};
@@ -45,7 +44,7 @@ impl Drop for TempDir {
 #[tokio::test]
 #[ignore = "requires network access to a registry"]
 async fn pulls_alpine_into_the_store() -> Result<(), Box<dyn std::error::Error>> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let image = ImageBuilder::new("alpine:3.20", store.clone())?
         .pull()
         .await?;
@@ -71,7 +70,7 @@ async fn pulls_alpine_into_the_store() -> Result<(), Box<dyn std::error::Error>>
 async fn pulls_into_a_local_store() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDir::new()?;
     let local = LocalFileSystem::new_with_prefix(directory.path())?;
-    let store = Store::new(Arc::new(local));
+    let store = Store::new(local);
     let image = ImageBuilder::new("alpine:3.20", store)?.pull().await?;
     let metadata = image.metadata();
 
@@ -86,7 +85,7 @@ async fn pulls_into_a_local_store() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 #[ignore = "requires network access to a registry"]
 async fn pulls_the_same_image_twice() -> Result<(), Box<dyn std::error::Error>> {
-    let store = Store::new(Arc::new(InMemory::new()));
+    let store = Store::new(InMemory::new());
     let first = ImageBuilder::new("alpine:3.20", store.clone())?
         .pull()
         .await?;

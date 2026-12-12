@@ -23,11 +23,11 @@ async fn resolves_alpine_for_linux_amd64() -> Result<(), Box<dyn std::error::Err
     assert!(!metadata.layers.is_empty());
     assert!(metadata.layers.iter().all(|layer| layer.size > 0));
     assert_eq!(
-        Digest::from_bytes(&resolved.manifest_bytes),
+        Digest::hash_bytes(&resolved.manifest_bytes),
         metadata.manifest_digest
     );
     assert_eq!(
-        Digest::from_bytes(&resolved.config_bytes),
+        Digest::hash_bytes(&resolved.config_bytes),
         metadata.config_digest
     );
     Ok(())
