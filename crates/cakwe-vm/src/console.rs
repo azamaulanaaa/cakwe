@@ -31,24 +31,32 @@ impl Console {
     }
 
     /// Set the stdout destination.
-    pub fn stdout(mut self, output: ConsoleOutput) -> Self {
+    pub fn stdout(&mut self, output: ConsoleOutput) -> &mut Self {
         self.stdout = output;
         self
     }
 
     /// Set the stderr destination.
-    pub fn stderr(mut self, output: ConsoleOutput) -> Self {
+    pub fn stderr(&mut self, output: ConsoleOutput) -> &mut Self {
         self.stderr = output;
         self
     }
 
     /// Return the stdout destination.
+    #[must_use]
     pub fn stdout_output(&self) -> &ConsoleOutput {
         &self.stdout
     }
 
     /// Return the stderr destination.
+    #[must_use]
     pub fn stderr_output(&self) -> &ConsoleOutput {
         &self.stderr
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<Console>();
+    assert_send_sync::<ConsoleOutput>();
+};

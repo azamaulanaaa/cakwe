@@ -13,22 +13,24 @@
 //!
 //! ```no_run
 //! # #[cfg(unix)]
-//! # fn example() -> Result<(), cakwe_vm::Error> {
+//! # fn example() -> Result<(), cakwe_vm::VmError> {
 //! use std::os::fd::AsFd;
 //! use std::time::Duration;
 //!
 //! use cakwe_vm::{Control, ExecRequest, VmBuilder};
 //!
 //! let socket = std::path::PathBuf::from("/tmp/cakwe.sock");
-//! let vm = VmBuilder::new("/work/job.qcow2")
+//! let mut builder = VmBuilder::new("/work/job.qcow2");
+//! builder
 //!     .control(Control::unix_socket(socket))
 //!     .vcpus(2)
 //!     .memory_mib(2048)
-//!     .control_timeout(Duration::from_secs(30))
-//!     .start()?;
+//!     .control_timeout(Duration::from_secs(30));
+//! let vm = builder.start()?;
 //!
 //! // The first argument is `argv[0]`; without one, the program path is used.
-//! let request = ExecRequest::new("/bin/echo").arg("echo").arg("hello");
+//! let mut request = ExecRequest::new("/bin/echo");
+//! request.arg("echo").arg("hello");
 //! let stdout = std::io::stdout();
 //! let stderr = std::io::stderr();
 //! let mut process = vm.exec(&request, None, stdout.as_fd(), stderr.as_fd())?;
@@ -38,7 +40,7 @@
 //! # Ok(())
 //! # }
 //! # #[cfg(not(unix))]
-//! # fn example() -> Result<(), cakwe_vm::Error> { Ok(()) }
+//! # fn example() -> Result<(), cakwe_vm::VmError> { Ok(()) }
 //! ```
 //!
 //! # Control endpoint
@@ -103,7 +105,7 @@
 //!
 //! The worker keeps running until it is stopped. If the guest never exposes
 //! the control socket, it keeps running until the idle command exits. Set
-//! [`VmConfig::idle`] to a bounded command when the caller needs a watchdog.
+//! [`VmBuilder::idle`] to a bounded command when the caller needs a watchdog.
 //!
 //! # Requirements
 //!
@@ -140,36 +142,37 @@ pub const LIBKRUNFW_PLATFORM_STATUS: &str = match option_env!("CAKWE_LIBKRUNFW_P
     None => "unknown",
 };
 
-pub mod config;
-pub mod console;
-pub mod control;
-pub mod disk;
-pub mod error;
-pub mod exec;
+pub(crate) mod config;
+pub(crate) mod console;
+pub(crate) mod control;
+pub(crate) mod disk;
+pub(crate) mod exec;
 mod network_proxy;
-pub mod state;
+pub(crate) mod state;
 #[cfg(windows)]
 mod suspend;
-pub mod vm;
+pub(crate) mod vm;
 #[cfg(windows)]
-pub mod winclient;
-pub mod worker;
+pub(crate) mod winclient;
+pub(crate) mod worker;
 
+pub use config::ConfigError;
 pub use config::{Network, VmBuilder, VmConfig};
 pub use console::{Console, ConsoleOutput};
 pub use control::Control;
 pub use disk::DiskAttachment;
-pub use error::{Error, Result};
 pub use exec::{ExecRequest, OutputSink, OutputStream, WindowSize};
 #[cfg(unix)]
 pub use krun_init_blob::ControlError as ControllerError;
 #[cfg(unix)]
 pub use krun_init_blob::Controller;
+pub use network_proxy::NetworkProxyError;
 pub use state::VmState;
 pub use vm::{
     CaptureOptions, ExecCapture, GuestExit, GuestProcess, Signaler, Vm, WaitOptions,
     exec_capture_with, exec_capture_with_output, run,
 };
+pub use vm::{Result, VmError, WorkerError};
 #[cfg(windows)]
 pub use winclient::ControlError as ControllerError;
 #[cfg(windows)]

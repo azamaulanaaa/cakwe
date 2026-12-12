@@ -10,7 +10,7 @@ use cakwe_core::{
     Architecture, Binfmt, Digest, DiskError, Error, Execution, GuestError, HostError, ImageError,
     InputError, JoinError, JsonError, MIN_IMAGE_SIZE, Os, Platform, PlatformError, Progress,
     ProgressEvent, ProgressSink, Reader, ResourceError, SizeError, SnapshotError, Store,
-    StoreError, VmError, VmState, WorkloadError, Writer, is_worker, spool_dir,
+    StoreError, VmError, VmState, WorkerError, WorkloadError, Writer, is_worker, spool_dir,
     spool_dir_with_progress, worker_main,
 };
 
@@ -48,7 +48,7 @@ fn dependency_names_resolve_at_the_crate_root() {
     let _: Option<PlatformError> = None;
     let _: Option<Box<dyn ProgressSink>> = None;
     let _: fn() -> bool = is_worker;
-    let _: fn() -> std::result::Result<(), VmError> = worker_main;
+    let _: fn() -> std::result::Result<(), WorkerError> = worker_main;
     let _: fn(&Path, &Path) -> std::result::Result<(), SnapshotError> = spool_dir;
     let _: fn(&Path, &Path, &str, &Progress) -> std::result::Result<(), SnapshotError> =
         spool_dir_with_progress;
@@ -142,12 +142,15 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
     );
     assert_eq!(image.code(), "core.image", "the image code differs");
 
-    let vm: Error = VmError::InvalidState {
+    let vm: Error = VmError::Worker(WorkerError::InvalidState {
         expected: "running",
         actual: VmState::Running,
-    }
+    })
     .into();
-    if let Error::Host(HostError::Vm(VmError::InvalidState { actual, .. })) = &vm {
+    if let Error::Host(HostError::Vm(VmError::Worker(WorkerError::InvalidState {
+        actual, ..
+    }))) = &vm
+    {
         assert_eq!(*actual, VmState::Running, "the VM state differs");
     } else {
         assert!(

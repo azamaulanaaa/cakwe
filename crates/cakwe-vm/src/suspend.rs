@@ -16,7 +16,7 @@
 
 use std::ffi::c_void;
 
-use crate::error::{Error, Result};
+use crate::network_proxy::{NetworkProxyError, Result};
 
 // SAFETY: each function takes one open process handle. The caller
 // keeps the owning child alive for the whole call.
@@ -32,7 +32,7 @@ unsafe extern "system" {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::Io`] when the suspend call fails.
+/// Returns [`crate::NetworkProxyError::Io`] when the suspend call fails.
 pub(crate) fn suspend_process(handle: *mut c_void) -> Result<()> {
     // SAFETY: the caller passes the open handle of its own spawned child.
     // The child guard owns the process and keeps the handle open for
@@ -46,7 +46,7 @@ pub(crate) fn suspend_process(handle: *mut c_void) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::Io`] when the resume call fails.
+/// Returns [`crate::NetworkProxyError::Io`] when the resume call fails.
 pub(crate) fn resume_process(handle: *mut c_void) -> Result<()> {
     // SAFETY: the caller passes the open handle of its own spawned child.
     // The child guard owns the process and keeps the handle open for
@@ -59,7 +59,7 @@ pub(crate) fn resume_process(handle: *mut c_void) -> Result<()> {
 /// Return an error for one failed suspend status.
 fn error_for_status(status: i32, action: &str) -> Result<()> {
     if status < 0 {
-        return Err(Error::Io(std::io::Error::other(format!(
+        return Err(NetworkProxyError::Io(std::io::Error::other(format!(
             "the network proxy {action} call failed with status `{status:#010x}`"
         ))));
     }

@@ -13,7 +13,68 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::MAX_SOCKET_PATH_BYTES;
-use crate::error::{Error, Result};
+
+/// A result with [`NetworkProxyError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, NetworkProxyError>;
+
+/// An error from the guest network proxy.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum NetworkProxyError {
+    /// The guest network proxy binary is missing.
+    #[error("the guest network proxy `gvproxy` is missing")]
+    MissingNetworkProxy,
+    /// The guest network proxy could not start.
+    #[error("the guest network proxy could not start: {0}")]
+    NetworkProxySpawn(#[source] std::io::Error),
+    /// The guest network proxy exited before it was ready.
+    #[error("the guest network proxy exited before it was ready: {}", crate::vm::exit_status_text(.0))]
+    NetworkProxyExited(std::process::ExitStatus),
+    /// The guest network proxy did not become ready in time.
+    #[error("the guest network proxy did not become ready within {} ms", .0.as_millis())]
+    NetworkProxyStartupTimeout(Duration),
+    /// The network socket path is too long for the host socket address.
+    #[error("the network socket path `{0}` exceeds the host address limit")]
+    InvalidNetworkSocketPath(PathBuf),
+    /// A path is not valid UTF-8.
+    #[error("the path is not valid UTF-8: `{0}`")]
+    NonUtf8Path(PathBuf),
+    /// A file read or write failed.
+    #[error("the VM worker could not read or write a file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl NetworkProxyError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MissingNetworkProxy => "vm.missing_network_proxy",
+            Self::NetworkProxySpawn(_) => "vm.network_proxy_spawn",
+            Self::NetworkProxyExited(_) => "vm.network_proxy_exited",
+            Self::NetworkProxyStartupTimeout(_) => "vm.network_proxy_startup_timeout",
+            Self::InvalidNetworkSocketPath(_) => "vm.invalid_network_socket_path",
+            Self::NonUtf8Path(_) => "vm.non_utf8_path",
+            Self::Io(_) => "vm.io",
+        }
+    }
+
+    /// Return the process exit code for this error.
+    ///
+    /// The missing proxy and the long socket path use code 2. Other
+    /// errors use code 1.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::MissingNetworkProxy | Self::InvalidNetworkSocketPath(_) => 2,
+            Self::NetworkProxySpawn(_)
+            | Self::NetworkProxyExited(_)
+            | Self::NetworkProxyStartupTimeout(_)
+            | Self::NonUtf8Path(_)
+            | Self::Io(_) => 1,
+        }
+    }
+}
 
 /// The environment variable that names the network proxy binary.
 pub(crate) const PROXY_ENV: &str = "CAKWE_GVPROXY_BIN";
@@ -46,17 +107,17 @@ impl NetworkProxy {
     /// `gvproxy` on `PATH`. The binary is `gvproxy.exe` on Windows.
     /// # Errors
     ///
-    /// Returns [`crate::Error::MissingNetworkProxy`] when no binary exists.
-    /// Returns [`crate::Error::NetworkProxySpawn`] when the binary does not start.
-    /// Returns [`crate::Error::NetworkProxyExited`] when the binary exits first.
-    /// Returns [`crate::Error::NetworkProxyStartupTimeout`] when the socket does
+    /// Returns [`crate::NetworkProxyError::MissingNetworkProxy`] when no binary exists.
+    /// Returns [`crate::NetworkProxyError::NetworkProxySpawn`] when the binary does not start.
+    /// Returns [`crate::NetworkProxyError::NetworkProxyExited`] when the binary exits first.
+    /// Returns [`crate::NetworkProxyError::NetworkProxyStartupTimeout`] when the socket does
     /// not appear in time.
-    /// Returns [`crate::Error::NonUtf8Path`] when the socket path is not UTF-8.
-    /// Returns [`crate::Error::InvalidNetworkSocketPath`] when the socket
+    /// Returns [`crate::NetworkProxyError::NonUtf8Path`] when the socket path is not UTF-8.
+    /// Returns [`crate::NetworkProxyError::InvalidNetworkSocketPath`] when the socket
     /// path exceeds the host socket address limit.
-    /// Returns [`crate::Error::Io`] when the temporary directory cannot be
-    /// created. Returns [`crate::Error::Io`] when no loopback port can be bound.
-    /// Returns [`crate::Error::Io`] when the proxy status cannot be read.
+    /// Returns [`crate::NetworkProxyError::Io`] when the temporary directory cannot be
+    /// created. Returns [`crate::NetworkProxyError::Io`] when no loopback port can be bound.
+    /// Returns [`crate::NetworkProxyError::Io`] when the proxy status cannot be read.
     pub(crate) fn spawn(binary: Option<&Path>) -> Result<Self> {
         let binary = resolve_binary(binary)?;
         let directory = tempfile::tempdir()?;
@@ -79,7 +140,7 @@ impl NetworkProxy {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(Error::NetworkProxySpawn)?;
+            .map_err(NetworkProxyError::NetworkProxySpawn)?;
         wait_ready(&mut child, &socket_path)?;
         Ok(Self {
             child,
@@ -100,7 +161,7 @@ impl NetworkProxy {
     /// buffer. The buffer is bounded by the host socket limit.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when the freeze call fails.
+    /// Returns [`crate::NetworkProxyError::Io`] when the freeze call fails.
     pub(crate) fn freeze(&self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -114,7 +175,10 @@ impl NetworkProxy {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            Ok(())
+            Err(NetworkProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "freezing the network proxy is not supported on this platform",
+            )))
         }
     }
 
@@ -123,7 +187,7 @@ impl NetworkProxy {
     /// Frames queued during the freeze cross the proxy again.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when the resume call fails.
+    /// Returns [`crate::NetworkProxyError::Io`] when the resume call fails.
     pub(crate) fn resume(&self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -137,7 +201,10 @@ impl NetworkProxy {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            Ok(())
+            Err(NetworkProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "resuming the network proxy is not supported on this platform",
+            )))
         }
     }
 }
@@ -146,11 +213,11 @@ impl NetworkProxy {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::Io`] when the signal fails.
+/// Returns [`crate::NetworkProxyError::Io`] when the signal fails.
 #[cfg(unix)]
 fn signal_process(pid: u32, signal: nix::sys::signal::Signal, action: &str) -> Result<()> {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal).map_err(|error| {
-        Error::Io(std::io::Error::other(format!(
+        NetworkProxyError::Io(std::io::Error::other(format!(
             "the network proxy {action} signal failed: {error}"
         )))
     })
@@ -169,7 +236,7 @@ impl Drop for NetworkProxy {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::MissingNetworkProxy`] when no candidate is a file.
+/// Returns [`crate::NetworkProxyError::MissingNetworkProxy`] when no candidate is a file.
 fn resolve_binary(binary: Option<&Path>) -> Result<PathBuf> {
     // An explicit path is authoritative. A wrong path must fail at once
     // instead of silently spawning a different proxy binary.
@@ -177,14 +244,14 @@ fn resolve_binary(binary: Option<&Path>) -> Result<PathBuf> {
         return path
             .is_file()
             .then(|| path.to_path_buf())
-            .ok_or(Error::MissingNetworkProxy);
+            .ok_or(NetworkProxyError::MissingNetworkProxy);
     }
     if let Some(path) = std::env::var_os(PROXY_ENV) {
         let path = PathBuf::from(path);
         return path
             .is_file()
             .then_some(path)
-            .ok_or(Error::MissingNetworkProxy);
+            .ok_or(NetworkProxyError::MissingNetworkProxy);
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&paths) {
@@ -194,7 +261,7 @@ fn resolve_binary(binary: Option<&Path>) -> Result<PathBuf> {
             }
         }
     }
-    Err(Error::MissingNetworkProxy)
+    Err(NetworkProxyError::MissingNetworkProxy)
 }
 
 /// Return one free TCP port on the loopback address.
@@ -214,9 +281,9 @@ fn free_port() -> Result<u16> {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::NetworkProxyExited`] when the proxy exits first.
-/// Returns [`crate::Error::NetworkProxyStartupTimeout`] after [`READY_TIMEOUT`].
-/// Returns [`crate::Error::Io`] when the proxy status cannot be read.
+/// Returns [`crate::NetworkProxyError::NetworkProxyExited`] when the proxy exits first.
+/// Returns [`crate::NetworkProxyError::NetworkProxyStartupTimeout`] after [`READY_TIMEOUT`].
+/// Returns [`crate::NetworkProxyError::Io`] when the proxy status cannot be read.
 fn wait_ready(child: &mut Child, socket: &Path) -> Result<()> {
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
@@ -224,12 +291,12 @@ fn wait_ready(child: &mut Child, socket: &Path) -> Result<()> {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            return Err(Error::NetworkProxyExited(status));
+            return Err(NetworkProxyError::NetworkProxyExited(status));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::NetworkProxyStartupTimeout(READY_TIMEOUT));
+            return Err(NetworkProxyError::NetworkProxyStartupTimeout(READY_TIMEOUT));
         }
         std::thread::sleep(READY_POLL);
     }
@@ -239,15 +306,17 @@ fn wait_ready(child: &mut Child, socket: &Path) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error::NonUtf8Path`] when the socket path is not UTF-8.
-/// Returns [`crate::Error::InvalidNetworkSocketPath`] when the path is
+/// Returns [`crate::NetworkProxyError::NonUtf8Path`] when the socket path is not UTF-8.
+/// Returns [`crate::NetworkProxyError::InvalidNetworkSocketPath`] when the path is
 /// longer than [`MAX_SOCKET_PATH_BYTES`] bytes.
 fn validate_socket_path(path: &Path) -> Result<&str> {
     let text = path
         .to_str()
-        .ok_or_else(|| Error::NonUtf8Path(path.to_path_buf()))?;
+        .ok_or_else(|| NetworkProxyError::NonUtf8Path(path.to_path_buf()))?;
     if text.len() > MAX_SOCKET_PATH_BYTES {
-        return Err(Error::InvalidNetworkSocketPath(path.to_path_buf()));
+        return Err(NetworkProxyError::InvalidNetworkSocketPath(
+            path.to_path_buf(),
+        ));
     }
     Ok(text)
 }
@@ -325,5 +394,98 @@ mod tests {
             .ok_or("the long path must fail")?;
         assert_eq!(error.code(), "vm.invalid_network_socket_path");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use std::collections::BTreeSet;
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::time::Duration;
+
+    use super::NetworkProxyError;
+
+    fn exited_status() -> Result<ExitStatus, Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .arg("/C")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(child.wait()?)
+    }
+
+    fn all_errors() -> Result<Vec<NetworkProxyError>, Box<dyn std::error::Error>> {
+        Ok(vec![
+            NetworkProxyError::MissingNetworkProxy,
+            NetworkProxyError::NetworkProxySpawn(std::io::Error::other("test failure")),
+            NetworkProxyError::NetworkProxyExited(exited_status()?),
+            NetworkProxyError::NetworkProxyStartupTimeout(Duration::from_secs(1)),
+            NetworkProxyError::InvalidNetworkSocketPath(std::path::PathBuf::from("net.sock")),
+            NetworkProxyError::NonUtf8Path(std::path::PathBuf::from("path")),
+            NetworkProxyError::Io(std::io::Error::other("test failure")),
+        ])
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<NetworkProxyError>();
+    }
+
+    #[test]
+    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let errors = all_errors()?;
+        assert_eq!(errors.len(), 7);
+        let codes: BTreeSet<_> = errors.iter().map(NetworkProxyError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon_or_trailing_period() -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_network_socket_path_states_the_limit() {
+        let error = NetworkProxyError::InvalidNetworkSocketPath(std::path::PathBuf::from(
+            "/very/long/net.sock",
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the network socket path `/very/long/net.sock` exceeds the host address limit"
+        );
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn network_proxy_startup_timeout_states_the_duration() {
+        let error = NetworkProxyError::NetworkProxyStartupTimeout(Duration::from_millis(30));
+        assert_eq!(
+            error.to_string(),
+            "the guest network proxy did not become ready within 30 ms"
+        );
     }
 }

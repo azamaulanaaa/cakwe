@@ -99,7 +99,11 @@ pub(crate) async fn attach(
 pub(crate) fn disks(snapshots: &[AttachedSnapshot]) -> Vec<DiskAttachment> {
     snapshots
         .iter()
-        .map(|snapshot| DiskAttachment::new(&snapshot.id, &snapshot.path).read_write())
+        .map(|snapshot| {
+            let mut disk = DiskAttachment::new(&snapshot.id, &snapshot.path);
+            disk.read_write();
+            disk
+        })
         .collect()
 }
 

@@ -42,7 +42,7 @@ pub struct WindowSize {
 /// Describes a process to start in the guest.
 ///
 /// The first argument is `argv[0]`; without one, the program path is used.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ExecRequest {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
@@ -53,6 +53,30 @@ pub struct ExecRequest {
     pub(crate) additional_gids: Vec<u32>,
     pub(crate) umask: Option<u32>,
     pub(crate) tty: Option<WindowSize>,
+}
+
+impl std::fmt::Debug for ExecRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExecRequest")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field(
+                "env_keys",
+                &self
+                    .env
+                    .iter()
+                    .map(|entry| entry.split('=').next().unwrap_or_default())
+                    .collect::<Vec<_>>(),
+            )
+            .field("cwd", &self.cwd)
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .field("additional_gids", &self.additional_gids)
+            .field("umask", &self.umask)
+            .field("tty", &self.tty)
+            .finish()
+    }
 }
 
 impl ExecRequest {
@@ -67,50 +91,50 @@ impl ExecRequest {
 
     /// Append an argument. The first one is `argv[0]`; without any, the
     /// program path is used.
-    pub fn arg(mut self, arg: &str) -> Self {
+    pub fn arg(&mut self, arg: &str) -> &mut Self {
         self.args.push(arg.to_owned());
         self
     }
 
     /// Append an environment variable (`"KEY=value"`). The process gets
     /// exactly the variables given here.
-    pub fn env_var(mut self, var: &str) -> Self {
+    pub fn env_var(&mut self, var: &str) -> &mut Self {
         self.env.push(var.to_owned());
         self
     }
 
     /// Set the working directory.
-    pub fn cwd(mut self, dir: &str) -> Self {
+    pub fn cwd(&mut self, dir: &str) -> &mut Self {
         self.cwd = Some(dir.to_owned());
         self
     }
 
     /// Set the user id the process runs as in the guest.
-    pub fn uid(mut self, uid: u32) -> Self {
+    pub fn uid(&mut self, uid: u32) -> &mut Self {
         self.uid = Some(uid);
         self
     }
 
     /// Set the group id the process runs as in the guest.
-    pub fn gid(mut self, gid: u32) -> Self {
+    pub fn gid(&mut self, gid: u32) -> &mut Self {
         self.gid = Some(gid);
         self
     }
 
     /// Append a supplementary group.
-    pub fn additional_gid(mut self, gid: u32) -> Self {
+    pub fn additional_gid(&mut self, gid: u32) -> &mut Self {
         self.additional_gids.push(gid);
         self
     }
 
     /// Set the process umask in the guest.
-    pub fn umask(mut self, umask: u32) -> Self {
+    pub fn umask(&mut self, umask: u32) -> &mut Self {
         self.umask = Some(umask);
         self
     }
 
     /// Give the process a pseudo-terminal of this size instead of pipes.
-    pub fn window_size(mut self, rows: u16, cols: u16) -> Self {
+    pub fn window_size(&mut self, rows: u16, cols: u16) -> &mut Self {
         self.tty = Some(WindowSize { rows, cols });
         self
     }
@@ -170,13 +194,18 @@ impl ExecRequest {
     }
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<ExecRequest>();
+};
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn builder_keeps_program_first_and_fields_in_order() {
-        let request = ExecRequest::new("/bin/echo")
+        let mut request = ExecRequest::new("/bin/echo");
+        request
             .arg("echo")
             .arg("hello")
             .env_var("A=1")
@@ -192,7 +221,8 @@ mod tests {
 
     #[test]
     fn builder_accepts_identity_fields() {
-        let request = ExecRequest::new("/bin/id")
+        let mut request = ExecRequest::new("/bin/id");
+        request
             .arg("id")
             .uid(1000)
             .gid(100)
@@ -206,5 +236,25 @@ mod tests {
         assert_eq!(request.additional_gids, [10, 20]);
         assert_eq!(request.umask, Some(0o22));
         assert_eq!(request.tty, Some(WindowSize { rows: 24, cols: 80 }));
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::ExecRequest;
+
+    #[test]
+    fn debug_output_redacts_environment_values() {
+        let mut request = ExecRequest::new("/bin/echo");
+        request.env_var("TOKEN=super-secret-value");
+        let text = format!("{request:?}");
+        assert!(
+            !text.contains("super-secret-value"),
+            "the debug output must not contain the secret: {text}"
+        );
+        assert!(
+            text.contains("TOKEN"),
+            "the debug output keeps the key: {text}"
+        );
     }
 }

@@ -5,6 +5,8 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +15,231 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use krun_init_blob::Process;
 
-use crate::config::{VmBuilder, VmConfig};
+use crate::config::{ConfigError, VmBuilder, VmConfig};
 use crate::console::ConsoleOutput;
 use crate::control::Control;
-use crate::error::{Error, Result};
+
+/// A result with [`VmError`] as the error type.
+pub type Result<T> = std::result::Result<T, VmError>;
+
+/// An error from booting or controlling a VM.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum VmError {
+    /// The configuration stage returned an error.
+    #[error(transparent)]
+    Config(#[from] crate::config::ConfigError),
+
+    /// The worker stage returned an error.
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
+
+    /// The network proxy stage returned an error.
+    #[error(transparent)]
+    NetworkProxy(#[from] crate::network_proxy::NetworkProxyError),
+
+    /// I/O failed.
+    #[error("the VM worker could not read or write a file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl VmError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Config(error) => error.code(),
+            Self::Worker(error) => error.code(),
+            Self::NetworkProxy(error) => error.code(),
+            Self::Io(_) => "vm.io",
+        }
+    }
+
+    /// Return the process exit code for this error.
+    ///
+    /// Configuration errors use code 2. Other errors use code 1.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Config(error) => error.exit_code(),
+            Self::Worker(error) => error.exit_code(),
+            Self::NetworkProxy(error) => error.exit_code(),
+            Self::Io(_) => 1,
+        }
+    }
+}
+
+/// An error from the worker lifecycle.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WorkerError {
+    /// The worker standard input is unavailable.
+    #[error("the worker standard input is unavailable")]
+    MissingWorkerStdin,
+    /// The worker configuration path is missing.
+    #[error("the worker configuration path is missing")]
+    MissingWorkerConfig,
+    /// The VM configuration failed validation.
+    #[error(transparent)]
+    Validation(#[from] crate::config::ConfigError),
+    /// The worker configuration could not be serialized or parsed.
+    #[error("the VM worker configuration is not valid JSON: {0}")]
+    Config(#[from] serde_json::Error),
+    /// The VM worker could not start.
+    #[error("the VM worker could not start: {0}")]
+    WorkerSpawn(#[source] std::io::Error),
+    /// The guest process signal pipe failed.
+    #[error("the guest process signal pipe returned an error: {0}")]
+    SignalWrite(#[source] std::io::Error),
+    /// The signal number does not fit in the control protocol.
+    #[error("the signal number {0} is outside the range 0 to 255")]
+    InvalidSignal(i32),
+    /// The caller already waited for the guest process.
+    #[error("the caller already waited for the guest process")]
+    AlreadyWaited,
+    /// The guest process wait task ended before it sent a status.
+    #[error("the guest process wait task ended before it reported a status: {0}")]
+    WaitTaskEnded(#[source] std::sync::mpsc::RecvError),
+    /// The worker failed while preparing the VM.
+    #[error("the VM worker failed during startup with `{code}`: {message}")]
+    WorkerStartup {
+        /// The stable code from the worker error.
+        code: String,
+        /// The worker error message.
+        message: String,
+    },
+    /// The worker exited before it reported a startup status.
+    #[error("the VM worker exited before it reported that it was ready: {}", exit_status_text(.0))]
+    WorkerExitedBeforeStart(ExitStatus),
+    /// The worker did not report a startup status in time.
+    #[error("the VM worker did not report that it was ready within {} ms", .0.as_millis())]
+    StartupTimeout(Duration),
+    /// The worker exited unsuccessfully.
+    #[error("the VM worker exited with {}", exit_status_text(.0))]
+    WorkerExit(ExitStatus),
+    /// The libkrun VM failed.
+    #[error("libkrun returned an error: {0}")]
+    Krun(#[from] krun::VmmError),
+    /// The guest init configuration failed.
+    #[error("the guest init configuration returned an error: {0}")]
+    Init(#[from] krun_init_blob::ConfigError),
+    /// The guest init overlay failed.
+    #[error("the guest init overlay returned an error: {0}")]
+    Apply(#[from] krun_init_blob::ApplyError),
+    /// The guest control channel failed.
+    #[cfg(unix)]
+    #[error("the guest control channel returned an error: {0}")]
+    Control(#[from] krun_init_blob::ControlError),
+    /// The guest control channel failed.
+    #[cfg(windows)]
+    #[error("the guest control channel returned an error: {0}")]
+    Control(#[from] crate::winclient::ControlError),
+    /// The VM is in the wrong state for this operation.
+    #[error("the VM is not in the required state: expected {expected}, found {actual}")]
+    InvalidState {
+        /// The state the operation requires.
+        expected: &'static str,
+        /// The current state.
+        actual: VmState,
+    },
+    /// I/O failed.
+    #[error("the VM worker could not read or write a file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl WorkerError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MissingWorkerStdin => "vm.missing_worker_stdin",
+            Self::MissingWorkerConfig => "vm.missing_worker_config",
+            Self::Validation(error) => error.code(),
+            Self::Config(_) => "vm.config",
+            Self::WorkerSpawn(_) => "vm.worker_spawn",
+            Self::SignalWrite(_) => "vm.signal_write",
+            Self::InvalidSignal(_) => "vm.invalid_signal",
+            Self::AlreadyWaited => "vm.already_waited",
+            Self::WaitTaskEnded(_) => "vm.wait_task_ended",
+            Self::WorkerStartup { .. } => "vm.worker_startup",
+            Self::WorkerExitedBeforeStart(_) => "vm.worker_exited_before_start",
+            Self::StartupTimeout(_) => "vm.startup_timeout",
+            Self::WorkerExit(_) => "vm.worker_exit",
+            Self::Krun(_) => "vm.krun",
+            Self::Init(_) => "vm.init",
+            Self::Apply(_) => "vm.apply",
+            Self::Control(_) => "vm.control",
+            Self::InvalidState { .. } => "vm.invalid_state",
+            Self::Io(_) => "vm.io",
+        }
+    }
+
+    /// Return the process exit code for this error.
+    ///
+    /// The missing worker input, the missing worker configuration,
+    /// and the worker configuration parse use code 2. Configuration
+    /// validation delegates to [`crate::ConfigError::exit_code`].
+    /// Other errors use code 1.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::MissingWorkerStdin | Self::MissingWorkerConfig | Self::Config(_) => 2,
+            Self::Validation(error) => error.exit_code(),
+            _ => 1,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<krun_init_blob::ControlError> for VmError {
+    fn from(error: krun_init_blob::ControlError) -> Self {
+        Self::Worker(WorkerError::Control(error))
+    }
+}
+
+#[cfg(windows)]
+impl From<crate::winclient::ControlError> for VmError {
+    fn from(error: crate::winclient::ControlError) -> Self {
+        Self::Worker(WorkerError::Control(error))
+    }
+}
+
+/// Format an exit status without Rust debug syntax.
+#[cfg(unix)]
+pub(crate) fn exit_status_text(status: &ExitStatus) -> String {
+    if let Some(signal) = status.signal() {
+        format!("signal {signal}")
+    } else if let Some(code) = status.code() {
+        format!("exit code {code}")
+    } else {
+        "an unknown status".to_owned()
+    }
+}
+
+/// Format an exit status without Rust debug syntax.
+///
+/// Windows has no signal termination for a child process handle in `std`,
+/// so only the exit code is reported.
+#[cfg(not(unix))]
+pub(crate) fn exit_status_text(status: &ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        format!("exit code {code}")
+    } else {
+        "an unknown status".to_owned()
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    const fn assert_send<T: Send + 'static + ?Sized>() {}
+    assert_send_sync::<VmError>();
+    assert_send_sync::<WorkerError>();
+    assert_send_sync::<Signaler>();
+    assert_send_sync::<GuestProcess>();
+    // Vm owns the worker child process handle. A child handle is Send
+    // but not Sync.
+    assert_send::<Vm>();
+};
 use crate::exec::{ExecRequest, OutputSink, OutputStream};
 use crate::state::VmState;
 use crate::worker::{CONFIG_ENV, STATUS_ENV, WORKER_ENV};
@@ -38,6 +261,9 @@ const STARTUP_POLL: Duration = Duration::from_millis(2);
 /// deadline and the cancel flag. Short sleeps keep cancellation
 /// prompt without busy-waiting on the completion channel.
 const WAIT_POLL: Duration = Duration::from_millis(50);
+
+/// How long the shutdown loop sleeps between worker exit checks.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 
 /// A running job VM.
 ///
@@ -62,6 +288,12 @@ pub struct Vm {
     _network_proxy: Option<crate::network_proxy::NetworkProxy>,
 }
 
+impl std::fmt::Debug for Vm {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Vm").finish_non_exhaustive()
+    }
+}
+
 impl Vm {
     /// Start a supervised VM from `config`.
     ///
@@ -73,30 +305,30 @@ impl Vm {
     /// for the whole control timeout.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidVcpus`] when the vCPU count is zero.
-    /// Returns [`crate::Error::InvalidMemory`] when the memory is zero.
-    /// Returns [`crate::Error::EmptyIdle`] when the idle command is empty.
-    /// Returns [`crate::Error::InvalidTimeout`] when a timeout is too large.
-    /// Returns [`crate::Error::MissingRootDisk`] when the root disk is not a file.
-    /// Returns [`crate::Error::MissingDisk`] when an attached disk is not a file.
-    /// Returns [`crate::Error::DiskIdEmpty`] when a disk id is empty.
-    /// Returns [`crate::Error::DiskIdIsRoot`] when a disk id names the root disk.
-    /// Returns [`crate::Error::DuplicateDiskId`] when a disk id repeats.
-    /// Returns [`crate::Error::NonUtf8Path`] when a path is not valid UTF-8.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    /// Returns [`crate::Error::Config`] when the worker config cannot be written.
-    /// Returns [`crate::Error::WorkerSpawn`] when the worker cannot start.
-    /// Returns [`crate::Error::MissingWorkerStdin`] when worker stdin is unavailable.
-    /// Returns [`crate::Error::WorkerStartup`] when the worker reports a startup failure.
-    /// Returns [`crate::Error::WorkerExitedBeforeStart`] when the worker exits first.
-    /// Returns [`crate::Error::StartupTimeout`] when the worker stays silent.
-    /// Returns [`crate::Error::MissingNetworkProxy`] when guest networking is
+    /// Returns [`crate::ConfigError::InvalidVcpus`] when the vCPU count is zero.
+    /// Returns [`crate::ConfigError::InvalidMemory`] when the memory is zero.
+    /// Returns [`crate::ConfigError::EmptyIdle`] when the idle command is empty.
+    /// Returns [`crate::ConfigError::InvalidTimeout`] when a timeout is too large.
+    /// Returns [`crate::ConfigError::MissingRootDisk`] when the root disk is not a file.
+    /// Returns [`crate::ConfigError::MissingDisk`] when an attached disk is not a file.
+    /// Returns [`crate::ConfigError::DiskIdEmpty`] when a disk id is empty.
+    /// Returns [`crate::ConfigError::DiskIdIsRoot`] when a disk id names the root disk.
+    /// Returns [`crate::ConfigError::DuplicateDiskId`] when a disk id repeats.
+    /// Returns [`crate::ConfigError::NonUtf8Path`] when a path is not valid UTF-8.
+    /// Returns [`crate::VmError::Io`] when a file operation fails.
+    /// Returns [`crate::WorkerError::Config`] when the worker config cannot be written.
+    /// Returns [`crate::WorkerError::WorkerSpawn`] when the worker cannot start.
+    /// Returns [`crate::WorkerError::MissingWorkerStdin`] when worker stdin is unavailable.
+    /// Returns [`crate::WorkerError::WorkerStartup`] when the worker reports a startup failure.
+    /// Returns [`crate::WorkerError::WorkerExitedBeforeStart`] when the worker exits first.
+    /// Returns [`crate::WorkerError::StartupTimeout`] when the worker stays silent.
+    /// Returns [`crate::NetworkProxyError::MissingNetworkProxy`] when guest networking is
     /// enabled and no network proxy binary exists.
-    /// Returns [`crate::Error::InvalidNetworkSocketPath`] when the network proxy socket path exceeds the host address limit.
-    /// Returns [`crate::Error::NetworkProxySpawn`] when the network proxy binary does not start.
-    /// Returns [`crate::Error::NetworkProxyExited`] when the network proxy exits first.
-    /// Returns [`crate::Error::NetworkProxyStartupTimeout`] when the network proxy socket does not appear in time.
-    /// Returns [`crate::Error::Control`] when the control channel cannot open.
+    /// Returns [`crate::NetworkProxyError::InvalidNetworkSocketPath`] when the network proxy socket path exceeds the host address limit.
+    /// Returns [`crate::NetworkProxyError::NetworkProxySpawn`] when the network proxy binary does not start.
+    /// Returns [`crate::NetworkProxyError::NetworkProxyExited`] when the network proxy exits first.
+    /// Returns [`crate::NetworkProxyError::NetworkProxyStartupTimeout`] when the network proxy socket does not appear in time.
+    /// Returns [`crate::WorkerError::Control`] when the control channel cannot open.
     pub fn start(config: &VmConfig) -> Result<Self> {
         config.validate()?;
 
@@ -120,9 +352,9 @@ impl Vm {
         };
         let control_timeout = config.control_timeout;
         u32::try_from(control_timeout.as_millis())
-            .map_err(|_| Error::InvalidTimeout(control_timeout))?;
+            .map_err(|_| ConfigError::InvalidTimeout(control_timeout))?;
         let shutdown_timeout = config.shutdown_timeout;
-        let json = serde_json::to_vec(&config)?;
+        let json = serde_json::to_vec(&config).map_err(WorkerError::Config)?;
 
         let config_file = tempfile::NamedTempFile::new()?;
         std::fs::write(config_file.path(), json)?;
@@ -140,17 +372,17 @@ impl Vm {
         for directory in &config.library_dirs {
             prepend_loader_search_path(&mut command_builder, directory);
         }
-        let mut child = command_builder.spawn().map_err(Error::WorkerSpawn)?;
+        let mut child = command_builder.spawn().map_err(WorkerError::WorkerSpawn)?;
 
         let Some(command) = child.stdin.take() else {
             stop_worker(&mut child);
-            return Err(Error::MissingWorkerStdin);
+            return Err(WorkerError::MissingWorkerStdin.into());
         };
 
         let deadline = Instant::now() + control_timeout;
         if let Err(error) = await_ready(status_file.path(), control_timeout, &mut child) {
             stop_worker(&mut child);
-            return Err(error);
+            return Err(error.into());
         }
 
         // Readiness means the worker has already read both files.
@@ -198,13 +430,13 @@ impl Vm {
     /// One guest serves any number of controllers.
     /// # Errors
     ///
-    /// Returns [`crate::Error::NonUtf8Path`] when the socket path is not valid UTF-8.
-    /// Returns [`crate::Error::InvalidTimeout`] when the timeout is too large.
-    /// Returns [`crate::Error::Control`] when the control channel cannot open.
+    /// Returns [`crate::ConfigError::NonUtf8Path`] when the socket path is not valid UTF-8.
+    /// Returns [`crate::ConfigError::InvalidTimeout`] when the timeout is too large.
+    /// Returns [`crate::WorkerError::Control`] when the control channel cannot open.
     pub fn open_additional_controller(&self) -> Result<crate::Controller> {
         let path = path_str(&self.control_socket)?;
         let timeout_ms = u32::try_from(self.control_timeout.as_millis())
-            .map_err(|_| Error::InvalidTimeout(self.control_timeout))?;
+            .map_err(|_| ConfigError::InvalidTimeout(self.control_timeout))?;
         Ok(crate::Controller::open(path, timeout_ms)?)
     }
 
@@ -230,10 +462,13 @@ impl Vm {
     /// without a network proxy.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when the freeze call fails.
+    /// Returns [`crate::VmError::Io`] when the freeze call fails.
     pub fn freeze_network_proxy(&self) -> Result<()> {
         match &self._network_proxy {
-            Some(proxy) => proxy.freeze(),
+            Some(proxy) => {
+                proxy.freeze()?;
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -244,10 +479,13 @@ impl Vm {
     /// The call does nothing when the VM runs without a network proxy.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when the resume call fails.
+    /// Returns [`crate::VmError::Io`] when the resume call fails.
     pub fn resume_network_proxy(&self) -> Result<()> {
         match &self._network_proxy {
-            Some(proxy) => proxy.resume(),
+            Some(proxy) => {
+                proxy.resume()?;
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -259,9 +497,9 @@ impl Vm {
     /// another signal while [`GuestProcess::wait`] is running.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     #[cfg(unix)]
     pub fn exec(
         &self,
@@ -272,7 +510,7 @@ impl Vm {
     ) -> Result<GuestProcess> {
         self.ensure(VmState::Running, "running")?;
 
-        let (signals, sender) = UnixStream::pair().map_err(Error::SignalWrite)?;
+        let (signals, sender) = UnixStream::pair().map_err(WorkerError::SignalWrite)?;
         let process = self
             .controller
             .exec_pipes(&request.to_upstream(), stdin, stdout, stderr)?;
@@ -294,9 +532,9 @@ impl Vm {
     /// `Read`/`Write` objects instead of borrowed descriptors.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
-    /// Returns [`crate::Error::SignalWrite`] when the signal channel fails.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     #[cfg(windows)]
     pub fn exec(
         &self,
@@ -329,10 +567,10 @@ impl Vm {
     /// running; the VM remains the backstop for cleanup.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
-    /// Returns [`crate::Error::Io`] when a stream operation fails.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
+    /// Returns [`crate::VmError::Io`] when a stream operation fails.
     pub fn exec_capture_with_output(
         &self,
         request: &ExecRequest,
@@ -348,8 +586,8 @@ impl Vm {
     /// step process, use [`GuestProcess::signal`] instead.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     pub fn signal_entrypoint(&self, signal: i32) -> Result<()> {
         self.check_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(signal)?)
@@ -363,8 +601,8 @@ impl Vm {
     /// executed, so the check also works for images without a shell.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     pub fn probe(&self) -> Result<()> {
         self.check_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(0)?)
@@ -374,11 +612,13 @@ impl Vm {
     ///
     /// This stops the guest vCPUs but keeps the worker process and guest RAM
     /// alive. It does not create a durable checkpoint. If the worker exits or
-    /// the host reboots, the paused state is lost.
+    /// the host reboots, the paused state is lost. The worker applies the
+    /// pause on a best-effort basis. A later call observes the guest state
+    /// through the control channel.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM is not running.
-    /// Returns [`crate::Error::Io`] when the worker command write fails.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
+    /// Returns [`crate::VmError::Io`] when the worker command write fails.
     pub fn pause(&mut self) -> Result<()> {
         self.ensure(VmState::Running, "running")?;
         self.write_command("pause")?;
@@ -389,11 +629,11 @@ impl Vm {
     /// Resume a live-paused VM.
     ///
     /// This continues the same worker process. It does not restore a durable
-    /// checkpoint.
+    /// checkpoint. The worker applies the resume on a best-effort basis.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM is not paused.
-    /// Returns [`crate::Error::Io`] when the worker command write fails.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM is not paused.
+    /// Returns [`crate::VmError::Io`] when the worker command write fails.
     pub fn resume(&mut self) -> Result<()> {
         self.ensure(VmState::Paused, "paused")?;
         self.write_command("resume")?;
@@ -403,23 +643,19 @@ impl Vm {
 
     /// Signal the idle workload, then wait for the worker to exit.
     ///
+    /// Signal failures are best-effort. A resume or terminate signal may
+    /// fail without failing the stop. The bounded shutdown wait and the
+    /// final kill are authoritative.
     /// If the worker does not exit within the configured shutdown timeout, it
     /// is killed.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
-    /// Returns [`crate::Error::Io`] when the worker wait fails.
-    /// Returns [`crate::Error::WorkerExit`] when the worker exits with an error.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::VmError::Io`] when the worker wait fails.
+    /// Returns [`crate::WorkerError::WorkerExit`] when the worker exits with an error.
     pub fn stop(mut self) -> Result<()> {
-        self.check_live("running or paused")?;
-
-        if self.state == VmState::Paused {
-            let _ = self.write_command("resume");
-            self.state = VmState::Running;
-        }
-
-        let _ = self.controller.signal_entrypoint(SIGTERM);
-        let result = self.shutdown();
+        let state = self.state;
+        let result = stop_with(&mut VmStopOps(&mut self), state);
         self.state = VmState::Stopped;
         result
     }
@@ -427,9 +663,9 @@ impl Vm {
     /// Wait for the worker to exit without sending a signal.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidState`] when the VM has stopped.
-    /// Returns [`crate::Error::Io`] when the worker wait fails.
-    /// Returns [`crate::Error::WorkerExit`] when the worker exits with an error.
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM has stopped.
+    /// Returns [`crate::VmError::Io`] when the worker wait fails.
+    /// Returns [`crate::WorkerError::WorkerExit`] when the worker exits with an error.
     pub fn wait(mut self) -> Result<()> {
         self.check_live("running or paused")?;
         let result = self.wait_for_worker();
@@ -439,26 +675,14 @@ impl Vm {
 
     /// Ensure the VM is in `expected`.
     fn ensure(&self, expected: VmState, name: &'static str) -> Result<()> {
-        if self.state == expected {
-            Ok(())
-        } else {
-            Err(Error::InvalidState {
-                expected: name,
-                actual: self.state,
-            })
-        }
+        ensure_state(self.state, expected, name)?;
+        Ok(())
     }
 
     /// Check that the VM has not stopped.
     fn check_live(&self, name: &'static str) -> Result<()> {
-        if self.state == VmState::Stopped {
-            Err(Error::InvalidState {
-                expected: name,
-                actual: self.state,
-            })
-        } else {
-            Ok(())
-        }
+        ensure_live(self.state, name)?;
+        Ok(())
     }
 
     /// Send a worker command.
@@ -480,7 +704,7 @@ impl Vm {
             if Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(SHUTDOWN_POLL);
         }
 
         let _ = self.child.kill();
@@ -492,6 +716,80 @@ impl Vm {
     fn wait_for_worker(&mut self) -> Result<()> {
         let status = self.child.wait()?;
         check_status(status)
+    }
+}
+
+/// Return an error when `state` is not `expected`.
+///
+/// The error names the state through `name` in the same text the
+/// lifecycle methods have always produced.
+fn ensure_state(
+    state: VmState,
+    expected: VmState,
+    name: &'static str,
+) -> std::result::Result<(), WorkerError> {
+    if state == expected {
+        Ok(())
+    } else {
+        Err(WorkerError::InvalidState {
+            expected: name,
+            actual: state,
+        })
+    }
+}
+
+/// Return an error when `state` is [`VmState::Stopped`].
+fn ensure_live(state: VmState, name: &'static str) -> std::result::Result<(), WorkerError> {
+    if state == VmState::Stopped {
+        Err(WorkerError::InvalidState {
+            expected: name,
+            actual: state,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// The stop operations [`Vm::stop`] sequences.
+trait StopOps {
+    fn resume(&mut self) -> Result<()>;
+    fn signal_termination(&mut self) -> Result<()>;
+    fn shutdown(&mut self) -> Result<()>;
+}
+
+/// Run the [`Vm::stop`] sequence against `ops` for a VM in `state`.
+///
+/// A stopped VM errors before any operation runs. A paused VM is
+/// resumed first. Resume and terminate failures are best-effort.
+/// The shutdown result is the stop result.
+fn stop_with(ops: &mut impl StopOps, state: VmState) -> Result<()> {
+    ensure_live(state, "running or paused")?;
+
+    if state == VmState::Paused {
+        let _ = ops.resume();
+    }
+
+    let _ = ops.signal_termination();
+    ops.shutdown()
+}
+
+/// The stop operations of one [`Vm`].
+struct VmStopOps<'a>(&'a mut Vm);
+
+impl StopOps for VmStopOps<'_> {
+    fn resume(&mut self) -> Result<()> {
+        let result = self.0.write_command("resume");
+        self.0.state = VmState::Running;
+        result
+    }
+
+    fn signal_termination(&mut self) -> Result<()> {
+        self.0.controller.signal_entrypoint(SIGTERM)?;
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        self.0.shutdown()
     }
 }
 
@@ -511,9 +809,9 @@ impl VmBuilder {
     /// Build the configuration and start the supervised VM.
     /// # Errors
     ///
-    /// Returns [`crate::Error::MissingControl`] when no control endpoint is set.
+    /// Returns [`crate::ConfigError::MissingControl`] when no control endpoint is set.
     /// Returns the errors that [`Vm::start`] returns.
-    pub fn start(self) -> Result<Vm> {
+    pub fn start(&self) -> Result<Vm> {
         let config = self.build()?;
         Vm::start(&config)
     }
@@ -556,7 +854,11 @@ pub fn run<T>(
 ///
 /// The worker writes one line to the status file. A line is only final once it
 /// ends with a newline, so a partially written file is retried.
-fn await_ready(path: &Path, timeout: Duration, child: &mut Child) -> Result<()> {
+fn await_ready(
+    path: &Path,
+    timeout: Duration,
+    child: &mut Child,
+) -> std::result::Result<(), WorkerError> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(line) = completed_status(path)? {
@@ -564,19 +866,19 @@ fn await_ready(path: &Path, timeout: Duration, child: &mut Child) -> Result<()> 
         }
 
         if let Some(status) = child.try_wait()? {
-            return Err(Error::WorkerExitedBeforeStart(status));
+            return Err(WorkerError::WorkerExitedBeforeStart(status));
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(Error::StartupTimeout(timeout));
+            return Err(WorkerError::StartupTimeout(timeout));
         }
         std::thread::sleep(remaining.min(STARTUP_POLL));
     }
 }
 
 /// Return the status line if the worker finished writing it.
-fn completed_status(path: &Path) -> Result<Option<String>> {
+fn completed_status(path: &Path) -> std::result::Result<Option<String>, WorkerError> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.ends_with('\n') => Ok(Some(text.trim().to_owned())),
         Ok(_) => Ok(None),
@@ -586,7 +888,7 @@ fn completed_status(path: &Path) -> Result<Option<String>> {
 }
 
 /// Interpret the startup status line.
-fn parse_ready(line: &str) -> Result<()> {
+fn parse_ready(line: &str) -> std::result::Result<(), WorkerError> {
     const STARTUP_CODE: &str = "vm.worker_startup";
 
     if line == "ready" {
@@ -595,18 +897,18 @@ fn parse_ready(line: &str) -> Result<()> {
     if let Some(rest) = line.strip_prefix("failed ")
         && let Some((code, message)) = rest.split_once(": ")
     {
-        return Err(Error::WorkerStartup {
+        return Err(WorkerError::WorkerStartup {
             code: code.to_owned(),
             message: message.to_owned(),
         });
     }
     if let Some(reason) = line.strip_prefix("failed: ") {
-        return Err(Error::WorkerStartup {
+        return Err(WorkerError::WorkerStartup {
             code: STARTUP_CODE.to_owned(),
             message: reason.to_owned(),
         });
     }
-    Err(Error::WorkerStartup {
+    Err(WorkerError::WorkerStartup {
         code: STARTUP_CODE.to_owned(),
         message: format!("unexpected startup status: {line}"),
     })
@@ -623,7 +925,7 @@ fn check_status(status: ExitStatus) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err(Error::WorkerExit(status))
+        Err(WorkerError::WorkerExit(status).into())
     }
 }
 
@@ -662,6 +964,14 @@ pub struct GuestProcess {
     waited: bool,
 }
 
+impl std::fmt::Debug for GuestProcess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GuestProcess")
+            .finish_non_exhaustive()
+    }
+}
+
 impl GuestProcess {
     /// Return the guest PID.
     pub fn pid(&self) -> i32 {
@@ -671,10 +981,10 @@ impl GuestProcess {
     /// Return a cloneable handle for sending signals.
     /// # Errors
     ///
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe cannot be cloned.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe cannot be cloned.
     pub fn signaler(&self) -> Result<Signaler> {
         #[cfg(unix)]
-        let sender = self.sender.try_clone().map_err(Error::SignalWrite)?;
+        let sender = self.sender.try_clone().map_err(WorkerError::SignalWrite)?;
         #[cfg(windows)]
         let sender = self.signal_tx.clone();
         Ok(Signaler { sender })
@@ -685,12 +995,12 @@ impl GuestProcess {
     /// The signal is delivered while [`wait`](Self::wait) runs.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn signal(&self, signal: i32) -> Result<()> {
         if self.waited {
-            return Err(Error::AlreadyWaited);
+            return Err(WorkerError::AlreadyWaited.into());
         }
         #[cfg(unix)]
         write_signal(&self.sender, signal)?;
@@ -702,9 +1012,9 @@ impl GuestProcess {
     /// Send `SIGINT` to this process.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn interrupt(&self) -> Result<()> {
         self.signal(SIGINT)
     }
@@ -712,9 +1022,9 @@ impl GuestProcess {
     /// Send `SIGTERM` to this process.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn terminate(&self) -> Result<()> {
         self.signal(SIGTERM)
     }
@@ -722,9 +1032,9 @@ impl GuestProcess {
     /// Send `SIGKILL` to this process.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn kill(&self) -> Result<()> {
         self.signal(SIGKILL)
     }
@@ -735,11 +1045,14 @@ impl GuestProcess {
     /// when the guest process was killed by a signal.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
+    /// The wait consumes the process even on failure. The waited flag is set
+    /// before the wait starts. A failed wait cannot be retried.
+    ///
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     pub fn wait(&mut self) -> Result<i32> {
         if self.waited {
-            return Err(Error::AlreadyWaited);
+            return Err(WorkerError::AlreadyWaited.into());
         }
         self.waited = true;
         #[cfg(unix)]
@@ -762,11 +1075,11 @@ impl GuestProcess {
     /// gone and cannot be waited for again.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
-    /// Returns [`crate::Error::InvalidSignal`] when the kill signal is outside 0 to 255.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
-    /// Returns [`crate::Error::WaitTaskEnded`] when the wait task ends without a status.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the kill signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
+    /// Returns [`crate::WorkerError::WaitTaskEnded`] when the wait task ends without a status.
     pub fn wait_timeout(self, timeout: Duration) -> Result<GuestExit> {
         self.wait_with_options(WaitOptions::new().timeout(timeout))
     }
@@ -783,14 +1096,14 @@ impl GuestProcess {
     /// process is gone and cannot be waited for again.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
-    /// Returns [`crate::Error::InvalidSignal`] when the kill signal is outside 0 to 255.
-    /// Returns [`crate::Error::Control`] when the guest control channel fails.
-    /// Returns [`crate::Error::WaitTaskEnded`] when the wait task ends without a status.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the kill signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
+    /// Returns [`crate::WorkerError::WaitTaskEnded`] when the wait task ends without a status.
     pub fn wait_with_options(self, options: WaitOptions<'_>) -> Result<GuestExit> {
         if self.waited {
-            return Err(Error::AlreadyWaited);
+            return Err(WorkerError::AlreadyWaited.into());
         }
 
         let signaler = self.signaler()?;
@@ -834,7 +1147,7 @@ impl GuestProcess {
                     let expired = options.is_expired(started);
                     if cancelled || expired {
                         signaler.kill()?;
-                        let result = receiver.recv().map_err(Error::WaitTaskEnded)?;
+                        let result = receiver.recv().map_err(WorkerError::WaitTaskEnded)?;
                         return Ok(if cancelled {
                             GuestExit::Cancelled(result?)
                         } else {
@@ -844,7 +1157,7 @@ impl GuestProcess {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return match receiver.recv() {
-                        Err(source) => Err(Error::WaitTaskEnded(source)),
+                        Err(source) => Err(WorkerError::WaitTaskEnded(source).into()),
                         Ok(result) => Ok(GuestExit::Exited(result?)),
                     };
                 }
@@ -979,9 +1292,9 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// Each exec operation opens a new guest connection.
 /// # Errors
 ///
-/// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
-/// Returns [`crate::Error::Control`] when the guest control channel fails.
-/// Returns [`crate::Error::Io`] when a stream operation fails.
+/// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+/// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
+/// Returns [`crate::VmError::Io`] when a stream operation fails.
 pub fn exec_capture_with(
     controller: &crate::Controller,
     request: &ExecRequest,
@@ -1001,9 +1314,9 @@ pub fn exec_capture_with(
 /// Each exec operation opens a new guest connection.
 /// # Errors
 ///
-/// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
-/// Returns [`crate::Error::Control`] when the guest control channel fails.
-/// Returns [`crate::Error::Io`] when a stream operation fails.
+/// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
+/// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
+/// Returns [`crate::VmError::Io`] when a stream operation fails.
 pub fn exec_capture_with_output(
     controller: &crate::Controller,
     request: &ExecRequest,
@@ -1076,7 +1389,7 @@ fn start_with_controller(
     stdout: BorrowedFd<'_>,
     stderr: BorrowedFd<'_>,
 ) -> Result<GuestProcess> {
-    let (signals, sender) = UnixStream::pair().map_err(Error::SignalWrite)?;
+    let (signals, sender) = UnixStream::pair().map_err(WorkerError::SignalWrite)?;
     let process = controller.exec_pipes(&request.to_upstream(), None, stdout, stderr)?;
     Ok(GuestProcess {
         process,
@@ -1150,7 +1463,7 @@ impl Capture {
         self.bytes
             .lock()
             .map(|bytes| bytes.clone())
-            .map_err(|_| Error::Io(std::io::Error::other("the capture lock is poisoned")))
+            .map_err(|_| VmError::Io(std::io::Error::other("the capture lock is poisoned")))
     }
 
     /// Stop the reader at the next chunk.
@@ -1186,7 +1499,7 @@ fn read_capture(
 fn join_capture(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<()> {
     match handle.join() {
         Ok(result) => Ok(result?),
-        Err(_) => Err(Error::Io(std::io::Error::other(
+        Err(_) => Err(VmError::Io(std::io::Error::other(
             "the capture reader thread stopped",
         ))),
     }
@@ -1231,23 +1544,29 @@ pub struct Signaler {
     sender: std::sync::mpsc::Sender<u8>,
 }
 
+impl std::fmt::Debug for Signaler {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Signaler").finish_non_exhaustive()
+    }
+}
+
 impl Signaler {
     /// Send `signal` to the process.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn signal(&self, signal: i32) -> Result<()> {
-        write_signal(&self.sender, signal)
+        write_signal(&self.sender, signal).map_err(VmError::from)
     }
 
     /// Send `SIGINT` to the process.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn interrupt(&self) -> Result<()> {
         self.signal(SIGINT)
     }
@@ -1255,9 +1574,9 @@ impl Signaler {
     /// Send `SIGTERM` to the process.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn terminate(&self) -> Result<()> {
         self.signal(SIGTERM)
     }
@@ -1265,9 +1584,9 @@ impl Signaler {
     /// Send `SIGKILL` to the process.
     /// # Errors
     ///
-    /// Returns [`crate::Error::AlreadyWaited`] when the caller already waited.
-    /// Returns [`crate::Error::InvalidSignal`] when the signal is outside 0 to 255.
-    /// Returns [`crate::Error::SignalWrite`] when the signal pipe fails.
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::InvalidSignal`] when the signal is outside 0 to 255.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal pipe fails.
     pub fn kill(&self) -> Result<()> {
         self.signal(SIGKILL)
     }
@@ -1275,17 +1594,22 @@ impl Signaler {
 
 /// Write one signal number to the process signal pipe.
 #[cfg(unix)]
-fn write_signal(mut stream: &UnixStream, signal: i32) -> Result<()> {
-    let signal = u8::try_from(signal).map_err(|_| Error::InvalidSignal(signal))?;
-    stream.write_all(&[signal]).map_err(Error::SignalWrite)
+fn write_signal(mut stream: &UnixStream, signal: i32) -> std::result::Result<(), WorkerError> {
+    let signal = u8::try_from(signal).map_err(|_| WorkerError::InvalidSignal(signal))?;
+    stream
+        .write_all(&[signal])
+        .map_err(WorkerError::SignalWrite)
 }
 
 /// Write one signal number to the process signal channel.
 #[cfg(windows)]
-fn write_signal(sender: &std::sync::mpsc::Sender<u8>, signal: i32) -> Result<()> {
-    let signal = u8::try_from(signal).map_err(|_| Error::InvalidSignal(signal))?;
+fn write_signal(
+    sender: &std::sync::mpsc::Sender<u8>,
+    signal: i32,
+) -> std::result::Result<(), WorkerError> {
+    let signal = u8::try_from(signal).map_err(|_| WorkerError::InvalidSignal(signal))?;
     sender.send(signal).map_err(|_| {
-        Error::SignalWrite(std::io::Error::new(
+        WorkerError::SignalWrite(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "the guest process signal channel is closed",
         ))
@@ -1293,9 +1617,9 @@ fn write_signal(sender: &std::sync::mpsc::Sender<u8>, signal: i32) -> Result<()>
 }
 
 /// Return a path as UTF-8.
-fn path_str(path: &Path) -> Result<&str> {
+fn path_str(path: &Path) -> crate::config::Result<&str> {
     path.to_str()
-        .ok_or_else(|| Error::NonUtf8Path(path.to_owned()))
+        .ok_or_else(|| ConfigError::NonUtf8Path(path.to_owned()))
 }
 
 /// Put `dir` first on the worker child's loader search path.
@@ -1380,7 +1704,7 @@ mod tests {
     fn reports_the_worker_failure_code_and_reason() {
         assert!(matches!(
             parse_ready("failed vm.krun: no /dev/kvm"),
-            Err(Error::WorkerStartup { code, message })
+            Err(WorkerError::WorkerStartup { code, message })
                 if code == "vm.krun" && message == "no /dev/kvm"
         ));
     }
@@ -1389,7 +1713,7 @@ mod tests {
     fn accepts_the_old_failure_status() {
         assert!(matches!(
             parse_ready("failed: no /dev/kvm"),
-            Err(Error::WorkerStartup { message, .. }) if message == "no /dev/kvm"
+            Err(WorkerError::WorkerStartup { message, .. }) if message == "no /dev/kvm"
         ));
     }
 
@@ -1397,7 +1721,7 @@ mod tests {
     fn rejects_an_unknown_status() {
         assert!(matches!(
             parse_ready("starting"),
-            Err(Error::WorkerStartup { .. })
+            Err(WorkerError::WorkerStartup { .. })
         ));
     }
 
@@ -1432,7 +1756,7 @@ mod tests {
         let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
         stop(&mut child);
 
-        assert!(matches!(result, Err(Error::WorkerStartup { .. })));
+        assert!(matches!(result, Err(WorkerError::WorkerStartup { .. })));
         Ok(())
     }
 
@@ -1445,7 +1769,7 @@ mod tests {
         let result = await_ready(file.path(), Duration::from_millis(20), &mut child);
         stop(&mut child);
 
-        assert!(matches!(result, Err(Error::StartupTimeout(_))));
+        assert!(matches!(result, Err(WorkerError::StartupTimeout(_))));
         Ok(())
     }
 
@@ -1463,7 +1787,10 @@ mod tests {
         let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
         let _ = child.wait();
 
-        assert!(matches!(result, Err(Error::WorkerExitedBeforeStart(_))));
+        assert!(matches!(
+            result,
+            Err(WorkerError::WorkerExitedBeforeStart(_))
+        ));
         Ok(())
     }
 
@@ -1492,7 +1819,7 @@ mod tests {
         let (_reader, writer) = UnixStream::pair()?;
         assert!(matches!(
             write_signal(&writer, 300),
-            Err(Error::InvalidSignal(300))
+            Err(WorkerError::InvalidSignal(300))
         ));
         Ok(())
     }
@@ -1591,6 +1918,356 @@ mod tests {
         )?;
 
         assert!(capture.snapshot()?.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use std::collections::BTreeSet;
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::time::Duration;
+
+    use super::{VmError, WorkerError, ensure_live, ensure_state};
+    use crate::config::ConfigError;
+    use crate::network_proxy::NetworkProxyError;
+    use crate::state::VmState;
+
+    fn exited_status() -> Result<ExitStatus, Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .arg("/C")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(child.wait()?)
+    }
+
+    fn json_error() -> Result<serde_json::Error, Box<dyn std::error::Error>> {
+        serde_json::from_str::<serde_json::Value>("{")
+            .err()
+            .ok_or("the json parse must fail".into())
+    }
+
+    fn recv_error() -> Result<std::sync::mpsc::RecvError, Box<dyn std::error::Error>> {
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        drop(sender);
+        receiver.recv().err().ok_or("the recv must fail".into())
+    }
+
+    fn krun_error() -> Result<krun::VmmError, Box<dyn std::error::Error>> {
+        krun::Payload::load_external(
+            "/missing/kernel",
+            krun::KernelFormat::Raw,
+            Some("/missing/initrd"),
+            "",
+        )
+        .err()
+        .ok_or("the payload load must fail".into())
+    }
+
+    fn init_error() -> Result<krun_init_blob::ConfigError, Box<dyn std::error::Error>> {
+        krun_init_blob::Builder::from_oci_json("{")
+            .err()
+            .ok_or("the init parse must fail".into())
+    }
+
+    #[cfg(unix)]
+    fn apply_error() -> Result<krun_init_blob::ApplyError, Box<dyn std::error::Error>> {
+        let config = krun_init_blob::Config::builder()
+            .control_socket("/tmp/cakwe.sock")
+            .build();
+        let mut overlay = krun::FsOverlay::new();
+        let mut payload = krun::Payload::load_firmware("/missing/firmware", "")?;
+        config
+            .apply(&mut overlay, &mut payload)
+            .err()
+            .ok_or("the apply must fail".into())
+    }
+
+    fn control_error() -> Result<crate::ControllerError, Box<dyn std::error::Error>> {
+        crate::Controller::open("/missing/cakwe.sock", 1)
+            .err()
+            .ok_or("the control open must fail".into())
+    }
+
+    #[cfg_attr(
+        not(unix),
+        expect(unused_mut, reason = "the Apply entry is only pushed on Unix")
+    )]
+    fn all_worker_errors() -> Result<Vec<WorkerError>, Box<dyn std::error::Error>> {
+        let mut errors = vec![
+            WorkerError::MissingWorkerStdin,
+            WorkerError::MissingWorkerConfig,
+            WorkerError::Validation(ConfigError::InvalidVcpus),
+            WorkerError::Config(json_error()?),
+            WorkerError::WorkerSpawn(std::io::Error::other("test failure")),
+            WorkerError::SignalWrite(std::io::Error::other("test failure")),
+            WorkerError::InvalidSignal(300),
+            WorkerError::AlreadyWaited,
+            WorkerError::WaitTaskEnded(recv_error()?),
+            WorkerError::WorkerStartup {
+                code: "vm.test".to_owned(),
+                message: "test failure".to_owned(),
+            },
+            WorkerError::WorkerExitedBeforeStart(exited_status()?),
+            WorkerError::StartupTimeout(Duration::from_secs(1)),
+            WorkerError::WorkerExit(exited_status()?),
+            WorkerError::Krun(krun_error()?),
+            WorkerError::Init(init_error()?),
+            WorkerError::Control(control_error()?),
+            WorkerError::InvalidState {
+                expected: "running",
+                actual: VmState::Running,
+            },
+            WorkerError::Io(std::io::Error::other("test failure")),
+        ];
+        #[cfg(unix)]
+        errors.push(WorkerError::Apply(apply_error()?));
+        Ok(errors)
+    }
+
+    #[test]
+    fn worker_error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<WorkerError>();
+        assert_bounds::<VmError>();
+    }
+
+    #[test]
+    fn worker_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let errors = all_worker_errors()?;
+        let expected = 18 + usize::from(cfg!(unix));
+        assert_eq!(errors.len(), expected);
+        let codes: BTreeSet<_> = errors.iter().map(WorkerError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_messages_have_no_semicolon_or_trailing_period()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_worker_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_signal_states_the_range() {
+        let error = WorkerError::InvalidSignal(300);
+        assert_eq!(
+            error.to_string(),
+            "the signal number 300 is outside the range 0 to 255"
+        );
+        assert_eq!(error.code(), "vm.invalid_signal");
+    }
+
+    #[test]
+    fn startup_timeout_states_the_duration() {
+        let error = WorkerError::StartupTimeout(Duration::from_millis(30));
+        assert_eq!(
+            error.to_string(),
+            "the VM worker did not report that it was ready within 30 ms"
+        );
+    }
+
+    #[test]
+    fn worker_exit_codes_match_the_old_table() {
+        assert_eq!(WorkerError::MissingWorkerStdin.exit_code(), 2);
+        assert_eq!(WorkerError::MissingWorkerConfig.exit_code(), 2);
+        assert_eq!(
+            WorkerError::Validation(ConfigError::InvalidVcpus).exit_code(),
+            2
+        );
+        assert_eq!(
+            WorkerError::Validation(ConfigError::MissingRootDisk(std::path::PathBuf::from(
+                "disk"
+            )))
+            .exit_code(),
+            1
+        );
+        assert_eq!(WorkerError::AlreadyWaited.exit_code(), 1);
+        assert_eq!(
+            WorkerError::InvalidState {
+                expected: "running",
+                actual: VmState::Stopped,
+            }
+            .exit_code(),
+            1
+        );
+    }
+
+    #[test]
+    fn vm_error_delegates_code_and_exit_code() {
+        let config: VmError = ConfigError::InvalidVcpus.into();
+        assert_eq!(config.code(), "vm.invalid_vcpus");
+        assert_eq!(config.exit_code(), 2);
+        let worker: VmError = WorkerError::AlreadyWaited.into();
+        assert_eq!(worker.code(), "vm.already_waited");
+        assert_eq!(worker.exit_code(), 1);
+        let proxy: VmError = NetworkProxyError::MissingNetworkProxy.into();
+        assert_eq!(proxy.code(), "vm.missing_network_proxy");
+        assert_eq!(proxy.exit_code(), 2);
+        let io: VmError = std::io::Error::other("test failure").into();
+        assert_eq!(io.code(), "vm.io");
+        assert_eq!(io.exit_code(), 1);
+    }
+
+    #[test]
+    fn pause_from_stopped_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let error = ensure_state(VmState::Stopped, VmState::Running, "running")
+            .err()
+            .ok_or("pause from stopped must fail")?;
+        assert_eq!(error.code(), "vm.invalid_state");
+        Ok(())
+    }
+
+    #[test]
+    fn resume_from_running_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let error = ensure_state(VmState::Running, VmState::Paused, "paused")
+            .err()
+            .ok_or("resume from running must fail")?;
+        assert_eq!(error.code(), "vm.invalid_state");
+        Ok(())
+    }
+
+    #[test]
+    fn stop_twice_errors_and_stop_on_paused_is_live() {
+        assert!(ensure_live(VmState::Stopped, "running or paused").is_err());
+        assert!(ensure_live(VmState::Paused, "running or paused").is_ok());
+        assert!(ensure_live(VmState::Running, "running or paused").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use std::cell::RefCell;
+
+    use super::{StopOps, VmError, stop_with};
+    use crate::state::VmState;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum StopCall {
+        Resume,
+        Signal,
+        Shutdown,
+    }
+
+    struct RecordingOps {
+        calls: RefCell<Vec<StopCall>>,
+        resume_fails: bool,
+        signal_fails: bool,
+        shutdown_fails: bool,
+    }
+
+    impl RecordingOps {
+        fn new() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                resume_fails: false,
+                signal_fails: false,
+                shutdown_fails: false,
+            }
+        }
+    }
+
+    impl StopOps for RecordingOps {
+        fn resume(&mut self) -> Result<(), VmError> {
+            self.calls.borrow_mut().push(StopCall::Resume);
+            if self.resume_fails {
+                Err(VmError::Io(std::io::Error::other("resume failed")))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn signal_termination(&mut self) -> Result<(), VmError> {
+            self.calls.borrow_mut().push(StopCall::Signal);
+            if self.signal_fails {
+                Err(VmError::Io(std::io::Error::other("signal failed")))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn shutdown(&mut self) -> Result<(), VmError> {
+            self.calls.borrow_mut().push(StopCall::Shutdown);
+            if self.shutdown_fails {
+                Err(VmError::Io(std::io::Error::other("shutdown failed")))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn stop_on_paused_resumes_signals_then_shuts_down() -> Result<(), Box<dyn std::error::Error>> {
+        let mut ops = RecordingOps::new();
+        stop_with(&mut ops, VmState::Paused)?;
+        assert_eq!(
+            *ops.calls.borrow(),
+            [StopCall::Resume, StopCall::Signal, StopCall::Shutdown]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stop_on_running_signals_then_shuts_down() -> Result<(), Box<dyn std::error::Error>> {
+        let mut ops = RecordingOps::new();
+        stop_with(&mut ops, VmState::Running)?;
+        assert_eq!(*ops.calls.borrow(), [StopCall::Signal, StopCall::Shutdown]);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_on_stopped_errors_without_calls() -> Result<(), Box<dyn std::error::Error>> {
+        let mut ops = RecordingOps::new();
+        let error = stop_with(&mut ops, VmState::Stopped)
+            .err()
+            .ok_or("stop on stopped must fail")?;
+        assert_eq!(error.code(), "vm.invalid_state");
+        assert!(ops.calls.borrow().is_empty(), "no stop operation may run");
+        Ok(())
+    }
+
+    #[test]
+    fn stop_surfaces_shutdown_failure_after_best_effort_signal_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ops = RecordingOps::new();
+        ops.resume_fails = true;
+        ops.signal_fails = true;
+        ops.shutdown_fails = true;
+        let error = stop_with(&mut ops, VmState::Paused)
+            .err()
+            .ok_or("the shutdown failure must surface")?;
+        assert_eq!(error.code(), "vm.io");
+        assert!(
+            error.to_string().contains("shutdown failed"),
+            "the shutdown error must surface verbatim: {error}"
+        );
+        assert_eq!(
+            *ops.calls.borrow(),
+            [StopCall::Resume, StopCall::Signal, StopCall::Shutdown]
+        );
         Ok(())
     }
 }

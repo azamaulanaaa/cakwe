@@ -26,29 +26,37 @@ impl DiskAttachment {
     }
 
     /// Mark the guest view of the disk as read-only.
-    pub fn read_only(mut self) -> Self {
+    pub fn read_only(&mut self) -> &mut Self {
         self.read_only = true;
         self
     }
 
     /// Mark the guest view of the disk as read-write.
-    pub fn read_write(mut self) -> Self {
+    pub fn read_write(&mut self) -> &mut Self {
         self.read_only = false;
         self
     }
 
     /// Return the device id.
+    #[must_use]
     pub fn id(&self) -> &str {
         &self.id
     }
 
     /// Return the qcow2 path.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Return `true` when the device is read-only.
+    #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<DiskAttachment>();
+};

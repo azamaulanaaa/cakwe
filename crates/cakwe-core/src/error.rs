@@ -247,13 +247,13 @@ pub enum HostError {
     Disk(#[from] cakwe_disk::DiskError),
     /// The VM could not be controlled.
     #[error("the VM stage returned an error: {0}")]
-    Vm(#[from] cakwe_vm::Error),
+    Vm(#[from] cakwe_vm::VmError),
     /// The VM did not start. The error carries the guest console tail.
     #[error("the VM did not start: {source}. The guest console tail follows. {console_tail}")]
     VmStart {
         /// The underlying VM failure.
         #[source]
-        source: cakwe_vm::Error,
+        source: cakwe_vm::VmError,
         /// The tail of the guest console log.
         console_tail: String,
     },
@@ -304,7 +304,7 @@ pub enum GuestError {
         program: String,
         /// The underlying VM failure.
         #[source]
-        source: cakwe_vm::Error,
+        source: cakwe_vm::VmError,
     },
     /// The guest could not mount a volume.
     #[error(
@@ -568,8 +568,8 @@ impl From<cakwe_disk::Qcow2Error> for Error {
     }
 }
 
-impl From<cakwe_vm::Error> for Error {
-    fn from(error: cakwe_vm::Error) -> Self {
+impl From<cakwe_vm::VmError> for Error {
+    fn from(error: cakwe_vm::VmError) -> Self {
         Self::Host(HostError::Vm(error))
     }
 }
@@ -641,11 +641,14 @@ mod tests {
     }
 
     /// Build one VM error.
-    fn vm_error() -> std::result::Result<cakwe_vm::Error, Box<dyn std::error::Error>> {
-        cakwe_vm::VmBuilder::new("/missing/job.qcow2")
+    fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
+        let mut builder = cakwe_vm::VmBuilder::new("/missing/job.qcow2");
+        builder
             .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
-            .vcpus(0)
+            .vcpus(0);
+        builder
             .build()
+            .map_err(cakwe_vm::VmError::from)
             .err()
             .ok_or_else(|| "the vm config must fail".into())
     }

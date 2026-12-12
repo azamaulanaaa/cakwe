@@ -53,7 +53,7 @@ pub(crate) struct VmStart<'a> {
     pub(crate) disks: Vec<DiskAttachment>,
 }
 
-pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Error> {
+pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmError> {
     let VmStart {
         root,
         socket,
@@ -65,26 +65,27 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::Err
         resources,
         disks,
     } = start;
-    let mut builder = VmBuilder::new(root.upper().to_path_buf())
+    let mut builder = VmBuilder::new(root.upper().to_path_buf());
+    builder
         .control(Control::unix_socket(socket.to_path_buf()))
         .network(cakwe_vm::Network::from_enabled(network.is_enabled()))
         .vcpus(resources.vcpus)
         .memory_mib(resources.memory_mib)
         .dns_servers(guest_dns_servers())
-        .console(
-            Console::new()
-                .stdout(ConsoleOutput::File(console.to_path_buf()))
-                .stderr(ConsoleOutput::File(console.to_path_buf())),
-        )
         .disks(disks);
+    let mut console_config = Console::new();
+    console_config
+        .stdout(ConsoleOutput::File(console.to_path_buf()))
+        .stderr(ConsoleOutput::File(console.to_path_buf()));
+    builder.console(console_config);
     if let Some(proxy) = network_proxy {
-        builder = builder.network_proxy(proxy);
+        builder.network_proxy(proxy);
     }
     if let Some(idle) = idle {
-        builder = builder.idle(idle.iter().map(String::as_str));
+        builder.idle(idle.iter().map(String::as_str));
     }
     for directory in library_dirs {
-        builder = builder.library_dir(directory);
+        builder.library_dir(directory);
     }
 
     let vm = builder.start()?;
@@ -115,7 +116,7 @@ fn guest_dns_servers() -> Vec<IpAddr> {
 /// The function reads the guest console tail at `console`.
 /// The caller must call the function before the session directory drops.
 /// The function returns a plain VM error when the tail is empty.
-pub(crate) fn start_error(source: cakwe_vm::Error, console: &Path) -> Error {
+pub(crate) fn start_error(source: cakwe_vm::VmError, console: &Path) -> Error {
     let console_tail = read_console_tail(console);
     if console_tail.is_empty() {
         Error::Host(HostError::Vm(source))
@@ -177,11 +178,14 @@ fn console_tail(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn vm_error() -> std::result::Result<cakwe_vm::Error, Box<dyn std::error::Error>> {
-        cakwe_vm::VmBuilder::new("/missing/job.qcow2")
+    fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
+        let mut builder = cakwe_vm::VmBuilder::new("/missing/job.qcow2");
+        builder
             .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
-            .vcpus(0)
+            .vcpus(0);
+        builder
             .build()
+            .map_err(cakwe_vm::VmError::from)
             .err()
             .ok_or_else(|| "the vm config must fail".into())
     }

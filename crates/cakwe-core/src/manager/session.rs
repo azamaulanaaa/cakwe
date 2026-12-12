@@ -1081,7 +1081,7 @@ fn agent_step(
 ///
 /// A VM failure keeps its original error. A local failure becomes an I/O
 /// error with the same message.
-fn vm_error_source(error: Error) -> cakwe_vm::Error {
+fn vm_error_source(error: Error) -> cakwe_vm::VmError {
     match error {
         Error::Host(HostError::Vm(source)) => source,
         Error::Host(HostError::Io(source)) => source.into(),
@@ -1513,17 +1513,17 @@ fn request(command: &Command) -> ExecRequest {
     let mut request = ExecRequest::new(&command.program);
 
     for arg in &command.argv {
-        request = request.arg(arg);
+        request.arg(arg);
     }
     for var in &command.env {
-        request = request.env_var(var);
+        request.env_var(var);
     }
     // A step with no cwd runs in `/`. The guest init process keeps the
     // old blank root as its cwd after the agent pivots to the merged
     // root. An inherited cwd would resolve relative paths in the old
     // root. An explicit `/` resolves in the merged root.
     let cwd = command.cwd.as_deref().unwrap_or("/");
-    request = request.cwd(cwd);
+    request.cwd(cwd);
 
     request
 }
