@@ -219,6 +219,12 @@ pub const FIRST_INODE: u32 = 11;
 /// The inode number of the root directory.
 pub const ROOT_INODE: u32 = 2;
 
+/// The inode number of the lost-and-found directory.
+pub const LOST_AND_FOUND_INODE: u32 = FIRST_INODE;
+
+/// The inode flag for an extent tree.
+pub const INODE_FLAG_EXTENTS: u32 = 0x0008_0000;
+
 /// The file-type mask of an inode mode.
 pub const MODE_TYPE_MASK: u16 = 0xF000;
 
