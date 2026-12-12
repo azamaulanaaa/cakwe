@@ -6,40 +6,9 @@
 //! cargo test -p cakwe-image --test pull -- --ignored
 //! ```
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use cakwe_image::{ImageBuilder, Store};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new() -> std::io::Result<Self> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "cakwe-image-pull-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 #[tokio::test]
 #[ignore = "requires network access to a registry"]
@@ -68,7 +37,7 @@ async fn pulls_alpine_into_the_store() -> Result<(), Box<dyn std::error::Error>>
 #[tokio::test]
 #[ignore = "requires network access to a registry"]
 async fn pulls_into_a_local_store() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = TempDir::new()?;
+    let directory = tempfile::tempdir()?;
     let local = LocalFileSystem::new_with_prefix(directory.path())?;
     let store = Store::new(local);
     let image = ImageBuilder::new("alpine:3.20", store)?.pull().await?;

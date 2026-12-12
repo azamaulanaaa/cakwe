@@ -241,7 +241,7 @@ pub enum ResourceError {
 pub enum HostError {
     /// The image could not be resolved or pulled.
     #[error("the image stage returned an error: {0}")]
-    Image(#[from] cakwe_image::Error),
+    Image(#[from] cakwe_image::PullError),
     /// A disk could not be built.
     #[error("the disk stage returned an error: {0}")]
     Disk(#[from] cakwe_disk::Error),
@@ -517,8 +517,8 @@ impl GuestError {
     }
 }
 
-impl From<cakwe_image::Error> for Error {
-    fn from(error: cakwe_image::Error) -> Self {
+impl From<cakwe_image::PullError> for Error {
+    fn from(error: cakwe_image::PullError) -> Self {
         Self::Host(HostError::Image(error))
     }
 }
@@ -617,10 +617,13 @@ mod tests {
     }
 
     /// Build one image error.
-    fn image_error() -> std::result::Result<cakwe_image::Error, Box<dyn std::error::Error>> {
-        cakwe_image::ImageSource::parse(" ", cakwe_image::Platform::guest())
+    fn image_error() -> std::result::Result<cakwe_image::PullError, Box<dyn std::error::Error>> {
+        let error = cakwe_image::ImageSource::parse(" ", cakwe_image::Platform::guest())
             .err()
-            .ok_or_else(|| "the reference parse must fail".into())
+            .ok_or_else(|| -> Box<dyn std::error::Error> {
+                "the reference parse must fail".into()
+            })?;
+        Ok(error.into())
     }
 
     /// Build one store error.

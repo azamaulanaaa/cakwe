@@ -12,16 +12,49 @@ use oci_client::Reference;
 use oci_client::secrets::RegistryAuth;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::error::{Error, Result};
+use cakwe_store::StoreError;
+
 use crate::metadata::{ImageMetadata, ImageSource, LayerMetadata};
 use crate::platform::Platform;
-use crate::resolve::Resolver;
+use crate::resolve::{RegistryClient, ResolveError, Resolver, pull_blob_with, resolve_with};
 
 /// The largest number of layer futures in flight at one time.
 ///
 /// The pull uses one resolver and one store for all layer futures.
 /// The bound limits connections and store uploads.
 const MAX_LAYER_DOWNLOADS_IN_FLIGHT: usize = 4;
+
+/// An error from pulling an image into the store.
+///
+/// This is the pull situation only. Resolution failures arrive
+/// through the transparent [`PullError::Resolve`] variant.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PullError {
+    /// The object store returned an error.
+    #[error("the object store returned an error: {0}")]
+    Store(#[from] StoreError),
+
+    /// The image transfer failed.
+    #[error("the image transfer stopped with an I/O error: {0}")]
+    Stream(#[source] std::io::Error),
+
+    /// Resolution failed.
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
+}
+
+impl PullError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Store(_) => "image.store",
+            Self::Stream(_) => "image.stream",
+            Self::Resolve(error) => error.code(),
+        }
+    }
+}
 
 /// Builds an image into the object store.
 ///
@@ -37,6 +70,19 @@ pub struct ImageBuilder {
     progress: Progress,
 }
 
+impl std::fmt::Debug for ImageBuilder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImageBuilder")
+            .field("source", &self.source)
+            .field("auth", &"<redacted>")
+            .field("store", &self.store)
+            .field("resolver", &self.resolver)
+            .field("progress", &self.progress)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ImageBuilder {
     /// Create a builder for `reference`.
     ///
@@ -44,8 +90,8 @@ impl ImageBuilder {
     /// defaults to anonymous.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Reference`] when the reference is not valid.
-    pub fn new(reference: &str, store: Store) -> Result<Self> {
+    /// Returns [`PullError::Resolve`] when the reference is not valid.
+    pub fn new(reference: &str, store: Store) -> std::result::Result<Self, PullError> {
         Ok(Self {
             source: ImageSource::parse(reference, Platform::guest())?,
             auth: RegistryAuth::Anonymous,
@@ -56,13 +102,13 @@ impl ImageBuilder {
     }
 
     /// Set the guest platform.
-    pub fn platform(mut self, platform: Platform) -> Self {
-        self.source = self.source.with_platform(platform);
+    pub fn platform(&mut self, platform: Platform) -> &mut Self {
+        self.source = self.source.clone().with_platform(platform);
         self
     }
 
     /// Set the registry credentials.
-    pub fn auth(mut self, auth: RegistryAuth) -> Self {
+    pub fn auth(&mut self, auth: RegistryAuth) -> &mut Self {
         self.auth = auth;
         self
     }
@@ -71,13 +117,13 @@ impl ImageBuilder {
     ///
     /// The caller can reuse one resolver across pulls. The connection pool
     /// stays warm across those pulls.
-    pub fn resolver(mut self, resolver: Resolver) -> Self {
+    pub fn resolver(&mut self, resolver: Resolver) -> &mut Self {
         self.resolver = resolver;
         self
     }
 
     /// Set the progress sink. The default sink drops each event.
-    pub fn progress(mut self, progress: Progress) -> Self {
+    pub fn progress(&mut self, progress: Progress) -> &mut Self {
         self.progress = progress;
         self
     }
@@ -91,21 +137,23 @@ impl ImageBuilder {
     /// a different store.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Registry`] when a registry request fails.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::Stream`] when a layer write fails.
-    /// Returns [`crate::Error::ManifestJson`] when a manifest is not valid JSON.
-    /// Returns [`crate::Error::ConfigJson`] when a config is not valid JSON.
-    /// Returns [`crate::Error::LayerCount`] when layer counts differ.
-    /// Returns [`crate::Error::PlatformNotFound`] when no index entry matches the platform.
-    /// Returns [`crate::Error::NestedIndex`] when an index entry points to another index.
-    /// Returns [`crate::Error::InvalidLayerSize`] when a layer size is not valid.
-    pub async fn pull(self) -> Result<PulledImage> {
+    /// Returns [`PullError::Store`] when a store operation fails.
+    /// Returns [`PullError::Stream`] when a layer write fails.
+    /// Returns a [`ResolveError`] variant when resolution fails.
+    pub async fn pull(&self) -> std::result::Result<PulledImage, PullError> {
+        self.pull_with(self.resolver.client()).await
+    }
+
+    /// Pull the image into the store with one registry client.
+    async fn pull_with<C: RegistryClient>(
+        &self,
+        client: &C,
+    ) -> std::result::Result<PulledImage, PullError> {
         let reference = self.source.reference().to_string();
         self.progress.report(&ProgressEvent::PullStarted {
             reference: reference.clone(),
         });
-        let resolved = self.resolver.resolve(&self.source, &self.auth).await?;
+        let resolved = resolve_with(client, &self.source, &self.auth).await?;
         let metadata = resolved.metadata;
         let image_existed = self.store.has(&metadata.manifest_digest).await?;
         self.progress.report(&ProgressEvent::ManifestResolved {
@@ -138,8 +186,13 @@ impl ImageBuilder {
             .enumerate()
             .map(|(index, layer)| (index, layer.clone()))
             .collect();
-        let futures = layers.into_iter().map(move |(index, layer)| async move {
-            builder.fetch_layer(pinned, &layer, index, total).await
+        let futures = layers.into_iter().map(move |(index, layer)| {
+            let client = client;
+            async move {
+                builder
+                    .fetch_layer(client, pinned, &layer, index, total)
+                    .await
+            }
         });
         let (downloaded, cached) = run_layer_futures_bounded(futures).await?;
         self.progress.report(&ProgressEvent::PullFinished {
@@ -152,7 +205,7 @@ impl ImageBuilder {
 
         Ok(PulledImage {
             metadata,
-            store: self.store,
+            store: self.store.clone(),
         })
     }
 
@@ -160,13 +213,14 @@ impl ImageBuilder {
     ///
     /// The function reports a cached hit and skips the download. The function
     /// downloads the layer on a cache miss.
-    async fn fetch_layer(
+    async fn fetch_layer<C: RegistryClient>(
         &self,
+        client: &C,
         reference: &Reference,
         layer: &LayerMetadata,
         index: usize,
         total: usize,
-    ) -> Result<LayerOutcome> {
+    ) -> std::result::Result<LayerOutcome, PullError> {
         if self.store.has(&layer.digest).await? {
             self.progress.report(&ProgressEvent::LayerCached {
                 index,
@@ -176,18 +230,20 @@ impl ImageBuilder {
             });
             return Ok(LayerOutcome::Cached);
         }
-        self.pull_layer(reference, layer, index, total).await?;
+        self.pull_layer(client, reference, layer, index, total)
+            .await?;
         Ok(LayerOutcome::Downloaded)
     }
 
     /// Download one layer into the store.
-    async fn pull_layer(
+    async fn pull_layer<C: RegistryClient>(
         &self,
+        client: &C,
         reference: &Reference,
         layer: &LayerMetadata,
         index: usize,
         total: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), PullError> {
         let digest = layer.digest.to_string();
         self.progress.report(&ProgressEvent::LayerDownloadStarted {
             index,
@@ -205,11 +261,11 @@ impl ImageBuilder {
             layer.size,
         );
         let mut writer = writer;
-        if let Err(error) = self.resolver.pull_blob(reference, layer, &mut writer).await {
+        if let Err(error) = pull_blob_with(client, reference, layer, &mut writer).await {
             let _ = writer.into_inner().abort().await;
-            return Err(error);
+            return Err(error.into());
         }
-        writer.shutdown().await.map_err(Error::Stream)?;
+        writer.shutdown().await.map_err(PullError::Stream)?;
         self.progress.report(&ProgressEvent::LayerDownloaded {
             index,
             total,
@@ -241,10 +297,12 @@ enum LayerOutcome {
 /// # Errors
 ///
 /// Returns the first error that a layer future reports.
-async fn run_layer_futures_bounded<I, Fut>(layer_futures: I) -> Result<(usize, usize)>
+async fn run_layer_futures_bounded<I, Fut>(
+    layer_futures: I,
+) -> std::result::Result<(usize, usize), PullError>
 where
     I: IntoIterator<Item = Fut>,
-    Fut: Future<Output = Result<LayerOutcome>>,
+    Fut: Future<Output = std::result::Result<LayerOutcome, PullError>>,
 {
     let mut futures =
         futures_util::stream::iter(layer_futures).buffer_unordered(MAX_LAYER_DOWNLOADS_IN_FLIGHT);
@@ -362,7 +420,7 @@ where
 ///
 /// The handle owns the store, so the metadata cannot be paired with a different
 /// store through this API.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PulledImage {
     metadata: ImageMetadata,
     store: Store,
@@ -370,22 +428,40 @@ pub struct PulledImage {
 
 impl PulledImage {
     /// Return the image metadata.
+    #[must_use]
     pub fn metadata(&self) -> &ImageMetadata {
         &self.metadata
     }
 
     /// Return the store that holds the image content.
+    #[must_use]
     pub fn store(&self) -> &Store {
         &self.store
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ImageBuilder>();
+    assert_send_sync::<PulledImage>();
+    assert_send_sync::<PullError>();
+};
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{LayerOutcome, MAX_LAYER_DOWNLOADS_IN_FLIGHT, run_layer_futures_bounded};
+    use super::{
+        ImageBuilder, LayerOutcome, MAX_LAYER_DOWNLOADS_IN_FLIGHT, PullError,
+        run_layer_futures_bounded,
+    };
+    use crate::Digest;
+    use crate::platform::Platform;
+    use crate::resolve::{ResolveError, seeded_fake_image};
+    use cakwe_store::{Store, StoreError};
+    use object_store::memory::InMemory;
+    use oci_client::secrets::RegistryAuth;
 
     #[tokio::test]
     async fn the_bounded_runner_limits_flight_and_counts_outcomes()
@@ -445,10 +521,12 @@ mod tests {
             async move {
                 started.fetch_add(1, Ordering::SeqCst);
                 if index == 0 {
-                    Err(crate::Error::InvalidLayerSize {
-                        digest: "sha256:layer".to_owned(),
-                        size: "-1".to_owned(),
-                    })
+                    Err(PullError::Resolve(
+                        crate::resolve::ResolveError::InvalidLayerSize {
+                            digest: "sha256:layer".to_owned(),
+                            size: "-1".to_owned(),
+                        },
+                    ))
                 } else {
                     tokio::task::yield_now().await;
                     Ok(LayerOutcome::Downloaded)
@@ -458,13 +536,179 @@ mod tests {
         let result = run_layer_futures_bounded(futures).await;
 
         assert!(
-            matches!(result, Err(crate::Error::InvalidLayerSize { .. })),
+            matches!(
+                result,
+                Err(PullError::Resolve(
+                    crate::resolve::ResolveError::InvalidLayerSize { .. }
+                ))
+            ),
             "the runner must return the first error"
         );
         assert!(
             started.load(Ordering::SeqCst) < 20,
             "the runner must not start each future after an error"
         );
+        Ok(())
+    }
+    fn all_errors() -> Vec<PullError> {
+        vec![
+            PullError::Store(StoreError::NotFound {
+                key: "key".to_owned(),
+            }),
+            PullError::Stream(std::io::Error::other("test failure")),
+            PullError::Resolve(ResolveError::Registry(Box::new(
+                oci_client::errors::OciDistributionError::GenericError(None),
+            ))),
+        ]
+    }
+
+    #[test]
+    fn pull_codes_are_unique() {
+        let errors = all_errors();
+        assert_eq!(errors.len(), 3);
+        let codes: std::collections::BTreeSet<_> = errors.iter().map(PullError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn pull_messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn pull_messages_have_no_trailing_period() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_error_states_the_io_failure() {
+        let error = PullError::Stream(std::io::Error::other("test failure"));
+        assert_eq!(
+            error.to_string(),
+            "the image transfer stopped with an I/O error: test failure"
+        );
+        assert_eq!(error.code(), "image.stream");
+    }
+
+    fn offline_builder(store: Store) -> Result<ImageBuilder, Box<dyn std::error::Error>> {
+        let mut builder = ImageBuilder::new("example.com/test/banner:latest", store)?;
+        builder.platform(Platform::linux_amd64());
+        Ok(builder)
+    }
+
+    #[tokio::test]
+    async fn pull_skips_a_cached_layer_offline() -> Result<(), Box<dyn std::error::Error>> {
+        let (fake, canned) = seeded_fake_image();
+        let store = Store::new(InMemory::new());
+        let layer_digest = Digest::parse(&canned.layer_digest)?;
+        store.put_bytes(&layer_digest, &canned.layer_bytes).await?;
+        let builder = offline_builder(store)?;
+        let pulled = builder.pull_with(&fake).await?;
+        assert_eq!(
+            pulled.metadata().manifest_digest.to_string(),
+            canned.manifest_digest
+        );
+        assert!(
+            fake.blob_requests()
+                .iter()
+                .all(|(_reference, digest)| digest != &canned.layer_digest),
+            "a cached layer must not be downloaded: {:?}",
+            fake.blob_requests()
+        );
+        assert_eq!(
+            pulled.store().get_bytes(&layer_digest).await?,
+            Some(canned.layer_bytes.clone())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pull_streamed_mismatch_publishes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut fake, canned) = seeded_fake_image();
+        fake.add_blob(&canned.layer_digest, b"wrong bytes".to_vec());
+        let store = Store::new(InMemory::new());
+        let layer_digest = Digest::parse(&canned.layer_digest)?;
+        let builder = offline_builder(store)?;
+        let error = builder.pull_with(&fake).await.err();
+        assert!(matches!(
+            error,
+            Some(PullError::Resolve(ResolveError::Registry(_)))
+        ));
+        assert_eq!(builder.store.get_bytes(&layer_digest).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pull_pins_layer_requests_to_the_manifest_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (fake, canned) = seeded_fake_image();
+        let builder = offline_builder(Store::new(InMemory::new()))?;
+        let pulled = builder.pull_with(&fake).await?;
+        assert_eq!(pulled.metadata().layers.len(), 1);
+        let requests = fake.blob_requests();
+        assert!(
+            !requests.is_empty(),
+            "the pull must request the config and layer blobs"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(reference, _digest)| reference.contains(&canned.manifest_digest)),
+            "every blob request must pin the manifest digest: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(_reference, digest)| digest == &canned.config_digest)
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(_reference, digest)| digest == &canned.layer_digest)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn builder_is_reusable_after_a_failed_pull() -> Result<(), Box<dyn std::error::Error>> {
+        let (fake, canned) = seeded_fake_image();
+        let builder = offline_builder(Store::new(InMemory::new()))?;
+        fake.set_fail_manifests(true);
+        assert!(builder.pull_with(&fake).await.is_err());
+        fake.set_fail_manifests(false);
+        let pulled = builder.pull_with(&fake).await?;
+        assert_eq!(
+            pulled.metadata().manifest_digest.to_string(),
+            canned.manifest_digest
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn builder_debug_redacts_registry_auth() -> Result<(), Box<dyn std::error::Error>> {
+        let mut builder = offline_builder(Store::new(InMemory::new()))?;
+        builder.auth(RegistryAuth::Basic(
+            "user".to_owned(),
+            "s3cr3t-value".to_owned(),
+        ));
+        let debug = format!("{builder:?}");
+        assert!(
+            !debug.contains("s3cr3t-value"),
+            "debug output must redact the password: {debug}"
+        );
+        assert!(debug.contains("ImageBuilder"), "debug output: {debug}");
         Ok(())
     }
 }

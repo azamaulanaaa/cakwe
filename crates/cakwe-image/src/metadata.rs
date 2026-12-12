@@ -12,8 +12,8 @@ use oci_client::Reference;
 use oci_client::config::ConfigFile;
 
 use crate::Digest;
-use crate::error::Result;
 use crate::platform::{Architecture, Os, Platform};
+use crate::resolve::ResolveError;
 
 /// A layer media type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +32,7 @@ pub enum MediaType {
 
 impl MediaType {
     /// Return the media type string.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
             Self::OciTar => "application/vnd.oci.image.layer.v1.tar",
@@ -43,6 +44,7 @@ impl MediaType {
     }
 
     /// Convert a media type string to a value.
+    #[must_use]
     pub fn parse(text: &str) -> Self {
         match text {
             "application/vnd.oci.image.layer.v1.tar" => Self::OciTar,
@@ -74,8 +76,8 @@ impl ImageSource {
     /// `alpine` becomes `docker.io/library/alpine:latest`.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Reference`] when the reference is not valid.
-    pub fn parse(reference: &str, platform: Platform) -> Result<Self> {
+    /// Returns [`ResolveError::Reference`] when the reference is not valid.
+    pub fn parse(reference: &str, platform: Platform) -> std::result::Result<Self, ResolveError> {
         let reference: Reference = reference.parse()?;
         Ok(Self {
             reference,
@@ -84,16 +86,19 @@ impl ImageSource {
     }
 
     /// Return the reference after normalization.
+    #[must_use]
     pub fn reference(&self) -> &Reference {
         &self.reference
     }
 
     /// Return the platform for resolution.
+    #[must_use]
     pub fn platform(&self) -> &Platform {
         &self.platform
     }
 
     /// Return the source with another platform.
+    #[must_use]
     pub fn with_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
         self
@@ -195,6 +200,9 @@ pub struct ImageMetadata {
 
 impl ImageMetadata {
     /// Return the sum of the compressed layer sizes.
+    ///
+    /// The sum saturates at `u64::MAX`.
+    #[must_use]
     pub fn total_layer_bytes(&self) -> u64 {
         self.layers
             .iter()
@@ -217,7 +225,7 @@ mod tests {
     const A: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    fn metadata(diff_ids: &[&str]) -> Result<ImageMetadata, crate::Error> {
+    fn metadata(diff_ids: &[&str]) -> std::result::Result<ImageMetadata, crate::ResolveError> {
         let source = ImageSource::parse("alpine:3.20", Platform::linux_amd64())?;
         let mut layers = Vec::with_capacity(diff_ids.len());
         for diff_id in diff_ids {
@@ -250,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_the_reference() -> Result<(), crate::Error> {
+    fn normalizes_the_reference() -> std::result::Result<(), crate::ResolveError> {
         let source = ImageSource::parse("alpine", Platform::linux_amd64())?;
         assert_eq!(
             source.reference().to_string(),
@@ -260,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_total_saturates_on_overflow() -> Result<(), crate::Error> {
+    fn the_layer_total_saturates_on_overflow() -> std::result::Result<(), crate::ResolveError> {
         let mut image = metadata(&[A, B])?;
         image.layers[0].size = u64::MAX;
         image.layers[1].size = 1;
@@ -269,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn sums_compressed_layer_sizes() -> Result<(), crate::Error> {
+    fn sums_compressed_layer_sizes() -> std::result::Result<(), crate::ResolveError> {
         let image = metadata(&[A, B])?;
         assert_eq!(image.total_layer_bytes(), 20);
         Ok(())

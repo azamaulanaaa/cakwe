@@ -26,5 +26,5 @@ uuid = { version = "1", default-features = false }
 [dev-dependencies]
 anyhow = "1"
 object_store = "0.14"
-cakwe-image = { path = "../cakwe-image" }
+cakwe-image.workspace = true
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }

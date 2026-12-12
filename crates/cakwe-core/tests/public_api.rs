@@ -130,10 +130,10 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
     }
     assert_eq!(disk.code(), "core.disk", "the disk code differs");
 
-    let image: Error = ImageError::LayerCount {
+    let image: Error = ImageError::Resolve(cakwe_image::ResolveError::LayerCount {
         manifest: 1,
         config: 2,
-    }
+    })
     .into();
     assert!(
         matches!(image, Error::Host(HostError::Image(_))),
