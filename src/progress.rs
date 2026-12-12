@@ -9,6 +9,7 @@
 //! Pull lines keep the Docker pull facts. The digest line stays in
 //! each mode. Downloaded layer states and sizes stay in each mode.
 //! Cached layers and the pull status show only in verbose mode.
+//! Each stage with a start and a finish pins progress lines.
 //! The form is the cakwe form. Each app line
 //! starts with `[cakwe]`. Layer lines form one table. The colon after
 //! each layer label sits in the same column on each layer line.
@@ -24,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use cakwe_progress::ProgressEvent;
+use cakwe_progress::{ProgressEvent, ProgressThrottle};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 /// The layer label column width. Each layer colon sits after this
@@ -74,10 +75,30 @@ struct State {
     base_layers: Option<usize>,
     /// The active animated bars by stage key.
     bars: HashMap<BarKey, ProgressBar>,
+    /// The plain-mode progress line gates by stage key.
+    plain_gates: HashMap<BarKey, PlainProgressGate>,
     /// The active queued wait. The value is `None` before the first notice.
     queued: Option<QueuedState>,
     /// The queued display finished flag for this run.
     queued_done: bool,
+}
+
+/// The percent step of one plain progress decile.
+///
+/// A due line pins only at a new decile of the percent done.
+const DECILE_STEP: u64 = 10;
+
+/// The gate for plain progress lines of one stage.
+///
+/// The byte and time throttle decides when a line is due.
+/// The decile decides whether a due line pins.
+/// The decile is the percent done in steps of ten.
+#[derive(Debug, Default)]
+struct PlainProgressGate {
+    /// The byte and time throttle of the stage.
+    throttle: ProgressThrottle,
+    /// The decile of the last pinned line.
+    last_decile: u64,
 }
 
 /// The state of one queued admission wait.
@@ -302,9 +323,21 @@ pub(crate) enum UiProgress {
         /// The raw disk size in bytes.
         total_bytes: u64,
     },
+    /// The archive export starts.
+    ExportStarted {
+        /// The total regular file bytes in the archive.
+        total_bytes: u64,
+    },
     /// The archive export wrote more file data.
     ExportProgress {
         /// The file bytes written so far.
+        done_bytes: u64,
+        /// The total regular file bytes in the archive.
+        total_bytes: u64,
+    },
+    /// The archive export finished.
+    ExportFinished {
+        /// The regular file bytes written to the archive.
         done_bytes: u64,
         /// The total regular file bytes in the archive.
         total_bytes: u64,
@@ -554,10 +587,20 @@ impl UiProgress {
                 done_bytes: *done_bytes,
                 total_bytes: *total_bytes,
             },
+            ProgressEvent::ExportStarted { total_bytes } => Self::ExportStarted {
+                total_bytes: *total_bytes,
+            },
             ProgressEvent::ExportProgress {
                 done_bytes,
                 total_bytes,
             } => Self::ExportProgress {
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+            },
+            ProgressEvent::ExportFinished {
+                done_bytes,
+                total_bytes,
+            } => Self::ExportFinished {
                 done_bytes: *done_bytes,
                 total_bytes: *total_bytes,
             },
@@ -944,6 +987,7 @@ impl TerminalProgress {
         for (_key, bar) in state.bars.drain() {
             bar.finish_and_clear();
         }
+        state.plain_gates.clear();
     }
 
     /// Render one client progress event.
@@ -973,6 +1017,17 @@ impl TerminalProgress {
                 }
                 let key = BarKey::LayerExtract(digest.clone());
                 self.upsert_bar(state, key, layer_line(digest, "extracting"), 0, 0);
+                return;
+            }
+            if let UiProgress::ExportStarted { total_bytes } = progress {
+                let key = BarKey::Export;
+                self.upsert_bar(
+                    state,
+                    key,
+                    "[cakwe] export: exporting".to_owned(),
+                    0,
+                    *total_bytes,
+                );
                 return;
             }
             if let UiProgress::SnapshotSpoolStarted { label, total_bytes } = progress {
@@ -1103,6 +1158,7 @@ impl Drop for TerminalProgress {
         for bar in state.bars.values() {
             bar.finish_and_clear();
         }
+        state.plain_gates.clear();
     }
 }
 
@@ -1138,6 +1194,7 @@ fn finished_bar_key(progress: &UiProgress) -> Option<BarKey> {
             Some(BarKey::LayerDownload(digest.clone()))
         }
         UiProgress::LayerExtracted { digest, .. } => Some(BarKey::LayerExtract(digest.clone())),
+        UiProgress::ExportFinished { .. } => Some(BarKey::Export),
         UiProgress::SnapshotSpoolFinished { label, .. } => {
             Some(BarKey::SnapshotSpool(label.clone()))
         }
@@ -1247,12 +1304,20 @@ fn short_digest(digest: &str) -> String {
     hex.chars().take(12).collect()
 }
 
+/// Return the singular noun for a count of one.
+///
+/// The function returns the plural noun for each other count.
+/// The count prints separately at the call site.
+pub(crate) fn count_noun<'a>(count: u64, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
+}
+
 /// Return the noun for one layer count.
 ///
 /// The noun is `layer` for a count of one.
 /// The noun is `layers` for each other count.
 fn layer_count_noun(count: usize) -> &'static str {
-    if count == 1 { "layer" } else { "layers" }
+    count_noun(u64::try_from(count).unwrap_or(u64::MAX), "layer", "layers")
 }
 
 /// Format the pull status from the layer counts of one pull.
@@ -1344,6 +1409,37 @@ fn snapshot_prefix(label: &str, verb: &str) -> String {
     format!("[cakwe] snapshot {label}: {verb}")
 }
 
+/// Return `true` when a plain progress line is due for one stage.
+///
+/// The gate uses the byte step and the time step of
+/// [`ProgressThrottle`]. The gate pins a due line only at a new
+/// decile of the percent done. A progress event at the total
+/// returns `false`. The gate drops the stage key at the total.
+/// The finish event of the stage pins the last line.
+fn plain_progress_due(state: &mut State, key: &BarKey, done_bytes: u64, total_bytes: u64) -> bool {
+    if total_bytes > 0 && done_bytes >= total_bytes {
+        state.plain_gates.remove(key);
+        return false;
+    }
+    let gate = state.plain_gates.entry(key.clone()).or_default();
+    if !gate.throttle.should_report(done_bytes) {
+        return false;
+    }
+    let decile = percent(done_bytes, total_bytes) / DECILE_STEP;
+    if decile == gate.last_decile {
+        return false;
+    }
+    gate.last_decile = decile;
+    true
+}
+
+/// Format one plain progress line for one export or disk stage.
+///
+/// The line shows the stage prefix, the percent, and the byte counts.
+fn stage_progress_line(prefix: &str, done_bytes: u64, total_bytes: u64) -> String {
+    format!("{prefix} {}", progress_value(done_bytes, total_bytes))
+}
+
 /// Format one finished snapshot progress line for a plain log.
 ///
 /// `verb` is `copying` or `uploading`. The line shows the snapshot
@@ -1370,9 +1466,9 @@ fn event_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Stri
 /// The function shows a cached layer only in verbose mode.
 /// The function shows the pull status only in verbose mode.
 /// The function always shows the pull digest line.
-/// Snapshot byte progress returns a line. Layer byte progress,
-/// disk conversion byte progress, and export byte progress return
-/// no lines. The animated bars show those stages in a terminal.
+/// Each stage with a start and a finish pins a start line and a finish line.
+/// Byte progress pins a throttled line in plain mode.
+/// The animated bars show byte progress in a terminal.
 fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<String> {
     match event {
         UiProgress::PullStarted { reference } => vec![format!(
@@ -1408,10 +1504,28 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 ),
             )]
         }
-        UiProgress::LayerDownloadProgress { .. } => Vec::new(),
+        UiProgress::LayerDownloadProgress {
+            digest,
+            done_bytes,
+            total_bytes,
+            ..
+        } => {
+            let key = BarKey::LayerDownload(digest.clone());
+            if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
+                vec![layer_line(
+                    digest,
+                    &format!("downloading {}", progress_value(*done_bytes, *total_bytes)),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
         UiProgress::LayerDownloaded {
             digest, size_bytes, ..
         } => {
+            state
+                .plain_gates
+                .remove(&BarKey::LayerDownload(digest.clone()));
             vec![layer_line(
                 digest,
                 &format!(
@@ -1423,6 +1537,9 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         UiProgress::LayerCached {
             digest, size_bytes, ..
         } => {
+            state
+                .plain_gates
+                .remove(&BarKey::LayerDownload(digest.clone()));
             if verbose {
                 vec![layer_line(
                     digest,
@@ -1465,9 +1582,38 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 display_reference(reference)
             )]
         }
-        UiProgress::LayerExtractStarted { .. } => Vec::new(),
-        UiProgress::LayerExtractProgress { .. } => Vec::new(),
+        UiProgress::LayerExtractStarted { index, digest, .. } => {
+            if is_internal_layer(state, *index) && !verbose {
+                Vec::new()
+            } else {
+                vec![layer_line(digest, "extracting")]
+            }
+        }
+        UiProgress::LayerExtractProgress {
+            index,
+            digest,
+            done_bytes,
+            total_bytes,
+            ..
+        } => {
+            if is_internal_layer(state, *index) && !verbose {
+                Vec::new()
+            } else {
+                let key = BarKey::LayerExtract(digest.clone());
+                if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
+                    vec![layer_line(
+                        digest,
+                        &format!("extracting {}", progress_value(*done_bytes, *total_bytes)),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
         UiProgress::LayerExtracted { index, digest, .. } => {
+            state
+                .plain_gates
+                .remove(&BarKey::LayerExtract(digest.clone()));
             if is_internal_layer(state, *index) {
                 if verbose {
                     vec![layer_line(digest, "extract complete")]
@@ -1478,12 +1624,52 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 vec![layer_line(digest, "extract complete")]
             }
         }
-        UiProgress::DiskConvertProgress { .. } => Vec::new(),
-        UiProgress::ExportProgress { .. } => Vec::new(),
+        UiProgress::DiskConvertProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            let key = BarKey::DiskConvert;
+            if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
+                vec![stage_progress_line(
+                    "[cakwe] disk: converting",
+                    *done_bytes,
+                    *total_bytes,
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        UiProgress::ExportStarted { total_bytes } => vec![format!(
+            "[cakwe] export: exporting {}",
+            crate::table::human_bytes(*total_bytes)
+        )],
+        UiProgress::ExportProgress {
+            done_bytes,
+            total_bytes,
+        } => {
+            let key = BarKey::Export;
+            if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
+                vec![stage_progress_line(
+                    "[cakwe] export: exporting",
+                    *done_bytes,
+                    *total_bytes,
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        UiProgress::ExportFinished { done_bytes, .. } => {
+            state.plain_gates.remove(&BarKey::Export);
+            vec![format!(
+                "[cakwe] export: exported {}",
+                crate::table::human_bytes(*done_bytes)
+            )]
+        }
         UiProgress::DiskStored {
             virtual_bytes,
             stored_bytes,
         } => {
+            state.plain_gates.remove(&BarKey::DiskConvert);
             if verbose {
                 vec![format!(
                     "[cakwe] disk: stored {} ({} virtual)",
@@ -2130,6 +2316,11 @@ mod tests {
                 digest: LAYER.to_owned(),
                 elapsed_ms: 0,
             },
+            UiProgress::LayerExtractStarted {
+                index: 0,
+                total: 1,
+                digest: LAYER.to_owned(),
+            },
         ];
 
         for event in &events {
@@ -2361,6 +2552,34 @@ mod tests {
     }
 
     #[test]
+    fn finish_clears_plain_gates_for_the_next_export() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Plain, false);
+        renderer.report_progress(&UiProgress::ExportProgress {
+            done_bytes: 20 * 1024 * 1024,
+            total_bytes: 40 * 1024 * 1024,
+        });
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] export: exporting 50% 20.00MiB/40.00MiB"],
+            "the first export must pin its due line"
+        );
+
+        // The error-exit path finishes the renderer. A stale gate
+        // would throttle the smaller second export as a regression.
+        renderer.finish();
+
+        renderer.report_progress(&UiProgress::ExportProgress {
+            done_bytes: 17 * 1024 * 1024,
+            total_bytes: 34 * 1024 * 1024,
+        });
+        assert_eq!(
+            renderer.captured_lines().last().map(String::as_str),
+            Some("[cakwe] export: exporting 50% 17.00MiB/34.00MiB"),
+            "the second export must pin its due line after finish"
+        );
+    }
+
+    #[test]
     fn plain_mode_creates_no_bars() {
         let renderer = super::TerminalProgress::with_mode(super::Mode::Plain, false);
         renderer.report_progress(&UiProgress::LayerDownloadProgress {
@@ -2373,45 +2592,232 @@ mod tests {
         assert_eq!(bar_count(&renderer), 0, "plain mode must create no bar");
         assert!(
             renderer.captured_lines().is_empty(),
-            "plain download progress must pin no line"
+            "a small plain download progress must pin no line"
         );
     }
 
     #[test]
-    fn plain_convert_and_export_progress_pin_no_lines() {
+    fn plain_convert_progress_pins_a_throttled_line() {
         let mut state = State::default();
-        let events = [
-            UiProgress::DiskConvertProgress {
-                done_bytes: 50,
-                total_bytes: 100,
+        let small = UiProgress::DiskConvertProgress {
+            done_bytes: 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(event_lines(&small, &mut state, false), Vec::<String>::new());
+        let due = UiProgress::DiskConvertProgress {
+            done_bytes: 17 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&due, &mut state, false),
+            ["[cakwe] disk: converting 53% 17.00MiB/32.00MiB"]
+        );
+        let total = UiProgress::DiskConvertProgress {
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(event_lines(&total, &mut state, false), Vec::<String>::new());
+        // The total drops the gate. A new convert pins a line again.
+        assert_eq!(
+            event_lines(&due, &mut state, false),
+            ["[cakwe] disk: converting 53% 17.00MiB/32.00MiB"]
+        );
+    }
+
+    #[test]
+    fn plain_progress_line_waits_for_the_next_decile() {
+        let mut state = State::default();
+        let convert = |done_bytes: u64| UiProgress::DiskConvertProgress {
+            done_bytes,
+            total_bytes: 640 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&convert(64 * 1024 * 1024), &mut state, false),
+            ["[cakwe] disk: converting 10% 64.00MiB/640.00MiB"]
+        );
+        // The throttle is due again. The decile is still one.
+        assert_eq!(
+            event_lines(&convert(80 * 1024 * 1024), &mut state, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            event_lines(&convert(128 * 1024 * 1024), &mut state, false),
+            ["[cakwe] disk: converting 20% 128.00MiB/640.00MiB"]
+        );
+    }
+
+    #[test]
+    fn plain_export_lines_show_start_progress_and_finish() {
+        let mut state = State::default();
+        let started = UiProgress::ExportStarted { total_bytes: 2048 };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            ["[cakwe] export: exporting 2.00KiB"]
+        );
+        let progress = UiProgress::ExportProgress {
+            done_bytes: 1024,
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(&progress, &mut state, false),
+            Vec::<String>::new(),
+            "a small plain export progress must pin no line"
+        );
+        let total = UiProgress::ExportProgress {
+            done_bytes: 2048,
+            total_bytes: 2048,
+        };
+        assert_eq!(event_lines(&total, &mut state, false), Vec::<String>::new());
+        let finished = UiProgress::ExportFinished {
+            done_bytes: 2048,
+            total_bytes: 2048,
+        };
+        assert_eq!(
+            event_lines(&finished, &mut state, false),
+            ["[cakwe] export: exported 2.00KiB"]
+        );
+    }
+
+    #[test]
+    fn plain_download_progress_pins_a_throttled_line() {
+        let mut state = State::default();
+        let small = UiProgress::LayerDownloadProgress {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            done_bytes: 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(event_lines(&small, &mut state, false), Vec::<String>::new());
+        let due = UiProgress::LayerDownloadProgress {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            done_bytes: 17 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&due, &mut state, false),
+            [layer_line(LAYER, "downloading 53% 17.00MiB/32.00MiB")]
+        );
+    }
+
+    #[test]
+    fn plain_extract_lines_show_start_and_throttled_progress() {
+        let mut state = State::default();
+        let started = UiProgress::LayerExtractStarted {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+        };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            [layer_line(LAYER, "extracting")]
+        );
+        let small = UiProgress::LayerExtractProgress {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            done_bytes: 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(event_lines(&small, &mut state, false), Vec::<String>::new());
+        let due = UiProgress::LayerExtractProgress {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            done_bytes: 17 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&due, &mut state, false),
+            [layer_line(LAYER, "extracting 53% 17.00MiB/32.00MiB")]
+        );
+        let extracted = UiProgress::LayerExtracted {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            elapsed_ms: 0,
+        };
+        assert_eq!(
+            event_lines(&extracted, &mut state, false),
+            [layer_line(LAYER, "extract complete")]
+        );
+    }
+
+    #[test]
+    fn the_agent_extract_start_stays_hidden_without_verbose() {
+        let mut state = State::default();
+        let _lines = pinned_lines(
+            &UiProgress::BaseDiskBuildStarted {
+                reference: "alpine:3.20".to_owned(),
+                manifest_digest: "sha256:abc".to_owned(),
+                layers: 1,
             },
-            UiProgress::DiskConvertProgress {
-                done_bytes: 16 * 1024 * 1024,
-                total_bytes: 32 * 1024 * 1024,
-            },
-            UiProgress::DiskConvertProgress {
-                done_bytes: 32 * 1024 * 1024,
-                total_bytes: 32 * 1024 * 1024,
-            },
-            UiProgress::ExportProgress {
-                done_bytes: 1024,
-                total_bytes: 2048,
-            },
-            UiProgress::ExportProgress {
-                done_bytes: 16 * 1024 * 1024,
-                total_bytes: 32 * 1024 * 1024,
-            },
-            UiProgress::ExportProgress {
-                done_bytes: 32 * 1024 * 1024,
-                total_bytes: 32 * 1024 * 1024,
-            },
-        ];
-        for event in &events {
-            assert!(
-                event_lines(event, &mut state, false).is_empty(),
-                "plain progress must pin no line: {event:?}"
+            &mut state,
+            false,
+        );
+        let started = UiProgress::LayerExtractStarted {
+            index: 1,
+            total: 2,
+            digest: AGENT.to_owned(),
+        };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            event_lines(&started, &mut state, true),
+            [layer_line(AGENT, "extracting")]
+        );
+        let progress = UiProgress::LayerExtractProgress {
+            index: 1,
+            total: 2,
+            digest: AGENT.to_owned(),
+            done_bytes: 17 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&progress, &mut state, false),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn an_export_start_creates_the_bar_in_animated_mode() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::ExportStarted { total_bytes: 2048 });
+        let key = BarKey::Export;
+        let bar = bar(&renderer, &key);
+        assert!(bar.is_some(), "the export bar must exist");
+        if let Some(bar) = bar {
+            assert_eq!(bar.position(), 0, "the bar must start at zero");
+            assert_eq!(bar.length(), Some(2048), "the bar must carry the total");
+            assert_eq!(
+                bar.prefix().as_str(),
+                "[cakwe] export: exporting",
+                "the bar must name the export stage"
+            );
+            assert_eq!(
+                bar.message().as_str(),
+                "0B/2.00KiB",
+                "the bar must show the done byte count over the total byte count"
             );
         }
+        assert!(
+            renderer.captured_lines().is_empty(),
+            "an animated start must pin no line"
+        );
+        renderer.report_progress(&UiProgress::ExportFinished {
+            done_bytes: 2048,
+            total_bytes: 2048,
+        });
+        assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] export: exported 2.00KiB"],
+            "the finished bar must carry the pinned line"
+        );
     }
 
     #[test]

@@ -1129,12 +1129,28 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             total_bytes = total_bytes,
             "progress"
         ),
+        ProgressEvent::ExportStarted { total_bytes } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "export_started",
+            total_bytes = total_bytes,
+            "progress"
+        ),
         ProgressEvent::ExportProgress {
             done_bytes,
             total_bytes,
         } => tracing::debug!(
             name: "progress", target: UI_TARGET, parent: parent,
             progress_kind = "export_progress",
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::ExportFinished {
+            done_bytes,
+            total_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "export_finished",
             done_bytes = done_bytes,
             total_bytes = total_bytes,
             "progress"
@@ -1557,7 +1573,14 @@ fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
             done_bytes: done(),
             total_bytes: total_bytes(),
         },
+        "export_started" => UiProgress::ExportStarted {
+            total_bytes: total_bytes(),
+        },
         "export_progress" => UiProgress::ExportProgress {
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "export_finished" => UiProgress::ExportFinished {
             done_bytes: done(),
             total_bytes: total_bytes(),
         },
@@ -1833,10 +1856,11 @@ where
                 ));
             }
             "export_skipped_warning" => {
+                let skipped = fields.unsigned("skipped");
+                let noun = crate::progress::count_noun(skipped, "file", "files");
                 self.renderer.print_line(&format!(
-                    "[cakwe] warning: skipped {} special files in the volume. \
-                     The directory export does not recreate special files.",
-                    fields.unsigned("skipped")
+                    "[cakwe] warning: skipped {skipped} special {noun} in the volume. \
+                     The directory export does not recreate special files."
                 ));
             }
             _ => self.render_fallback(metadata, &fields),
@@ -2226,6 +2250,21 @@ mod tests {
                 "[cakwe] error: cli.missing_image: the run command has no image",
                 "[cakwe] error: vm.krun: the worker stopped",
                 "[cakwe] warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_a_singular_skipped_file_warning() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_export_skipped_warning(None, 1);
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] warning: skipped 1 special file in the volume. The directory export does not recreate special files."
             ]
         );
     }

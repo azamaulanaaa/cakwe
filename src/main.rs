@@ -86,6 +86,24 @@ fn exit_code(code: i32) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
+/// Format the result line for one exported volume.
+///
+/// The noun is `entry` for a count of one.
+/// The noun is `entries` for each other count.
+pub(crate) fn format_exported_volume_line(
+    name: &str,
+    dir: &Path,
+    entries: u64,
+    bytes: u64,
+) -> String {
+    let noun = crate::progress::count_noun(entries, "entry", "entries");
+    format!(
+        "exported volume {name} to {} ({entries} {noun}, {})",
+        dir.display(),
+        table::human_bytes(bytes)
+    )
+}
+
 /// Write one line to standard output.
 ///
 /// The function returns an error for a failed write, such as a closed pipe.
@@ -615,11 +633,11 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             if exported.skipped > 0 {
                 logging::emit_export_skipped_warning(None, exported.skipped);
             }
-            line(format!(
-                "exported volume {name} to {} ({} entries, {})",
-                dir.display(),
+            line(format_exported_volume_line(
+                name.as_str(),
+                dir,
                 exported.entries,
-                table::human_bytes(exported.bytes)
+                exported.bytes,
             ))?;
             Ok(0)
         }
@@ -688,9 +706,27 @@ async fn list_volumes(cli: &Cli) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::ExitCode;
 
-    use super::exit_code;
+    use super::{exit_code, format_exported_volume_line};
+
+    #[test]
+    fn exported_volume_line_uses_the_entry_noun_for_one_entry() {
+        let dir = Path::new("/tmp/out");
+        assert_eq!(
+            format_exported_volume_line("data", dir, 1, 6),
+            "exported volume data to /tmp/out (1 entry, 6B)"
+        );
+        assert_eq!(
+            format_exported_volume_line("data", dir, 0, 0),
+            "exported volume data to /tmp/out (0 entries, 0B)"
+        );
+        assert_eq!(
+            format_exported_volume_line("data", dir, 2, 2048),
+            "exported volume data to /tmp/out (2 entries, 2.00KiB)"
+        );
+    }
 
     #[test]
     fn exit_code_maps_step_codes_to_the_process_range() {

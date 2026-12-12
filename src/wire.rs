@@ -694,11 +694,23 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
             wire.done_bytes = *done_bytes;
             wire.total_bytes = *total_bytes;
         }
+        ProgressEvent::ExportStarted { total_bytes } => {
+            wire.kind = ProgressKind::ExportStarted as i32;
+            wire.total_bytes = *total_bytes;
+        }
         ProgressEvent::ExportProgress {
             done_bytes,
             total_bytes,
         } => {
             wire.kind = ProgressKind::ExportProgress as i32;
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::ExportFinished {
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::ExportFinished as i32;
             wire.done_bytes = *done_bytes;
             wire.total_bytes = *total_bytes;
         }
@@ -826,7 +838,14 @@ pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Optio
             done_bytes: wire.done_bytes,
             total_bytes: wire.total_bytes,
         },
+        x if x == ProgressKind::ExportStarted as i32 => ProgressEvent::ExportStarted {
+            total_bytes: wire.total_bytes,
+        },
         x if x == ProgressKind::ExportProgress as i32 => ProgressEvent::ExportProgress {
+            done_bytes: wire.done_bytes,
+            total_bytes: wire.total_bytes,
+        },
+        x if x == ProgressKind::ExportFinished as i32 => ProgressEvent::ExportFinished {
             done_bytes: wire.done_bytes,
             total_bytes: wire.total_bytes,
         },
@@ -1260,8 +1279,13 @@ mod tests {
                 virtual_bytes: 4096,
                 stored_bytes: 1024,
             },
+            ProgressEvent::ExportStarted { total_bytes: 1024 },
             ProgressEvent::ExportProgress {
                 done_bytes: 512,
+                total_bytes: 1024,
+            },
+            ProgressEvent::ExportFinished {
+                done_bytes: 1024,
                 total_bytes: 1024,
             },
         ];

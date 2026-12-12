@@ -89,8 +89,13 @@ fn all_events() -> Vec<ProgressEvent> {
             done_bytes: 50,
             total_bytes: 100,
         },
+        ProgressEvent::ExportStarted { total_bytes: 100 },
         ProgressEvent::ExportProgress {
             done_bytes: 50,
+            total_bytes: 100,
+        },
+        ProgressEvent::ExportFinished {
+            done_bytes: 100,
             total_bytes: 100,
         },
         ProgressEvent::SnapshotSpoolStarted {
@@ -172,7 +177,7 @@ fn reports_every_event_variant() -> Result<(), Box<dyn std::error::Error>> {
         events: seen.clone(),
     });
     let expected = all_events();
-    assert_eq!(expected.len(), 22, "the fixture must cover every variant");
+    assert_eq!(expected.len(), 24, "the fixture must cover every variant");
     for event in &expected {
         progress.report(event);
     }
@@ -180,7 +185,7 @@ fn reports_every_event_variant() -> Result<(), Box<dyn std::error::Error>> {
         Ok(events) => events.clone(),
         Err(_) => return Err("the test lock must stay valid".into()),
     };
-    assert_eq!(received.len(), 22, "every variant must reach the sink");
+    assert_eq!(received.len(), 24, "every variant must reach the sink");
     assert!(
         received.contains(&ProgressEvent::PullStarted {
             reference: "alpine:3.20".to_owned(),

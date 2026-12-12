@@ -275,6 +275,7 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
 
     let mut seen = HashSet::new();
     let total_bytes = archive_file_bytes(&mut reader, root_inode_number, true, &mut seen)?;
+    progress.report(&ProgressEvent::ExportStarted { total_bytes });
     let mut writer = ArchiveWriter {
         reader: &mut reader,
         progress: progress.clone(),
@@ -287,6 +288,10 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
     let mut file = write_archive(file, &mut writer, root_inode_number, &root_inode)?;
     file.flush()?;
     file.sync_all()?;
+    progress.report(&ProgressEvent::ExportFinished {
+        done_bytes: writer.done_bytes,
+        total_bytes,
+    });
 
     std::fs::rename(temporary.path(), target)?;
     Ok(Exported {

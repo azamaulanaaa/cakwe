@@ -737,7 +737,14 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
                 .map_err(remote_error)?
                 .into_inner();
             while let Some(item) = stream.next().await {
-                let event = item.map_err(remote_error)?;
+                let event = match item {
+                    Ok(event) => event,
+                    Err(error) => {
+                        // Clear active bars before the error line.
+                        logging::emit_progress_finish(None);
+                        return Err(remote_error(error));
+                    }
+                };
                 match event.event {
                     Some(pb::export_volume_event::Event::Progress(wire_event)) => {
                         if let Some(progress_event) = wire::progress_from_proto(wire_event) {
@@ -745,22 +752,34 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
                         }
                     }
                     Some(pb::export_volume_event::Event::Chunk(chunk)) => {
-                        temporary.write_all(&chunk.data)?;
+                        if let Err(error) = temporary.write_all(&chunk.data) {
+                            // Clear active bars before the error line.
+                            logging::emit_progress_finish(None);
+                            return Err(error.into());
+                        }
                     }
                     Some(pb::export_volume_event::Event::Completed(done)) => {
-                        temporary.flush()?;
+                        if let Err(error) = temporary.flush() {
+                            // Clear active bars before the error line.
+                            logging::emit_progress_finish(None);
+                            return Err(error.into());
+                        }
                         let tar_path = temporary.path().to_path_buf();
-                        let extracted =
-                            cakwe_disk::extract_tar_to_dir(std::fs::File::open(&tar_path)?, dir)?;
+                        let extracted = (|| -> Result<_> {
+                            let file = std::fs::File::open(&tar_path)?;
+                            Ok(cakwe_disk::extract_tar_to_dir(file, dir)?)
+                        })();
+                        // Clear active bars before the result line or the error line.
                         logging::emit_progress_finish(None);
+                        let extracted = extracted?;
                         if done.skipped > 0 {
                             logging::emit_export_skipped_warning(None, done.skipped);
                         }
-                        crate::line(format!(
-                            "exported volume {name} to {} ({} entries, {})",
-                            dir.display(),
+                        crate::line(crate::format_exported_volume_line(
+                            name,
+                            dir,
                             extracted.entries(),
-                            crate::table::human_bytes(extracted.bytes())
+                            extracted.bytes(),
                         ))?;
                         return Ok(0);
                     }
@@ -771,6 +790,8 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
                     None => {}
                 }
             }
+            // Clear active bars before the error line.
+            logging::emit_progress_finish(None);
             Err(remote_missing("export completion"))
         }
     }

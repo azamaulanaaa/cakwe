@@ -370,9 +370,28 @@ pub enum ProgressEvent {
         total_bytes: u64,
     },
 
+    /// The archive export starts.
+    ///
+    /// `total_bytes` is the sum of the regular file sizes in the archive.
+    ExportStarted {
+        /// The total regular file bytes in the archive.
+        total_bytes: u64,
+    },
+
     /// The archive export wrote more file data.
     ExportProgress {
         /// The file bytes written so far.
+        done_bytes: u64,
+        /// The total regular file bytes in the archive.
+        total_bytes: u64,
+    },
+
+    /// The archive export finished.
+    ///
+    /// The finish reports the tar archive. A directory export extracts
+    /// the archive after the tar write.
+    ExportFinished {
+        /// The regular file bytes written to the archive.
         done_bytes: u64,
         /// The total regular file bytes in the archive.
         total_bytes: u64,

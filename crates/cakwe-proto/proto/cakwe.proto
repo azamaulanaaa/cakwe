@@ -281,6 +281,8 @@ enum ProgressKind {
   PROGRESS_KIND_BASE_DISK_READY = 14;
   PROGRESS_KIND_BASE_DISK_CACHED = 15;
   PROGRESS_KIND_EXPORT_PROGRESS = 16;
+  PROGRESS_KIND_EXPORT_STARTED = 17;
+  PROGRESS_KIND_EXPORT_FINISHED = 18;
 }
 
 // One progress step for a pull or a base disk build. Fields that the
