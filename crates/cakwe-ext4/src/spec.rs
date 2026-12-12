@@ -225,6 +225,9 @@ pub const LOST_AND_FOUND_INODE: u32 = FIRST_INODE;
 /// The inode flag for an extent tree.
 pub const INODE_FLAG_EXTENTS: u32 = 0x0008_0000;
 
+/// The inode flag for an indexed directory.
+pub const INODE_FLAG_INDEX: u32 = 0x0000_1000;
+
 /// The file-type mask of an inode mode.
 pub const MODE_TYPE_MASK: u16 = 0xF000;
 

@@ -13,7 +13,13 @@
 //! A 1024-byte block size puts the superblock in block 1.
 //! A larger block size puts the superblock in block 0.
 
-use crate::spec::{BYTES_PER_INODE, BlockSize, GROUP_DESCRIPTOR_SIZE, InodeSize};
+use crate::spec::{
+    BYTES_PER_INODE, BlockSize, FEATURE_COMPAT_EXT_ATTR, FEATURE_INCOMPAT_EXTENTS,
+    FEATURE_INCOMPAT_FILETYPE, FEATURE_RO_COMPAT_EXTRA_ISIZE, FEATURE_RO_COMPAT_HUGE_FILE,
+    FEATURE_RO_COMPAT_LARGE_FILE, FEATURE_RO_COMPAT_SPARSE_SUPER, GROUP_DESCRIPTOR_SIZE, InodeSize,
+    InvalidInodeSize,
+};
+use crate::superblock::{Superblock, SuperblockField};
 
 /// An error from geometry construction and group layout.
 ///
@@ -61,6 +67,19 @@ pub enum GeometryError {
         blocks_per_group: u32,
     },
 
+    /// The superblock field is outside this subset.
+    #[error("the superblock field `{field}` with value `{value}` is not supported")]
+    UnsupportedSuperblock {
+        /// The superblock field.
+        field: SuperblockField,
+        /// The field value from the image.
+        value: u64,
+    },
+
+    /// The inode size is not a supported inode size.
+    #[error(transparent)]
+    InvalidInodeSize(#[from] InvalidInodeSize),
+
     /// The group count is outside this subset.
     #[error("the group count `{0}` is not supported")]
     UnsupportedGroupCount(u32),
@@ -86,6 +105,8 @@ impl GeometryError {
             Self::InvalidSize(_) => "ext4.geometry.invalid_size",
             Self::SizeTooLarge(_) => "ext4.geometry.size_too_large",
             Self::MetadataTooLarge { .. } => "ext4.geometry.metadata_too_large",
+            Self::UnsupportedSuperblock { .. } => "ext4.geometry.unsupported_superblock",
+            Self::InvalidInodeSize(error) => error.code(),
             Self::UnsupportedGroupCount(_) => "ext4.geometry.unsupported_group_count",
             Self::InvalidGroup { .. } => "ext4.geometry.invalid_group",
         }
@@ -169,6 +190,168 @@ impl Geometry {
         let group_bytes = 8 * block_bytes * block_bytes;
         let ratio = group_bytes / BYTES_PER_INODE;
         u32::try_from(ratio.min(block_bytes * 8)).unwrap_or(u32::MAX)
+    }
+
+    /// Build a geometry from a validated superblock.
+    ///
+    /// This is the single superblock-to-geometry conversion path. It
+    /// validates each superblock field this subset supports and derives
+    /// the layout from the validated values. Block-size and inode-size
+    /// values go through the `TryFrom` conversions in `spec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeometryError::UnsupportedSuperblock`] when a field is
+    /// outside this subset.
+    /// Returns [`GeometryError::UnsupportedBlockSize`] when the block
+    /// size is a supported spec value above the subset limit.
+    /// Returns [`GeometryError::InvalidInodeSize`] when the inode size
+    /// is not a supported inode size.
+    /// Returns [`GeometryError::InodeSizeTooLarge`] when the inode size
+    /// is larger than the block size.
+    /// Returns [`GeometryError::MetadataTooLarge`] when the group
+    /// metadata fills one whole group.
+    /// Returns [`GeometryError::UnsupportedGroupCount`] when the group
+    /// count is larger than 65536.
+    pub(crate) fn from_superblock(
+        superblock: &Superblock,
+    ) -> std::result::Result<Self, GeometryError> {
+        let unsupported = |field: SuperblockField, value: u64| {
+            GeometryError::UnsupportedSuperblock { field, value }
+        };
+        if superblock.rev_level() != 1 {
+            return Err(unsupported(
+                SuperblockField::RevLevel,
+                u64::from(superblock.rev_level()),
+            ));
+        }
+        let log_block_size = superblock.log_block_size();
+        if log_block_size > 21 {
+            return Err(unsupported(
+                SuperblockField::LogBlockSize,
+                u64::from(log_block_size),
+            ));
+        }
+        let block_bytes = 1024_u32 << log_block_size;
+        if block_bytes > BlockSize::Size4096.bytes() {
+            return Err(GeometryError::UnsupportedBlockSize(block_bytes));
+        }
+        let block_size = BlockSize::try_from(block_bytes)
+            .map_err(|_| unsupported(SuperblockField::LogBlockSize, u64::from(log_block_size)))?;
+        let inode_size = InodeSize::try_from(superblock.inode_size())?;
+        if u32::from(inode_size.bytes()) > block_size.bytes() {
+            return Err(GeometryError::InodeSizeTooLarge {
+                inode_size: inode_size.bytes(),
+                block_size: block_size.bytes(),
+            });
+        }
+        if superblock.feature_compat() & !FEATURE_COMPAT_EXT_ATTR != 0 {
+            return Err(unsupported(
+                SuperblockField::FeatureCompat,
+                u64::from(superblock.feature_compat()),
+            ));
+        }
+        let allowed_incompat = FEATURE_INCOMPAT_FILETYPE | FEATURE_INCOMPAT_EXTENTS;
+        if superblock.feature_incompat() & !allowed_incompat != 0 {
+            return Err(unsupported(
+                SuperblockField::FeatureIncompat,
+                u64::from(superblock.feature_incompat()),
+            ));
+        }
+        let mut allowed_ro = FEATURE_RO_COMPAT_SPARSE_SUPER
+            | FEATURE_RO_COMPAT_LARGE_FILE
+            | FEATURE_RO_COMPAT_HUGE_FILE;
+        if inode_size.bytes() > 128 {
+            allowed_ro |= FEATURE_RO_COMPAT_EXTRA_ISIZE;
+        }
+        if superblock.feature_ro_compat() & !allowed_ro != 0 {
+            return Err(unsupported(
+                SuperblockField::FeatureRoCompat,
+                u64::from(superblock.feature_ro_compat()),
+            ));
+        }
+        let first_data_block: u32 = if block_size.bytes() == BlockSize::Size1024.bytes() {
+            1
+        } else {
+            0
+        };
+        if superblock.first_data_block() != first_data_block {
+            return Err(unsupported(
+                SuperblockField::FirstDataBlock,
+                u64::from(superblock.first_data_block()),
+            ));
+        }
+        let blocks_per_group = 8 * block_size.bytes();
+        if superblock.blocks_per_group() != blocks_per_group {
+            return Err(unsupported(
+                SuperblockField::BlocksPerGroup,
+                u64::from(superblock.blocks_per_group()),
+            ));
+        }
+        if superblock.clusters_per_group() != blocks_per_group {
+            return Err(unsupported(
+                SuperblockField::ClustersPerGroup,
+                u64::from(superblock.clusters_per_group()),
+            ));
+        }
+        if superblock.desc_size() != 0 && superblock.desc_size() != GROUP_DESCRIPTOR_SIZE {
+            return Err(unsupported(
+                SuperblockField::DescSize,
+                u64::from(superblock.desc_size()),
+            ));
+        }
+        let inodes_per_group = superblock.inodes_per_group();
+        if inodes_per_group != Self::expected_inodes_per_group(block_size) {
+            return Err(unsupported(
+                SuperblockField::InodesPerGroup,
+                u64::from(inodes_per_group),
+            ));
+        }
+        let blocks = u32::try_from(superblock.blocks_count())
+            .map_err(|_| unsupported(SuperblockField::BlocksCount, superblock.blocks_count()))?;
+        let usable = u64::from(blocks)
+            .checked_sub(u64::from(first_data_block))
+            .ok_or_else(|| unsupported(SuperblockField::BlocksCount, superblock.blocks_count()))?;
+        let groups = u32::try_from(usable.div_ceil(u64::from(blocks_per_group)))
+            .map_err(|_| unsupported(SuperblockField::BlocksCount, superblock.blocks_count()))?;
+        if groups > 65536 {
+            return Err(GeometryError::UnsupportedGroupCount(groups));
+        }
+        let descriptor_bytes = u64::from(groups) * u64::from(GROUP_DESCRIPTOR_SIZE);
+        let descriptor_table_blocks = u32::try_from(
+            descriptor_bytes.div_ceil(u64::from(block_size.bytes())),
+        )
+        .map_err(|_| unsupported(SuperblockField::BlocksCount, superblock.blocks_count()))?;
+        let inode_table_blocks = u32::try_from(
+            u64::from(inodes_per_group) * u64::from(inode_size.bytes())
+                / u64::from(block_size.bytes()),
+        )
+        .map_err(|_| unsupported(SuperblockField::InodesPerGroup, u64::from(inodes_per_group)))?;
+        let metadata_blocks =
+            1_u64 + u64::from(descriptor_table_blocks) + 2 + u64::from(inode_table_blocks);
+        if metadata_blocks >= u64::from(blocks_per_group) {
+            return Err(GeometryError::MetadataTooLarge {
+                metadata_blocks: u32::try_from(metadata_blocks).unwrap_or(u32::MAX),
+                blocks_per_group,
+            });
+        }
+        let expected_inodes = u64::from(groups) * u64::from(inodes_per_group);
+        if u64::from(superblock.inodes_count()) != expected_inodes {
+            return Err(unsupported(
+                SuperblockField::InodesCount,
+                u64::from(superblock.inodes_count()),
+            ));
+        }
+        Ok(Self {
+            blocks,
+            groups,
+            inodes: superblock.inodes_count(),
+            inodes_per_group,
+            inode_table_blocks,
+            descriptor_table_blocks,
+            block_size,
+            inode_size,
+        })
     }
 
     /// Return the first data block number of the image.
@@ -770,5 +953,30 @@ mod tests {
             result,
             Err(GeometryError::UnsupportedGroupCount(65_537))
         ));
+    }
+    #[test]
+    fn from_superblock_rejects_an_unsupported_log_block_size() {
+        use crate::superblock::{Superblock, SuperblockField};
+        let mut superblock = Superblock::new();
+        superblock.set_rev_level(1);
+        superblock.set_log_block_size(22);
+        let result = Geometry::from_superblock(&superblock);
+        assert!(matches!(
+            result,
+            Err(GeometryError::UnsupportedSuperblock {
+                field: SuperblockField::LogBlockSize,
+                value: 22
+            })
+        ));
+    }
+
+    #[test]
+    fn from_superblock_rejects_an_unsupported_inode_size() {
+        use crate::superblock::Superblock;
+        let mut superblock = Superblock::new();
+        superblock.set_rev_level(1);
+        superblock.set_inode_size(100);
+        let result = Geometry::from_superblock(&superblock);
+        assert!(matches!(result, Err(GeometryError::InvalidInodeSize(_))));
     }
 }

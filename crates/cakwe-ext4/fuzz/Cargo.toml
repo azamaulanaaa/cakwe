@@ -1,0 +1,15 @@
+[package]
+name = "cakwe-ext4-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "parse_image"
+path = "fuzz_targets/parse_image.rs"
+
+[dependencies]
+cakwe-ext4 = { path = ".." }
+libfuzzer-sys = "0.4"

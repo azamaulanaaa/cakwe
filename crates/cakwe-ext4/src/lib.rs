@@ -43,6 +43,7 @@ pub(crate) mod geometry;
 pub(crate) mod group;
 pub(crate) mod inode;
 pub(crate) mod parse;
+pub(crate) mod reader;
 pub(crate) mod spec;
 pub(crate) mod storage;
 pub(crate) mod superblock;
@@ -57,15 +58,17 @@ pub use geometry::{Geometry, GeometryBuilder, GeometryError};
 pub use group::{GroupDescriptor, SIZE as GROUP_DESCRIPTOR_BYTES};
 pub use inode::{BLOCK_FIELD_SIZE as INODE_BLOCK_FIELD_SIZE, Inode};
 pub use parse::ParseError;
+pub use reader::{OpenError, ReadError, Reader};
 pub use spec::{
     BLOCK_SIZE, BLOCKS_PER_GROUP, BYTES_PER_INODE, BlockSize, EXTENT_HEADER_MAGIC, FEATURE_COMPAT,
     FEATURE_COMPAT_EXT_ATTR, FEATURE_INCOMPAT, FEATURE_INCOMPAT_EXTENTS, FEATURE_INCOMPAT_FILETYPE,
     FEATURE_RO_COMPAT, FEATURE_RO_COMPAT_EXTRA_ISIZE, FEATURE_RO_COMPAT_HUGE_FILE,
     FEATURE_RO_COMPAT_LARGE_FILE, FEATURE_RO_COMPAT_SPARSE_SUPER, FIRST_INODE,
-    GROUP_DESCRIPTOR_SIZE, GROUP_SIZE, INODE_FLAG_EXTENTS, INODE_SIZE, INODES_PER_GROUP, InodeSize,
-    InvalidBlockSize, InvalidInodeSize, LOST_AND_FOUND_INODE, MODE_BLOCK_DEVICE, MODE_CHAR_DEVICE,
-    MODE_DIRECTORY, MODE_FIFO, MODE_PERMISSIONS_MASK, MODE_REGULAR_FILE, MODE_SOCKET,
-    MODE_SYMBOLIC_LINK, MODE_TYPE_MASK, ModeKind, ROOT_INODE, SUPERBLOCK_MAGIC, SUPERBLOCK_OFFSET,
+    GROUP_DESCRIPTOR_SIZE, GROUP_SIZE, INODE_FLAG_EXTENTS, INODE_FLAG_INDEX, INODE_SIZE,
+    INODES_PER_GROUP, InodeSize, InvalidBlockSize, InvalidInodeSize, LOST_AND_FOUND_INODE,
+    MODE_BLOCK_DEVICE, MODE_CHAR_DEVICE, MODE_DIRECTORY, MODE_FIFO, MODE_PERMISSIONS_MASK,
+    MODE_REGULAR_FILE, MODE_SOCKET, MODE_SYMBOLIC_LINK, MODE_TYPE_MASK, ModeKind, ROOT_INODE,
+    SUPERBLOCK_MAGIC, SUPERBLOCK_OFFSET,
 };
 pub use storage::{BlockStorage, FileStorage, MemoryStorage, StorageError};
-pub use superblock::{SIZE as SUPERBLOCK_SIZE, Superblock};
+pub use superblock::{SIZE as SUPERBLOCK_SIZE, Superblock, SuperblockField};
