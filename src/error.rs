@@ -14,7 +14,13 @@ pub(crate) enum Error {
     Config(#[from] cakwe_config::Error),
     /// The disk stage returned an error.
     #[error(transparent)]
-    Disk(#[from] cakwe_disk::Error),
+    Disk(#[from] cakwe_disk::DiskError),
+    /// The disk export returned an error.
+    #[error(transparent)]
+    Export(#[from] cakwe_disk::ExportError),
+    /// The snapshot spool returned an error.
+    #[error(transparent)]
+    Snapshot(#[from] cakwe_disk::SnapshotError),
     /// The job orchestration returned an error.
     #[error(transparent)]
     Core(#[from] cakwe_core::Error),
@@ -173,6 +179,8 @@ impl Error {
             Self::Io(_) => "cli.io",
             Self::Config(error) => error.code(),
             Self::Disk(error) => error.code(),
+            Self::Export(error) => error.code(),
+            Self::Snapshot(error) => error.code(),
             Self::Core(error) => error.code(),
             Self::MissingImage => "cli.missing_image",
             Self::MissingRunCommand => "cli.missing_run_command",
@@ -221,8 +229,11 @@ mod tests {
     fn all_errors() -> Vec<Error> {
         vec![
             Error::Io(std::io::Error::other("test failure")),
-            Error::Disk(cakwe_disk::Error::InvalidSnapshotDir(
+            Error::Snapshot(cakwe_disk::SnapshotError::InvalidSnapshotDir(
                 std::path::PathBuf::from("missing"),
+            )),
+            Error::Export(cakwe_disk::ExportError::InvalidExportEntry(
+                "../evil".to_owned(),
             )),
             Error::MissingImage,
             Error::MissingRunCommand,

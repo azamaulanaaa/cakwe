@@ -3,7 +3,7 @@
 use std::io::Cursor;
 
 use anyhow::Result;
-use cakwe_disk::{Error, Ext4Disk, GROUP_ALIGN, MIN_IMAGE_SIZE, file_layer};
+use cakwe_disk::{Ext4Disk, GROUP_ALIGN, MIN_IMAGE_SIZE, OciError, file_layer};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use tar::{Builder as TarBuilder, EntryType, Header};
@@ -84,7 +84,7 @@ fn rejects_parent_segments_in_file_layer_paths() {
         assert!(
             matches!(
                 file_layer(path, 0o644, b"data"),
-                Err(Error::InvalidLayerPath(_))
+                Err(OciError::InvalidLayerPath(_))
             ),
             "path {path} must fail"
         );

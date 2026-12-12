@@ -2,18 +2,18 @@
 //!
 //! The crate separates these concerns:
 //!
-//! - [`ext4`] writes a raw ext4 image.
-//! - [`qcow2`] converts the raw image into a standalone qcow2 image.
-//! - [`oci`] resolves OCI layers, verifies their digests, and injects them into
+//! - `ext4` writes a raw ext4 image.
+//! - `qcow2` converts the raw image into a standalone qcow2 image.
+//! - `oci` resolves OCI layers, verifies their digests, and injects them into
 //!   an [`Ext4Disk`].
-//! - [`job`] creates a writable qcow2 overlay over a qcow2 base.
-//! - [`root`] assembles the guest root disks: one overlay, or one blank
+//! - `job` creates a writable qcow2 overlay over a qcow2 base.
+//! - `root` assembles the guest root disks: one overlay, or one blank
 //!   upper disk over read-only lower disks.
 //! - [`DiskBuilder`] composes them and stores the artifact.
 //!
 //! The crate is pure Rust. It does not call `mke2fs`, `qemu-img`, or any other
 //! host tool. The ext4 writer is [`cakwe_ext4::Writer`]. The unpack layer
-//! in [`ext4`] applies OCI whiteouts. The qcow2 writer is [`imago`], the same library that libkrun uses
+//! in `ext4` applies OCI whiteouts. The qcow2 writer is [`imago`], the same library that libkrun uses
 //! to read qcow2.
 //!
 //! # Terms
@@ -32,11 +32,10 @@
 //! use cakwe_store::{Digest, Store};
 //!
 //! # async fn example(store: Store, bytes: Vec<u8>, digest: Digest)
-//! # -> Result<(), cakwe_disk::Error> {
-//! let disk = DiskBuilder::new(store)
-//!     .layer(Cursor::new(bytes), digest)
-//!     .build()
-//!     .await?;
+//! # -> Result<(), cakwe_disk::DiskError> {
+//! let mut builder = DiskBuilder::new(store);
+//! builder.layer(Cursor::new(bytes), digest);
+//! let disk = builder.build().await?;
 //! println!("{}", disk.digest());
 //! # Ok(())
 //! # }
@@ -48,8 +47,10 @@
 //! use cakwe_disk::{Ext4Disk, OciLayers};
 //! use cakwe_store::{Digest, Store};
 //!
-//! # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_disk::Error> {
-//! let prepared = OciLayers::new(store).stored_layer(digest).prepare().await?;
+//! # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_disk::DiskError> {
+//! let mut layers = OciLayers::new(store);
+//! layers.stored_layer(digest);
+//! let prepared = layers.prepare().await?;
 //!
 //! let mut disk = Ext4Disk::create(
 //!     std::path::Path::new("/tmp/image.ext4"),
@@ -78,8 +79,9 @@
 //! use cakwe_disk::DiskCache;
 //! use cakwe_store::Store;
 //!
-//! # async fn example(store: Store, path: &Path) -> Result<(), cakwe_disk::Error> {
-//! let cache = DiskCache::new(store, "target:my-project").size(20 * 1024 * 1024 * 1024);
+//! # async fn example(store: Store, path: &Path) -> Result<(), cakwe_disk::DiskError> {
+//! let mut cache = DiskCache::new(store, "target:my-project");
+//! cache.size(20 * 1024 * 1024 * 1024);
 //! let disk = cache.materialize(path).await?;
 //! // Attach disk.path() to the guest, mount it inside the guest at
 //! // /work/target, run the job, then unmount it.
@@ -103,6 +105,21 @@
 //! // as the upper filesystem and the lower disks in reverse order.
 //! ```
 //!
+//! # Errors
+//!
+//! Each module returns its own error type. [`DiskError`] composes the
+//! module errors. Each error type returns one stable `code` string.
+//! The composing error delegates the code of each wrapped variant to
+//! the inner error.
+//!
+//! Most error messages in this crate follow the two-sentence style
+//! that states the problem and then the fix. The ext4 wrapper
+//! messages follow the concise lowercase style with no trailing
+//! period, matching the wrapped `cakwe-ext4` messages. That split
+//! is deliberate: the pre-existing messages are pinned by tests in
+//! the owning modules, and the wrapper messages must not double the
+//! periods of the messages they wrap.
+//!
 //! # Size
 //!
 //! Every disk size must be a multiple of one ext4 block group, which is
@@ -124,39 +141,39 @@
 //! the host for `concurrency × limit`, and keep the workspace and build caches
 //! on separate, independently bounded storage.
 
-pub mod builder;
-pub mod cache;
-pub mod error;
-pub mod export;
-pub mod ext4;
-pub mod job;
+pub(crate) mod builder;
+pub(crate) mod cache;
+pub(crate) mod export;
+pub(crate) mod ext4;
+pub(crate) mod job;
 mod named;
-pub mod oci;
-pub mod qcow2;
-pub mod root;
-pub mod size;
-pub mod snapshot;
-pub mod store;
+pub(crate) mod oci;
+pub(crate) mod qcow2;
+pub(crate) mod root;
+pub(crate) mod size;
+pub(crate) mod snapshot;
+pub(crate) mod store;
 mod tar;
 
 /// The ext4 image crate used for disk images.
 ///
-/// Its error and image types appear in [`Error`], so callers can name
+/// Its error and image types appear in [`DiskError`], so callers can name
 /// the matching versions through this re-export.
 pub use cakwe_ext4;
 
-pub use builder::DiskBuilder;
+pub use builder::{DiskBuilder, DiskError, Result};
 pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
 pub use cakwe_progress::{Progress, ProgressEvent};
-pub use error::{Error, Result};
-pub use export::{Exported, export_to_dir, extract_tar_to_dir, write_tar};
-pub use ext4::{Ext4Disk, Ext4Image};
+pub use export::{ExportError, Exported, export_to_dir, extract_tar_to_dir, write_tar};
+pub use ext4::{Ext4Disk, Ext4Error, Ext4Image};
 pub use job::{JobDisk, JobDiskBuilder, create_job};
-pub use oci::{LayerFile, LayerPlan, OciLayers, PreparedLayers, file_layer, files_layer};
-pub use qcow2::{QcowImage, convert, convert_with_progress};
+pub use oci::{LayerFile, LayerPlan, OciError, OciLayers, PreparedLayers, file_layer, files_layer};
+pub use qcow2::size as qcow2_size;
+pub use qcow2::{Qcow2Error, QcowImage, convert, convert_with_progress};
 pub use root::{
-    FromLowers, FromUpper, MAX_LOWERS, RootBuilder, RootDisks, UpperDisk, create_blank_upper,
+    FromLowers, FromUpper, MAX_LOWERS, RootBuilder, RootDisks, RootError, UpperDisk,
+    create_blank_upper,
 };
-pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, plan_size};
-pub use snapshot::{build_snapshot_qcow2, spool_dir, spool_dir_with_progress};
+pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, SizeError, plan_size};
+pub use snapshot::{SnapshotError, build_snapshot_qcow2, spool_dir, spool_dir_with_progress};
 pub use store::StoredDisk;

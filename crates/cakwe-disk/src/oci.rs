@@ -12,10 +12,75 @@ use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 use tar::Archive;
 
-use crate::error::{Error, Result};
 use crate::ext4::Ext4Disk;
 use crate::size::{BLOCK_SIZE, file_footprint, plan_size};
 use crate::tar::decompressed;
+
+/// A result with [`OciError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, OciError>;
+
+/// An error from OCI layer resolution.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OciError {
+    /// A zstd layer is not valid.
+    #[error("the zstd decoder stopped with an error: {0}")]
+    Zstd(#[from] ruzstd::decoding::errors::FrameDecoderError),
+
+    /// The object store returned an error.
+    #[error("the object store returned an error: {0}")]
+    Store(#[from] cakwe_store::StoreError),
+
+    /// A digest operation returned an error.
+    #[error("the object store returned an error: {0}")]
+    Digest(#[from] cakwe_store::DigestError),
+
+    /// A file read or write failed.
+    #[error("the disk builder could not read or write a file: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// A layer has no files.
+    #[error("the layer has no files. Add at least one file to the layer.")]
+    EmptyLayer,
+
+    /// The layer bytes do not match the layer digest.
+    #[error("the layer with digest `{expected}` has different bytes: actual digest is `{actual}`")]
+    LayerDigest {
+        /// The digest that the caller supplied.
+        expected: Digest,
+        /// The digest of the bytes.
+        actual: Digest,
+    },
+
+    /// A layer path is not absolute.
+    #[error("the layer path must be absolute: `{0}`")]
+    InvalidLayerPath(PathBuf),
+}
+
+impl OciError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Zstd(_) => "disk.zstd",
+            Self::Store(_) => "disk.store",
+            Self::Digest(_) => "disk.digest",
+            Self::Io(_) => "disk.io",
+            Self::EmptyLayer => "disk.empty_layer",
+            Self::LayerDigest { .. } => "disk.layer_digest",
+            Self::InvalidLayerPath(_) => "disk.invalid_layer_path",
+        }
+    }
+}
+
+impl From<crate::tar::DecompressError> for OciError {
+    fn from(error: crate::tar::DecompressError) -> Self {
+        match error {
+            crate::tar::DecompressError::Io(error) => Self::Io(error),
+            crate::tar::DecompressError::Zstd(error) => Self::Zstd(error),
+        }
+    }
+}
 
 /// Layers for one disk, in application order.
 ///
@@ -26,8 +91,9 @@ use crate::tar::decompressed;
 /// use cakwe_disk::{Ext4Disk, OciLayers};
 /// use cakwe_store::{Digest, Store};
 ///
-/// # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_disk::Error> {
-/// let layers = OciLayers::new(store).stored_layer(digest);
+/// # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_disk::DiskError> {
+/// let mut layers = OciLayers::new(store);
+/// layers.stored_layer(digest);
 /// let prepared = layers.prepare().await?;
 ///
 /// let mut disk = Ext4Disk::create(
@@ -68,11 +134,13 @@ pub struct LayerPlan {
 
 impl LayerPlan {
     /// Return the planned disk size in bytes.
+    #[must_use]
     pub fn planned_size(&self) -> u64 {
         self.planned
     }
 
     /// Return the filesystem UUID seed.
+    #[must_use]
     pub fn seed(&self) -> &[u8] {
         &self.seed
     }
@@ -81,6 +149,7 @@ impl LayerPlan {
 /// Layers that are materialized and measured.
 ///
 /// The value keeps the temporary files until it is dropped.
+#[derive(Debug)]
 pub struct PreparedLayers {
     files: Vec<PathBuf>,
     digests: Vec<Digest>,
@@ -91,6 +160,7 @@ pub struct PreparedLayers {
 
 impl PreparedLayers {
     /// Return the measured plan.
+    #[must_use]
     pub fn plan(&self) -> &LayerPlan {
         &self.plan
     }
@@ -100,10 +170,10 @@ impl PreparedLayers {
     /// Add the layers in the order that the caller supplied them.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when a layer file cannot be opened or read.
-    /// Returns [`crate::Error::Format`] when the formatter rejects a layer.
-    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
-    pub fn inject(&self, disk: &mut Ext4Disk) -> Result<()> {
+    /// Returns [`crate::Ext4Error::Io`] when a layer file cannot be opened or read.
+    /// Returns [`crate::Ext4Error::Format`] when the formatter rejects a layer.
+    /// Returns [`crate::Ext4Error::Zstd`] when a zstd layer is not valid.
+    pub fn inject(&self, disk: &mut Ext4Disk) -> crate::ext4::Result<()> {
         let total = self.files.len();
         for (index, (path, digest)) in self.files.iter().zip(&self.digests).enumerate() {
             let digest_text = digest.to_string();
@@ -135,6 +205,12 @@ impl PreparedLayers {
     }
 }
 
+impl std::fmt::Debug for OciLayers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("OciLayers").finish_non_exhaustive()
+    }
+}
+
 impl OciLayers {
     /// Create a layer set that reads from `store`.
     pub fn new(store: Store) -> Self {
@@ -150,7 +226,7 @@ impl OciLayers {
     ///
     /// The builder reads the bytes once, checks them against `digest`, and
     /// stores them when the store does not have the digest.
-    pub fn layer(mut self, bytes: impl Read + Send + 'static, digest: Digest) -> Self {
+    pub fn layer(&mut self, bytes: impl Read + Send + 'static, digest: Digest) -> &mut Self {
         self.layers.push(LayerInput::Bytes {
             digest,
             data: Box::new(bytes),
@@ -159,15 +235,15 @@ impl OciLayers {
     }
 
     /// Add one layer that is already in the store.
-    pub fn stored_layer(mut self, digest: Digest) -> Self {
+    pub fn stored_layer(&mut self, digest: Digest) -> &mut Self {
         self.layers.push(LayerInput::Stored(digest));
         self
     }
 
     /// Add several layers that are already in the store.
-    pub fn stored_layers(mut self, digests: impl IntoIterator<Item = Digest>) -> Self {
+    pub fn stored_layers(&mut self, digests: impl IntoIterator<Item = Digest>) -> &mut Self {
         for digest in digests {
-            self = self.stored_layer(digest);
+            self.stored_layer(digest);
         }
         self
     }
@@ -175,24 +251,27 @@ impl OciLayers {
     /// Write the temporary files into `path`.
     ///
     /// The layers use a temporary directory when this method is not called.
-    pub fn workdir(mut self, path: impl Into<PathBuf>) -> Self {
+    pub fn workdir(&mut self, path: impl Into<PathBuf>) -> &mut Self {
         self.workdir = Some(path.into());
         self
     }
 
     /// Set the progress sink. The default sink drops each event.
-    pub fn progress(mut self, progress: Progress) -> Self {
+    pub fn progress(&mut self, progress: Progress) -> &mut Self {
         self.progress = progress;
         self
     }
 
     /// Materialize and measure the layers.
+    ///
+    /// The method consumes the layer set. Each byte layer owns its reader.
+    /// Preparation moves each reader into the materialized file.
     /// # Errors
     ///
-    /// Returns [`crate::Error::LayerDigest`] when layer bytes do not match a digest.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    /// Returns [`crate::Error::Zstd`] when a zstd layer is not valid.
+    /// Returns [`OciError::LayerDigest`] when layer bytes do not match a digest.
+    /// Returns [`OciError::Store`] when a store operation fails.
+    /// Returns [`OciError::Io`] when a file operation fails.
+    /// Returns [`OciError::Zstd`] when a zstd layer is not valid.
     pub async fn prepare(self) -> Result<PreparedLayers> {
         let Self {
             store,
@@ -224,7 +303,7 @@ impl OciLayers {
 
                     let actual = Digest::hash_reader(std::fs::File::open(&path)?)?;
                     if actual != digest {
-                        return Err(Error::LayerDigest {
+                        return Err(OciError::LayerDigest {
                             expected: digest.clone(),
                             actual,
                         });
@@ -277,9 +356,9 @@ impl OciLayers {
 /// segments. The tar entry drops the leading slash.
 /// # Errors
 ///
-/// Returns [`crate::Error::InvalidLayerPath`] when the path is not absolute.
-/// Returns [`crate::Error::InvalidLayerPath`] when the path has parent or current segments.
-/// Returns [`crate::Error::Io`] when a tar write fails.
+/// Returns [`OciError::InvalidLayerPath`] when the path is not absolute.
+/// Returns [`OciError::InvalidLayerPath`] when the path has parent or current segments.
+/// Returns [`OciError::Io`] when a tar write fails.
 pub fn file_layer(path: &str, mode: u32, bytes: &[u8]) -> Result<(Digest, Vec<u8>)> {
     files_layer(&[LayerFile::new(path, mode, bytes)])
 }
@@ -311,12 +390,12 @@ impl<'a> LayerFile<'a> {
 /// function to put the agent and the qemu-user binary in one injected layer.
 /// # Errors
 ///
-/// Returns [`crate::Error::EmptyLayer`] when the list is empty.
-/// Returns [`crate::Error::InvalidLayerPath`] when a path is not safe.
-/// Returns [`crate::Error::Io`] when a tar write fails.
+/// Returns [`OciError::EmptyLayer`] when the list is empty.
+/// Returns [`OciError::InvalidLayerPath`] when a path is not safe.
+/// Returns [`OciError::Io`] when a tar write fails.
 pub fn files_layer(files: &[LayerFile<'_>]) -> Result<(Digest, Vec<u8>)> {
     if files.is_empty() {
-        return Err(Error::EmptyLayer);
+        return Err(OciError::EmptyLayer);
     }
 
     let mut archive = Vec::new();
@@ -325,7 +404,7 @@ pub fn files_layer(files: &[LayerFile<'_>]) -> Result<(Digest, Vec<u8>)> {
         for file in files {
             let path = file.path;
             if !path.starts_with('/') || path.len() < 2 {
-                return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+                return Err(OciError::InvalidLayerPath(PathBuf::from(path)));
             }
             // Reject parent and current segments. The component iterator hides
             // a current segment after the root. The segment scan catches that
@@ -340,7 +419,7 @@ pub fn files_layer(files: &[LayerFile<'_>]) -> Result<(Digest, Vec<u8>)> {
                 )
             });
             if has_dot_segment || has_dot_component {
-                return Err(Error::InvalidLayerPath(PathBuf::from(path)));
+                return Err(OciError::InvalidLayerPath(PathBuf::from(path)));
             }
 
             let mut header = tar::Header::new_gnu();
@@ -453,6 +532,14 @@ pub(crate) fn measure_file(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    const fn assert_send<T: Send + 'static + ?Sized>() {}
+    assert_send_sync::<OciError>();
+    assert_send_sync::<PreparedLayers>();
+    // OciLayers owns boxed readers. The readers are Send but not Sync.
+    assert_send::<OciLayers>();
+};
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -460,7 +547,7 @@ mod tests {
     use tar::Archive;
 
     use super::{LayerFile, file_layer, files_layer};
-    use crate::error::{Error, Result};
+    use super::{OciError, Result};
     use cakwe_store::Digest;
 
     #[test]
@@ -519,14 +606,14 @@ mod tests {
 
     #[test]
     fn an_empty_layer_is_rejected() {
-        assert!(matches!(files_layer(&[]), Err(Error::EmptyLayer)));
+        assert!(matches!(files_layer(&[]), Err(OciError::EmptyLayer)));
     }
 
     #[test]
     fn a_relative_layer_path_is_rejected() {
         assert!(matches!(
             file_layer("relative", 0o755, b""),
-            Err(Error::InvalidLayerPath(_))
+            Err(OciError::InvalidLayerPath(_))
         ));
     }
 
@@ -536,10 +623,88 @@ mod tests {
             assert!(
                 matches!(
                     file_layer(path, 0o755, b""),
-                    Err(Error::InvalidLayerPath(_))
+                    Err(OciError::InvalidLayerPath(_))
                 ),
                 "path {path} must fail"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    // The two-sentence domain messages keep their trailing periods. See the
+    // documented exception in the crate docs in lib.rs.
+    use std::collections::BTreeSet;
+
+    use cakwe_store::Digest;
+
+    use super::OciError;
+
+    fn all_errors() -> std::result::Result<Vec<OciError>, Box<dyn std::error::Error>> {
+        let store = Digest::parse("bad")
+            .err()
+            .ok_or("the digest parse must fail")?;
+        Ok(vec![
+            OciError::Zstd(ruzstd::decoding::errors::FrameDecoderError::NotYetInitialized),
+            OciError::Store(cakwe_store::StoreError::NotFound {
+                key: "key".to_owned(),
+            }),
+            OciError::Digest(store),
+            OciError::Io(std::io::Error::other("test failure")),
+            OciError::EmptyLayer,
+            OciError::LayerDigest {
+                expected: Digest::hash_bytes(b"expected"),
+                actual: Digest::hash_bytes(b"actual"),
+            },
+            OciError::InvalidLayerPath(std::path::PathBuf::from("path")),
+        ])
+    }
+
+    #[test]
+    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let errors = all_errors()?;
+        assert_eq!(errors.len(), 7);
+        let codes: BTreeSet<_> = errors.iter().map(OciError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            OciError::EmptyLayer.to_string(),
+            "the layer has no files. Add at least one file to the layer."
+        );
+    }
+
+    #[test]
+    fn digest_mismatch_names_the_expected_digest_first() {
+        let expected = Digest::hash_bytes(b"expected");
+        let actual = Digest::hash_bytes(b"actual");
+        let error = OciError::LayerDigest {
+            expected: expected.clone(),
+            actual: actual.clone(),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the layer with digest `{expected}` has different bytes: actual digest is `{actual}`"
+            )
+        );
+        assert_eq!(error.code(), "disk.layer_digest");
     }
 }

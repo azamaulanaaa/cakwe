@@ -28,7 +28,8 @@ async fn creates_loads_and_deletes() -> Result<()> {
     let path = workdir.path().join("cache.qcow2");
     let size = 2 * GROUP_ALIGN;
 
-    let cache = DiskCache::new(store.clone(), "target:test").size(size);
+    let mut cache = DiskCache::new(store.clone(), "target:test");
+    cache.size(size);
 
     let disk = cache.materialize(&path).await?;
     assert!(!disk.loaded(), "the first call should create the disk");
@@ -73,7 +74,8 @@ async fn rejects_an_unaligned_size() -> Result<()> {
     let workdir = tempfile::tempdir()?;
     let path = workdir.path().join("cache.qcow2");
 
-    let cache = DiskCache::new(store, "bad").size(GROUP_ALIGN / 2);
+    let mut cache = DiskCache::new(store, "bad");
+    cache.size(GROUP_ALIGN / 2);
     let result = cache.materialize(&path).await;
     assert!(result.is_err(), "the cache accepted an unaligned size");
 

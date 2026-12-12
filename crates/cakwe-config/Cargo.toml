@@ -10,11 +10,11 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
-cakwe-platform = { path = "../cakwe-platform" }
+cakwe-platform.workspace = true
 pretty_yaml = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_norway = "0.9"
 thiserror = "2"
 
 [dev-dependencies]
-cakwe-platform = { path = "../cakwe-platform" }
+cakwe-platform.workspace = true

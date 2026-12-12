@@ -44,10 +44,10 @@ async fn creates_a_writable_job_overlay() -> Result<()> {
     let layer = layer_tar("etc/hostname", b"alpine")?;
     let digest = Digest::hash_bytes(&layer);
 
-    let base = DiskBuilder::new(store)
-        .layer(Cursor::new(layer), digest)
-        .build()
-        .await?;
+    let mut builder = DiskBuilder::new(store);
+
+    builder.layer(Cursor::new(layer), digest);
+    let base = builder.build().await?;
 
     let workdir = tempfile::tempdir()?;
     let base_path = workdir.path().join("base.qcow2");

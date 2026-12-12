@@ -197,7 +197,8 @@ mod resource;
 
 pub use admission::{AdmissionMode, AdmissionPolicy, CancelToken, QueuedNotice, QueuedReason};
 pub use cakwe_disk::{
-    Error as DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE, spool_dir, spool_dir_with_progress,
+    DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE, SizeError, SnapshotError, spool_dir,
+    spool_dir_with_progress,
 };
 pub use cakwe_image::PullError as ImageError;
 pub use cakwe_platform::{

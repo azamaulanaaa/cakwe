@@ -1,7 +1,7 @@
 //! Store a disk artifact in the object store.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::Path;
 
 use cakwe_progress::{Progress, ProgressEvent};
@@ -10,14 +10,14 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::error::{Error, Result};
+use crate::builder::{DiskError, Result};
 use crate::qcow2::QcowImage;
 
 /// A qcow2 disk artifact that is in the object store.
 ///
 /// The artifact is the gzip-compressed qcow2 image. The handle owns the store
 /// it was built into.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct StoredDisk {
     store: Store,
     digest: Digest,
@@ -32,8 +32,8 @@ impl StoredDisk {
     /// returns the handle.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub async fn store(store: Store, image: &QcowImage, workdir: &Path) -> Result<Self> {
         Self::store_with_progress(store, image, workdir, &Progress::noop()).await
     }
@@ -44,8 +44,8 @@ impl StoredDisk {
     /// returns the handle.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub async fn store_with_progress(
         store: Store,
         image: &QcowImage,
@@ -72,16 +72,19 @@ impl StoredDisk {
     }
 
     /// Return the digest of the stored artifact.
+    #[must_use]
     pub fn digest(&self) -> &Digest {
         &self.digest
     }
 
     /// Return the virtual disk size in bytes.
+    #[must_use]
     pub fn size(&self) -> u64 {
         self.size
     }
 
     /// Return the stored artifact size in bytes.
+    #[must_use]
     pub fn stored_size(&self) -> u64 {
         self.stored_size
     }
@@ -92,9 +95,9 @@ impl StoredDisk {
     /// number of bytes written.
     /// # Errors
     ///
-    /// Returns [`crate::Error::DiskNotFound`] when the artifact is not in the store.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::DiskNotFound`] when the artifact is not in the store.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
     pub async fn write(&self, path: &Path) -> Result<u64> {
         let temporary = tempfile::tempdir()?;
         let archive = temporary.path().join("disk.qcow2.gz");
@@ -103,7 +106,7 @@ impl StoredDisk {
         if let Err(error) = self.store.get(&self.digest, file).await {
             return match error {
                 cakwe_store::StoreError::NotFound { .. } => {
-                    Err(Error::DiskNotFound(self.digest.clone()))
+                    Err(DiskError::DiskNotFound(self.digest.clone()))
                 }
                 error => Err(error.into()),
             };
@@ -126,11 +129,86 @@ pub(crate) fn compress(source: &Path, target: &Path) -> Result<u64> {
 }
 
 /// Decompress a gzip file and return the written size.
+///
+/// The function writes a temporary file next to `target` and renames
+/// it on success. A failure removes the temporary file and leaves a
+/// pre-existing file at `target` unchanged.
 pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
     let input = BufReader::new(File::open(source)?);
     let mut decoder = GzDecoder::new(input);
-    let mut output = File::create(target)?;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = tempfile::Builder::new()
+        .prefix(".cakwe-decompress-")
+        .tempfile_in(parent)?;
+    let mut output = temporary.reopen()?;
     let size = std::io::copy(&mut decoder, &mut output)?;
+    output.flush()?;
+    drop(output);
+    std::fs::rename(temporary.path(), target)?;
 
     Ok(size)
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<StoredDisk>();
+};
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::path::Path;
+
+    use super::decompress;
+
+    #[test]
+    fn a_corrupt_archive_leaves_no_target() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("bad.gz");
+        std::fs::write(&source, b"not gzip data")?;
+        let target = directory.path().join("disk.qcow2");
+        let result = decompress(&source, &target);
+        assert!(result.is_err(), "the corrupt archive must fail: {result:?}");
+        assert!(!target.exists(), "no partial target stays after a failure");
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_archive_keeps_the_existing_target()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("bad.gz");
+        std::fs::write(&source, b"not gzip data")?;
+        let target = directory.path().join("disk.qcow2");
+        std::fs::write(&target, b"keep")?;
+        let result = decompress(&source, &target);
+        assert!(result.is_err(), "the corrupt archive must fail: {result:?}");
+        assert_eq!(std::fs::read(&target)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn a_valid_archive_replaces_the_target() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("good.gz");
+        {
+            let mut encoder =
+                GzEncoder::new(std::fs::File::create(&source)?, Compression::default());
+            encoder.write_all(b"qcow bytes")?;
+            encoder.finish()?;
+        }
+        let target = directory.path().join("disk.qcow2");
+        std::fs::write(&target, b"old")?;
+        let size = decompress(&source, &target)?;
+        assert_eq!(size, 10);
+        assert_eq!(std::fs::read(&target)?, b"qcow bytes");
+        assert!(Path::new(&target).exists());
+        Ok(())
+    }
 }

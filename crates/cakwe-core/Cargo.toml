@@ -13,7 +13,7 @@ workspace = true
 object_store = "0.14"
 cakwe-disk = { path = "../cakwe-disk" }
 cakwe-image.workspace = true
-cakwe-platform = { path = "../cakwe-platform" }
+cakwe-platform.workspace = true
 cakwe-progress.workspace = true
 cakwe-store.workspace = true
 cakwe-vm = { path = "../cakwe-vm" }

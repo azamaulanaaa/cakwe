@@ -7,8 +7,40 @@
 //! With 4096-byte blocks, one block group is `8 * 4096 * 4096` bytes, which is
 //! 128 MiB. Every planned size is rounded up to that boundary.
 
-/// The block size of every image.
-pub const BLOCK_SIZE: u32 = 4096;
+pub use cakwe_ext4::BLOCK_SIZE;
+
+/// An error from size planning.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SizeError {
+    /// The requested size is not a multiple of one block group.
+    #[error(
+        "the size `{0}` in bytes is not a multiple of 128 MiB, the size of one ext4 block group. Use a multiple of 128 MiB."
+    )]
+    InvalidSize(u64),
+
+    /// The requested size is smaller than the layers need.
+    #[error(
+        "the requested size `{requested}` in bytes is smaller than the required size `{planned}` in bytes that the layers need"
+    )]
+    SizeTooSmall {
+        /// The size that the layers need.
+        planned: u64,
+        /// The size that the caller requested.
+        requested: u64,
+    },
+}
+
+impl SizeError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidSize(_) => "disk.invalid_size",
+            Self::SizeTooSmall { .. } => "disk.size_too_small",
+        }
+    }
+}
 
 /// The size of one ext4 block group.
 ///
@@ -47,6 +79,10 @@ pub fn file_footprint(size: u64) -> u64 {
         .saturating_add(256)
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<SizeError>();
+};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +130,51 @@ mod tests {
         assert_eq!(file_footprint(1), 4096 + 256);
         assert_eq!(file_footprint(4096), 4096 + 256);
         assert_eq!(file_footprint(4097), 8192 + 256);
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    // The two-sentence domain messages keep their trailing periods. See the
+    // documented exception in the crate docs in lib.rs.
+    use std::collections::BTreeSet;
+
+    use super::SizeError;
+
+    #[test]
+    fn codes_are_unique() {
+        let errors = vec![
+            SizeError::InvalidSize(1),
+            SizeError::SizeTooSmall {
+                planned: 2,
+                requested: 1,
+            },
+        ];
+        assert_eq!(errors.len(), 2);
+        let codes: BTreeSet<_> = errors.iter().map(SizeError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        for error in &errors {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            SizeError::InvalidSize(1).to_string(),
+            "the size `1` in bytes is not a multiple of 128 MiB, the size of one ext4 block group. Use a multiple of 128 MiB."
+        );
+        assert_eq!(
+            SizeError::SizeTooSmall {
+                planned: 2,
+                requested: 1,
+            }
+            .to_string(),
+            "the requested size `1` in bytes is smaller than the required size `2` in bytes that the layers need"
+        );
     }
 }

@@ -8,9 +8,10 @@ use imago::FormatCreateBuilder;
 use imago::file::File as ImagoFile;
 use imago::qcow2::{Qcow2, Qcow2CreateBuilder};
 
-use crate::error::{Error, Result};
+use crate::builder::{DiskError, Result};
 
 /// Builds a job overlay over an existing disk.
+#[derive(Debug)]
 pub struct JobDiskBuilder {
     base: PathBuf,
     path: PathBuf,
@@ -33,9 +34,9 @@ impl JobDiskBuilder {
     /// the base must stay at that path while the job runs.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidPath`] when the base path is not valid UTF-8.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
-    pub async fn build(self) -> Result<JobDisk> {
+    /// Returns [`crate::DiskError::InvalidPath`] when the base path is not valid UTF-8.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    pub async fn build(&self) -> Result<JobDisk> {
         create_job(&self.base, &self.path)
     }
 }
@@ -44,6 +45,7 @@ impl JobDiskBuilder {
 ///
 /// The disk is a qcow2 overlay. Its backing file is a qcow2 base image. The
 /// guest writes to the overlay, and the base stays unchanged.
+#[derive(Debug)]
 pub struct JobDisk {
     path: PathBuf,
     size: u64,
@@ -53,6 +55,7 @@ impl JobDisk {
     /// Return the overlay path.
     ///
     /// Boot this file as a qcow2 block device.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -61,6 +64,7 @@ impl JobDisk {
     ///
     /// The guest cannot write more than this size. The value equals the base
     /// image size.
+    #[must_use]
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -71,7 +75,7 @@ impl JobDisk {
     /// the file is already gone.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Io`] when the overlay file cannot be removed.
+    /// Returns [`crate::DiskError::Io`] when the overlay file cannot be removed.
     pub fn remove(self) -> Result<()> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
@@ -87,14 +91,14 @@ impl JobDisk {
 /// base must stay at that path while the job runs.
 /// # Errors
 ///
-/// Returns [`crate::Error::InvalidPath`] when the base path is not valid UTF-8.
-/// Returns [`crate::Error::Io`] when a file operation fails.
+/// Returns [`crate::DiskError::InvalidPath`] when the base path is not valid UTF-8.
+/// Returns [`crate::DiskError::Io`] when a file operation fails.
 pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
     let size = crate::qcow2::size(base)?;
     let canonical = std::fs::canonicalize(base)?;
     let backing = canonical
         .to_str()
-        .ok_or_else(|| Error::InvalidPath(canonical.clone()))?
+        .ok_or_else(|| DiskError::InvalidPath(canonical.clone()))?
         .to_owned();
 
     let file = OpenOptions::new()
@@ -115,3 +119,9 @@ pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
         size,
     })
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<JobDiskBuilder>();
+    assert_send_sync::<JobDisk>();
+};

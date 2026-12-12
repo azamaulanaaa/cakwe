@@ -22,16 +22,16 @@ async fn main() -> anyhow::Result<()> {
     let image = ImageBuilder::new(&reference, store)?.pull().await?;
     println!("pulled {} layers", image.metadata().layers.len());
 
-    let disk = DiskBuilder::new(image.store().clone())
-        .stored_layers(
-            image
-                .metadata()
-                .layers
-                .iter()
-                .map(|layer| layer.digest.clone()),
-        )
-        .build()
-        .await?;
+    let mut builder = DiskBuilder::new(image.store().clone());
+
+    builder.stored_layers(
+        image
+            .metadata()
+            .layers
+            .iter()
+            .map(|layer| layer.digest.clone()),
+    );
+    let disk = builder.build().await?;
 
     println!(
         "stored {} (qcow2 {} bytes virtual, gzip {} bytes)",

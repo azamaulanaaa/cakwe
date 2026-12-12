@@ -5,12 +5,33 @@ use std::io::{BufRead, BufReader, Read};
 use flate2::read::GzDecoder;
 use ruzstd::decoding::StreamingDecoder;
 
-use crate::error::Result;
+/// An error from opening one compressed layer stream.
+#[derive(Debug)]
+pub(crate) enum DecompressError {
+    /// A file read failed.
+    Io(std::io::Error),
+    /// A zstd layer is not valid.
+    Zstd(ruzstd::decoding::errors::FrameDecoderError),
+}
+
+impl From<std::io::Error> for DecompressError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ruzstd::decoding::errors::FrameDecoderError> for DecompressError {
+    fn from(error: ruzstd::decoding::errors::FrameDecoderError) -> Self {
+        Self::Zstd(error)
+    }
+}
 
 /// Wrap a reader with the decompressor that the header selects.
 ///
 /// The function reads gzip, zstd, and plain streams.
-pub(crate) fn decompressed<'a, R: Read + 'a>(reader: R) -> Result<Box<dyn Read + 'a>> {
+pub(crate) fn decompressed<'a, R: Read + 'a>(
+    reader: R,
+) -> std::result::Result<Box<dyn Read + 'a>, DecompressError> {
     let mut reader = BufReader::new(reader);
     let magic = reader.fill_buf()?;
 

@@ -48,10 +48,92 @@ use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use cakwe_store::Digest;
 use tar::{Builder, EntryType, Header};
 
-use crate::error::{Error, Result};
 use crate::ext4::Ext4Disk;
 use crate::oci::measure_file;
 use crate::size::{GROUP_ALIGN, plan_size};
+
+/// A result with [`SnapshotError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, SnapshotError>;
+
+/// An error from the snapshot spool.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SnapshotError {
+    /// The snapshot directory does not exist or is not a directory.
+    #[error(
+        "the snapshot directory `{0}` does not exist or is not a directory. \
+         Set `dir` to an existing directory."
+    )]
+    InvalidSnapshotDir(PathBuf),
+
+    /// The snapshot directory holds a special file.
+    #[error(
+        "the file `{0}` in the snapshot directory is not a regular file, a directory, \
+         or a symbolic link. Remove the file or add the file name to `.cakweignore`."
+    )]
+    SnapshotSpecialFile(PathBuf),
+
+    /// A path is not valid UTF-8.
+    #[error("the path is not valid UTF-8: `{0}`")]
+    InvalidPath(PathBuf),
+
+    /// A file read or write failed.
+    #[error("the disk builder could not read or write a file: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// The ext4 stage returned an error.
+    #[error(transparent)]
+    Ext4(#[from] crate::ext4::Ext4Error),
+
+    /// The OCI layer stage returned an error.
+    #[error(transparent)]
+    Oci(#[from] crate::oci::OciError),
+
+    /// A digest operation returned an error.
+    #[error("the object store returned an error: {0}")]
+    Digest(#[from] cakwe_store::DigestError),
+}
+
+impl SnapshotError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidSnapshotDir(_) => "disk.invalid_snapshot_dir",
+            Self::SnapshotSpecialFile(_) => "disk.snapshot_special_file",
+            Self::InvalidPath(_) => "disk.invalid_path",
+            Self::Io(_) => "disk.io",
+            Self::Ext4(error) => error.code(),
+            Self::Oci(error) => error.code(),
+            Self::Digest(error) => error.code(),
+        }
+    }
+}
+
+impl From<crate::qcow2::Qcow2Error> for SnapshotError {
+    fn from(error: crate::qcow2::Qcow2Error) -> Self {
+        match error {
+            crate::qcow2::Qcow2Error::Io(io) => Self::Io(io),
+        }
+    }
+}
+
+/// Map one canonicalize failure to a snapshot error.
+///
+/// A missing source is an invalid snapshot directory. Each other
+/// failure is an io error.
+fn snapshot_dir_error(error: std::io::Error, source: &Path) -> SnapshotError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        SnapshotError::InvalidSnapshotDir(source.to_path_buf())
+    } else {
+        SnapshotError::Io(error)
+    }
+}
+
+/// Map one `.cakweignore` metadata failure to a snapshot error.
+fn ignore_metadata_error(error: std::io::Error) -> SnapshotError {
+    SnapshotError::Io(error)
+}
 
 /// The minimum free space beyond the measured snapshot content.
 ///
@@ -104,24 +186,23 @@ pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidSnapshotDir`] when `source` does not exist or
+/// Returns [`SnapshotError::InvalidSnapshotDir`] when `source` does not exist or
 /// is not a directory.
-/// Returns [`Error::SnapshotSpecialFile`] when the tree holds a FIFO, a
+/// Returns [`SnapshotError::SnapshotSpecialFile`] when the tree holds a FIFO, a
 /// socket, or a device file that no pattern excludes. The error names
 /// the path inside the snapshot directory.
-/// Returns [`Error::InvalidPath`] when a path in the tree is not valid
+/// Returns [`crate::SnapshotError::InvalidPath`] when a path in the tree is not valid
 /// UTF-8.
-/// Returns [`Error::Io`] when a file operation fails.
+/// Returns [`SnapshotError::Io`] when a file operation fails.
 pub fn spool_dir_with_progress(
     source: &Path,
     tar_path: &Path,
     label: &str,
     progress: &Progress,
 ) -> Result<()> {
-    let root = std::fs::canonicalize(source)
-        .map_err(|_| Error::InvalidSnapshotDir(source.to_path_buf()))?;
+    let root = std::fs::canonicalize(source).map_err(|error| snapshot_dir_error(error, source))?;
     if !root.is_dir() {
-        return Err(Error::InvalidSnapshotDir(source.to_path_buf()));
+        return Err(SnapshotError::InvalidSnapshotDir(source.to_path_buf()));
     }
 
     let rules = read_ignore_rules(&root.join(".cakweignore"))?;
@@ -169,18 +250,16 @@ pub fn spool_dir_with_progress(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] when a file operation fails.
-/// Returns [`Error::Format`] when the ext4 formatter fails.
-/// Returns [`Error::Zstd`] when a zstd stream is not valid. A plain tar
+/// Returns [`SnapshotError::Io`] when a file operation fails.
+/// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
+/// Returns [`crate::OciError::Zstd`] when a zstd stream is not valid. A plain tar
 /// file from [`spool_dir`] does not produce this error.
 pub fn build_snapshot_qcow2(tar_path: &Path, qcow_path: &Path, progress: &Progress) -> Result<u64> {
     let measured = measure_file(tar_path)?;
     let size = plan_snapshot_size(measured);
 
-    let mut seed = Digest::hash_reader(File::open(tar_path)?)?
-        .hex()
-        .as_bytes()
-        .to_vec();
+    let tar_file = File::open(tar_path)?;
+    let mut seed = Digest::hash_reader(tar_file)?.hex().as_bytes().to_vec();
     seed.push(0);
     seed.extend_from_slice(qcow_path.to_string_lossy().as_bytes());
 
@@ -226,8 +305,12 @@ struct IgnoreRule {
 /// the path is a directory. The walk excludes the root `.cakweignore`
 /// entry in all cases.
 fn read_ignore_rules(path: &Path) -> Result<Vec<IgnoreRule>> {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return Ok(Vec::new());
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(ignore_metadata_error(error)),
     };
     if metadata.is_dir() {
         return Ok(Vec::new());
@@ -509,7 +592,7 @@ fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &[IgnoreRule]) ->
         let name = entry
             .file_name()
             .to_str()
-            .ok_or_else(|| Error::InvalidPath(entry.path()))?
+            .ok_or_else(|| SnapshotError::InvalidPath(entry.path()))?
             .to_owned();
         let relative = if prefix.is_empty() {
             name.clone()
@@ -534,7 +617,7 @@ fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &[IgnoreRule]) ->
         } else if file_type.is_file() {
             total = total.saturating_add(metadata.len());
         } else {
-            return Err(Error::SnapshotSpecialFile(PathBuf::from(&relative)));
+            return Err(SnapshotError::SnapshotSpecialFile(PathBuf::from(&relative)));
         }
     }
     Ok(total)
@@ -561,7 +644,7 @@ fn walk<W: std::io::Write>(
         let name = entry
             .file_name()
             .to_str()
-            .ok_or_else(|| Error::InvalidPath(entry.path()))?
+            .ok_or_else(|| SnapshotError::InvalidPath(entry.path()))?
             .to_owned();
         let relative = if prefix.is_empty() {
             name.clone()
@@ -586,7 +669,7 @@ fn walk<W: std::io::Write>(
             let target = std::fs::read_link(entry.path())?;
             let target_text = target
                 .to_str()
-                .ok_or_else(|| Error::InvalidPath(target.clone()))?;
+                .ok_or_else(|| SnapshotError::InvalidPath(target.clone()))?;
             let mut header = header(&metadata, EntryType::Symlink, 0);
             builder.append_link(&mut header, &relative, target_text)?;
         } else if file_type.is_file() {
@@ -595,7 +678,7 @@ fn walk<W: std::io::Write>(
             let reader = CountingReader { inner: file, state };
             builder.append_data(&mut header, &relative, reader)?;
         } else {
-            return Err(Error::SnapshotSpecialFile(PathBuf::from(&relative)));
+            return Err(SnapshotError::SnapshotSpecialFile(PathBuf::from(&relative)));
         }
     }
     Ok(())
@@ -638,7 +721,7 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
 /// Return a permissive mode on a host without Unix permission bits.
 #[cfg(not(unix))]
 fn mode_of(_metadata: &std::fs::Metadata) -> u32 {
-    0o644
+    crate::ext4::DEFAULT_FILE_MODE
 }
 
 /// Return the modification time in seconds since the Unix epoch.
@@ -653,6 +736,10 @@ fn mtime_of(metadata: &std::fs::Metadata) -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<SnapshotError>();
+};
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
@@ -664,7 +751,7 @@ mod tests {
         IgnoreRule, build_snapshot_qcow2, is_ignored, parse_ignore_rules, plan_snapshot_size,
         spool_dir, spool_dir_with_progress,
     };
-    use crate::error::{Error, Result};
+    use super::{Result, SnapshotError};
     use crate::export::export_to_dir;
     use cakwe_progress::{Progress, ProgressEvent};
 
@@ -731,7 +818,7 @@ mod tests {
         let events = match seen.lock() {
             Ok(events) => events.clone(),
             Err(_) => {
-                return Err(Error::Io(std::io::Error::other(
+                return Err(SnapshotError::Io(std::io::Error::other(
                     "the test lock is poisoned",
                 )));
             }
@@ -1086,7 +1173,9 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         let (source_dir, source) = source_with(&[("timed.txt", "x")])?;
-        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let when = UNIX_EPOCH
+            .checked_add(Duration::from_secs(1_700_000_000))
+            .unwrap_or(UNIX_EPOCH);
         std::fs::File::options()
             .write(true)
             .open(source.join("timed.txt"))?
@@ -1120,7 +1209,7 @@ mod tests {
         let result = spool_dir(&source, &tar_path);
 
         assert!(
-            matches!(&result, Err(Error::SnapshotSpecialFile(path)) if path == Path::new("pipe")),
+            matches!(&result, Err(SnapshotError::SnapshotSpecialFile(path)) if path == Path::new("pipe")),
             "the result must name the fifo: {result:?}"
         );
         drop(source_dir);
@@ -1135,7 +1224,7 @@ mod tests {
         let result = spool_dir(&missing, &out.path().join("snapshot.tar"));
 
         assert!(
-            matches!(result, Err(Error::InvalidSnapshotDir(_))),
+            matches!(result, Err(SnapshotError::InvalidSnapshotDir(_))),
             "the result must reject the missing directory: {result:?}"
         );
         Ok(())
@@ -1175,7 +1264,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_build_produces_a_qcow2_with_the_expected_files() -> Result<()> {
+    fn snapshot_build_produces_a_qcow2_with_the_expected_files()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (source_dir, source) =
             source_with(&[("hello.txt", "hello\n"), ("sub/run.sh", "#!/bin/sh\n")])?;
         let out = tempfile::tempdir()?;
@@ -1203,6 +1293,97 @@ mod tests {
             "#!/bin/sh\n"
         );
         drop(source_dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    // The two-sentence domain messages keep their trailing periods. See the
+    // documented exception in the crate docs in lib.rs.
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use super::{SnapshotError, ignore_metadata_error, read_ignore_rules, snapshot_dir_error};
+
+    fn all_errors() -> std::result::Result<Vec<SnapshotError>, Box<dyn std::error::Error>> {
+        let digest = cakwe_store::Digest::parse("bad")
+            .err()
+            .ok_or("the digest parse must fail")?;
+        Ok(vec![
+            SnapshotError::InvalidSnapshotDir(PathBuf::from("missing")),
+            SnapshotError::SnapshotSpecialFile(PathBuf::from("pipe")),
+            SnapshotError::InvalidPath(PathBuf::from("path")),
+            SnapshotError::Io(std::io::Error::other("test failure")),
+            SnapshotError::Ext4(crate::ext4::Ext4Error::SymlinkWithoutTarget(
+                "link".to_owned(),
+            )),
+            SnapshotError::Oci(crate::oci::OciError::EmptyLayer),
+            SnapshotError::Digest(digest),
+        ])
+    }
+
+    #[test]
+    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let errors = all_errors()?;
+        assert_eq!(errors.len(), 7);
+        let codes: BTreeSet<_> = errors.iter().map(SnapshotError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            SnapshotError::InvalidSnapshotDir(PathBuf::from("missing")).to_string(),
+            "the snapshot directory `missing` does not exist or is not a directory. \
+             Set `dir` to an existing directory."
+        );
+        assert_eq!(
+            SnapshotError::SnapshotSpecialFile(PathBuf::from("pipe")).to_string(),
+            "the file `pipe` in the snapshot directory is not a regular file, a directory, \
+             or a symbolic link. Remove the file or add the file name to `.cakweignore`."
+        );
+        assert_eq!(
+            SnapshotError::InvalidPath(PathBuf::from("path")).to_string(),
+            "the path is not valid UTF-8: `path`"
+        );
+    }
+
+    #[test]
+    fn a_missing_source_is_an_invalid_snapshot_dir() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let mapped = snapshot_dir_error(error, std::path::Path::new("missing"));
+        assert_eq!(mapped.code(), "disk.invalid_snapshot_dir");
+    }
+
+    #[test]
+    fn another_source_failure_is_an_io_error() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let mapped = snapshot_dir_error(error, std::path::Path::new("missing"));
+        assert_eq!(mapped.code(), "disk.io");
+        let ignored =
+            ignore_metadata_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(ignored.code(), "disk.io");
+    }
+
+    #[test]
+    fn a_missing_ignore_file_reads_as_no_rules() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let rules = read_ignore_rules(&directory.path().join("absent"))?;
+        assert!(rules.is_empty(), "a missing ignore file has no rules");
         Ok(())
     }
 }

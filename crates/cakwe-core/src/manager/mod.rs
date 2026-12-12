@@ -501,7 +501,8 @@ impl Cakwe {
     /// Returns [`crate::Error`] when a disk operation fails.
     /// Returns [`crate::Error`] when a file operation fails.
     pub async fn create_volume(&self, name: &VolumeName, size: u64) -> Result<Volume> {
-        let cache = DiskCache::new(self.store.clone(), name.as_str()).size(size);
+        let mut cache = DiskCache::new(self.store.clone(), name.as_str());
+        cache.size(size);
         if cache.exists().await? {
             return Err(Error::Resource(ResourceError::VolumeExists(name.clone())));
         }
@@ -631,8 +632,10 @@ impl Cakwe {
         let exported = match cache::build_on_blocking_thread(move || async move {
             if to_dir {
                 cakwe_disk::export_to_dir(&qcow2, &target, &progress)
+                    .map_err(cakwe_disk::DiskError::from)
             } else {
                 cakwe_disk::write_tar(&qcow2, &target, &progress)
+                    .map_err(cakwe_disk::DiskError::from)
             }
         })
         .await
@@ -1412,7 +1415,7 @@ fn upper_size(base_size: u64, disk_mib: u32) -> u64 {
 /// The lower disks are the rootfs base disk and the warm layers. The
 /// warm layers keep promotion order. The oldest layer is first.
 fn build_root(prepared: &Prepared, disk_mib: u32, upper: &Path) -> Result<RootDisks> {
-    let base_size = cakwe_disk::qcow2::size(&prepared.base)?;
+    let base_size = cakwe_disk::qcow2_size(&prepared.base)?;
     let size = upper_size(base_size, disk_mib);
     let (cursor, digest) = prepared.agent.layer();
     let agent_tar = cursor.into_inner();

@@ -21,8 +21,79 @@ use std::path::{Path, PathBuf};
 
 use cakwe_store::Digest;
 
-use crate::error::{Error, Result};
 use crate::ext4::Ext4Disk;
+
+use crate::oci::OciError;
+
+/// A result with [`RootError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, RootError>;
+
+/// An error from root disk assembly.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RootError {
+    /// A root disk file does not exist.
+    #[error(
+        "the root disk `{0}` does not exist. \
+         Build the disk first. Then add the disk to the root."
+    )]
+    RootDiskMissing(PathBuf),
+
+    /// One root uses the same disk path for two disks.
+    #[error(
+        "the disk path `{0}` is a duplicate in one root. \
+         Use each disk path once."
+    )]
+    DuplicateRootDisk(PathBuf),
+
+    /// The root has too many lower disks.
+    #[error(
+        "the root has `{count}` lower disks. \
+         The maximum is {limit} lower disks. \
+         Remove the oldest warm layers."
+    )]
+    TooManyLowers {
+        /// The number of lower disks in the root.
+        count: usize,
+        /// The maximum number of lower disks in one root.
+        limit: usize,
+    },
+
+    /// A file read or write failed.
+    #[error("the disk builder could not read or write a file: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// The OCI layer stage returned an error.
+    #[error(transparent)]
+    Oci(#[from] OciError),
+
+    /// The ext4 stage returned an error.
+    #[error(transparent)]
+    Ext4(#[from] crate::ext4::Ext4Error),
+}
+
+impl RootError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RootDiskMissing(_) => "disk.root_disk_missing",
+            Self::DuplicateRootDisk(_) => "disk.duplicate_root_disk",
+            Self::TooManyLowers { .. } => "disk.too_many_lowers",
+            Self::Io(_) => "disk.io",
+            Self::Oci(error) => error.code(),
+            Self::Ext4(error) => error.code(),
+        }
+    }
+}
+
+impl From<crate::qcow2::Qcow2Error> for RootError {
+    fn from(error: crate::qcow2::Qcow2Error) -> Self {
+        match error {
+            crate::qcow2::Qcow2Error::Io(io) => Self::Io(io),
+        }
+    }
+}
 
 /// The maximum number of lower disks in one composed root.
 ///
@@ -44,6 +115,7 @@ pub struct RootDisks {
 
 impl RootDisks {
     /// Return the writable upper disk. The guest boots this disk as `vda`.
+    #[must_use]
     pub fn upper(&self) -> &Path {
         &self.upper
     }
@@ -52,6 +124,7 @@ impl RootDisks {
     ///
     /// The first disk is the rootfs base disk. The last disk is the
     /// newest warm layer.
+    #[must_use]
     pub fn lowers(&self) -> &[PathBuf] {
         &self.lowers
     }
@@ -122,14 +195,14 @@ impl RootBuilder<FromLowers> {
     /// Return the root disks. Check the disk files and the counts.
     /// # Errors
     ///
-    /// Returns [`Error::DuplicateRootDisk`] when one path appears twice.
-    /// Returns [`Error::TooManyLowers`] when the lower count is too large.
-    /// Returns [`Error::RootDiskMissing`] when one disk file does not exist.
+    /// Returns [`RootError::DuplicateRootDisk`] when one path appears twice.
+    /// Returns [`RootError::TooManyLowers`] when the lower count is too large.
+    /// Returns [`RootError::RootDiskMissing`] when one disk file does not exist.
     pub fn build(self) -> Result<RootDisks> {
         let FromLowers { upper, lowers } = self.mode;
         validate_distinct(&upper, &lowers)?;
         if lowers.len() > MAX_LOWERS {
-            return Err(Error::TooManyLowers {
+            return Err(RootError::TooManyLowers {
                 count: lowers.len(),
                 limit: MAX_LOWERS,
             });
@@ -156,6 +229,7 @@ pub struct UpperDisk {
 
 impl UpperDisk {
     /// Return the blank disk path.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -163,6 +237,7 @@ impl UpperDisk {
     /// Return the virtual disk size in bytes.
     ///
     /// The guest cannot write more than this size to this disk.
+    #[must_use]
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -172,7 +247,7 @@ impl UpperDisk {
     /// The function succeeds when the file is already gone.
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when the blank disk file cannot be removed.
+    /// Returns [`RootError::Io`] when the blank disk file cannot be removed.
     pub fn remove(self) -> Result<()> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
@@ -196,15 +271,15 @@ impl UpperDisk {
 ///
 /// One blank disk can be the template for many job upper disks. Copy
 /// the template file for each job. Or make a job overlay over the
-/// template file with [`crate::job::create_job`].
+/// template file with [`crate::create_job`].
 /// # Errors
 ///
-/// Returns [`Error::InvalidSize`] when the size is not a multiple of
+/// Returns [`crate::SizeError::InvalidSize`] when the size is not a multiple of
 /// one block group.
-/// Returns [`Error::LayerDigest`] when the agent bytes do not match
+/// Returns [`crate::OciError::LayerDigest`] when the agent bytes do not match
 /// the agent digest.
-/// Returns [`Error::Format`] when the ext4 formatter fails.
-/// Returns [`Error::Io`] when a file operation fails.
+/// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
+/// Returns [`RootError::Io`] when a file operation fails.
 pub fn create_blank_upper(
     path: &Path,
     size: u64,
@@ -213,10 +288,11 @@ pub fn create_blank_upper(
 ) -> Result<UpperDisk> {
     let actual = Digest::hash_bytes(agent_tar);
     if actual != *agent_digest {
-        return Err(Error::LayerDigest {
+        return Err(OciError::LayerDigest {
             expected: agent_digest.clone(),
             actual,
-        });
+        }
+        .into());
     }
 
     let mut raw_name = path.as_os_str().to_owned();
@@ -245,7 +321,7 @@ fn check_disk_file(path: &Path) -> Result<()> {
     match std::fs::metadata(path) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(Error::RootDiskMissing(path.to_owned()))
+            Err(RootError::RootDiskMissing(path.to_owned()))
         }
         Err(error) => Err(error.into()),
     }
@@ -257,19 +333,25 @@ fn validate_distinct(upper: &Path, lowers: &[PathBuf]) -> Result<()> {
     seen.push(upper);
     for lower in lowers {
         if seen.contains(&lower.as_path()) {
-            return Err(Error::DuplicateRootDisk(lower.clone()));
+            return Err(RootError::DuplicateRootDisk(lower.clone()));
         }
         seen.push(lower);
     }
     Ok(())
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<RootError>();
+    assert_send_sync::<RootDisks>();
+    assert_send_sync::<UpperDisk>();
+};
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::{MAX_LOWERS, RootBuilder, check_disk_file, create_blank_upper};
-    use crate::error::Result;
+    use crate::Result;
     use crate::size::GROUP_ALIGN;
 
     fn empty_file(directory: &Path, name: &str) -> Result<std::path::PathBuf> {
@@ -311,7 +393,7 @@ mod tests {
         );
         assert_eq!(upper.path(), path.as_path());
         assert_eq!(upper.size(), GROUP_ALIGN);
-        assert_eq!(crate::qcow2::size(&path)?, GROUP_ALIGN);
+        assert_eq!(crate::qcow2_size(&path)?, GROUP_ALIGN);
         upper.remove()?;
         assert!(!path.exists(), "the remove call must delete the file");
         Ok(())
@@ -468,5 +550,42 @@ mod tests {
             "the message must name the path: {error}"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    // The two-sentence domain messages keep their trailing periods. See the
+    // documented exception in the crate docs in lib.rs.
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use super::RootError;
+    use crate::ext4::Ext4Error;
+    use crate::oci::OciError;
+
+    #[test]
+    fn codes_are_unique() {
+        let errors = vec![
+            RootError::RootDiskMissing(PathBuf::from("missing.qcow2")),
+            RootError::DuplicateRootDisk(PathBuf::from("upper.qcow2")),
+            RootError::TooManyLowers {
+                count: 17,
+                limit: 16,
+            },
+            RootError::Io(std::io::Error::other("test failure")),
+            RootError::Oci(OciError::EmptyLayer),
+            RootError::Ext4(Ext4Error::SymlinkWithoutTarget("link".to_owned())),
+        ];
+        assert_eq!(errors.len(), 6);
+        let codes: BTreeSet<_> = errors.iter().map(RootError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        for error in &errors {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
     }
 }

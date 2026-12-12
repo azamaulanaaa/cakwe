@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use cakwe_progress::Progress;
 use cakwe_store::Store;
 
-use crate::error::Result;
+use crate::builder::Result;
 use crate::ext4::Ext4Disk;
 use crate::named::NamedArchive;
 use crate::qcow2::convert_with_progress;
@@ -33,11 +33,13 @@ pub struct CachedDisk {
 
 impl CachedDisk {
     /// Return the qcow2 path.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Return the virtual disk size in bytes.
+    #[must_use]
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -45,6 +47,7 @@ impl CachedDisk {
     /// Return `true` when the disk came from the store.
     ///
     /// The value is `false` when the builder created a new disk.
+    #[must_use]
     pub fn loaded(&self) -> bool {
         self.loaded
     }
@@ -66,9 +69,9 @@ impl CachedDisk {
 /// use cakwe_disk::DiskCache;
 /// use cakwe_store::Store;
 ///
-/// # async fn example(store: Store, path: &Path) -> Result<(), cakwe_disk::Error> {
-/// let cache = DiskCache::new(store, "target:my-project")
-///     .size(20 * 1024 * 1024 * 1024);
+/// # async fn example(store: Store, path: &Path) -> Result<(), cakwe_disk::DiskError> {
+/// let mut cache = DiskCache::new(store, "target:my-project");
+/// cache.size(20 * 1024 * 1024 * 1024);
 ///
 /// let disk = cache.materialize(path).await?;
 /// println!("{} {} bytes", disk.path().display(), disk.size());
@@ -80,6 +83,7 @@ impl CachedDisk {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug)]
 pub struct DiskCache {
     disk: NamedArchive,
     name: String,
@@ -105,7 +109,7 @@ impl DiskCache {
     ///
     /// The value must be a multiple of 128 MiB. The value is used only when the
     /// cache has no image yet. The default is [`MIN_IMAGE_SIZE`].
-    pub fn size(mut self, bytes: u64) -> Self {
+    pub fn size(&mut self, bytes: u64) -> &mut Self {
         self.size = Some(bytes);
         self
     }
@@ -114,12 +118,13 @@ impl DiskCache {
     ///
     /// The sink reports the disk conversion only when the cache builds a new
     /// image. A restore from the store reports nothing. The last call wins.
-    pub fn progress(mut self, progress: Progress) -> Self {
+    pub fn progress(&mut self, progress: Progress) -> &mut Self {
         self.progress = Some(progress);
         self
     }
 
     /// Return the named-object key that stores this cache.
+    #[must_use]
     pub fn key(&self) -> &str {
         self.disk.key()
     }
@@ -127,7 +132,7 @@ impl DiskCache {
     /// Return `true` when the store has the cache image.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub async fn exists(&self) -> Result<bool> {
         self.disk.exists().await
     }
@@ -135,7 +140,7 @@ impl DiskCache {
     /// Return the stored size in bytes, or `None` when the image is absent.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub async fn stored_size(&self) -> Result<Option<u64>> {
         self.disk.stored_size().await
     }
@@ -147,10 +152,10 @@ impl DiskCache {
     /// stores it under the name.
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidSize`] when the size is not a multiple of one block group.
-    /// Returns [`crate::Error::Format`] when the ext4 formatter fails.
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::SizeError::InvalidSize`] when the size is not a multiple of one block group.
+    /// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
         if let Some(size) = self.disk.load(path).await? {
             return Ok(CachedDisk {
@@ -167,7 +172,7 @@ impl DiskCache {
 
         let progress = self.progress.clone().unwrap_or_else(Progress::noop);
         let image = convert_with_progress(&raw, path, &progress)?;
-        let _ = std::fs::remove_file(&raw);
+        std::fs::remove_file(&raw)?;
         self.disk.save(image.path()).await?;
 
         Ok(CachedDisk {
@@ -184,8 +189,8 @@ impl DiskCache {
     /// longer uses it, so the image is consistent.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
-    /// Returns [`crate::Error::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
     pub async fn save(&self, path: &Path) -> Result<u64> {
         self.disk.save(path).await
     }
@@ -195,12 +200,17 @@ impl DiskCache {
     /// The function does nothing when the image is absent.
     /// # Errors
     ///
-    /// Returns [`crate::Error::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub async fn delete(&self) -> Result<()> {
         self.disk.delete().await
     }
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<DiskCache>();
+    assert_send_sync::<CachedDisk>();
+};
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -210,29 +220,35 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::DiskCache;
-    use crate::error::{Error, Result};
+    use crate::builder::{DiskError, Result};
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned cache progress lock must fail the test loudly"
+    )]
     #[tokio::test(flavor = "multi_thread")]
     async fn materialize_with_progress_reports_convert_progress() -> Result<()> {
         let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
         let recorded = seen.clone();
         let progress = Progress::from_closure(move |event| {
-            if let Ok(mut events) = recorded.lock() {
-                events.push(event.clone());
-            }
+            recorded
+                .lock()
+                .expect("cache progress lock poisoned")
+                .push(event.clone());
         });
         let store = Store::new(InMemory::new());
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("cache.qcow2");
 
-        let cache = DiskCache::new(store, "fixture");
-        let disk = cache.progress(progress).materialize(&path).await?;
+        let mut cache = DiskCache::new(store, "fixture");
+        cache.progress(progress);
+        let disk = cache.materialize(&path).await?;
         assert!(!disk.loaded(), "the first call must create the disk");
 
         let events = match seen.lock() {
             Ok(events) => events.clone(),
             Err(_) => {
-                return Err(Error::Io(std::io::Error::other(
+                return Err(DiskError::Io(std::io::Error::other(
                     "the test lock must stay valid",
                 )));
             }

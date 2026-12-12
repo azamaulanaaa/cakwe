@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use cakwe_core::{
     Architecture, Binfmt, Digest, DiskError, Error, Execution, GuestError, HostError, ImageError,
     InputError, JoinError, JsonError, MIN_IMAGE_SIZE, Os, Platform, PlatformError, Progress,
-    ProgressEvent, ProgressSink, Reader, ResourceError, Store, StoreError, VmError, VmState,
-    WorkloadError, Writer, is_worker, spool_dir, spool_dir_with_progress, worker_main,
+    ProgressEvent, ProgressSink, Reader, ResourceError, SizeError, SnapshotError, Store,
+    StoreError, VmError, VmState, WorkloadError, Writer, is_worker, spool_dir,
+    spool_dir_with_progress, worker_main,
 };
 
 /// One progress sink that stores the events it receives.
@@ -48,8 +49,8 @@ fn dependency_names_resolve_at_the_crate_root() {
     let _: Option<Box<dyn ProgressSink>> = None;
     let _: fn() -> bool = is_worker;
     let _: fn() -> std::result::Result<(), VmError> = worker_main;
-    let _: fn(&Path, &Path) -> std::result::Result<(), DiskError> = spool_dir;
-    let _: fn(&Path, &Path, &str, &Progress) -> std::result::Result<(), DiskError> =
+    let _: fn(&Path, &Path) -> std::result::Result<(), SnapshotError> = spool_dir;
+    let _: fn(&Path, &Path, &str, &Progress) -> std::result::Result<(), SnapshotError> =
         spool_dir_with_progress;
     const _: u64 = MIN_IMAGE_SIZE;
 }
@@ -119,8 +120,8 @@ fn progress_sink_trait_resolves_at_the_crate_root() -> Result<(), Box<dyn std::e
 #[test]
 fn error_groups_and_stage_errors_resolve_at_the_crate_root()
 -> Result<(), Box<dyn std::error::Error>> {
-    let disk: Error = DiskError::InvalidSize(1).into();
-    if let Error::Host(HostError::Disk(DiskError::InvalidSize(size))) = &disk {
+    let disk: Error = DiskError::Size(SizeError::InvalidSize(1)).into();
+    if let Error::Host(HostError::Disk(DiskError::Size(SizeError::InvalidSize(size)))) = &disk {
         assert_eq!(*size, 1, "the disk size differs");
     } else {
         assert!(
