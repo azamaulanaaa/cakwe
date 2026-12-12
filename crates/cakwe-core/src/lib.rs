@@ -206,7 +206,7 @@ pub use cakwe_platform::{
 };
 pub use cakwe_progress::{Progress, ProgressEvent, ProgressSink};
 pub use cakwe_store::{Digest, DigestError, Reader, Store, StoreError, Writer};
-pub use cakwe_vm::{Error as VmError, VmState, is_worker, worker_main};
+pub use cakwe_vm::{VmError, VmState, WorkerError, is_worker, worker_main};
 pub use error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 pub use host::HostInfo;
 pub use job::{

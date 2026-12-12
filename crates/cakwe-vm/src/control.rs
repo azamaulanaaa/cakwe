@@ -17,7 +17,7 @@ pub enum Control {
     /// hosts (Windows 10 1809+). The caller creates the parent
     /// directory and removes a stale socket before starting the VM.
     /// The path must fit the host socket address (at most 107 bytes);
-    /// see [`crate::Error::InvalidControlPath`].
+    /// see [`crate::ConfigError::InvalidControlPath`].
     UnixSocket(PathBuf),
 }
 
@@ -27,3 +27,8 @@ impl Control {
         Self::UnixSocket(path.into())
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<Control>();
+};

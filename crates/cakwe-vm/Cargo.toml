@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 description = "Boots libkrun VMs and runs guest commands through a vsock-to-AF_UNIX-socket control channel, from a supervised worker process"
 license = "MIT OR Apache-2.0"
+authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
+repository = "https://github.com/azamaulanaaa/cakwe"
+keywords = ["virtualization"]
+categories = ["emulator"]
 
 # A copy of the workspace lint set with one change: unsafe_code is
 # deny here, not forbid. The Windows suspend file (src/suspend.rs)

@@ -9,7 +9,99 @@ use serde::{Deserialize, Serialize};
 use crate::console::Console;
 use crate::control::Control;
 use crate::disk::DiskAttachment;
-use crate::error::{Error, Result};
+
+/// A result with [`ConfigError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, ConfigError>;
+
+/// An error from VM configuration validation.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The root disk path does not name a regular file.
+    #[error("the root disk `{0}` does not exist or is not a regular file")]
+    MissingRootDisk(PathBuf),
+    /// A path is not valid UTF-8.
+    #[error("the path is not valid UTF-8: `{0}`")]
+    NonUtf8Path(PathBuf),
+    /// The number of vCPUs is zero.
+    #[error("the number of vCPUs is zero, but it must be greater than zero")]
+    InvalidVcpus,
+    /// The guest memory is zero.
+    #[error("the guest memory is zero, but it must be greater than zero")]
+    InvalidMemory,
+    /// The idle command is empty.
+    #[error("the idle command is empty")]
+    EmptyIdle,
+    /// The control endpoint is not set.
+    #[error("the control endpoint is not set")]
+    MissingControl,
+    /// A disk id is empty.
+    #[error("the disk id is empty")]
+    DiskIdEmpty,
+    /// A disk id names the root disk.
+    #[error("the disk id `vda` names the root disk")]
+    DiskIdIsRoot,
+    /// A disk id is a duplicate.
+    #[error("the VM configuration uses the duplicate disk id `{id}`")]
+    DuplicateDiskId {
+        /// The repeated disk id.
+        id: String,
+    },
+    /// A disk path does not name a regular file.
+    #[error("the disk path `{}` does not exist or is not a regular file", path.display())]
+    MissingDisk {
+        /// The disk path.
+        path: PathBuf,
+    },
+    /// A timeout does not fit in the API or in an instant.
+    #[error("the timeout is too large: {} ms", .0.as_millis())]
+    InvalidTimeout(Duration),
+    /// The control socket path is too long for the host socket address.
+    #[error("the control socket path `{0}` exceeds the host address limit")]
+    InvalidControlPath(PathBuf),
+}
+
+impl ConfigError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MissingRootDisk(_) => "vm.missing_root_disk",
+            Self::NonUtf8Path(_) => "vm.non_utf8_path",
+            Self::InvalidVcpus => "vm.invalid_vcpus",
+            Self::InvalidMemory => "vm.invalid_memory",
+            Self::EmptyIdle => "vm.empty_idle",
+            Self::MissingControl => "vm.missing_control",
+            Self::DiskIdEmpty => "vm.disk_id_empty",
+            Self::DiskIdIsRoot => "vm.disk_id_is_root",
+            Self::DuplicateDiskId { .. } => "vm.duplicate_disk_id",
+            Self::MissingDisk { .. } => "vm.missing_disk",
+            Self::InvalidTimeout(_) => "vm.invalid_timeout",
+            Self::InvalidControlPath(_) => "vm.invalid_control_path",
+        }
+    }
+
+    /// Return the process exit code for this error.
+    ///
+    /// Configuration errors use code 2. The missing root disk and
+    /// non-UTF8 path errors use code 1.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::MissingRootDisk(_) | Self::NonUtf8Path(_) => 1,
+            Self::InvalidVcpus
+            | Self::InvalidMemory
+            | Self::EmptyIdle
+            | Self::MissingControl
+            | Self::DiskIdEmpty
+            | Self::DiskIdIsRoot
+            | Self::DuplicateDiskId { .. }
+            | Self::MissingDisk { .. }
+            | Self::InvalidTimeout(_)
+            | Self::InvalidControlPath(_) => 2,
+        }
+    }
+}
 
 /// The default idle command.
 ///
@@ -35,6 +127,7 @@ pub enum Network {
 
 impl Network {
     /// Return `true` when guest network access is enabled.
+    #[must_use]
     pub fn is_enabled(&self) -> bool {
         matches!(self, Self::Enabled)
     }
@@ -93,11 +186,13 @@ pub struct VmConfig {
 
 impl VmConfig {
     /// Return the console configuration.
+    #[must_use]
     pub fn console(&self) -> &Console {
         &self.console
     }
 
     /// Return the attached disks.
+    #[must_use]
     pub fn disks(&self) -> &[DiskAttachment] {
         &self.disks
     }
@@ -108,16 +203,16 @@ impl VmConfig {
     /// [`validate`](Self::validate).
     pub(crate) fn validate_structure(&self) -> Result<()> {
         if self.vcpus == 0 {
-            return Err(Error::InvalidVcpus);
+            return Err(ConfigError::InvalidVcpus);
         }
         if self.memory_mib == 0 {
-            return Err(Error::InvalidMemory);
+            return Err(ConfigError::InvalidMemory);
         }
         if self.idle.is_empty() {
-            return Err(Error::EmptyIdle);
+            return Err(ConfigError::EmptyIdle);
         }
         if Instant::now().checked_add(self.shutdown_timeout).is_none() {
-            return Err(Error::InvalidTimeout(self.shutdown_timeout));
+            return Err(ConfigError::InvalidTimeout(self.shutdown_timeout));
         }
 
         // The host AF_UNIX address (`sun_path`) holds at most 107 path
@@ -129,19 +224,19 @@ impl VmConfig {
                 .to_str()
                 .is_some_and(|path| path.len() > MAX_SOCKET_PATH_BYTES)
         {
-            return Err(Error::InvalidControlPath(path.clone()));
+            return Err(ConfigError::InvalidControlPath(path.clone()));
         }
 
         let mut ids = std::collections::BTreeSet::new();
         for disk in &self.disks {
             if disk.id().is_empty() {
-                return Err(Error::DiskIdEmpty);
+                return Err(ConfigError::DiskIdEmpty);
             }
             if disk.id() == "vda" {
-                return Err(Error::DiskIdIsRoot);
+                return Err(ConfigError::DiskIdIsRoot);
             }
             if !ids.insert(disk.id()) {
-                return Err(Error::DuplicateDiskId {
+                return Err(ConfigError::DuplicateDiskId {
                     id: disk.id().to_owned(),
                 });
             }
@@ -154,11 +249,11 @@ impl VmConfig {
     pub(crate) fn validate(&self) -> Result<()> {
         self.validate_structure()?;
         if !self.root_disk.is_file() {
-            return Err(Error::MissingRootDisk(self.root_disk.clone()));
+            return Err(ConfigError::MissingRootDisk(self.root_disk.clone()));
         }
         for disk in &self.disks {
             if !disk.path().is_file() {
-                return Err(Error::MissingDisk {
+                return Err(ConfigError::MissingDisk {
                     path: disk.path().to_owned(),
                 });
             }
@@ -191,37 +286,47 @@ impl VmBuilder {
 
 impl VmConfig {
     /// Return the control endpoint.
+    #[must_use]
     pub fn control(&self) -> &Control {
         &self.control
     }
 
     /// Return `true` when the worker enables guest network access at VM boot.
+    #[must_use]
     pub fn network_enabled(&self) -> bool {
         self.network.is_enabled()
     }
 
     /// Return the number of vCPUs in the configuration.
+    #[must_use]
     pub fn vcpus(&self) -> u8 {
         self.vcpus
     }
 
     /// Return the guest memory in MiB in the configuration.
+    #[must_use]
     pub fn memory_mib(&self) -> u32 {
         self.memory_mib
     }
 
     /// Return the DNS servers for the guest resolver.
+    #[must_use]
     pub fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
     }
 
     /// Return the extra directories for the worker's loader search path.
+    #[must_use]
     pub fn library_dirs(&self) -> &[PathBuf] {
         &self.library_dirs
     }
 }
 
 /// Builds a [`crate::Vm`] or its [`VmConfig`].
+///
+/// Each setter consumes the builder and returns it. The last call
+/// to one setter wins. [`VmBuilder::build`] consumes the builder.
+/// A builder cannot build twice.
 #[derive(Clone, Debug)]
 pub struct VmBuilder {
     root_disk: PathBuf,
@@ -345,36 +450,57 @@ impl VmBuilder {
     /// The control endpoint is required.
     /// # Errors
     ///
-    /// Returns [`crate::Error::MissingControl`] when no control endpoint is set.
-    /// Returns [`crate::Error::InvalidVcpus`] when the vCPU count is zero.
-    /// Returns [`crate::Error::InvalidMemory`] when the memory is zero.
-    /// Returns [`crate::Error::EmptyIdle`] when the idle command is empty.
-    /// Returns [`crate::Error::InvalidTimeout`] when a timeout is too large.
+    /// Returns [`crate::ConfigError::MissingControl`] when no control endpoint is set.
+    /// Returns [`crate::ConfigError::InvalidVcpus`] when the vCPU count is zero.
+    /// Returns [`crate::ConfigError::InvalidMemory`] when the memory is zero.
+    /// Returns [`crate::ConfigError::EmptyIdle`] when the idle command is empty.
+    /// Returns [`crate::ConfigError::InvalidTimeout`] when a timeout is too large.
     /// Returns disk id errors when an attachment id is not valid.
     pub fn build(self) -> Result<VmConfig> {
-        let control = self.control.ok_or(Error::MissingControl)?;
+        let Self {
+            root_disk,
+            control,
+            vcpus,
+            memory_mib,
+            control_timeout,
+            shutdown_timeout,
+            idle,
+            network,
+            console,
+            disks,
+            dns_servers,
+            network_proxy,
+            library_dirs,
+        } = self;
+        let control = control.ok_or(ConfigError::MissingControl)?;
 
         let config = VmConfig {
-            root_disk: self.root_disk,
+            root_disk,
             control,
-            vcpus: self.vcpus,
-            memory_mib: self.memory_mib,
-            control_timeout: self.control_timeout,
-            shutdown_timeout: self.shutdown_timeout,
-            idle: self.idle,
-            network: self.network,
-            console: self.console,
-            disks: self.disks,
-            dns_servers: self.dns_servers,
-            network_proxy: self.network_proxy,
+            vcpus,
+            memory_mib,
+            control_timeout,
+            shutdown_timeout,
+            idle,
+            network,
+            console,
+            disks,
+            dns_servers,
+            network_proxy,
             network_socket: None,
-            library_dirs: self.library_dirs,
+            library_dirs,
         };
         config.validate_structure()?;
         Ok(config)
     }
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<VmBuilder>();
+    assert_send_sync::<VmConfig>();
+    assert_send_sync::<Network>();
+};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,7 +509,7 @@ mod tests {
     #[test]
     fn builder_requires_a_control_endpoint() {
         let result = VmBuilder::new("/missing/job.qcow2").build();
-        assert!(matches!(result, Err(Error::MissingControl)));
+        assert!(matches!(result, Err(ConfigError::MissingControl)));
     }
 
     #[test]
@@ -392,7 +518,7 @@ mod tests {
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .vcpus(0)
             .build();
-        assert!(matches!(result, Err(Error::InvalidVcpus)));
+        assert!(matches!(result, Err(ConfigError::InvalidVcpus)));
     }
 
     #[test]
@@ -410,9 +536,10 @@ mod tests {
     #[test]
     fn includes_console_configuration() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
+        let console = Console::new().stdout(ConsoleOutput::Null);
         let config = VmBuilder::new(file.path())
             .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .console(Console::new().stdout(ConsoleOutput::Null))
+            .console(console)
             .build()?;
 
         assert!(matches!(
@@ -455,7 +582,7 @@ mod tests {
             .disk(DiskAttachment::new("vda", disk.path()))
             .build();
 
-        assert!(matches!(result, Err(Error::DiskIdIsRoot)));
+        assert!(matches!(result, Err(ConfigError::DiskIdIsRoot)));
         Ok(())
     }
 
@@ -464,7 +591,10 @@ mod tests {
         let config = VmBuilder::new("/missing/job.qcow2")
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .build()?;
-        assert!(matches!(config.validate(), Err(Error::MissingRootDisk(_))));
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::MissingRootDisk(_))
+        ));
         Ok(())
     }
 
@@ -475,7 +605,7 @@ mod tests {
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .vcpus(0)
             .build();
-        assert!(matches!(result, Err(Error::InvalidVcpus)));
+        assert!(matches!(result, Err(ConfigError::InvalidVcpus)));
         Ok(())
     }
 
@@ -487,7 +617,7 @@ mod tests {
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .shutdown_timeout(Duration::MAX)
             .build();
-        assert!(matches!(result, Err(Error::InvalidTimeout(_))));
+        assert!(matches!(result, Err(ConfigError::InvalidTimeout(_))));
         Ok(())
     }
 
@@ -498,7 +628,7 @@ mod tests {
             .control(Control::unix_socket("/tmp/cakwe.sock"))
             .idle(Vec::<String>::new())
             .build();
-        assert!(matches!(result, Err(Error::EmptyIdle)));
+        assert!(matches!(result, Err(ConfigError::EmptyIdle)));
         Ok(())
     }
 
@@ -550,7 +680,7 @@ mod tests {
             .control(Control::unix_socket(long))
             .build();
         assert!(
-            matches!(result, Err(Error::InvalidControlPath(_))),
+            matches!(result, Err(ConfigError::InvalidControlPath(_))),
             "a 108+ byte socket path must be rejected"
         );
     }
@@ -633,5 +763,123 @@ mod tests {
 
         assert_eq!(decoded.dns_servers(), dns.as_slice());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    use super::ConfigError;
+
+    fn all_errors() -> Vec<ConfigError> {
+        vec![
+            ConfigError::MissingRootDisk(std::path::PathBuf::from("disk")),
+            ConfigError::NonUtf8Path(std::path::PathBuf::from("path")),
+            ConfigError::InvalidVcpus,
+            ConfigError::InvalidMemory,
+            ConfigError::EmptyIdle,
+            ConfigError::MissingControl,
+            ConfigError::DiskIdEmpty,
+            ConfigError::DiskIdIsRoot,
+            ConfigError::DuplicateDiskId {
+                id: "vdb".to_owned(),
+            },
+            ConfigError::MissingDisk {
+                path: std::path::PathBuf::from("disk"),
+            },
+            ConfigError::InvalidTimeout(Duration::from_secs(1)),
+            ConfigError::InvalidControlPath(std::path::PathBuf::from("control.sock")),
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<ConfigError>();
+    }
+
+    #[test]
+    fn codes_are_unique() {
+        let errors = all_errors();
+        assert_eq!(errors.len(), 12);
+        let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn messages_have_no_semicolon_or_trailing_period() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_disk_id_states_the_problem() {
+        let error = ConfigError::DuplicateDiskId {
+            id: "vdb".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the VM configuration uses the duplicate disk id `vdb`"
+        );
+        assert_eq!(error.code(), "vm.duplicate_disk_id");
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn invalid_timeout_states_the_limit() {
+        let error = ConfigError::InvalidTimeout(Duration::from_millis(u64::from(u32::MAX) + 1));
+        assert!(error.to_string().contains("4294967296"));
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn exit_codes_match_the_old_table() {
+        let expected = [
+            (
+                ConfigError::MissingRootDisk(std::path::PathBuf::from("disk")),
+                1,
+            ),
+            (
+                ConfigError::NonUtf8Path(std::path::PathBuf::from("path")),
+                1,
+            ),
+            (ConfigError::InvalidVcpus, 2),
+            (ConfigError::InvalidMemory, 2),
+            (ConfigError::EmptyIdle, 2),
+            (ConfigError::MissingControl, 2),
+            (ConfigError::DiskIdEmpty, 2),
+            (ConfigError::DiskIdIsRoot, 2),
+            (
+                ConfigError::DuplicateDiskId {
+                    id: "vdb".to_owned(),
+                },
+                2,
+            ),
+            (
+                ConfigError::MissingDisk {
+                    path: std::path::PathBuf::from("disk"),
+                },
+                2,
+            ),
+            (ConfigError::InvalidTimeout(Duration::from_secs(1)), 2),
+            (
+                ConfigError::InvalidControlPath(std::path::PathBuf::from("control.sock")),
+                2,
+            ),
+        ];
+        for (error, exit_code) in expected {
+            assert_eq!(error.exit_code(), exit_code, "wrong exit code for {error}");
+        }
     }
 }

@@ -43,12 +43,20 @@ impl Console {
     }
 
     /// Return the stdout destination.
+    #[must_use]
     pub fn stdout_output(&self) -> &ConsoleOutput {
         &self.stdout
     }
 
     /// Return the stderr destination.
+    #[must_use]
     pub fn stderr_output(&self) -> &ConsoleOutput {
         &self.stderr
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<Console>();
+    assert_send_sync::<ConsoleOutput>();
+};

@@ -19,6 +19,7 @@ cakwe-store = { path = "crates/cakwe-store" }
 cakwe-image = { path = "crates/cakwe-image" }
 cakwe-platform = { path = "crates/cakwe-platform" }
 cakwe-progress = { path = "crates/cakwe-progress" }
+cakwe-vm = { path = "crates/cakwe-vm" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

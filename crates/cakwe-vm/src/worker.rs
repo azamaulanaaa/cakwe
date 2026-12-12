@@ -24,7 +24,10 @@ use krun_init_blob::Config as InitConfig;
 
 use crate::config::VmConfig;
 use crate::control::Control;
-use crate::error::{Error, Result};
+use crate::vm::WorkerError;
+
+/// A result with [`WorkerError`] as the error type.
+type Result<T> = std::result::Result<T, WorkerError>;
 
 /// The environment variable that selects worker mode.
 pub(crate) const WORKER_ENV: &str = "CAKWE_VM_WORKER";
@@ -73,12 +76,12 @@ pub fn is_worker() -> bool {
 /// instead of a bare process exit.
 /// # Errors
 ///
-/// Returns [`crate::Error::MissingWorkerConfig`] when the config path is missing.
-/// Returns [`crate::Error::Io`] when the config file cannot be read.
-/// Returns [`crate::Error::Config`] when the config file is not valid JSON.
-/// Returns [`crate::Error::WorkerStartup`] when libkrun panics during setup.
+/// Returns [`crate::WorkerError::MissingWorkerConfig`] when the config path is missing.
+/// Returns [`crate::WorkerError::Io`] when the config file cannot be read.
+/// Returns [`crate::WorkerError::Config`] when the config file is not valid JSON.
+/// Returns [`crate::WorkerError::WorkerStartup`] when libkrun panics during setup.
 /// Returns the validation and startup errors from the worker run.
-pub fn worker_main() -> Result<()> {
+pub fn worker_main() -> std::result::Result<(), WorkerError> {
     match worker_start() {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -90,7 +93,7 @@ pub fn worker_main() -> Result<()> {
 
 /// Read the configuration and run the worker.
 fn worker_start() -> Result<()> {
-    let path = std::env::var_os(CONFIG_ENV).ok_or(Error::MissingWorkerConfig)?;
+    let path = std::env::var_os(CONFIG_ENV).ok_or(WorkerError::MissingWorkerConfig)?;
     let bytes = std::fs::read(path)?;
     let config: VmConfig = serde_json::from_slice(&bytes)?;
 
@@ -115,7 +118,7 @@ fn catch_startup_panic(work: impl FnOnce() -> Result<()>) -> Result<()> {
     LAST_PANIC_MESSAGE.with(|slot| *slot.borrow_mut() = None);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         Ok(result) => result,
-        Err(_) => Err(Error::WorkerStartup {
+        Err(_) => Err(WorkerError::WorkerStartup {
             code: "vm.krun".to_owned(),
             message: format!(
                 "libkrun panicked during VM startup: {}",
@@ -317,6 +320,9 @@ fn run(config: VmConfig) -> Result<()> {
 }
 
 /// The VMM operations the parent can request.
+///
+/// Pause and resume are fire-and-forget. A failure is reported on
+/// stderr. The command loop keeps running.
 trait VmmControl {
     fn pause(&mut self);
     fn resume(&mut self);
@@ -324,11 +330,15 @@ trait VmmControl {
 
 impl VmmControl for VmmHandle {
     fn pause(&mut self) {
-        let _ = VmmHandle::pause(self);
+        if let Err(error) = VmmHandle::pause(self) {
+            eprintln!("cakwe-vm worker: failed to pause the VM: {error}");
+        }
     }
 
     fn resume(&mut self) {
-        let _ = VmmHandle::resume(self);
+        if let Err(error) = VmmHandle::resume(self) {
+            eprintln!("cakwe-vm worker: failed to resume the VM: {error}");
+        }
     }
 }
 
@@ -342,6 +352,9 @@ enum End {
 }
 
 /// Apply commands until the parent closes the pipe.
+///
+/// Unknown command lines are ignored. The parent is the same binary,
+/// so a known command set reaches this loop.
 fn drive(reader: &mut impl BufRead, control: &mut impl VmmControl) -> End {
     loop {
         let mut line = String::new();
@@ -511,9 +524,9 @@ fn status_line(line: &str) -> String {
 }
 
 /// Return a path as UTF-8.
-fn path_str(path: &std::path::Path) -> Result<&str> {
+fn path_str(path: &std::path::Path) -> crate::config::Result<&str> {
     path.to_str()
-        .ok_or_else(|| Error::NonUtf8Path(path.to_owned()))
+        .ok_or_else(|| crate::config::ConfigError::NonUtf8Path(path.to_owned()))
 }
 
 /// Build the guest network address from a process id and a nonce.
@@ -712,7 +725,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(Error::WorkerStartup { ref code, ref message })
+            Err(WorkerError::WorkerStartup { ref code, ref message })
                 if code == "vm.krun" && message.contains("Error creating the Kvm object")
         ));
     }
@@ -727,7 +740,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(Error::WorkerStartup { ref message, .. }) if message.contains("owned failure")
+            Err(WorkerError::WorkerStartup { ref message, .. }) if message.contains("owned failure")
         ));
     }
 
@@ -735,7 +748,7 @@ mod tests {
     fn startup_results_pass_through_the_guard() {
         assert!(catch_startup_panic(|| Ok(())).is_ok());
 
-        let missing = catch_startup_panic(|| Err(Error::MissingWorkerConfig));
-        assert!(matches!(missing, Err(Error::MissingWorkerConfig)));
+        let missing = catch_startup_panic(|| Err(WorkerError::MissingWorkerConfig));
+        assert!(matches!(missing, Err(WorkerError::MissingWorkerConfig)));
     }
 }

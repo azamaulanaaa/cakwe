@@ -1436,7 +1436,9 @@ fn lower_disks(root: &RootDisks) -> Result<Vec<DiskAttachment>> {
     let mut disks = Vec::with_capacity(root.lowers().len());
     for (index, lower) in root.lowers().iter().enumerate() {
         let id = volume::device_id(index)?;
-        disks.push(DiskAttachment::new(id, lower.clone()).read_only());
+        let mut disk = DiskAttachment::new(id, lower.clone());
+        disk.read_only();
+        disks.push(disk);
     }
     Ok(disks)
 }
