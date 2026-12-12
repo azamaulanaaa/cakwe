@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(attached.len(), 1);
         assert_eq!(attached[0].id, "vdb");
         assert!(attached[0].path.is_file(), "the slot disk exists");
-        assert!(cakwe_disk::qcow2::size(&attached[0].path)? > 0);
+        assert!(cakwe_disk::qcow2_size(&attached[0].path)? > 0);
 
         let extracted = directory.path().join("extracted");
         cakwe_disk::export_to_dir(&attached[0].path, &extracted, &Progress::noop())?;

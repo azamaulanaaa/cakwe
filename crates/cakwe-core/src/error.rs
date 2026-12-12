@@ -244,7 +244,7 @@ pub enum HostError {
     Image(#[from] cakwe_image::PullError),
     /// A disk could not be built.
     #[error("the disk stage returned an error: {0}")]
-    Disk(#[from] cakwe_disk::Error),
+    Disk(#[from] cakwe_disk::DiskError),
     /// The VM could not be controlled.
     #[error("the VM stage returned an error: {0}")]
     Vm(#[from] cakwe_vm::Error),
@@ -341,7 +341,7 @@ pub enum GuestError {
         volume: VolumeName,
         /// The disk error.
         #[source]
-        source: cakwe_disk::Error,
+        source: cakwe_disk::DiskError,
     },
     /// A volume could not be exported to a directory.
     #[error("the manager could not export the volume `{volume}`: {source}")]
@@ -350,7 +350,7 @@ pub enum GuestError {
         volume: VolumeName,
         /// The disk error.
         #[source]
-        source: cakwe_disk::Error,
+        source: cakwe_disk::DiskError,
     },
     /// The snapshot spool file does not exist.
     #[error(
@@ -529,9 +529,42 @@ impl From<cakwe_platform::Error> for Error {
     }
 }
 
-impl From<cakwe_disk::Error> for Error {
-    fn from(error: cakwe_disk::Error) -> Self {
+impl From<cakwe_disk::DiskError> for Error {
+    fn from(error: cakwe_disk::DiskError) -> Self {
         Self::Host(HostError::Disk(error))
+    }
+}
+
+impl From<cakwe_disk::SnapshotError> for Error {
+    fn from(error: cakwe_disk::SnapshotError) -> Self {
+        Self::Host(HostError::Disk(cakwe_disk::DiskError::Snapshot(error)))
+    }
+}
+
+impl From<cakwe_disk::ExportError> for Error {
+    fn from(error: cakwe_disk::ExportError) -> Self {
+        Self::Host(HostError::Disk(cakwe_disk::DiskError::Export(error)))
+    }
+}
+
+impl From<cakwe_disk::OciError> for Error {
+    fn from(error: cakwe_disk::OciError) -> Self {
+        Self::Host(HostError::Disk(cakwe_disk::DiskError::Oci(error)))
+    }
+}
+
+impl From<cakwe_disk::RootError> for Error {
+    fn from(error: cakwe_disk::RootError) -> Self {
+        Self::Host(HostError::Disk(cakwe_disk::DiskError::Root(error)))
+    }
+}
+
+impl From<cakwe_disk::Qcow2Error> for Error {
+    fn from(error: cakwe_disk::Qcow2Error) -> Self {
+        match error {
+            cakwe_disk::Qcow2Error::Io(io) => Self::Host(HostError::Io(io)),
+            ref other => Self::Host(HostError::Io(std::io::Error::other(other.to_string()))),
+        }
     }
 }
 
@@ -600,10 +633,11 @@ mod tests {
     }
 
     /// Build one disk error.
-    fn disk_error() -> std::result::Result<cakwe_disk::Error, Box<dyn std::error::Error>> {
-        cakwe_disk::file_layer("relative", 0o644, b"")
-            .err()
-            .ok_or("the layer path must fail".into())
+    fn disk_error() -> std::result::Result<cakwe_disk::DiskError, Box<dyn std::error::Error>> {
+        match cakwe_disk::file_layer("relative", 0o644, b"") {
+            Err(error) => Ok(error.into()),
+            Ok(_) => Err("the layer path must fail".into()),
+        }
     }
 
     /// Build one VM error.

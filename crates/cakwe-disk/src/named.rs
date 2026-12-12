@@ -8,11 +8,12 @@ use std::path::Path;
 
 use cakwe_store::Store;
 
-use crate::error::Result;
+use crate::builder::Result;
 use crate::qcow2;
 use crate::store::{compress, decompress};
 
 /// A named qcow2 archive in the object store.
+#[derive(Debug)]
 pub(crate) struct NamedArchive {
     store: Store,
     key: String,

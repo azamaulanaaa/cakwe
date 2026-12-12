@@ -21,11 +21,91 @@ use std::path::{Path, PathBuf};
 use cakwe_ext4::{FileStorage, Inode, Reader, decode_extra_time};
 use cakwe_progress::{Progress, ProgressEvent};
 
+/// A result with [`ExportError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, ExportError>;
+
+/// An error from the volume export.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExportError {
+    /// The export target does not satisfy the target policy.
+    #[error("`{path}` is not a valid export target. {detail}")]
+    InvalidExportTarget {
+        /// The export target path.
+        path: PathBuf,
+        /// One STE sentence that states the problem and the fix.
+        detail: String,
+    },
+
+    /// One tar entry name is not a safe relative path.
+    #[error(
+        "the export entry `{0}` is not a safe relative path. \
+         The entry must contain no absolute prefix and no `..` component."
+    )]
+    InvalidExportEntry(String),
+
+    /// One ext4 entry name or link target is not valid UTF-8.
+    #[error("the entry name `{name}` is not valid UTF-8. Rename the entry to a UTF-8 name.")]
+    InvalidExportName {
+        /// The entry name with invalid bytes replaced.
+        name: String,
+    },
+
+    /// The ext4 reader failed.
+    #[error("the ext4 reader stopped with an error: {0}")]
+    Read(#[from] cakwe_ext4::ReadError),
+
+    /// The ext4 block storage returned an error.
+    #[error("the ext4 storage stopped with an error: {0}")]
+    Storage(#[from] cakwe_ext4::StorageError),
+
+    /// A file read or write failed.
+    #[error("the disk builder could not read or write a file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl ExportError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidExportTarget { .. } => "disk.invalid_export_target",
+            Self::InvalidExportEntry(_) => "disk.invalid_export_entry",
+            Self::InvalidExportName { .. } => "disk.invalid_export_name",
+            Self::Read(_) => "disk.read",
+            Self::Storage(_) => "disk.storage",
+            Self::Io(_) => "disk.io",
+        }
+    }
+}
+
+impl From<crate::qcow2::Qcow2Error> for ExportError {
+    fn from(error: crate::qcow2::Qcow2Error) -> Self {
+        match error {
+            crate::qcow2::Qcow2Error::Io(io) => Self::Io(io),
+        }
+    }
+}
+
+/// Map one parent metadata failure to an export error.
+///
+/// A missing parent is an invalid export target. Each other failure
+/// is an io error.
+fn export_parent_error(error: io::Error, target: &Path) -> ExportError {
+    if error.kind() == io::ErrorKind::NotFound {
+        ExportError::InvalidExportTarget {
+            path: target.to_path_buf(),
+            detail: "The parent directory does not exist. Create the parent directory first."
+                .to_owned(),
+        }
+    } else {
+        ExportError::Io(error)
+    }
+}
+
 /// The reader type for one raw volume image file.
 type ImageReader = Reader<FileStorage>;
 use tar::{Archive, Builder, EntryType, Header};
-
-use crate::error::{Error, Result};
 
 /// The chunk size for one file read from the image.
 const FILE_CHUNK: usize = 64 * 1024;
@@ -45,6 +125,7 @@ impl Exported {
     /// Return the number of entries written to the target directory.
     ///
     /// The count does not include the volume root.
+    #[must_use]
     pub fn entries(&self) -> u64 {
         self.entries
     }
@@ -54,11 +135,13 @@ impl Exported {
     /// The count covers device files, FIFOs, and sockets. The export
     /// cannot recreate a special file as a directory entry, so the
     /// export skips these files.
+    #[must_use]
     pub fn skipped(&self) -> u64 {
         self.skipped
     }
 
     /// Return the total number of regular file bytes written.
+    #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -83,15 +166,17 @@ impl Exported {
 /// links are recreated inside the target. The export skips special
 /// files and counts them in [`Exported::skipped`]. The export also
 /// skips the root `lost+found` entry that the ext4 formatter creates.
-/// The export ignores file owners.
+/// The export ignores file owners. Times before 1970 are written as the epoch.
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidExportTarget`] when the target exists as a
+/// Returns [`ExportError::InvalidExportTarget`] when the target exists as a
 /// non-empty directory, a regular file, or a symbolic link. Returns
 /// the same error when the parent of the target is not a directory.
-/// Returns [`Error::Read`] when the ext4 reader fails.
-/// Returns [`Error::Io`] when a file operation fails.
+/// Returns [`ExportError::InvalidExportName`] when an entry name or a
+/// symbolic link target is not valid UTF-8.
+/// Returns [`ExportError::Read`] when the ext4 reader fails.
+/// Returns [`ExportError::Io`] when a file operation fails.
 pub fn export_to_dir(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Exported> {
     check_export_target(target)?;
 
@@ -121,8 +206,10 @@ pub fn export_to_dir(qcow2: &Path, target: &Path, progress: &Progress) -> Result
 ///
 /// # Errors
 ///
-/// Returns [`Error::Read`] when the ext4 reader fails.
-/// Returns [`Error::Io`] when a file operation fails.
+/// Returns [`ExportError::InvalidExportName`] when an entry name or a
+/// symbolic link target is not valid UTF-8.
+/// Returns [`ExportError::Read`] when the ext4 reader fails.
+/// Returns [`ExportError::Io`] when a file operation fails.
 pub fn write_tar(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Exported> {
     write_tar_file(qcow2, target, progress)
 }
@@ -144,12 +231,12 @@ pub fn write_tar(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Exp
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidExportTarget`] when the target does not
+/// Returns [`ExportError::InvalidExportTarget`] when the target does not
 /// satisfy the target policy.
-/// Returns [`Error::InvalidExportEntry`] when an entry name is not a
-/// safe relative path, or when an entry would write through a symbolic
-/// link.
-/// Returns [`Error::Io`] when a file operation fails.
+/// Returns [`ExportError::InvalidExportEntry`] when an entry name is not a
+/// safe relative path, when an entry would write through a symbolic
+/// link, or when an entry time cannot be represented.
+/// Returns [`ExportError::Io`] when a file operation fails.
 pub fn extract_tar_to_dir<R: Read>(reader: R, target: &Path) -> Result<Exported> {
     let parent = check_export_target(target)?;
     let temporary = tempfile::Builder::new()
@@ -171,9 +258,11 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
     crate::qcow2::convert_to_raw_with_progress(qcow2, &raw, progress)?;
 
     let mut reader = ImageReader::open(FileStorage::open(&raw)?)
-        .map_err(|error| Error::read(error.into_parts().1))?;
+        .map_err(|error| ExportError::Read(error.into_parts().1))?;
     let root_inode_number = 2_u32;
-    let root_inode = reader.read_inode(root_inode_number).map_err(Error::read)?;
+    let root_inode = reader
+        .read_inode(root_inode_number)
+        .map_err(ExportError::Read)?;
 
     let parent = target
         .parent()
@@ -262,8 +351,12 @@ impl ArchiveWriter<'_> {
         entry_prefix: &str,
         guest_prefix: &str,
     ) -> Result<()> {
-        for child_entry in self.reader.read_dir(directory).map_err(Error::read)? {
-            let name = String::from_utf8_lossy(child_entry.name()).into_owned();
+        for child_entry in self.reader.read_dir(directory).map_err(ExportError::Read)? {
+            let name = String::from_utf8(child_entry.name().to_vec()).map_err(|_| {
+                ExportError::InvalidExportName {
+                    name: String::from_utf8_lossy(child_entry.name()).into_owned(),
+                }
+            })?;
             if name == "." || name == ".." {
                 continue;
             }
@@ -271,7 +364,7 @@ impl ArchiveWriter<'_> {
                 continue;
             }
             let child = child_entry.inode();
-            let inode = self.reader.read_inode(child).map_err(Error::read)?;
+            let inode = self.reader.read_inode(child).map_err(ExportError::Read)?;
             let entry = join(entry_prefix, &name);
             let guest = format!("{guest_prefix}/{name}");
             self.write_entry(builder, &entry, child, &inode)?;
@@ -305,8 +398,11 @@ impl ArchiveWriter<'_> {
             let target = self
                 .reader
                 .read_symlink_target(inode_number)
-                .map_err(Error::read)?;
-            let target = String::from_utf8_lossy(&target).into_owned();
+                .map_err(ExportError::Read)?;
+            let target =
+                String::from_utf8(target.clone()).map_err(|_| ExportError::InvalidExportName {
+                    name: String::from_utf8_lossy(&target).into_owned(),
+                })?;
             append_link_entry(builder, entry, inode, EntryType::Symlink, &target)?;
         } else {
             self.skipped += 1;
@@ -353,8 +449,12 @@ fn archive_file_bytes(
     seen: &mut HashSet<u32>,
 ) -> Result<u64> {
     let mut total = 0_u64;
-    for child_entry in reader.read_dir(directory).map_err(Error::read)? {
-        let name = String::from_utf8_lossy(child_entry.name()).into_owned();
+    for child_entry in reader.read_dir(directory).map_err(ExportError::Read)? {
+        let name = String::from_utf8(child_entry.name().to_vec()).map_err(|_| {
+            ExportError::InvalidExportName {
+                name: String::from_utf8_lossy(child_entry.name()).into_owned(),
+            }
+        })?;
         if name == "." || name == ".." {
             continue;
         }
@@ -362,7 +462,7 @@ fn archive_file_bytes(
             continue;
         }
         let child = child_entry.inode();
-        let inode = reader.read_inode(child).map_err(Error::read)?;
+        let inode = reader.read_inode(child).map_err(ExportError::Read)?;
         if inode.is_regular_file() {
             if seen.insert(child) {
                 total = total.saturating_add(inode.size());
@@ -411,6 +511,7 @@ fn header(inode: &Inode, entry_type: EntryType, size: u64) -> Header {
     let mut header = Header::new_gnu();
     header.set_mode(u32::from(inode.mode() & 0o7777));
     let decoded = decode_extra_time(inode.mtime(), inode.mtime_extra().unwrap_or(0));
+    // Times before 1970 are written as the epoch.
     header.set_mtime(u64::try_from(decoded.seconds).unwrap_or(0));
     header.set_uid(u64::from(inode.uid()));
     header.set_gid(u64::from(inode.gid()));
@@ -457,7 +558,7 @@ impl Read for Ext4File<'_> {
 /// errors. The parent must be an existing directory.
 fn check_export_target(target: &Path) -> Result<PathBuf> {
     if target.file_name().is_none() {
-        return Err(Error::InvalidExportTarget {
+        return Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
             detail: "The target path has no final directory name. Set the target to a \
                      directory name in an existing parent directory."
@@ -469,14 +570,10 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let parent_metadata = std::fs::metadata(&parent).map_err(|_| Error::InvalidExportTarget {
-        path: target.to_path_buf(),
-        detail: "The parent directory does not exist. Create the parent directory first."
-            .to_owned(),
-    });
-    let parent_metadata = parent_metadata?;
+    let parent_metadata =
+        std::fs::metadata(&parent).map_err(|error| export_parent_error(error, target))?;
     if !parent_metadata.is_dir() {
-        return Err(Error::InvalidExportTarget {
+        return Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
             detail: "The parent path is not a directory. Set the target inside a directory."
                 .to_owned(),
@@ -486,13 +583,15 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
     match std::fs::symlink_metadata(target) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(parent),
         Err(error) => Err(error.into()),
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::InvalidExportTarget {
-            path: target.to_path_buf(),
-            detail: "The target is a symbolic link. Remove the link or choose a \
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(ExportError::InvalidExportTarget {
+                path: target.to_path_buf(),
+                detail: "The target is a symbolic link. Remove the link or choose a \
                          different directory."
-                .to_owned(),
-        }),
-        Ok(metadata) if metadata.is_file() => Err(Error::InvalidExportTarget {
+                    .to_owned(),
+            })
+        }
+        Ok(metadata) if metadata.is_file() => Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
             detail: "The target is an existing file. Remove the file or choose a \
                      different directory."
@@ -501,7 +600,7 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
         Ok(metadata) if metadata.is_dir() => {
             let mut entries = std::fs::read_dir(target)?;
             if entries.next().is_some() {
-                return Err(Error::InvalidExportTarget {
+                return Err(ExportError::InvalidExportTarget {
                     path: target.to_path_buf(),
                     detail: "The target directory is not empty. Remove the files in the \
                              directory or choose a different directory."
@@ -510,7 +609,7 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
             }
             Ok(parent)
         }
-        Ok(_) => Err(Error::InvalidExportTarget {
+        Ok(_) => Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
             detail: "The target is not a directory. Remove the target or choose a \
                      different directory."
@@ -528,7 +627,7 @@ fn finish_export(temporary: &Path, target: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(Error::InvalidExportTarget {
+            return Err(ExportError::InvalidExportTarget {
                 path: target.to_path_buf(),
                 detail: "The target changed during the export. Remove the target and \
                          start the export again."
@@ -538,7 +637,7 @@ fn finish_export(temporary: &Path, target: &Path) -> Result<()> {
         Ok(_) => {
             let mut entries = std::fs::read_dir(target)?;
             if entries.next().is_some() {
-                return Err(Error::InvalidExportTarget {
+                return Err(ExportError::InvalidExportTarget {
                     path: target.to_path_buf(),
                     detail: "The target directory is not empty. Remove the files in the \
                              directory or choose a different directory."
@@ -563,7 +662,7 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
         skipped: 0,
         bytes: 0,
     };
-    let mut dir_times: Vec<(PathBuf, u64)> = Vec::new();
+    let mut dir_times: Vec<(PathBuf, u64, String)> = Vec::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -591,13 +690,16 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
                     Err(error) => return Err(error.into()),
                 }
                 let mtime = entry.header().mtime().unwrap_or(0);
-                dir_times.push((dest, mtime));
+                dir_times.push((dest, mtime, relative_text.to_owned()));
                 exported.entries += 1;
             }
             EntryType::Regular => {
                 ensure_parent_dirs(root, dest.parent(), relative_text)?;
                 reject_existing(&dest, relative_text)?;
-                let mode = entry.header().mode().unwrap_or(0o644);
+                let mode = entry
+                    .header()
+                    .mode()
+                    .unwrap_or(crate::ext4::DEFAULT_FILE_MODE);
                 let mtime = entry.header().mtime().unwrap_or(0);
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
@@ -605,7 +707,7 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
                     .open(&dest)?;
                 let copied = io::copy(&mut entry, &mut file)?;
                 set_mode(&file, mode)?;
-                set_times(&file, mtime)?;
+                set_times(&file, mtime, relative_text)?;
                 exported.entries += 1;
                 exported.bytes = exported.bytes.saturating_add(copied);
             }
@@ -649,16 +751,16 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
         }
     }
 
-    for (path, mtime) in dir_times.iter().rev() {
+    for (path, mtime, entry) in dir_times.iter().rev() {
         let file = File::open(path)?;
-        set_times(&file, *mtime)?;
+        set_times(&file, *mtime, entry)?;
     }
     Ok(exported)
 }
 
 /// Return the error for one unsafe tar entry.
-fn invalid_entry(entry: &str) -> Error {
-    Error::InvalidExportEntry(entry.to_owned())
+fn invalid_entry(entry: &str) -> ExportError {
+    ExportError::InvalidExportEntry(entry.to_owned())
 }
 
 /// Return a safe relative path for one tar entry name.
@@ -735,7 +837,7 @@ fn create_symlink(target: &str, dest: &Path) -> Result<()> {
 /// Report an unsupported symbolic link on a host without Unix symlinks.
 #[cfg(not(unix))]
 fn create_symlink(_target: &str, _dest: &Path) -> Result<()> {
-    Err(Error::Io(io::Error::new(
+    Err(ExportError::Io(io::Error::new(
         io::ErrorKind::Unsupported,
         "symbolic links are not supported on this host",
     )))
@@ -756,13 +858,20 @@ fn set_mode(_file: &File, _mode: u32) -> Result<()> {
 }
 
 /// Set the modification time of one open file or directory.
-fn set_times(file: &File, mtime_secs: u64) -> Result<()> {
-    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs);
+fn set_times(file: &File, mtime_secs: u64, entry: &str) -> Result<()> {
+    let when = std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(mtime_secs))
+        .ok_or_else(|| ExportError::InvalidExportEntry(entry.to_owned()))?;
     let times = std::fs::FileTimes::new().set_modified(when);
     file.set_times(times)?;
     Ok(())
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<ExportError>();
+    assert_send_sync::<Exported>();
+};
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Read as _, Write as _};
@@ -770,8 +879,9 @@ mod tests {
 
     use tar::{Archive, Builder, EntryType, Header};
 
-    use super::{Exported, export_to_dir, extract_tar_to_dir, write_tar};
-    use crate::error::{Error, Result};
+    use super::{ExportError, Exported, export_to_dir, extract_tar_to_dir, write_tar};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     use crate::ext4::Ext4Disk;
     use crate::qcow2::convert;
     use crate::size::MIN_IMAGE_SIZE;
@@ -997,7 +1107,7 @@ mod tests {
         let result = export_to_dir(&qcow2, &target, &Progress::noop());
 
         assert!(
-            matches!(result, Err(Error::InvalidExportTarget { .. })),
+            matches!(result, Err(ExportError::InvalidExportTarget { .. })),
             "the target result must fail: {result:?}"
         );
         assert_eq!(
@@ -1022,7 +1132,7 @@ mod tests {
         let result = export_to_dir(&qcow2, &target, &Progress::noop());
 
         assert!(
-            matches!(result, Err(Error::InvalidExportTarget { .. })),
+            matches!(result, Err(ExportError::InvalidExportTarget { .. })),
             "the target result must fail: {result:?}"
         );
         assert_eq!(std::fs::read_to_string(&target)?, "a file");
@@ -1042,7 +1152,7 @@ mod tests {
         let result = export_to_dir(&qcow2, &target, &Progress::noop());
 
         assert!(
-            matches!(result, Err(Error::InvalidExportTarget { .. })),
+            matches!(result, Err(ExportError::InvalidExportTarget { .. })),
             "the target result must fail: {result:?}"
         );
         assert!(
@@ -1214,7 +1324,7 @@ mod tests {
         let result = extract_tar_to_dir(Cursor::new(bytes), &target);
 
         assert!(
-            matches!(result, Err(Error::InvalidExportEntry(_))),
+            matches!(result, Err(ExportError::InvalidExportEntry(_))),
             "the entry must fail: {result:?}"
         );
         assert!(
@@ -1246,7 +1356,7 @@ mod tests {
         let result = extract_tar_to_dir(Cursor::new(bytes), &target);
 
         assert!(
-            matches!(result, Err(Error::InvalidExportEntry(_))),
+            matches!(result, Err(ExportError::InvalidExportEntry(_))),
             "the entry must fail: {result:?}"
         );
         assert!(
@@ -1290,5 +1400,157 @@ mod tests {
         assert_eq!(exported.entries(), 3);
         assert_eq!(exported.skipped(), 1);
         assert_eq!(exported.bytes(), 42);
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    // The two-sentence domain messages keep their trailing periods. See the
+    // documented exception in the crate docs in lib.rs.
+    use std::collections::BTreeSet;
+    use std::io::{Cursor, Write as _};
+    use std::path::PathBuf;
+
+    use tar::{Builder, EntryType, Header};
+
+    use super::{ExportError, export_parent_error, extract_tar_to_dir};
+    use crate::ext4::DEFAULT_FILE_MODE;
+    use crate::size::MIN_IMAGE_SIZE;
+
+    fn all_errors() -> Vec<ExportError> {
+        vec![
+            ExportError::InvalidExportTarget {
+                path: PathBuf::from("out"),
+                detail: "The target directory is not empty.".to_owned(),
+            },
+            ExportError::InvalidExportEntry("../evil".to_owned()),
+            ExportError::InvalidExportName {
+                name: "bad".to_owned(),
+            },
+            ExportError::Read(cakwe_ext4::ReadError::Parse(
+                cakwe_ext4::ParseError::InvalidSuperblockMagic(0),
+            )),
+            ExportError::Storage(cakwe_ext4::StorageError::SizeTooLarge(1024)),
+            ExportError::Io(std::io::Error::other("test failure")),
+        ]
+    }
+
+    #[test]
+    fn codes_are_unique() {
+        let errors = all_errors();
+        assert_eq!(errors.len(), 6);
+        let codes: BTreeSet<_> = errors.iter().map(ExportError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_export_target_states_the_problem_and_the_fix() {
+        let error = ExportError::InvalidExportTarget {
+            path: PathBuf::from("out"),
+            detail: "The target directory is not empty.".to_owned(),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "`out` is not a valid export target. The target directory is not empty."
+        );
+        assert_eq!(error.code(), "disk.invalid_export_target");
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            ExportError::InvalidExportEntry("../evil".to_owned()).to_string(),
+            "the export entry `../evil` is not a safe relative path. \
+             The entry must contain no absolute prefix and no `..` component."
+        );
+        assert_eq!(
+            ExportError::InvalidExportName {
+                name: "bad".to_owned(),
+            }
+            .to_string(),
+            "the entry name `bad` is not valid UTF-8. Rename the entry to a UTF-8 name."
+        );
+    }
+
+    #[test]
+    fn a_missing_parent_is_an_invalid_export_target() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let mapped = export_parent_error(error, std::path::Path::new("out"));
+        assert_eq!(mapped.code(), "disk.invalid_export_target");
+    }
+
+    #[test]
+    fn another_parent_failure_is_an_io_error() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let mapped = export_parent_error(error, std::path::Path::new("out"));
+        assert_eq!(mapped.code(), "disk.io");
+    }
+
+    #[test]
+    fn an_unrepresentable_mtime_is_an_invalid_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+        {
+            let mut builder = Builder::new(&mut bytes);
+            let mut header = Header::new_gnu();
+            header.set_mode(DEFAULT_FILE_MODE);
+            header.set_mtime(u64::MAX);
+            header.set_size(1);
+            header.set_entry_type(EntryType::Regular);
+            builder.append_data(&mut header, "file.txt", &b"x"[..])?;
+            builder.finish()?;
+        }
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("out");
+        let result = extract_tar_to_dir(Cursor::new(bytes), &target);
+        assert!(
+            matches!(result, Err(ExportError::InvalidExportEntry(_))),
+            "the corrupt time must fail as an invalid entry: {result:?}"
+        );
+        assert!(!target.exists(), "no target stays after the failure");
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            Some("disk.invalid_export_entry")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_non_utf8_entry_name_fails_the_export() -> Result<(), Box<dyn std::error::Error>> {
+        use cakwe_ext4::{FileStorage, GeometryBuilder, Meta, Writer};
+
+        let directory = tempfile::tempdir()?;
+        let raw = directory.path().join("volume.ext4");
+        let geometry = GeometryBuilder::new(MIN_IMAGE_SIZE).build()?;
+        let storage = FileStorage::create(&raw, MIN_IMAGE_SIZE)?;
+        let mut writer = Writer::create(storage, geometry, [1; 16])?;
+        {
+            let mut file = writer.create_file(b"/\xffbad", Meta::new(DEFAULT_FILE_MODE as u16))?;
+            file.write_all(b"x")?;
+            file.finish()?;
+        }
+        writer.finish()?;
+        drop(writer.into_storage());
+        let qcow2 = directory.path().join("volume.qcow2");
+        crate::qcow2::convert(&raw, &qcow2)?;
+        let target = directory.path().join("out");
+        let result = super::export_to_dir(&qcow2, &target, &cakwe_progress::Progress::noop());
+        assert!(
+            matches!(result, Err(ExportError::InvalidExportName { .. })),
+            "the non UTF-8 name must fail the export: {result:?}"
+        );
+        assert!(!target.exists(), "no target stays after the failure");
+        Ok(())
     }
 }

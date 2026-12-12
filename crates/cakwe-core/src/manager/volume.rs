@@ -119,8 +119,8 @@ pub(crate) async fn attach(
     for (index, request) in requests.iter().enumerate() {
         let name = &request.name;
         let lock = VolumeLock::acquire(&locks, name)?;
-        let cache = DiskCache::new(store.clone(), name.as_str())
-            .size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
+        let mut cache = DiskCache::new(store.clone(), name.as_str());
+        cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
         let (id, path) = slot(directory, "volume", first_index + index)?;
         let disk = cache.materialize(&path).await?;
