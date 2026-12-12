@@ -68,7 +68,7 @@ pub enum InputError {
     InvalidMountPath(String),
     /// The environment variable name is not valid.
     #[error(
-        "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`. Start the name with a letter or `_`."
+        "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`, and start the name with a letter or `_`."
     )]
     InvalidEnvironmentVariableName(String),
     /// The environment variable value contains a NUL byte.
@@ -879,8 +879,7 @@ mod tests {
         assert_eq!(
             InputError::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
             "`1FOO` is not a valid environment variable name. \
-             Use ASCII letters, digits, or `_`. \
-             Start the name with a letter or `_`."
+             Use ASCII letters, digits, or `_`, and start the name with a letter or `_`."
         );
         assert_eq!(
             InputError::UnknownSnapshotId("snapshot-9".to_owned()).to_string(),

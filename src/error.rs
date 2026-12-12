@@ -15,6 +15,9 @@ pub(crate) enum Error {
     /// The disk stage returned an error.
     #[error(transparent)]
     Disk(#[from] cakwe_disk::DiskError),
+    /// The format stage returned an error.
+    #[error(transparent)]
+    Format(#[from] cakwe_config::FormatError),
     /// The disk export returned an error.
     #[error(transparent)]
     Export(#[from] cakwe_disk::ExportError),
@@ -70,7 +73,7 @@ pub(crate) enum Error {
     },
     /// The environment variable name is not valid.
     #[error(
-        "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`. Start the name with a letter or `_`."
+        "`{0}` is not a valid environment variable name. Use ASCII letters, digits, or `_`, and start the name with a letter or `_`."
     )]
     InvalidEnvironmentVariableName(String),
     /// The volume value is not valid.
@@ -115,11 +118,6 @@ pub(crate) enum Error {
         "`{0}` is not a valid working directory. Use an absolute path. Start the path with `/`."
     )]
     InvalidWorkingDirectory(String),
-    /// The size text is not valid.
-    #[error(
-        "`{0}` is not a valid size. Use a number with `KiB`, `MiB`, or `GiB`. Use a plain number for bytes."
-    )]
-    InvalidSize(String),
     /// The size is not a multiple of 128 MiB.
     #[error("`{0}` is not a multiple of 128 MiB. Set `--size` to a multiple of 128 MiB.")]
     SizeNotMultiple(String),
@@ -178,6 +176,7 @@ impl Error {
         match self {
             Self::Io(_) => "cli.io",
             Self::Config(error) => error.code(),
+            Self::Format(error) => error.code(),
             Self::Disk(error) => error.code(),
             Self::Export(error) => error.code(),
             Self::Snapshot(error) => error.code(),
@@ -201,7 +200,6 @@ impl Error {
             Self::UnknownSnapshotId(_) => "cli.unknown_snapshot_id",
             Self::MissingSnapshotId(_) => "cli.missing_snapshot_id",
             Self::InvalidWorkingDirectory(_) => "cli.invalid_working_directory",
-            Self::InvalidSize(_) => "cli.invalid_size",
             Self::SizeNotMultiple(_) => "cli.size_not_multiple",
             Self::RemoteUnavailable(_) => "cli.remote_unavailable",
             Self::Remote { code, .. } => code.as_str(),
@@ -270,7 +268,6 @@ mod tests {
             Error::UnknownSnapshotId("snapshot-9".to_owned()),
             Error::MissingSnapshotId("snapshot-0".to_owned()),
             Error::InvalidWorkingDirectory("relative".to_owned()),
-            Error::InvalidSize("large".to_owned()),
             Error::SizeNotMultiple("1KiB".to_owned()),
             Error::RemoteUnavailable("http://127.0.0.1:50051".to_owned()),
             Error::Remote {
@@ -321,8 +318,7 @@ mod tests {
         assert_eq!(
             Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
             "`1FOO` is not a valid environment variable name. \
-             Use ASCII letters, digits, or `_`. \
-             Start the name with a letter or `_`."
+             Use ASCII letters, digits, or `_`, and start the name with a letter or `_`."
         );
         assert_eq!(
             Error::InvalidResource {
@@ -349,15 +345,16 @@ mod tests {
         // literals in the `messages_state_the_fix` test in its error module.
         assert_eq!(
             Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
-            cakwe_config::Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string()
+            cakwe_config::ConfigError::InvalidEnvironmentVariableName("1FOO".to_owned())
+                .to_string()
         );
         assert_eq!(
             Error::InvalidMountPath("relative".to_owned()).to_string(),
-            cakwe_config::Error::InvalidMountPath("relative".to_owned()).to_string()
+            cakwe_config::ConfigError::InvalidMountPath("relative".to_owned()).to_string()
         );
         assert_eq!(
             Error::DuplicateMountPath("/data".to_owned()).to_string(),
-            cakwe_config::Error::DuplicateMountPath("/data".to_owned()).to_string()
+            cakwe_config::ConfigError::DuplicateMountPath("/data".to_owned()).to_string()
         );
         assert_eq!(
             Error::UnknownSnapshotId("snapshot-9".to_owned()).to_string(),

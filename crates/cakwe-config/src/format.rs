@@ -10,7 +10,43 @@ use std::rc::Rc;
 
 use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
-use crate::error::{Error, Result};
+/// A result with [`FormatError`] as the error type.
+pub(crate) type Result<T> = std::result::Result<T, FormatError>;
+
+/// An error from YAML formatting.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FormatError {
+    /// The YAML text is not a valid cakwe configuration.
+    #[error("the cakwe configuration is not valid YAML: {0}")]
+    Yaml(#[from] serde_norway::Error),
+    /// One mapping has a duplicate key.
+    #[error("`{0}` is a duplicate key in one mapping. List each key once.")]
+    DuplicateKey(String),
+    /// The YAML text has more than one document.
+    #[error("the YAML text has more than one document. Keep one document only.")]
+    MultipleDocuments,
+    /// The indent width is outside the valid range.
+    #[error("the indent width {0} is not valid. Use an indent width from 1 to 8.")]
+    InvalidIndentWidth(usize),
+    /// The print width is zero.
+    #[error("the print width {0} is not valid. Use a print width greater than zero.")]
+    InvalidPrintWidth(usize),
+}
+
+impl FormatError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Yaml(_) => "config.yaml",
+            Self::DuplicateKey(_) => "config.duplicate_key",
+            Self::MultipleDocuments => "config.multiple_documents",
+            Self::InvalidIndentWidth(_) => "config.invalid_indent_width",
+            Self::InvalidPrintWidth(_) => "config.invalid_print_width",
+        }
+    }
+}
 
 /// The default indent width, in spaces.
 const DEFAULT_INDENT_WIDTH: usize = 2;
@@ -19,7 +55,7 @@ const DEFAULT_INDENT_WIDTH: usize = 2;
 const MAX_INDENT_WIDTH: usize = 8;
 
 /// The line break style for formatted text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum LineBreak {
     /// Use LF line breaks.
@@ -33,7 +69,7 @@ pub enum LineBreak {
 /// Start with [`FormatOptions::builder`]. The default value uses an indent
 /// width of 2. The default value uses LF line breaks. The default value
 /// sets no print width limit. No limit means no line wraps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormatOptions {
     indent_width: usize,
     print_width: usize,
@@ -41,17 +77,13 @@ pub struct FormatOptions {
 }
 
 impl FormatOptions {
-    /// Create the default options.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Return a builder for the options.
     pub fn builder() -> FormatOptionsBuilder {
         FormatOptionsBuilder::default()
     }
 
     /// Return the indent width, in spaces.
+    #[must_use]
     pub fn indent_width(&self) -> usize {
         self.indent_width
     }
@@ -60,11 +92,13 @@ impl FormatOptions {
     ///
     /// The value [`usize::MAX`] sets no limit. The formatter then wraps
     /// no line.
+    #[must_use]
     pub fn print_width(&self) -> usize {
         self.print_width
     }
 
     /// Return the line break style.
+    #[must_use]
     pub fn line_break(&self) -> LineBreak {
         self.line_break
     }
@@ -84,7 +118,7 @@ impl Default for FormatOptions {
 ///
 /// Each setter takes the builder and returns the builder. The last call
 /// wins. Call [`FormatOptionsBuilder::build`] to get validated options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormatOptionsBuilder {
     indent_width: usize,
     print_width: usize,
@@ -95,7 +129,7 @@ impl FormatOptionsBuilder {
     /// Set the indent width, in spaces.
     ///
     /// Valid values are 1 to 8. The last call wins.
-    pub fn indent_width(mut self, indent_width: usize) -> Self {
+    pub fn indent_width(&mut self, indent_width: usize) -> &mut Self {
         self.indent_width = indent_width;
         self
     }
@@ -104,7 +138,7 @@ impl FormatOptionsBuilder {
     ///
     /// A valid value is greater than zero. The value [`usize::MAX`] sets
     /// no limit. The formatter then wraps no line. The last call wins.
-    pub fn print_width(mut self, print_width: usize) -> Self {
+    pub fn print_width(&mut self, print_width: usize) -> &mut Self {
         self.print_width = print_width;
         self
     }
@@ -112,7 +146,7 @@ impl FormatOptionsBuilder {
     /// Set the line break style.
     ///
     /// The last call wins.
-    pub fn line_break(mut self, line_break: LineBreak) -> Self {
+    pub fn line_break(&mut self, line_break: LineBreak) -> &mut Self {
         self.line_break = line_break;
         self
     }
@@ -121,15 +155,15 @@ impl FormatOptionsBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidIndentWidth`] when the indent width is not
+    /// Returns [`FormatError::InvalidIndentWidth`] when the indent width is not
     /// from 1 to 8.
-    /// Returns [`Error::InvalidPrintWidth`] when the print width is zero.
-    pub fn build(self) -> Result<FormatOptions> {
+    /// Returns [`FormatError::InvalidPrintWidth`] when the print width is zero.
+    pub fn build(&self) -> Result<FormatOptions> {
         if self.indent_width == 0 || self.indent_width > MAX_INDENT_WIDTH {
-            return Err(Error::InvalidIndentWidth(self.indent_width));
+            return Err(FormatError::InvalidIndentWidth(self.indent_width));
         }
         if self.print_width == 0 {
-            return Err(Error::InvalidPrintWidth(self.print_width));
+            return Err(FormatError::InvalidPrintWidth(self.print_width));
         }
         Ok(FormatOptions {
             indent_width: self.indent_width,
@@ -158,16 +192,16 @@ impl Default for FormatOptionsBuilder {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Yaml`] when the text is not valid YAML.
-/// Returns [`Error::DuplicateKey`] when one mapping has a duplicate key.
-/// Returns [`Error::MultipleDocuments`] when the text has two documents.
+/// Returns [`FormatError::Yaml`] when the text is not valid YAML.
+/// Returns [`FormatError::DuplicateKey`] when one mapping has a duplicate key.
+/// Returns [`FormatError::MultipleDocuments`] when the text has two documents.
 pub fn format_yaml(text: &str, options: &FormatOptions) -> Result<String> {
     validate_yaml_text(text)?;
     let pretty_options = pretty_options(options);
     // The formatter error type is private to that crate. The closure converts
     // each error to text without naming the type.
     pretty_yaml::format_text(text, &pretty_options).map_err(|error| {
-        Error::Yaml(<serde_norway::Error as serde::de::Error>::custom(
+        FormatError::Yaml(<serde_norway::Error as serde::de::Error>::custom(
             error.to_string(),
         ))
     })
@@ -202,13 +236,13 @@ fn validate_yaml_text(text: &str) -> Result<()> {
         };
         if let Err(error) = seed.deserialize(document) {
             if let Some(key) = duplicate.borrow_mut().take() {
-                return Err(Error::DuplicateKey(key));
+                return Err(FormatError::DuplicateKey(key));
             }
-            return Err(Error::Yaml(error));
+            return Err(FormatError::Yaml(error));
         }
     }
     if documents > 1 {
-        return Err(Error::MultipleDocuments);
+        return Err(FormatError::MultipleDocuments);
     }
     Ok(())
 }
@@ -426,11 +460,17 @@ impl<'de> Visitor<'de> for CheckedVisitor {
     }
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
+    assert_send_sync::<FormatOptions>();
+    assert_send_sync::<FormatOptionsBuilder>();
+    assert_send_sync::<super::LineBreak>();
+    assert_send_sync::<FormatError>();
+};
 #[cfg(test)]
 mod tests {
-    use super::{FormatOptions, LineBreak, format_yaml};
+    use super::{FormatError, FormatOptions, LineBreak, format_yaml};
     use crate::CakweConfig;
-    use crate::error::Error;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -549,7 +589,7 @@ mod tests {
         for (text, key) in [(top, "version"), (nested, "FOO"), (flow, "FOO")] {
             let result = format_yaml(text, &FormatOptions::default());
             assert!(
-                matches!(&result, Err(Error::DuplicateKey(name)) if name == key),
+                matches!(&result, Err(FormatError::DuplicateKey(name)) if name == key),
                 "the duplicate key must fail with `{key}`: {result:?}"
             );
             let error = match result {
@@ -571,7 +611,7 @@ mod tests {
         ] {
             let result = format_yaml(text, &FormatOptions::default());
             assert!(
-                matches!(result, Err(Error::MultipleDocuments)),
+                matches!(result, Err(FormatError::MultipleDocuments)),
                 "multiple documents must fail: {result:?}"
             );
         }
@@ -587,7 +627,7 @@ mod tests {
         ] {
             let result = format_yaml(text, &FormatOptions::default());
             assert!(
-                matches!(result, Err(Error::Yaml(_))),
+                matches!(result, Err(FormatError::Yaml(_))),
                 "invalid syntax must fail as YAML: {result:?} for {text:?}"
             );
         }
@@ -597,7 +637,6 @@ mod tests {
     fn format_options_builder_uses_the_defaults() -> TestResult {
         let options = FormatOptions::builder().build()?;
         assert_eq!(options, FormatOptions::default());
-        assert_eq!(FormatOptions::new(), FormatOptions::default());
         assert_eq!(options.indent_width(), 2);
         assert_eq!(options.print_width(), usize::MAX);
         assert_eq!(options.line_break(), LineBreak::Lf);
@@ -609,7 +648,7 @@ mod tests {
         for width in [0_usize, 9] {
             let result = FormatOptions::builder().indent_width(width).build();
             assert!(
-                matches!(&result, Err(Error::InvalidIndentWidth(value)) if *value == width),
+                matches!(&result, Err(FormatError::InvalidIndentWidth(value)) if *value == width),
                 "the indent width must fail: {result:?}"
             );
         }
@@ -619,7 +658,7 @@ mod tests {
     fn format_options_builder_rejects_a_zero_print_width() {
         let result = FormatOptions::builder().print_width(0).build();
         assert!(
-            matches!(result, Err(Error::InvalidPrintWidth(0))),
+            matches!(result, Err(FormatError::InvalidPrintWidth(0))),
             "a zero print width must fail: {result:?}"
         );
     }
@@ -639,6 +678,107 @@ mod tests {
             .build()?;
         let formatted = format_yaml("env:\n  CI: \"true\"\n", &options)?;
         assert_eq!(formatted, "env:\r\n  CI: \"true\"\r\n");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use std::collections::BTreeSet;
+
+    use super::{FormatError, FormatOptions, format_yaml};
+    use crate::cakwe::CakweConfig;
+
+    fn all_format_errors() -> Result<Vec<FormatError>, Box<dyn std::error::Error>> {
+        let yaml = CakweConfig::from_yaml("version: [")
+            .err()
+            .ok_or("the yaml parse must fail")?;
+        let source = match yaml {
+            crate::Error::Format(FormatError::Yaml(source)) => source,
+            crate::Error::Format(_) => {
+                return Err("the yaml error must be a format error".into());
+            }
+            crate::Error::Config(_) => {
+                return Err("the yaml error must be a format error".into());
+            }
+        };
+        Ok(vec![
+            FormatError::Yaml(source),
+            FormatError::DuplicateKey("version".to_owned()),
+            FormatError::MultipleDocuments,
+            FormatError::InvalidIndentWidth(0),
+            FormatError::InvalidPrintWidth(0),
+        ])
+    }
+
+    #[test]
+    fn format_error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<FormatError>();
+    }
+
+    #[test]
+    fn format_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+        let errors = all_format_errors()?;
+        assert_eq!(errors.len(), 5);
+        let codes: BTreeSet<_> = errors.iter().map(FormatError::code).collect();
+        assert_eq!(codes.len(), errors.len());
+        Ok(())
+    }
+
+    #[test]
+    fn format_messages_have_no_semicolon() -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_format_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn format_domain_messages_end_with_a_period() -> Result<(), Box<dyn std::error::Error>> {
+        // The format domain messages end with the fix sentence. The
+        // YAML wrapper keeps the parser message verbatim. The parser
+        // text carries no trailing period of its own here.
+        for error in all_format_errors()? {
+            let message = error.to_string();
+            if matches!(error, FormatError::Yaml(_)) {
+                assert!(
+                    !message.ends_with('.'),
+                    "the wrapper message must not add a period: {message}"
+                );
+            } else {
+                assert!(
+                    message.ends_with('.'),
+                    "the domain message must end with a period: {message}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messages_state_the_fix() {
+        assert_eq!(
+            FormatError::DuplicateKey("version".to_owned()).to_string(),
+            "`version` is a duplicate key in one mapping. List each key once."
+        );
+        assert_eq!(
+            FormatError::MultipleDocuments.to_string(),
+            "the YAML text has more than one document. Keep one document only."
+        );
+    }
+
+    #[test]
+    fn deeply_nested_yaml_fails_gracefully() -> Result<(), Box<dyn std::error::Error>> {
+        let text = "[".repeat(10_000);
+        let error = format_yaml(&text, &FormatOptions::default())
+            .err()
+            .ok_or("the deeply nested text must fail")?;
+        assert_eq!(error.code(), "config.yaml");
         Ok(())
     }
 }
