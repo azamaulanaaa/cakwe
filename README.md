@@ -31,7 +31,7 @@ Put global options before the subcommand: `cakwe --store-dir ./store --cache-dir
 - **Fast repeat runs.** Images are pulled and prepared once and reused across jobs, so repeat runs skip straight to starting your job.
 - **Build caches without polluting them.** Named volumes carry caches (Cargo, npm, build directories, …) between jobs. A successful job saves its cache; a failed or timed-out job discards it.
 - **Bring your code, keep your host clean.** A directory snapshot (`--data-dir` or the job's `data:`) is taken as the job starts and mounted writable inside the job — builds and code generators can write freely, but nothing ever writes back to your host directory.
-- **Works with minimal images.** Distroless and shell-less images work out of the box; only a shell-script step needs `/bin/sh` in the image.
+- **Works with minimal images.** The injected agent runs as the guest PID 1, so distroless and shell-less images work out of the box; only a shell-script step needs `/bin/sh` in the image.
 - **Test on the other architecture.** Run an arm64 image on an x86_64 host to smoke-test multi-arch builds without separate hardware (arm64 hosts are experimental; see [Supported platforms](#supported-platforms)). See [Foreign-architecture workloads](#foreign-architecture-workloads).
 - **Hermetic when you want it.** Layered environments (image → job → step) plus per-job or per-server `--no-network` for offline, reproducible runs.
 
@@ -91,7 +91,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 
 Run these from the repository root. The job's `data: .` entry snapshots the directory containing the YAML file (`examples/zig/`), so copy that whole directory — not just the YAML — when adapting the example. The docs step's “See README.md” comment refers to `examples/zig/README.md`.
 
-Each step sets exactly one of `run` (a shell script) or `cmd` (an argument list; the program is the first element). Steps may also set `env`, `env_unset`, `cwd`, `timeout`, `volumes`, and `network`. A step `network` value overrides the job network state for that step only. The next step receives the job value again. The job level may also set `cwd` (the default for steps without one), `env_unset`, `data`, and `volumes`. A missing volume is created before the job starts; `size` sets a new volume's virtual size, and an existing volume with a different size is an error.
+Each step sets exactly one of `run` (a shell script) or `cmd` (an argument list; the program is the first element). Steps may also set `env`, `env_unset`, `cwd`, `timeout`, `volumes`, and `network`. A step `network` value overrides the job network state for that step only. The next step receives the job value again. The job level may also set `cwd` (the default for steps without one), `env_unset`, `data`, and `volumes`. A missing volume is created before the job starts; `size` sets a new volume's virtual size, and an existing volume with a different size is an error. A mount path with a `.` or `..` segment is rejected.
 
 Each `data` entry sets `dir` (a host directory) and `path` (an absolute guest mount path). A relative `dir` resolves against the configuration file's directory — against the current directory with `--file -`; an absolute `dir` is valid.
 
@@ -112,7 +112,7 @@ cakwe volume export cargo-cache ./cache-out   # write the volume as a directory
 cakwe run --data-dir ./fixtures:/data alpine:3.20 ls /data
 ```
 
-Mount a volume for one step with `-v NAME:/path`, or a snapshot for the whole job with `--data-dir HOSTDIR:/path` (repeatable; the host directory resolves against the current directory).
+Mount a volume for one step with `-v NAME:/path`, or a snapshot for the whole job with `--data-dir HOSTDIR:/path` (repeatable; the host directory resolves against the current directory). `volume export` fails on an entry with a non-UTF-8 name or link target instead of renaming it lossily.
 
 ### Snapshot semantics
 
@@ -192,7 +192,7 @@ cakwe serve --listen 127.0.0.1:50051 --token secret
 cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cakwe.yaml
 ```
 
-The address can also come from `CAKWE_ADDR`, the token from `CAKWE_TOKEN`. Set the token with the global `--token` or with `serve --token`; if both are set, the values must match. Cakwe refuses a non-loopback listen address with no token. `cakwe config check` and `cakwe config fmt` always run locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
+The address can also come from `CAKWE_ADDR`, the token from `CAKWE_TOKEN`. Set the token with the global `--token` or with `serve --token`; if both are set, the values must match. Cakwe refuses a non-loopback listen address with no token. The token travels in cleartext, so use it only on trusted networks or through a loopback tunnel. `cakwe config check` and `cakwe config fmt` always run locally. Add `--no-network` to `serve` to disable guest networking for every job that server runs.
 
 Admission uses the host CPU and memory budget. A job that exceeds the budget fails at once. A job that fits later waits with no timeout. A job also waits while another job holds a named volume. Use `--max-vcpus`, `--max-memory-mib`, `--max-jobs`, and `--max-queued-jobs` to set operator limits. Use `--admission-mode fail-fast` to return an error instead of a wait. Use `--admission-mode unlimited` to skip admission. The server default allows one concurrent job. Volume export still fails at once when a job holds the volume.
 
@@ -204,7 +204,7 @@ The server writes one log line per event to standard error. Each line holds a ti
 
 Global options: `--store-dir` (`CAKWE_STORE_DIR`, default `~/.local/share/cakwe/store`), `--cache-dir` (`CAKWE_CACHE_DIR`, default `~/.cache/cakwe/cache`), `--qemu-dir DIR` (`CAKWE_QEMU_DIR`), `--server URL` (`CAKWE_ADDR`), `--token TOKEN` (`CAKWE_TOKEN`), `--verbose`.
 
-Pull and first-run preparation print progress to standard error: each layer shows one status line (state, byte counts), updated in place on a terminal and shown as finished lines only in a pipe or CI log. On a terminal, each animated bar shows the done and total byte counts after the bar. Standard output keeps the result lines. Use `--verbose` to show cached layers and disk details.
+Pull and first-run preparation print progress to standard error: each layer shows one status line (state, byte counts), updated in place on a terminal and shown as finished lines only in a pipe or CI log. On a terminal, each animated bar shows the done and total byte counts after the bar. Standard output keeps the result lines. The pull finish status comes from the downloaded and cached layer counts; without `--verbose` only the digest line pins at finish, and cached-layer lines stay hidden. Active bars clear before the result or error line. Download, rootfs build, disk conversion, and volume export each pin start and finish lines in a pipe; byte progress pins a plain line only when the throttle is due and the percent decile changes. Use `--verbose` to show cached layers and disk details.
 
 The client writes each app line to standard error with the `[cakwe]` prefix. Guest output and result lines stay on standard output. `RUST_LOG` sets the diagnostic filter: the client default is `warn`. A client `RUST_LOG` value with no `cakwe::ui` directive gains `cakwe::ui=trace`, so the app lines stay. Set `cakwe::ui=off` in `RUST_LOG` to hide the app lines. Set `cakwe::ui=error` to show errors only. The server uses `RUST_LOG` as set, with no added directive.
 
@@ -220,6 +220,7 @@ The client writes each app line to standard error with the `[cakwe]` prefix. Gue
 | `config check FILE` | Check a configuration file and run no job (`-` reads stdin) |
 | `config fmt [--check] FILE...` | Format configuration files in place (`-` writes formatted text to standard output) |
 | `serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE]` | Start the job server (default `127.0.0.1:50051`) |
+| `version` | Print this binary's version and embedded payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance; with `--server`, also print the server block (`--version` prints the long form) |
 | `completions SHELL` | Print a shell completion script for `SHELL` to standard output |
 
 Options for ad-hoc `run`: `--run SCRIPT` (via `/bin/sh -c`), `-e`/`--env NAME=value` (repeatable), `--env-file FILE` (repeatable), `--env-unset NAME`, `-w`/`--workdir PATH`, `--timeout DURATION`, `-v`/`--volume NAME:/path`, `--data-dir HOSTDIR:/path` (repeatable), `--platform OS/ARCH`, `--network`/`--no-network` (network is on by default).
@@ -242,14 +243,10 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
     let _ = manager.run(&job).await?;
 
     // Or select callbacks and a progress sink with one options value.
-    let outcome = manager
-        .run_with(
-            &job,
-            RunOptions::new().on_step(|finished| {
-                println!("{} -> {}", finished.result.program, finished.result.code);
-            }),
-        )
-        .await?;
+    let options = RunOptions::new().on_step(|finished| {
+        println!("{} -> {}", finished.result.program, finished.result.code);
+    });
+    let outcome = manager.run_with(&job, options).await?;
 
     for step in &outcome.steps {
         println!("{}: {}", step.result.program, step.result.code);
@@ -258,7 +255,10 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- `RunOptions` has `image_id` to run an indexed image, plus `on_step_start`, `on_step`, `on_sample`, `on_output`, and `progress`. A new option is one method.
+- `RunOptions` setters are methods: `image_id` to run an indexed image, plus `on_step_start`, `on_step`, `on_sample`, `on_output`, `on_queued`, `progress`, and `cancel_token`. A new option is one method.
+- Builder setters consume the builder and return it, and `build`/`start` consume the builder, so a builder cannot build twice. Chain the calls on one expression, or reassign a named binding (`builder = builder.store_dir(...)`).
+- Each crate split its single error enum into per-module errors under one composing root error (`cakwe_vm::VmError`, `cakwe_disk::DiskError`, `cakwe_config::Error`, `cakwe_image::ResolveError`/`PullError`, `cakwe_store::DigestError`/`StoreError`); the rustdoc of each type lists its stable `code()` strings. Debug output shows environment keys only, never values.
+- Implement `ProgressSink::report` for a custom sink. `Progress::noop()` drops every event, and `Progress::from_closure` wraps a function.
 - `Cakwe::with_progress` returns a manager with another progress sink.
 - `Outcome.steps` holds one `FinishedStep` per step, with the result and the measured report.
 - `Cakwe::boot` returns a blocking `VmSession` for manual control; run its methods on a blocking thread. `VmSession::into_async` wraps it in an `AsyncVmSession`, whose `exec`, `stop`, and `delete` methods each run on a blocking thread; `AsyncVmSession::call` runs any other session method.
@@ -323,7 +323,7 @@ That install is for the nested guest build, not for the outer host target: `crat
 
 Or set `CAKWE_AGENT_BIN` to a prebuilt static agent binary to skip the nested agent build. You need Rust 1.89 or newer. No system `protoc` is needed (the build uses a vendored one), and neither is `qemu-img` or `mke2fs`.
 
-Runtime requirements are the same as in the [Quickstart](#quickstart): Linux with KVM, or macOS with HVF. These name the host hypervisor, not the guest OS — the guest is always Linux. The `cakwe-vm` and `cakwe-core` libraries do not build or embed libkrunfw; they load the system library or a runtime directory the application sets.
+Runtime requirements are the same as in the [Quickstart](#quickstart): Linux with KVM, or macOS with HVF. These name the host hypervisor, not the guest OS — the guest is always Linux. The `cakwe-vm` and `cakwe-core` libraries do not build or embed libkrunfw; they load the system library or a runtime directory the application sets. The `cakwe-vm` build script builds the static guest agent for `{target-arch}-unknown-linux-musl` and embeds it as `AGENT_BINARY`; `cakwe-core` reuses the same bytes for its agent layer (an empty file on docs.rs unless `CAKWE_AGENT_BIN` is set).
 
 ### Build the CLI and embed libkrunfw
 
@@ -334,7 +334,7 @@ cargo-zigbuild build --release --target x86_64-unknown-linux-gnu
 
 The CLI embeds a libkrunfw library (and, for Rust targets starting with `x86_64-` or `aarch64-`, the opposite architecture's qemu-user binary, as described under [Foreign-architecture workloads](#foreign-architecture-workloads)). For qemu, set `CAKWE_QEMU_<TARGET>_BIN` or put `qemu-<target>-static` in `CAKWE_QEMU_DIR`; without either, the build downloads the pinned Debian `qemu-user-static_7.2+dfsg-7+deb12u18+b3` (bookworm) package (pins in `versions.toml`), checks its SHA-256, and caches it under `target/qemu-cache` (Debian 13's `qemu-user-static` is a transitional symlink-only package, so it is not used). An `x86_64-*` or `aarch64-*` Rust build fails when it cannot obtain qemu; the `cakwe-vm` and `cakwe-core` libraries never bundle qemu, and any release that ships qemu must include its GPL notice and source offer.
 
-The CLI also embeds the gvproxy network proxy for the build target (pinned `v0.9.1` in `versions.toml`). Set `CAKWE_GVPROXY_BIN` to embed a local binary instead. Without it, the build downloads the pinned release binary. The build checks its SHA-256. The build caches the binary under `target/gvproxy-cache`. A build for a mapped target fails when it cannot obtain gvproxy. The supervisor spawns gvproxy for each VM with guest networking enabled. The guest gets a virtio-net interface with DHCP from the proxy. The step monitor reports real network counters.
+The CLI also embeds the gvproxy network proxy for the build target (pinned `v0.9.1` in `versions.toml`). Set `CAKWE_GVPROXY_BIN` to embed a local binary instead. Without it, the build downloads the pinned release binary. The build checks its SHA-256. The build caches the binary under `target/gvproxy-cache`. A build for a mapped target fails when it cannot obtain gvproxy. The supervisor spawns gvproxy for each VM with guest networking enabled. The guest gets a virtio-net interface with DHCP from the proxy; the PID 1 agent applies the lease (address, routes, MTU) on `eth0` and renews a finite lease in a forked child. DHCP does not write `/etc/resolv.conf`; DNS stays the fixed public resolvers the host passes in the guest configuration. The step monitor reports real network counters.
 
 For libkrunfw, the library comes from one of two sources:
 
@@ -359,14 +359,15 @@ Rust triples in root `build.rs`'s libkrunfw source-build list (an acceptance lis
 - `src/` — the `cakwe` binary: CLI, config conversion, embedded payloads, and the local/remote gRPC modes
 - `crates/cakwe-core/` — job orchestration: images → disks → booted VMs, plus the resource lifecycle
 - `crates/cakwe-config/` — YAML job configuration types and validation
-- `crates/cakwe-proto/` — the `cakwe.v1` gRPC wire protocol
-- `crates/cakwe-vm/` — libkrun VM boot, supervised worker, and in-guest exec
-- `crates/cakwe-disk/` — builds ext4 and qcow2 disks from OCI layers in pure Rust, assembles the guest root from a blank upper disk over read-only lower disks, plus cache disks, directory snapshots, and volume export to a directory
+- `crates/cakwe-proto/` — the `cakwe.v1` gRPC wire protocol (generated types under `pb::`; common tonic/prost types re-exported at the root)
+- `crates/cakwe-vm/` — libkrun VM boot, supervised worker that overlays the embedded agent as the guest init (`init=/init.krun`), and in-guest exec through one AF_UNIX control client on every host
+- `crates/cakwe-disk/` — builds ext4 disks with `cakwe-ext4` and qcow2 disks from OCI layers in pure Rust, assembles the guest root from a blank upper disk over read-only lower disks, plus cache disks, directory snapshots, and volume export to a directory
+- `crates/cakwe-ext4/` — pure-Rust ext4 subset for one image file: validated reader and writer with indexed directories, extent trees, inline file data, and flexible block groups (block sizes 1024/2048/4096; no journal, 64-bit block addresses, or metadata checksums — the reader rejects unsupported features)
 - `crates/cakwe-platform/` — OCI platforms, qemu-user targets, and binfmt entries
 - `crates/cakwe-image/` — OCI reference resolution and layer pulling
 - `crates/cakwe-progress/` — progress events for pull, rootfs build, and cache steps
 - `crates/cakwe-store/` — object store keyed by SHA-256 digest
-- `crates/cakwe-agent/` — static in-guest agent: guest init, volume mounts, and the guest control server
+- `crates/cakwe-agent/` — static in-guest agent: PID 1 guest init (boot mounts, block-root pivot, DHCP on `eth0`), `compose-root`, volume mounts, and the guest control server
 
 ### Checks
 
@@ -384,14 +385,14 @@ The first `x86_64-*` or `aarch64-*` Rust build downloads the pinned qemu package
 Everything in this section is implementation detail. You do not need it to use cakwe.
 
 1. Pull the OCI image's manifest, config, and layers into the content-addressed store, skipping layers the store already has.
-2. Build a cached rootfs (base) disk in qcow2 format per image manifest and injected layer, at the planner size only — `resources.disk_mib` is not part of its key or its size. The build uses pure Rust ext4 and qcow2 code; it calls no `qemu-img` and no `mke2fs`.
-3. Spool each snapshot directory to a tar file, create a fresh blank per-job upper disk, attach the base disk read-only as the lower root disk along with the job's volumes, and build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process, with the upper disk as `vda`.
-4. Compose the guest root before the first step: the injected agent mounts the base disk read-only, mounts overlayfs with the upper disk as the writable layer, and pivots to the merged root. It then mounts the job's volumes and snapshots and acts as the idle entrypoint when the job needs one. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. For a foreign platform, the injected layer also carries the embedded qemu binary; the manager registers `binfmt_misc` after composing the root and before the first step.
+2. Build a cached rootfs (base) disk in qcow2 format per image manifest and injected layer, at the planner size only — `resources.disk_mib` is not part of its key or its size. The build uses pure Rust ext4 (the workspace `cakwe-ext4` crate) and qcow2 code; it calls no `qemu-img` and no `mke2fs`. A POSIX pax sparse layer entry is an error; GNU sparse entries are expanded.
+3. Spool each snapshot directory to a tar file, create a fresh blank per-job upper disk, attach the base disk read-only as the lower root disk along with the job's volumes, and build each snapshot disk from its spool file into the per-session slot. Boot one libkrun VM in a supervised worker process, with the upper disk as `vda`. The worker overlays the embedded agent at `/init.krun` with a hand-built guest configuration at `/.krun_config.json` on the initial root, appends `init=/init.krun` to the kernel command line, and maps the guest control vsock port to a host socket.
+4. Boot the guest root before the first step: the agent PID 1 personality mounts the boot filesystems, reads `/.krun_config.json`, applies its environment, mounts `vda` and pivots into it, mounts the standard filesystems again, sets up the guest network (DHCP on `eth0` when the configuration asks for it), binds the guest control server, and forks the idle workload (the injected agent at `/.cakwe/agent idle` by default). The host then drives `compose-root` over the control channel: the agent mounts each lower disk read-only, mounts overlayfs with the current upper root as the writable layer, and pivots to the merged root. It then mounts the job's volumes and snapshots. Run the steps in order over the guest control channel, capturing stdout, stderr, and each exit code. For a foreign platform, the injected layer also carries the embedded qemu binary; the manager registers `binfmt_misc` after composing the root and before the first step.
 5. Stop the VM, keep volume changes only after a successful job, and discard the per-job upper disk.
 
 Cakwe builds one cached rootfs (base) disk per image manifest digest and injected-layer digest — the agent, plus the qemu-user binary for a foreign platform — under the current planner size policy. The base disk holds the extracted image layers at the planned size, so later jobs do not extract them again. Neither its key nor its size includes a job's `resources.disk_mib`: jobs from the same image share one base disk even when they ask for different writable capacities.
 
-No job boots a qcow2 overlay over the base disk. Each job gets a fresh blank upper disk carrying the injected agent layer and boots it as `vda`. The agent then mounts the base disk read-only as a lower disk, merges it under the upper disk with overlayfs, and pivots to the merged root. Reads fall through to the base disk; new files, edits (copy-up), and deletions (whiteouts) land on the upper disk and are discarded with the job. The upper disk is sized to the larger of the base size and `disk_mib` rounded up to a 128 MiB group (`0` = base size), so a larger `disk_mib` gives the job more writable room without a rootfs rebuild.
+No job boots a qcow2 overlay over the base disk. Each job gets a fresh blank upper disk carrying the injected agent layer and boots it as `vda`. The agent runs as PID 1 first: it pivots to that upper disk, binds the control server, and forks the idle workload. The host then drives `compose-root`: the agent mounts the base disk read-only as a lower disk, merges it under the upper disk with overlayfs, and pivots to the merged root. Reads fall through to the base disk; new files, edits (copy-up), and deletions (whiteouts) land on the upper disk and are discarded with the job. The upper disk is sized to the larger of the base size and `disk_mib` rounded up to a 128 MiB group (`0` = base size), so a larger `disk_mib` gives the job more writable room without a rootfs rebuild.
 
 ## Supported platforms
 
@@ -452,4 +453,4 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$w \
 
 This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
 
-The libkrunfw library and the Zig build driver are LGPL-2.1-only. The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only. qemu-user is in the GPL-2.0 family. The `cakwe` CLI embeds one qemu-user binary for the opposite architecture; a release that ships it must include the qemu source and license for the exact version. gvproxy is Apache-2.0. The CLI embeds one pinned gvproxy binary for the build target. The `cakwe-vm` and `cakwe-core` libraries do not embed libkrunfw, the guest kernel, qemu, or gvproxy. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+The libkrunfw library and the Zig build driver are LGPL-2.1-only. The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only. qemu-user is in the GPL-2.0 family. The `cakwe` CLI embeds one qemu-user binary for the opposite architecture; a release that ships it must include the qemu source and license for the exact version. gvproxy is Apache-2.0. The CLI embeds one pinned gvproxy binary for the build target. The guest control protocol (`krun-init-common`: host client in `cakwe-vm`, guest server in `cakwe-agent`) is Apache-2.0. The `cakwe-vm` and `cakwe-core` libraries do not embed libkrunfw, the guest kernel, qemu, or gvproxy. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
