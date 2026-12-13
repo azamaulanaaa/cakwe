@@ -105,18 +105,6 @@ pub(crate) fn long_version() -> String {
     format!("{block}\nhost platform: {}", format_platform())
 }
 
-/// Return the long version text for clap.
-///
-/// Clap prints the program name before this text. The first line therefore
-/// holds the version number only. The text ends with the host platform
-/// line. The function leaks the text for the program lifetime. The function
-/// has no error case.
-pub(crate) fn clap_long_version() -> &'static str {
-    let block = format_block("", env!("CARGO_PKG_VERSION"), list());
-    let text = format!("{block}\nhost platform: {}", format_platform());
-    Box::leak(text.into_boxed_str())
-}
-
 /// Format one version block.
 ///
 /// The function prefixes each line with `prefix`. The first line is

@@ -1017,6 +1017,27 @@ mod tests {
     }
 
     #[test]
+    fn version_flags_are_clap_display_version_requests() -> Result<(), clap::Error> {
+        for values in [&["cakwe", "-V"][..], &["cakwe", "--version"][..]] {
+            let Err(error) = Cli::try_parse_from(values) else {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::WrongNumberOfValues,
+                    "the version flags must stop parsing as a display version request",
+                ));
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayVersion,
+                "the flag must be a clap display version request: {values:?}"
+            );
+        }
+
+        let subcommand = Cli::try_parse_from(["cakwe", "version"])?;
+        assert_eq!(subcommand.command, Command::Version);
+        Ok(())
+    }
+
+    #[test]
     fn timeout_values_use_seconds_minutes_and_hours() {
         assert_eq!(parse_timeout("45s"), Ok(Duration::from_secs(45)));
         assert_eq!(parse_timeout("5m"), Ok(Duration::from_secs(300)));

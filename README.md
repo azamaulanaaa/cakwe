@@ -329,7 +329,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 | config check FILE | Check a configuration file and run no job (- reads stdin) |
 | config fmt [--check] FILE... | Format configuration files in place (- writes formatted text to standard output) |
 | serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE] | Start the job server (default 127.0.0.1:50051) |
-| version | Print this binary's version and embedded payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance; with --server, also print the server block (--version prints the long form) |
+| version | Print this binary's version and embedded payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance; with --server, also print the server block. The -V and --version flags print only the clap default version (`cakwe <version>`) |
 | completions SHELL | Print a shell completion script for SHELL to standard output |
 
 **Options for ad-hoc run:**

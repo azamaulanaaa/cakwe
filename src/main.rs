@@ -23,7 +23,6 @@ use std::process::ExitCode;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
 use cakwe_core::{Cakwe, ImageId, Network, PullOptions, RunOptions, VolumeName};
-use clap::FromArgMatches as _;
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
@@ -39,15 +38,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Clap prints the program name before the long version text.
-    // The clap text holds the version number on the first line.
-    let command =
-        <Cli as clap::CommandFactory>::command().long_version(version::clap_long_version());
-    let matches = command.get_matches();
-    let cli = match Cli::from_arg_matches(&matches) {
-        Ok(cli) => cli,
-        Err(error) => error.exit(),
-    };
+    // Clap handles `-V` and `--version` here and exits before
+    // logging, payload preparation, or dispatch. The `version`
+    // subcommand prints the detailed payload block in `dispatch`.
+    let cli = <Cli as clap::Parser>::parse();
     let mode = if matches!(cli.command, Command::Serve(_)) {
         logging::LogMode::Server
     } else {
