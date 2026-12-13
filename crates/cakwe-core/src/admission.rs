@@ -1171,6 +1171,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jobs_that_fit_the_budget_run_concurrently() -> Result<(), Box<dyn std::error::Error>> {
+        let scheduler = scheduler(AdmissionPolicy::new());
+
+        // The fake budget holds 4 vCPUs and 8192 MiB. Two jobs that each
+        // fit in half the budget, with disjoint volumes, both get a grant
+        // at once. Neither job waits for the other.
+        let first = scheduler.acquire(request(2, 2048, &["one"]), None).await?;
+        let second = scheduler.acquire(request(2, 2048, &["two"]), None).await?;
+        assert_eq!(scheduler.counts(), (2, 0));
+
+        drop(first);
+        drop(second);
+        assert_eq!(scheduler.counts(), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_cancelled_waiter_leaves_the_queue() -> Result<(), Box<dyn std::error::Error>> {
         let scheduler = scheduler(AdmissionPolicy::new());
         let holder = scheduler

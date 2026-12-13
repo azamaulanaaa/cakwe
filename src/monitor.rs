@@ -210,6 +210,7 @@ mod tests {
             disk_read_bytes_per_second: 512.9,
             disk_written_bytes_per_second: 1024.0,
             mounts: Vec::new(),
+            job_id: None,
         }
     }
 

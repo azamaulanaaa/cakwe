@@ -493,8 +493,15 @@ pub(crate) fn job_report_from_proto(report: cakwe_proto::pb::JobReport) -> JobRe
 }
 
 /// Convert one core monitor sample to a wire monitor sample.
-pub(crate) fn monitor_sample_to_proto(sample: &VmMonitorSample) -> cakwe_proto::pb::MonitorSample {
+///
+/// The `job_id` value names the server job that produced the sample.
+/// The field stays absent for a sample without a job.
+pub(crate) fn monitor_sample_to_proto(
+    sample: &VmMonitorSample,
+    job_id: Option<u64>,
+) -> cakwe_proto::pb::MonitorSample {
     cakwe_proto::pb::MonitorSample {
+        job_id,
         step_name: sample.step_name.clone(),
         elapsed_in_step_millis: millis(sample.elapsed_in_step),
         elapsed_in_job_millis: millis(sample.elapsed_in_job),
@@ -1239,10 +1246,16 @@ mod tests {
                 total_files: 10,
                 free_files: 9,
             }],
+            job_id: None,
         };
         let sample = monitor_sample_from_proto(wire_sample.clone());
 
-        let back_wire = monitor_sample_to_proto(&sample);
+        let back_wire = monitor_sample_to_proto(&sample, None);
+        assert_eq!(
+            monitor_sample_to_proto(&sample, Some(7)).job_id,
+            Some(7),
+            "the converter must carry the server job id"
+        );
         let back = monitor_sample_from_proto(back_wire.clone());
 
         assert_eq!(back_wire, wire_sample);

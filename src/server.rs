@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -48,12 +48,14 @@ pub(crate) fn server_token(global: Option<&str>, serve: Option<&str>) -> Result<
 
 /// Build the admission policy from the serve arguments.
 ///
-/// The server default allows one concurrent job.
-/// The live monitor has one slot today.
-/// Raise the concurrent limit when monitor samples carry a job id.
+/// Without `--max-jobs`, the host CPU and memory budgets alone limit
+/// concurrent jobs. A job waits while the budgets are full or while
+/// another job holds one of its volumes.
 pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
     let mut policy = AdmissionPolicy::new();
-    policy = policy.max_concurrent_jobs(args.max_jobs.unwrap_or(1));
+    if let Some(limit) = args.max_jobs {
+        policy = policy.max_concurrent_jobs(limit);
+    }
     if let Some(limit) = args.max_vcpus {
         policy = policy.max_vcpus(limit);
     }
@@ -106,7 +108,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let cakwe = builder.build()?;
     let service = Service {
         cakwe,
-        live: Arc::new(Mutex::new(None)),
+        live: Arc::new(LiveMonitors::default()),
         next_job_id: AtomicU64::new(1),
     };
 
@@ -412,41 +414,89 @@ fn spawn_job_supervisor(
     )
 }
 
-/// Clear the live monitor slot on drop.
+/// The live monitor registry of the server service.
 ///
-/// The guard clears the slot only while the guard is armed.
-/// A normal job clears the slot and then disarms the guard.
-/// An abort or a panic drops the guard while the guard is armed.
-struct LiveSlotGuard {
-    /// The live monitor slot of the server service.
-    live: Arc<Mutex<Option<LiveSender>>>,
-    /// The guard clears the slot on drop only while this value is `true`.
+/// One entry exists per running job, keyed by server job id. A job
+/// registers its sample sender when the job task starts. The job
+/// removes its own entry when the run ends. Concurrent jobs never
+/// share or clear each other's entry.
+#[derive(Default)]
+struct LiveMonitors {
+    /// The sample senders by server job id.
+    state: Mutex<BTreeMap<u64, LiveSender>>,
+}
+
+impl LiveMonitors {
+    /// Lock the registry state.
+    ///
+    /// Lock poisoning is fatal. Resuming on poisoned state can send
+    /// samples to a stale job entry.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned live monitor registry must not silently drop a job sender"
+    )]
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, LiveSender>> {
+        self.state
+            .lock()
+            .expect("live monitor registry lock poisoned")
+    }
+
+    /// Register one job sender.
+    fn register(&self, job_id: u64, sender: LiveSender) {
+        let _previous = self.lock().insert(job_id, sender);
+    }
+
+    /// Remove one job sender. An unknown job id changes nothing.
+    fn remove(&self, job_id: u64) {
+        self.lock().remove(&job_id);
+    }
+
+    /// Return one clone of each registered sender, in job id order.
+    fn senders(&self) -> Vec<LiveSender> {
+        self.lock().values().cloned().collect()
+    }
+}
+
+/// Clear one live monitor entry on drop.
+///
+/// The guard clears only its own job entry. A normal job removes the
+/// entry and then disarms the guard. An abort or a panic drops the
+/// guard while the guard is armed.
+struct LiveMonitorGuard {
+    /// The live monitor registry of the server service.
+    monitors: Arc<LiveMonitors>,
+    /// The server job id of the guarded entry.
+    job_id: u64,
+    /// The guard clears the entry on drop only while this value is `true`.
     armed: bool,
 }
 
-impl LiveSlotGuard {
-    /// Create one armed guard for the live monitor slot.
-    fn new(live: Arc<Mutex<Option<LiveSender>>>) -> Self {
-        Self { live, armed: true }
+impl LiveMonitorGuard {
+    /// Create one armed guard for one live monitor entry.
+    fn new(monitors: Arc<LiveMonitors>, job_id: u64) -> Self {
+        Self {
+            monitors,
+            job_id,
+            armed: true,
+        }
     }
 
-    /// Disarm the guard. Drop then keeps the slot value.
+    /// Disarm the guard. Drop then keeps the entry.
     fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl Drop for LiveSlotGuard {
+impl Drop for LiveMonitorGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
         // Keep the early return on poison. A panic in drop during
-        // unwind aborts the process. The next install overwrites
-        // the slot. The poisoned state means a holder panicked
-        // while setting the slot.
-        if let Ok(mut slot) = self.live.lock() {
-            *slot = None;
+        // unwind aborts the process. A stale entry collects no new
+        // samples, and its closed sender ends each watcher.
+        if let Ok(mut state) = self.monitors.state.lock() {
+            state.remove(&self.job_id);
         }
     }
 }
@@ -604,8 +654,8 @@ type LiveSender = tokio::sync::broadcast::Sender<pb::MonitorSample>;
 struct Service {
     /// The job manager that runs the jobs.
     cakwe: CoreCakwe,
-    /// The active job sample sender. The value is `None` without a job.
-    live: Arc<Mutex<Option<LiveSender>>>,
+    /// The live monitor registry. One entry exists per running job.
+    live: Arc<LiveMonitors>,
     /// The next server job identifier for span fields.
     next_job_id: AtomicU64,
 }
@@ -636,10 +686,6 @@ impl CakweService for Service {
         Ok(Response::new(reply))
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "lock poisoning is fatal; a poisoned live-slot or sample lock must not drop monitor forwards silently"
-    )]
     async fn run_job(
         &self,
         request: Request<tonic::Streaming<pb::RunJobMessage>>,
@@ -973,11 +1019,8 @@ impl CakweService for Service {
             async move {
                 let _spool_dir = spool_dir;
                 let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<pb::MonitorSample>(256);
-                {
-                    let mut slot = live.lock().expect("live monitor slot lock poisoned");
-                    *slot = Some(live_tx);
-                }
-                let mut live_guard = LiveSlotGuard::new(live.clone());
+                live.register(job_id, live_tx.clone());
+                let mut live_guard = LiveMonitorGuard::new(live.clone(), job_id);
                 let mut index = 0_u32;
                 let event_names = Arc::new(names);
                 let start_names = event_names.clone();
@@ -1003,7 +1046,6 @@ impl CakweService for Service {
                 let step_span = inner_span.clone();
                 let output_span = inner_span.clone();
                 let queued_span = inner_span.clone();
-                let live_sample = live.clone();
                 let result = cakwe
                     .run_with(&job, {
                         let mut options = RunOptions::new();
@@ -1065,14 +1107,10 @@ impl CakweService for Service {
                             let _sent = step_events.try_send(Ok(event));
                         });
                         options = options.on_sample(move |sample| {
-                            let proto_sample = wire::monitor_sample_to_proto(&sample);
-                            let sender = live_sample
-                                .lock()
-                                .expect("live monitor slot lock poisoned")
-                                .clone();
-                            if let Some(sender) = sender {
-                                let _ = sender.send(proto_sample.clone());
-                            }
+                            let proto_sample = wire::monitor_sample_to_proto(&sample, Some(job_id));
+                            // A send with no watcher fails. The run
+                            // stream event below still carries the sample.
+                            let _live_sent = live_tx.send(proto_sample.clone());
                             let event = pb::RunJobEvent {
                                 event: Some(pb::run_job_event::Event::MonitorSample(proto_sample)),
                             };
@@ -1126,10 +1164,7 @@ impl CakweService for Service {
                         options
                     })
                     .await;
-                {
-                    let mut slot = live.lock().expect("live monitor slot lock poisoned");
-                    *slot = None;
-                }
+                live.remove(job_id);
                 live_guard.disarm();
                 let event = match result {
                     Ok(outcome) => {
@@ -1222,10 +1257,10 @@ impl CakweService for Service {
         }))
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "lock poisoning is fatal; a poisoned live monitor slot must not silently end the stream"
-    )]
+    /// Stream monitor samples from the running jobs.
+    ///
+    /// Samples come from jobs running when the stream opens.
+    /// Reconnect to include jobs that start later.
     async fn watch_monitor(
         &self,
         _request: Request<pb::WatchMonitorRequest>,
@@ -1233,46 +1268,60 @@ impl CakweService for Service {
         let started = Instant::now();
         let span = logging::rpc_span("watch_monitor", "");
         logging::emit_rpc_started("watch_monitor", None, Some(&span));
-        let sender = self
-            .live
-            .lock()
-            .expect("live monitor slot lock poisoned")
-            .clone();
+        let senders = self.live.senders();
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::MonitorSample, Status>>(64);
-        if let Some(sender) = sender {
-            let mut samples = sender.subscribe();
-            let task_span = span.clone();
-            let forward_span = span.clone();
-            tokio::spawn(
-                async move {
-                    let mut outcome = "ok";
-                    loop {
-                        match samples.recv().await {
-                            Ok(sample) => {
-                                if events.send(Ok(sample)).await.is_err() {
-                                    outcome = "cancelled";
-                                    break;
+        if senders.is_empty() {
+            logging::emit_rpc_finished("watch_monitor", None, Some(&span), started, "ok", "", "");
+        } else {
+            // One forwarder task per running job. Each sample carries
+            // its job id. The last forwarder to end emits the finish
+            // event. The channel closes when each forwarder drops its
+            // sender clone.
+            let remaining = Arc::new(AtomicUsize::new(senders.len()));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            for sender in senders {
+                let mut samples = sender.subscribe();
+                let events = events.clone();
+                let task_span = span.clone();
+                let forward_span = span.clone();
+                let remaining = Arc::clone(&remaining);
+                let cancelled = Arc::clone(&cancelled);
+                tokio::spawn(
+                    async move {
+                        loop {
+                            match samples.recv().await {
+                                Ok(sample) => {
+                                    if events.send(Ok(sample)).await.is_err() {
+                                        cancelled.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
                                 }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                        if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            let outcome = if cancelled.load(Ordering::SeqCst) {
+                                "cancelled"
+                            } else {
+                                "ok"
+                            };
+                            logging::emit_rpc_finished(
+                                "watch_monitor",
+                                None,
+                                Some(&forward_span),
+                                started,
+                                outcome,
+                                "",
+                                "",
+                            );
                         }
                     }
-                    logging::emit_rpc_finished(
-                        "watch_monitor",
-                        None,
-                        Some(&forward_span),
-                        started,
-                        outcome,
-                        "",
-                        "",
-                    );
-                }
-                .instrument(task_span),
-            );
-        } else {
-            logging::emit_rpc_finished("watch_monitor", None, Some(&span), started, "ok", "", "");
+                    .instrument(task_span),
+                );
+            }
+            drop(events);
         }
         Ok(Response::new(ReceiverStream::new(receiver)))
     }
@@ -1946,8 +1995,8 @@ impl CakweService for Service {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
 
     use cakwe_core::CancelToken;
 
@@ -1955,9 +2004,9 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     use super::{
-        AUTH_REJECTED_INTERVAL, AuthRejectionGate, LiveSlotGuard, RunJobEventStream, fail,
-        panic_detail, serve_admission_policy, server_token, spawn_job_supervisor, token_matches,
-        validate_snapshot_set,
+        AUTH_REJECTED_INTERVAL, AuthRejectionGate, LiveMonitorGuard, LiveMonitors,
+        RunJobEventStream, fail, panic_detail, serve_admission_policy, server_token,
+        spawn_job_supervisor, token_matches, validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -1984,8 +2033,8 @@ mod tests {
     }
 
     #[test]
-    fn serve_admission_policy_defaults_to_one_concurrent_job() {
-        let args = crate::cli::ServeArgs {
+    fn serve_admission_policy_has_no_concurrent_limit_by_default() {
+        let mut args = crate::cli::ServeArgs {
             listen: std::net::SocketAddr::from(([127, 0, 0, 1], 50051)),
             no_network: false,
             token: None,
@@ -1998,11 +2047,19 @@ mod tests {
 
         let policy = serve_admission_policy(&args);
 
-        assert_eq!(policy.max_concurrent_jobs, Some(1));
+        assert_eq!(policy.max_concurrent_jobs, None);
         assert_eq!(policy.max_vcpus, Some(4));
         assert_eq!(policy.max_memory_mib, Some(8192));
         assert_eq!(policy.max_queued_jobs, Some(8));
         assert_eq!(policy.mode, cakwe_core::AdmissionMode::Wait);
+
+        args.max_jobs = Some(3);
+        let limited = serve_admission_policy(&args);
+        assert_eq!(
+            limited.max_concurrent_jobs,
+            Some(3),
+            "an explicit limit must apply"
+        );
     }
 
     #[test]
@@ -2250,25 +2307,59 @@ mod tests {
     }
 
     #[test]
-    fn live_slot_guard_clears_the_slot_on_drop() {
-        let (sender, _receiver) = tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
-        let live = Arc::new(Mutex::new(Some(sender)));
-        {
-            let _guard = LiveSlotGuard::new(live.clone());
-        }
-        let cleared = matches!(live.lock(), Ok(slot) if slot.is_none());
-        assert!(cleared, "the guard must clear the slot");
+    fn live_monitors_keep_each_job_sender_until_its_removal() {
+        let monitors = LiveMonitors::default();
+        let (first_sender, _first_receiver) =
+            tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
+        let (second_sender, _second_receiver) =
+            tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
+        monitors.register(1, first_sender);
+        monitors.register(2, second_sender);
+        assert_eq!(monitors.senders().len(), 2, "both jobs must register");
+
+        monitors.remove(1);
+        assert_eq!(monitors.senders().len(), 1, "only the removed job leaves");
+
+        monitors.remove(1);
+        assert_eq!(
+            monitors.senders().len(),
+            1,
+            "a second removal must change nothing"
+        );
     }
 
     #[test]
-    fn live_slot_guard_keeps_the_slot_when_disarmed() {
+    fn live_monitor_guard_removes_only_its_own_job_on_drop() {
+        let monitors = Arc::new(LiveMonitors::default());
+        let (first_sender, _first_receiver) =
+            tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
+        let (second_sender, _second_receiver) =
+            tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
+        monitors.register(1, first_sender);
+        monitors.register(2, second_sender);
+        {
+            let _guard = LiveMonitorGuard::new(Arc::clone(&monitors), 1);
+        }
+        assert_eq!(
+            monitors.senders().len(),
+            1,
+            "the guard must remove only its own job"
+        );
+    }
+
+    #[test]
+    fn live_monitor_guard_keeps_the_entry_when_disarmed() {
+        let monitors = Arc::new(LiveMonitors::default());
         let (sender, _receiver) = tokio::sync::broadcast::channel::<pb::MonitorSample>(1);
-        let live = Arc::new(Mutex::new(Some(sender)));
-        let mut guard = LiveSlotGuard::new(live.clone());
+        monitors.register(1, sender);
+        let mut guard = LiveMonitorGuard::new(Arc::clone(&monitors), 1);
         guard.disarm();
         drop(guard);
-        let kept = matches!(live.lock(), Ok(slot) if slot.is_some());
-        assert!(kept, "a disarmed guard must keep the slot");
+        assert_eq!(
+            monitors.senders().len(),
+            1,
+            "a disarmed guard must keep the entry"
+        );
     }
 
     #[test]

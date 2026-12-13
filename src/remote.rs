@@ -612,10 +612,11 @@ fn job_request_stream(
     tokio_stream::wrappers::ReceiverStream::new(receiver)
 }
 
-/// Stream realtime stats from the active server job.
+/// Stream realtime stats from the active server jobs.
 ///
 /// The function prints the table header and one row per received sample.
-/// The stream ends when no job runs or when the active job ends.
+/// Each row carries its server job id when the sample names one.
+/// The stream ends when no job runs or when each active job ends.
 /// A stream with no sample emits the idle notice.
 async fn stats(client: &mut Client) -> Result<i32> {
     let mut stream = client
@@ -627,8 +628,14 @@ async fn stats(client: &mut Client) -> Result<i32> {
     let mut samples = 0_u64;
     while let Some(item) = stream.next().await {
         let sample = item.map_err(remote_error)?;
+        let job_id = sample.job_id;
         let sample = wire::monitor_sample_from_proto(sample);
-        crate::line(crate::monitor::format_sample(&sample))?;
+        let row = crate::monitor::format_sample(&sample);
+        let row = match job_id {
+            Some(job_id) => format!("job-{job_id} {row}"),
+            None => row,
+        };
+        crate::line(row)?;
         samples += 1;
     }
     if samples == 0 {

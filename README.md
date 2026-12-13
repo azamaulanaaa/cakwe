@@ -283,13 +283,14 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 **Admission:**
 
 - Admission uses the host CPU and memory budget.
+- Jobs run concurrently while the host budget and volume locks allow it.
 - A job over budget fails at once.
 - A job that fits later waits with no timeout.
 - A job also waits while another job holds a named volume.
 - Operator limits: --max-vcpus, --max-memory-mib, --max-jobs, --max-queued-jobs.
 - --admission-mode fail-fast returns an error instead of a wait.
 - --admission-mode unlimited skips admission.
-- The server default allows one concurrent job.
+- The server default sets no concurrent-job limit; --max-jobs N caps it.
 - Volume export still fails at once when a job holds the volume.
 
 **Display and logging:**
@@ -322,7 +323,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 | pull [--platform OS/ARCH] IMAGE | Pull an OCI image into the store |
 | image ls\|inspect\|rm | List, inspect (by manifest-digest ID), or remove images |
 | prune | Remove base disks and store objects that no image needs |
-| stats | Stream realtime stats from the active server job (needs a server) |
+| stats | Stream realtime stats from the active server jobs (needs a server) |
 | volume create\|ls\|inspect\|rm\|export | Manage durable volumes |
 | cache ls\|rm\|prune | List, remove, or prune the prepared base disk cache |
 | config check FILE | Check a configuration file and run no job (- reads stdin) |

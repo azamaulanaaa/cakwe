@@ -188,9 +188,8 @@ pub(crate) struct ServeArgs {
 
     /// Set the concurrent job limit for admission.
     ///
-    /// The server default is one concurrent job.
-    /// Raise the limit only when the monitor can track each job.
-    /// The server live monitor has one slot today.
+    /// Without this option, the host CPU and memory budgets alone
+    /// limit concurrent jobs.
     #[arg(long = "max-jobs", value_name = "N")]
     pub(crate) max_jobs: Option<usize>,
 

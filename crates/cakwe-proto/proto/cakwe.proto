@@ -47,7 +47,9 @@ service Cakwe {
   rpc Stats(StatsRequest) returns (StatsReply);
 
   // Stream realtime monitor samples from the active job. The stream
-  // ends when no job runs or when the active job ends.
+  // ends when no job runs or when the active job ends. Samples come
+  // from jobs running when the stream opens. Reconnect to include
+  // jobs that start later.
   rpc WatchMonitor(WatchMonitorRequest) returns (stream MonitorSample);
 
   // List every volume.
@@ -441,6 +443,8 @@ message MonitorSample {
   double disk_read_bytes_per_second = 16;
   double disk_written_bytes_per_second = 17;
   repeated MountUsage mounts = 18;
+  // The server job identifier. Absent when the sample carries no job.
+  optional uint64 job_id = 19;
 }
 
 message WatchMonitorRequest {}
