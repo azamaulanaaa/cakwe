@@ -305,13 +305,35 @@ pub(crate) struct RunArgs {
     #[arg(long = "data-dir", value_name = "HOSTDIR:/path")]
     pub(crate) data_dir: Vec<String>,
 
-    /// Enable guest network access. Network access is enabled by default.
-    #[arg(long = "network", conflicts_with = "no_network")]
-    pub(crate) network: bool,
+    /// Set the number of virtual CPUs for the job VM.
+    ///
+    /// The default is the `cakwe-core` default. The value must be
+    /// from 1 to 255.
+    #[arg(long = "vcpus", value_name = "N")]
+    pub(crate) vcpus: Option<u8>,
 
-    /// Disable guest network access.
-    #[arg(long = "no-network")]
-    pub(crate) no_network: bool,
+    /// Set the guest memory size for the job VM, in MiB.
+    ///
+    /// The default is the `cakwe-core` default. The value must
+    /// be greater than zero.
+    #[arg(long = "memory-mib", value_name = "MIB")]
+    pub(crate) memory_mib: Option<u32>,
+
+    /// Set the minimum upper disk size for the job VM, in MiB.
+    ///
+    /// The upper disk is the writable root disk of the job. Zero, the
+    /// default, uses the rootfs base size. A nonzero value rounds up
+    /// to a whole 128 MiB group. The larger of the base size and this
+    /// minimum wins. The value never changes the cached rootfs disk.
+    #[arg(long = "disk-mib", value_name = "MIB")]
+    pub(crate) disk_mib: Option<u32>,
+
+    /// Enable guest network access.
+    ///
+    /// Guest network access is disabled by default. Pass this option
+    /// to enable it.
+    #[arg(long = "network")]
+    pub(crate) network: bool,
 
     /// Run the image of another platform, for example `linux/arm64`.
     ///
@@ -337,14 +359,19 @@ impl RunArgs {
             || self.timeout.is_some()
             || !self.volumes.is_empty()
             || !self.data_dir.is_empty()
+            || self.vcpus.is_some()
+            || self.memory_mib.is_some()
+            || self.disk_mib.is_some()
             || self.network
-            || self.no_network
             || self.platform.is_some()
     }
 
     /// Return the guest network setting for the job.
+    ///
+    /// Network access is disabled by default. Only the `--network`
+    /// option enables it.
     pub(crate) fn network_enabled(&self) -> bool {
-        !self.no_network
+        self.network
     }
 }
 
@@ -616,20 +643,16 @@ mod tests {
         };
         assert_eq!(args.image.as_deref(), Some("alpine:3.20"));
         assert_eq!(args.command, ["echo", "-n", "hello"]);
-        assert!(args.network_enabled());
+        assert!(
+            !args.network_enabled(),
+            "network access is disabled by default"
+        );
         Ok(())
     }
 
     #[test]
     fn parses_a_run_shell_script() -> Result<(), clap::Error> {
-        let cli = Cli::try_parse_from([
-            "cakwe",
-            "run",
-            "--run",
-            "echo hello",
-            "--no-network",
-            "alpine:3.20",
-        ])?;
+        let cli = Cli::try_parse_from(["cakwe", "run", "--run", "echo hello", "alpine:3.20"])?;
 
         let Command::Run(args) = &cli.command else {
             return Err(clap::Error::raw(
@@ -639,6 +662,52 @@ mod tests {
         };
         assert_eq!(args.run.as_deref(), Some("echo hello"));
         assert!(!args.network_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_run_resource_and_network_flags() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "cakwe",
+            "run",
+            "--vcpus",
+            "4",
+            "--memory-mib",
+            "4096",
+            "--disk-mib",
+            "8192",
+            "--network",
+            "alpine:3.20",
+            "true",
+        ])?;
+        let Command::Run(args) = &cli.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a run command",
+            ));
+        };
+        assert_eq!(args.vcpus, Some(4));
+        assert_eq!(args.memory_mib, Some(4096));
+        assert_eq!(args.disk_mib, Some(8192));
+        assert!(args.network_enabled());
+        assert!(args.has_adhoc_options());
+
+        let plain = Cli::try_parse_from(["cakwe", "run", "alpine:3.20", "true"])?;
+        let Command::Run(plain) = &plain.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a run command",
+            ));
+        };
+        assert_eq!(plain.vcpus, None);
+        assert_eq!(plain.memory_mib, None);
+        assert_eq!(plain.disk_mib, None);
+        assert!(!plain.network_enabled());
+
+        assert!(
+            Cli::try_parse_from(["cakwe", "run", "--no-network", "alpine:3.20", "true"]).is_err(),
+            "the removed no-network flag must not parse for ad-hoc run"
+        );
         Ok(())
     }
 
@@ -835,14 +904,8 @@ mod tests {
             &[
                 "cakwe", "run", "--run", "echo hi", "alpine", "echo", "hello",
             ][..],
-            &[
-                "cakwe",
-                "run",
-                "--network",
-                "--no-network",
-                "alpine",
-                "true",
-            ][..],
+            &["cakwe", "run", "--no-network", "alpine", "true"][..],
+            &["cakwe", "run", "--vcpus", "256", "alpine", "true"][..],
             &["cakwe", "run", "--timeout", "later", "alpine", "true"][..],
         ] {
             assert!(

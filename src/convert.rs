@@ -160,9 +160,12 @@ fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> 
 /// The function reports snapshot spool progress to `progress`. The
 /// label of each snapshot is the guest path of the snapshot.
 ///
-/// The ad-hoc options apply to the one step. The exception is
-/// `--data-dir` and `--no-network`. Those options apply to the whole
-/// job.
+/// The ad-hoc options apply to the one step. The exceptions are
+/// `--data-dir`, `--vcpus`, `--memory-mib`, `--disk-mib`, and
+/// `--network`. Those options apply to the whole job. Guest network
+/// access is disabled by default. Only `--network` enables it. A
+/// resource flag that the caller does not pass keeps the
+/// `cakwe-core` default value.
 ///
 /// A snapshot host directory resolves against `current_dir`. The
 /// function checks each resolved directory before the job starts. The
@@ -179,6 +182,7 @@ pub(crate) fn job_from_run_args(
         return Err(Error::ConflictingRunMode);
     }
     let image = args.image.as_ref().ok_or(Error::MissingImage)?;
+    let resources = resources_from_run_args(args)?;
 
     let mut step = if let Some(script) = &args.run {
         Step::sh(script.clone())
@@ -233,8 +237,37 @@ pub(crate) fn job_from_run_args(
         job = job.snapshot(mount);
     }
 
+    job = job.resources(resources);
     job = job.network(Network::from_enabled(network));
     Ok((job, spools))
+}
+
+/// Convert the ad-hoc resource flags to the core resource limits.
+///
+/// A flag that the caller does not pass keeps the `cakwe-core`
+/// default value. A `vcpus` or `memory_mib` value of zero is an
+/// error. A `disk_mib` value of zero is valid. Zero uses the rootfs
+/// base size for the upper disk.
+fn resources_from_run_args(args: &RunArgs) -> Result<cakwe_core::Resources> {
+    let defaults = cakwe_core::Resources::default();
+    let vcpus = args.vcpus.unwrap_or(defaults.vcpus);
+    if vcpus == 0 {
+        return Err(Error::InvalidResource {
+            field: "vcpus",
+            value: 0,
+            max: u64::from(u8::MAX),
+        });
+    }
+    let memory_mib = args.memory_mib.unwrap_or(defaults.memory_mib);
+    if memory_mib == 0 {
+        return Err(Error::InvalidResource {
+            field: "memory_mib",
+            value: 0,
+            max: u64::from(u32::MAX),
+        });
+    }
+    let disk_mib = args.disk_mib.unwrap_or(defaults.disk_mib);
+    Ok(cakwe_core::Resources::new(vcpus, memory_mib).with_disk_mib(disk_mib))
 }
 
 /// Parse a workload platform with the shared platform parser.
@@ -657,7 +690,6 @@ steps:
             "cargo:test:/cache",
             "--data-dir",
             &spec,
-            "--no-network",
             "alpine:3.20",
             "echo",
             "-n",
@@ -666,7 +698,11 @@ steps:
         let (job, _spools) =
             super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
 
-        assert!(!job.network.is_enabled());
+        assert!(
+            !job.network.is_enabled(),
+            "network access is disabled by default"
+        );
+        assert_eq!(job.resources, cakwe_core::Resources::default());
         assert_eq!(job.image, "alpine:3.20");
         assert!(job.env.is_empty());
         assert_eq!(job.steps[0].program, "echo");
@@ -683,6 +719,96 @@ steps:
         assert_eq!(job.snapshots.len(), 1);
         assert_eq!(job.snapshots[0].path, "/data");
         assert!(job.snapshots[0].spool.is_file(), "the spool file exists");
+        Ok(())
+    }
+
+    #[test]
+    fn adhoc_run_resources_and_network_reach_the_job() -> TestResult {
+        let args = run_args(&[
+            "--vcpus",
+            "4",
+            "--memory-mib",
+            "4096",
+            "--disk-mib",
+            "8192",
+            "--network",
+            "alpine:3.20",
+            "true",
+        ])?;
+        let (job, _spools) =
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+
+        let mut expected = cakwe_core::Resources::new(4, 4096);
+        expected = expected.with_disk_mib(8192);
+        assert_eq!(job.resources, expected);
+        assert!(job.network.is_enabled(), "--network enables network access");
+
+        let args = run_args(&["--vcpus", "8", "alpine:3.20", "true"])?;
+        let (job, _spools) =
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let defaults = cakwe_core::Resources::default();
+        let expected =
+            cakwe_core::Resources::new(8, defaults.memory_mib).with_disk_mib(defaults.disk_mib);
+        assert_eq!(
+            job.resources, expected,
+            "a flag that is not passed keeps the default"
+        );
+        assert!(!job.network.is_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn adhoc_run_rejects_zero_resource_values() -> TestResult {
+        let cases: &[(&[&str], &str)] = &[
+            (&["--vcpus", "0", "alpine:3.20", "true"], "vcpus"),
+            (&["--memory-mib", "0", "alpine:3.20", "true"], "memory_mib"),
+        ];
+        for (values, field) in cases {
+            let args = run_args(values)?;
+            let result =
+                super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop());
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::InvalidResource {
+                        field: resource_field,
+                        value: 0,
+                        ..
+                    }) if resource_field == field
+                ),
+                "the zero {field} value must fail: {result:?}"
+            );
+        }
+
+        let args = run_args(&["--disk-mib", "0", "alpine:3.20", "true"])?;
+        let (job, _spools) =
+            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let defaults = cakwe_core::Resources::default();
+        let expected =
+            cakwe_core::Resources::new(defaults.vcpus, defaults.memory_mib).with_disk_mib(0);
+        assert_eq!(
+            job.resources, expected,
+            "a zero disk_mib value maps to with_disk_mib(0)"
+        );
+        assert_eq!(job.resources.disk_mib, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn adhoc_run_missing_image_wins_over_zero_resources() -> TestResult {
+        // Clap requires the image positional for an ad-hoc run. Clear
+        // the parsed value to reach the conversion check.
+        let mut args = run_args(&["--vcpus", "0", "alpine:3.20", "true"])?;
+        args.image = None;
+        let error = super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())
+            .err()
+            .ok_or("a run with no image must fail")?;
+
+        assert!(
+            matches!(error, Error::MissingImage),
+            "the missing image check runs before the resource check: {error:?}"
+        );
+        assert_eq!(error.code(), "cli.missing_image");
         Ok(())
     }
 
@@ -903,6 +1029,21 @@ steps:
             super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
             Err(Error::ConflictingRunMode)
         ));
+        for values in [
+            &["--file", "cakwe.yaml", "--vcpus", "4"][..],
+            &["--file", "cakwe.yaml", "--memory-mib", "4096"][..],
+            &["--file", "cakwe.yaml", "--disk-mib", "8192"][..],
+            &["--file", "cakwe.yaml", "--network"][..],
+        ] {
+            let args = run_args(values)?;
+            assert!(
+                matches!(
+                    super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
+                    Err(Error::ConflictingRunMode)
+                ),
+                "a resource flag with --file must fail: {values:?}"
+            );
+        }
         Ok(())
     }
 

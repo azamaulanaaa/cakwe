@@ -342,7 +342,10 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 - -v / --volume NAME:/path — mount a volume for one step.
 - --data-dir HOSTDIR:/path — mount a snapshot for the whole job (repeatable).
 - --platform OS/ARCH — select the workload platform.
-- --network / --no-network — guest networking, on by default.
+- --vcpus N — set the VM vCPU count (default: 2, from 1 to 255).
+- --memory-mib MIB — set the VM memory in MiB (default: 2048).
+- --disk-mib MIB — set the minimum upper disk size in MiB (default: 0, the rootfs base size).
+- --network — enable guest networking. Guest networking is disabled by default in ad-hoc run; pass --network to enable it.
 
 ## Rust SDK
 
