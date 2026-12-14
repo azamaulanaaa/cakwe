@@ -159,8 +159,12 @@ pub(crate) fn disks(volumes: &[AttachedVolume]) -> Vec<DiskAttachment> {
 /// The manager passes the path to the agent as one argument, so this set is a
 /// policy, not a quoting rule: it rejects relative paths, NUL, and long paths
 /// before they reach the guest.
+/// The check reserves the `.cakwe-lower` and `.cakwe-upper` suffixes.
 pub(crate) fn validate_path(path: &str) -> Result<()> {
+    let trimmed = path.trim_end_matches('/');
     if !path.starts_with('/')
+        || trimmed.ends_with(".cakwe-lower")
+        || trimmed.ends_with(".cakwe-upper")
         || path.len() > 512
         || path
             .split('/')
@@ -184,14 +188,19 @@ pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The agent creates the directory when it is missing. Volumes and
 /// snapshots share this mount mechanics. The command always mounts
-/// read-write. A fresh mount wipes the volume contents after the mount.
-pub(crate) fn mount_agent_step(device: &str, path: &str, fresh: bool) -> Step {
+/// read-write. A fresh plain mount wipes the volume contents after the mount.
+/// A fresh overlay mount wipes the volume contents before the overlay mount.
+/// An overlay mount presents the volume through an overlay filesystem.
+pub(crate) fn mount_agent_step(device: &str, path: &str, fresh: bool, overlay: bool) -> Step {
     let mut step = Step::new(AGENT);
     step = step.arg("mount");
     step = step.arg(device);
     step = step.arg(path);
     if fresh {
         step = step.arg("--fresh");
+    }
+    if overlay {
+        step = step.arg("--overlay");
     }
     step = step.timeout(TOOL_TIMEOUT);
     step
@@ -210,7 +219,7 @@ pub(crate) fn unmount_agent_step(path: &str) -> Step {
 ///
 /// The agent creates the directory when it is missing.
 pub(crate) fn mount_step(volume: &AttachedVolume, mount: &VolumeMount) -> Step {
-    mount_agent_step(&volume.device(), &mount.path, mount.fresh)
+    mount_agent_step(&volume.device(), &mount.path, mount.fresh, mount.overlay)
 }
 
 /// Build the guest command that unmounts `mount.path`.
@@ -291,7 +300,13 @@ mod tests {
     fn validates_mount_paths() {
         assert!(validate_path("/work/target").is_ok());
 
-        for path in ["relative", "/has space", "/quote'"] {
+        for path in [
+            "relative",
+            "/has space",
+            "/quote'",
+            "/data.cakwe-lower",
+            "/data.cakwe-upper/",
+        ] {
             assert!(matches!(
                 validate_path(path),
                 Err(Error::Input(InputError::InvalidMountPath(_)))
@@ -330,18 +345,30 @@ mod tests {
     }
 
     #[test]
-    fn mount_agent_step_adds_fresh_only_when_requested() {
-        let fresh_step = mount_agent_step("/dev/vdb", "/data", true);
+    fn mount_agent_step_adds_flags_only_when_requested() {
+        let fresh_step = mount_agent_step("/dev/vdb", "/data", true, false);
         assert_eq!(
             fresh_step.args,
             ["mount", "/dev/vdb", "/data", "--fresh"],
             "a fresh mount passes the wipe flag"
         );
-        let plain_step = mount_agent_step("/dev/vdb", "/data", false);
+        let plain_step = mount_agent_step("/dev/vdb", "/data", false, false);
         assert_eq!(
             plain_step.args,
             ["mount", "/dev/vdb", "/data"],
             "a plain mount passes no wipe flag"
+        );
+        let overlay_step = mount_agent_step("/dev/vdb", "/data", false, true);
+        assert_eq!(
+            overlay_step.args,
+            ["mount", "/dev/vdb", "/data", "--overlay"],
+            "an overlay mount passes the overlay flag"
+        );
+        let fresh_overlay_step = mount_agent_step("/dev/vdb", "/data", true, true);
+        assert_eq!(
+            fresh_overlay_step.args,
+            ["mount", "/dev/vdb", "/data", "--fresh", "--overlay"],
+            "a fresh overlay mount passes both flags"
         );
     }
 }

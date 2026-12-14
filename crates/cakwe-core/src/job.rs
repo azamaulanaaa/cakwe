@@ -501,8 +501,13 @@ pub struct VolumeMount {
     pub size: Option<u64>,
     /// Wipe the volume contents at mount time.
     ///
-    /// The mount starts from an empty directory. The default is false.
+    /// A plain mount starts from an empty directory. The default is false.
     pub fresh: bool,
+    /// Mount the volume as an overlay instead of a plain directory.
+    ///
+    /// Guest writes persist in the volume. The default is false.
+    /// A fresh overlay mount wipes the volume before the overlay mount.
+    pub overlay: bool,
 }
 
 impl VolumeMount {
@@ -513,6 +518,7 @@ impl VolumeMount {
             path: path.into(),
             size: None,
             fresh: false,
+            overlay: false,
         }
     }
 
@@ -528,10 +534,19 @@ impl VolumeMount {
 
     /// Request a wipe of the volume contents at mount time.
     ///
-    /// The mount starts from an empty directory.
+    /// A plain mount starts from an empty directory.
     /// Without a call, the mount keeps the contents. The last call wins.
     pub fn fresh(mut self, fresh: bool) -> Self {
         self.fresh = fresh;
+        self
+    }
+
+    /// Request an overlay mount for the volume.
+    ///
+    /// Guest writes persist in the volume.
+    /// Without a call, the mount uses the volume directory itself. The last call wins.
+    pub fn overlay(mut self, overlay: bool) -> Self {
+        self.overlay = overlay;
         self
     }
 }
@@ -809,6 +824,30 @@ mod tests {
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume, name);
         assert_eq!(step.volumes[0].path, "/cache");
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_volume_mount_keeps_volume_contents() -> crate::error::Result<()> {
+        let name: VolumeName = "build-cache".parse()?;
+        let mount = VolumeMount::new(name, "/cache");
+
+        assert!(!mount.fresh, "a new mount must not wipe by default");
+        assert!(!mount.overlay, "a new mount must not overlay by default");
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_fresh_or_overlay_call_wins() -> crate::error::Result<()> {
+        let name: VolumeName = "build-cache".parse()?;
+        let mount = VolumeMount::new(name, "/cache")
+            .fresh(true)
+            .overlay(true)
+            .fresh(false)
+            .overlay(false);
+
+        assert!(!mount.fresh, "the last fresh call must win");
+        assert!(!mount.overlay, "the last overlay call must win");
         Ok(())
     }
 

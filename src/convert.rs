@@ -148,7 +148,9 @@ fn step_from_config(
 /// A size sets the virtual size of a new volume.
 fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> {
     let name: VolumeName = volume.name.parse()?;
-    let mut mount = VolumeMount::new(name, volume.path).fresh(volume.fresh);
+    let mut mount = VolumeMount::new(name, volume.path)
+        .fresh(volume.fresh)
+        .overlay(volume.overlay);
     if let Some(size) = volume.size {
         mount = mount.size(size);
     }
@@ -607,6 +609,7 @@ steps:
         path: /cache
         size: "1GiB"
         fresh: true
+        overlay: true
 "#;
         let base = tempfile::tempdir()?;
         std::fs::create_dir(base.path().join("fixtures"))?;
@@ -637,6 +640,10 @@ steps:
         assert_eq!(job.volumes[0].path, "/job-cache");
         assert_eq!(job.volumes[0].size, Some(2 * 1024 * 1024 * 1024));
         assert!(!job.volumes[0].fresh, "the job volume keeps its contents");
+        assert!(
+            !job.volumes[0].overlay,
+            "the job volume mounts as a plain directory"
+        );
         assert_eq!(job.steps[1].volumes.len(), 1);
         assert_eq!(job.steps[1].volumes[0].path, "/cache");
         assert_eq!(
@@ -647,6 +654,10 @@ steps:
         assert!(
             job.steps[1].volumes[0].fresh,
             "the step volume wipes at mount"
+        );
+        assert!(
+            job.steps[1].volumes[0].overlay,
+            "the step volume mounts as an overlay"
         );
         Ok(())
     }

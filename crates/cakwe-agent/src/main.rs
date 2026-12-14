@@ -7,7 +7,7 @@
 //!
 //! The manager invokes the agent at `/.cakwe/agent` with one subcommand:
 //!
-//! - `mount <device> <path> [--fresh]` creates `path` and mounts `device` on it. With `--fresh`, the agent wipes the mount point contents after the mount.
+//! - `mount <device> <path> [--fresh] [--overlay]` creates `path` and mounts `device` on it. With `--fresh`, the agent wipes the volume contents at mount time. On a plain mount, the wipe runs after the mount. On an overlay mount, the wipe runs before the overlay mount. With `--overlay`, the volume mounts as the writable upper layer.
 //! - `umount <path>` unmounts `path`
 //! - `compose-root --lower <device>…` merges the lower disks under the
 //!   current root with overlayfs and pivots to the merged root
@@ -20,7 +20,7 @@
 //! The binary is statically linked, so it runs in a musl image and in a glibc
 //! image.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::Path;
@@ -58,9 +58,12 @@ enum Command {
         /// Mount the filesystem read-only.
         #[arg(long)]
         read_only: bool,
-        /// Wipe the mount point contents after the mount.
+        /// Wipe the volume contents at mount time.
         #[arg(long)]
         fresh: bool,
+        /// Mount the volume through an overlay filesystem.
+        #[arg(long)]
+        overlay: bool,
     },
     /// Unmount the mount point.
     Umount {
@@ -135,7 +138,8 @@ fn main() -> ExitCode {
             path,
             read_only,
             fresh,
-        } => mount_volume(&device, &path, read_only, fresh),
+            overlay,
+        } => mount_volume(&device, &path, read_only, fresh, overlay),
         Command::Umount { path } => unmount_volume(&path),
         Command::ComposeRoot { lowers } => compose_root(&lowers),
         Command::Idle => return idle(),
@@ -164,11 +168,19 @@ fn main() -> ExitCode {
 
 /// Create `path` when it is missing and mount `device` on it.
 ///
-/// A fresh mount wipes the directory contents after the mount.
+/// A fresh plain mount wipes the directory contents after the mount.
+/// A fresh overlay mount wipes the volume contents before the overlay mount.
+/// An overlay mount presents the volume through an overlay filesystem.
 /// The mount refuses setuid binaries and device nodes. It still permits
 /// execution, because build caches hold programs such as
 /// `node_modules/.bin/tsc`.
-fn mount_volume(device: &str, path: &str, read_only: bool, fresh: bool) -> std::io::Result<()> {
+fn mount_volume(
+    device: &str,
+    path: &str,
+    read_only: bool,
+    fresh: bool,
+    overlay: bool,
+) -> std::io::Result<()> {
     if fresh && read_only {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -180,16 +192,108 @@ fn mount_volume(device: &str, path: &str, read_only: bool, fresh: bool) -> std::
     let device = cstring(device)?;
     let path_c = cstring(path)?;
 
+    if overlay {
+        return mount_overlay_volume(&device, path, &path_c, read_only, fresh);
+    }
+
     let mut flags = MountFlags::NOSUID | MountFlags::NODEV;
     if read_only {
         flags |= MountFlags::RDONLY;
     }
 
     mount(&device, &path_c, c"ext4", flags, c"").map_err(std::io::Error::from)?;
-    if fresh {
-        wipe_directory_contents(Path::new(path))?;
+    if fresh && let Err(error) = wipe_directory_contents(Path::new(path)) {
+        let _ = unmount(&path_c, UnmountFlags::empty());
+        return Err(error);
     }
     Ok(())
+}
+
+/// Mount `device` as the writable upper layer of an overlay mount at `path`.
+///
+/// The plain directory at `path` binds as the lower layer.
+/// Guest writes persist in the volume.
+/// A fresh mount wipes the volume contents before the overlay mount.
+fn mount_overlay_volume(
+    device: &CStr,
+    path: &str,
+    path_c: &CStr,
+    read_only: bool,
+    fresh: bool,
+) -> std::io::Result<()> {
+    let (lower_path, upper_path) = overlay_paths(path);
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&lower_path)?;
+        std::fs::create_dir_all(&upper_path)?;
+        let lower_c = cstring(&lower_path)?;
+        let upper_c = cstring(&upper_path)?;
+        mount(path_c, &lower_c, c"", MountFlags::BIND, c"").map_err(std::io::Error::from)?;
+        let mut upper_flags = MountFlags::NOSUID | MountFlags::NODEV;
+        if read_only {
+            upper_flags |= MountFlags::RDONLY;
+        }
+        mount(device, &upper_c, c"ext4", upper_flags, c"").map_err(std::io::Error::from)?;
+        if fresh {
+            wipe_directory_contents(Path::new(&upper_path))?;
+        }
+        let upper_dir = Path::new(&upper_path).join("upper");
+        let work_dir = Path::new(&upper_path).join("work");
+        std::fs::create_dir_all(&upper_dir)?;
+        std::fs::create_dir_all(&work_dir)?;
+        // A past mount can leave scratch files in the work directory.
+        // Clear the scratch files before the overlay mount.
+        wipe_directory_contents(&work_dir)?;
+        let data = overlay_mount_data(Path::new(&lower_path), &upper_dir, &work_dir);
+        let data_c = cstring(&data)?;
+        let mut flags = MountFlags::NOSUID | MountFlags::NODEV;
+        if read_only {
+            flags |= MountFlags::RDONLY;
+        }
+        mount(c"overlay", path_c, c"overlay", flags, data_c.as_c_str())
+            .map_err(std::io::Error::from)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        remove_staging_mount(&upper_path);
+        remove_staging_mount(&lower_path);
+    }
+    result
+}
+
+/// Return the staging paths for one overlay mount point.
+///
+/// The plain directory binds at the lower path.
+/// The volume mounts at the upper path.
+fn overlay_paths(path: &str) -> (String, String) {
+    let base = path.trim_end_matches('/');
+    let base = if base.is_empty() { "/" } else { base };
+    (format!("{base}.cakwe-lower"), format!("{base}.cakwe-upper"))
+}
+
+/// Return the mount data for one overlay volume mount.
+///
+/// The data names the lower, upper, and work directories.
+fn overlay_mount_data(lower_path: &Path, upper_dir: &Path, work_dir: &Path) -> String {
+    format!(
+        "lowerdir={},upperdir={},workdir={}",
+        overlay_option_value(lower_path),
+        overlay_option_value(upper_dir),
+        overlay_option_value(work_dir)
+    )
+}
+
+/// Escape the overlay option separators in one path value.
+///
+/// Overlayfs splits option values on unescaped commas and colons.
+fn overlay_option_value(path: &Path) -> String {
+    let mut escaped = String::with_capacity(path.as_os_str().len());
+    for character in path.to_string_lossy().chars() {
+        if matches!(character, '\\' | ',' | ':') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// Wipe each entry inside `path`. The function keeps `path` itself.
@@ -215,10 +319,32 @@ fn wipe_directory_contents(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Unmount `path`.
+/// Unmount `path` and remove the overlay staging mounts for `path`.
+///
+/// A plain mount has no staging mounts.
+/// Staging cleanup runs after the main unmount attempt, even when the main unmount fails.
+/// The function returns the main unmount result.
+/// Staging errors do not change the result.
+/// Staging removal runs only after a staging unmount succeeds.
 fn unmount_volume(path: &str) -> std::io::Result<()> {
-    let path = cstring(path)?;
-    unmount(&path, UnmountFlags::empty()).map_err(std::io::Error::from)
+    let (lower_path, upper_path) = overlay_paths(path);
+    let path_c = cstring(path)?;
+    let result = unmount(&path_c, UnmountFlags::empty()).map_err(std::io::Error::from);
+    remove_staging_mount(&upper_path);
+    remove_staging_mount(&lower_path);
+    result
+}
+
+/// Unmount one staging path.
+///
+/// Remove the staging directory only after the unmount succeeds.
+fn remove_staging_mount(path: &str) {
+    let Ok(path_c) = cstring(path) else {
+        return;
+    };
+    if unmount(&path_c, UnmountFlags::empty()).is_ok() {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
 
 /// The directory that holds the lower mount points.
@@ -1103,9 +1229,9 @@ fn cstring(text: &str) -> std::io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, dns_servers_from_env, escape_hex, mount_from_fields, mount_volume,
-        parse_cgroup_cpu_usage, parse_cgroup_io, parse_cpu_stat, parse_disk_stats,
-        parse_mem_available, parse_net_dev, reset_peak_files, valid_target,
+        Cli, Command, Path, dns_servers_from_env, escape_hex, mount_from_fields, mount_volume,
+        overlay_mount_data, overlay_paths, parse_cgroup_cpu_usage, parse_cgroup_io, parse_cpu_stat,
+        parse_disk_stats, parse_mem_available, parse_net_dev, reset_peak_files, valid_target,
         wipe_directory_contents, write_resolv_conf_at,
     };
     use clap::Parser;
@@ -1120,6 +1246,7 @@ mod tests {
                 path: "/cache".to_owned(),
                 read_only: false,
                 fresh: false,
+                overlay: false,
             }
         );
         Ok(())
@@ -1136,6 +1263,7 @@ mod tests {
                 path: "/data".to_owned(),
                 read_only: true,
                 fresh: false,
+                overlay: false,
             }
         );
         Ok(())
@@ -1151,6 +1279,46 @@ mod tests {
                 path: "/data".to_owned(),
                 read_only: false,
                 fresh: true,
+                overlay: false,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_an_overlay_mount() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe-agent", "mount", "/dev/vdb", "/data", "--overlay"])?;
+        assert_eq!(
+            cli.command,
+            Command::Mount {
+                device: "/dev/vdb".to_owned(),
+                path: "/data".to_owned(),
+                read_only: false,
+                fresh: false,
+                overlay: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_fresh_overlay_mount() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "cakwe-agent",
+            "mount",
+            "/dev/vdb",
+            "/data",
+            "--fresh",
+            "--overlay",
+        ])?;
+        assert_eq!(
+            cli.command,
+            Command::Mount {
+                device: "/dev/vdb".to_owned(),
+                path: "/data".to_owned(),
+                read_only: false,
+                fresh: true,
+                overlay: true,
             }
         );
         Ok(())
@@ -1158,10 +1326,21 @@ mod tests {
 
     #[test]
     fn a_fresh_read_only_mount_is_rejected() {
-        let result = mount_volume("/dev/vdb", "/tmp/cakwe-agent-fresh-read-only", true, true);
+        let path = "/tmp/cakwe-agent-fresh-read-only";
+        let _ = std::fs::remove_dir_all(path);
+        let result = mount_volume("/dev/vdb", path, true, true, false);
+        let error = result.err();
+        assert_eq!(
+            error.as_ref().map(|error| error.to_string()).as_deref(),
+            Some("a fresh mount cannot be read-only")
+        );
         assert!(
-            matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::InvalidInput),
-            "a fresh read-only mount must fail: {result:?}"
+            matches!(error, Some(ref error) if error.kind() == std::io::ErrorKind::InvalidInput),
+            "a fresh read-only mount must fail with InvalidInput"
+        );
+        assert!(
+            !std::path::Path::new(path).exists(),
+            "a rejected mount must not create the mount path"
         );
     }
 
@@ -1230,6 +1409,43 @@ mod tests {
         let cli = Cli::try_parse_from(["cakwe-agent", "reset-peaks"])?;
         assert_eq!(cli.command, Command::ResetPeaks);
         Ok(())
+    }
+
+    #[test]
+    fn overlay_paths_derive_staging_paths_from_the_mount_point() {
+        assert_eq!(
+            overlay_paths("/data"),
+            (
+                "/data.cakwe-lower".to_owned(),
+                "/data.cakwe-upper".to_owned()
+            )
+        );
+        assert_eq!(
+            overlay_paths("/data/"),
+            (
+                "/data.cakwe-lower".to_owned(),
+                "/data.cakwe-upper".to_owned()
+            )
+        );
+        assert_eq!(
+            overlay_paths("/"),
+            ("/.cakwe-lower".to_owned(), "/.cakwe-upper".to_owned())
+        );
+    }
+
+    #[test]
+    fn overlay_mount_data_escapes_separator_characters() {
+        let data = overlay_mount_data(
+            Path::new("/a:b.cakwe-lower"),
+            Path::new("/a,b.cakwe-upper/upper"),
+            Path::new("/a\\b.cakwe-upper/work"),
+        );
+
+        assert_eq!(
+            data,
+            "lowerdir=/a\\:b.cakwe-lower,upperdir=/a\\,b.cakwe-upper/upper,\
+             workdir=/a\\\\b.cakwe-upper/work"
+        );
     }
 
     #[test]

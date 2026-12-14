@@ -571,9 +571,15 @@ pub struct VolumeMount {
     pub size: Option<u64>,
     /// Wipe the volume contents at mount time.
     ///
-    /// The mount starts from an empty directory. The default is false.
+    /// A plain mount starts from an empty directory. The default is false.
     #[serde(default)]
     pub fresh: bool,
+    /// Mount the volume as an overlay instead of a plain directory.
+    ///
+    /// Guest writes persist in the volume. The default is false.
+    /// A fresh overlay mount wipes the volume before the overlay mount.
+    #[serde(default)]
+    pub overlay: bool,
 }
 
 /// One step in the cakwe configuration.
@@ -984,11 +990,15 @@ fn validate_step_command(step: &CakweConfigStep) -> Result<()> {
 /// The check follows the mount path rules in `cakwe-core`. The path must
 /// start with `/`. The path must contain no more than 512 bytes. Each byte
 /// must be an ASCII letter, an ASCII digit, `/`, `.`, `-`, `_`, or `:`.
+/// The check reserves the `.cakwe-lower` and `.cakwe-upper` suffixes.
 ///
 /// The CLI reuses the function. The CLI maps the error to the CLI error type.
 /// The message text stays in lockstep through the pin test in the CLI crate.
 pub fn validate_mount_path(path: &str) -> Result<()> {
+    let trimmed = path.trim_end_matches('/');
     let valid = path.starts_with('/')
+        && !trimmed.ends_with(".cakwe-lower")
+        && !trimmed.ends_with(".cakwe-upper")
         && path.len() <= MAX_MOUNT_PATH_LEN
         && path
             .split('/')
@@ -1225,6 +1235,8 @@ mod tests {
     fn mount_paths_reject_dot_segments() {
         assert!(validate_mount_path("/a/../escape").is_err());
         assert!(validate_mount_path("/a/./b").is_err());
+        assert!(validate_mount_path("/data.cakwe-lower").is_err());
+        assert!(validate_mount_path("/data.cakwe-upper/").is_err());
         assert!(validate_mount_path("/").is_ok());
         assert!(validate_mount_path("/a/b").is_ok());
     }
