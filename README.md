@@ -37,7 +37,7 @@ Global options go before the subcommand — for example, set a store and cache d
 
 ## Jobs and configuration
 
-For multi-step jobs, use a YAML file (version 1). This example is taken directly from the proven job in examples/zig/cakwe.yaml — it builds a small Zig program inside the guest:
+For multi-step jobs, use a YAML file (version 1). This example is taken from the proven job in examples/zig/cakwe.yaml (its header comments are omitted) — it builds a small Zig program inside the guest:
 
 ```yaml
 version: "1"
@@ -104,12 +104,14 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 
 **Job level:**
 
-- Optional: cwd (default for steps without one), env_unset, data, volumes.
+- Optional: cwd (default for steps without one), env, env_unset, timeout, platform, resources, data, volumes.
 
 **Volumes:**
 
 - A missing volume is created before the job starts.
 - size sets a new volume's virtual size.
+- fresh: true wipes the volume contents at mount time.
+- overlay: true mounts the volume as an overlay over the image directory instead of a plain directory.
 - An existing volume with a different size is an error.
 - A mount path with a . or .. segment is rejected.
 
@@ -177,7 +179,7 @@ Pattern rules:
 - A trailing / matches directories only.
 - A leading /, or a / in the middle, anchors at the snapshot root.
 - A pattern without / matches the basename at any depth.
-- Single-character wildcards do not cross /; the double form crosses /; bracket expressions are character classes.
+- Single-character wildcards do not cross /; a ** segment matches zero or more path segments; bracket expressions are character classes.
 - A backslash before a leading # or ! removes the special meaning.
 - Cakwe does not descend into an excluded directory, so a negation cannot include a file inside one.
 
@@ -225,30 +227,31 @@ cakwe run --platform linux/arm64 alpine:3.22 uname -m
 cakwe pull --platform linux/arm64 alpine:3.22   # the same reference can stay indexed for more than one platform
 ```
 
-**Where the qemu binary comes from, in order:**
+**Where the qemu binary comes from:**
 
-1. The --qemu-dir option or the CAKWE_QEMU_DIR setting.
-2. The binary embedded in the CLI for the opposite architecture.
-3. The architecture-specific setting (for example CAKWE_QEMU_AARCH64_BIN).
-4. The CAKWE_QEMU_BIN setting.
-5. A binary named qemu-<arch>-static in /usr/bin, /usr/local/bin, /bin, or PATH.
-6. The object store.
+The CLI selects exactly one qemu directory — the --qemu-dir option or the CAKWE_QEMU_DIR setting if set, else the directory holding the binary embedded in the CLI for the opposite architecture, else the qemu/ directory next to the executable if one exists, otherwise the directory containing the executable. Only that one directory is checked; an explicit directory that lacks the file does not fall back to the embedded copy. Within that single selected directory, resolution continues in order:
+
+1. qemu-<arch>-static in the selected qemu directory.
+2. The architecture-specific setting (for example CAKWE_QEMU_AARCH64_BIN).
+3. The CAKWE_QEMU_BIN setting.
+4. A binary named qemu-<arch>-static in /usr/bin, /usr/local/bin, /bin, or PATH.
+5. The object store.
 
 **Embedded copy:**
 
 - An x86_64 build embeds the arm64 qemu-user binary.
 - An arm64 build embeds the x86_64 qemu-user binary.
-- An explicit qemu directory wins over the embedded copy.
+- An explicit qemu directory is selected instead of the embedded copy; if it lacks the file, resolution continues with the architecture-specific setting instead of falling back to the embedded copy.
 - Use the architecture-specific setting when one server runs several foreign guest architectures.
 - The global setting applies to one qemu architecture at a time.
 
 **Coverage and requirements:**
 
-- Every guest architecture with a qemu-user binary is accepted.
+- Accepted guest architectures are amd64, arm64, arm, 386, riscv64, ppc64, ppc64le, and s390x (Linux only); any other architecture is rejected regardless of an external qemu binary.
 - amd64 and arm64 workloads are tested on x86_64 hosts.
 - The embedded copy covers only the opposite architecture.
 - For another guest architecture, provide the interpreter as above, or the job fails with core.missing_emulator.
-- The binary must be statically linked and built for the guest architecture.
+- The binary must be statically linked and built for the host architecture (the architecture the guest kernel runs on), not the emulated workload architecture — for example, qemu-aarch64-static on an x86_64 host is an x86_64 binary.
 
 **Limits:**
 
@@ -272,7 +275,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 
 **Address and token:**
 
-- The address can also come from the CAKWE_ADDR setting; the token from CAKWE_TOKEN.
+- The token can come from CAKWE_TOKEN. CAKWE_ADDR sets only the client --server destination; it does not set the serve listen address, and serve refuses to run while --server/CAKWE_ADDR is set.
 - Set the token with the global --token option or with serve --token. If both are set, the values must match.
 - Cakwe refuses a non-loopback listen address with no token.
 - The token travels in cleartext — use it only on trusted networks or through a loopback tunnel.
@@ -283,7 +286,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 
 - Admission uses the host CPU and memory budget.
 - Jobs run concurrently while the host budget and volume locks allow it.
-- A job over budget fails at once.
+- A job over budget fails at once, except in unlimited mode, which skips admission entirely.
 - A job that fits later waits with no timeout.
 - A job also waits while another job holds a named volume.
 - Operator limits: --max-vcpus, --max-memory-mib, --max-jobs, --max-queued-jobs.
@@ -303,8 +306,8 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 
 | Option | Environment variable | Default |
 |---|---|---|
-| --store-dir | CAKWE_STORE_DIR | ~/.local/share/cakwe/store |
-| --cache-dir | CAKWE_CACHE_DIR | ~/.cache/cakwe/cache |
+| --store-dir | CAKWE_STORE_DIR | $XDG_DATA_HOME/cakwe/store, else ~/.local/share/cakwe/store (else a local .cakwe/cakwe/store when there is no home directory) |
+| --cache-dir | CAKWE_CACHE_DIR | $XDG_CACHE_HOME/cakwe/cache, else ~/.cache/cakwe/cache (else a local .cakwe/cakwe/cache when there is no home directory) |
 | --qemu-dir | CAKWE_QEMU_DIR | — |
 | --server | CAKWE_ADDR | — |
 | --token | CAKWE_TOKEN | — |
@@ -327,7 +330,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 | volume create\|ls\|inspect\|rm\|export | Manage durable volumes |
 | cache ls\|rm\|prune | List, remove, or prune the prepared base disk cache |
 | config check FILE | Check a configuration file and run no job (- reads stdin) |
-| config fmt [--check] FILE... | Format configuration files in place (- writes formatted text to standard output) |
+| config fmt [--check] FILE... | Format configuration files in place (- without --check writes formatted text to standard output; - with --check writes nothing) |
 | serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE] | Start the job server (default 127.0.0.1:50051) |
 | version | Print this binary's version and embedded payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance. With `--server`, also print the server block. The `-V` and `--version` flags print only the plain clap version (`cakwe <version>`). The `version` command and the server block print the source-aware version. See **Version suffix** below. |
 | completions SHELL | Print a shell completion script for SHELL to standard output |
@@ -350,7 +353,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 
 ## Rust SDK
 
-The workspace crates are libraries too. cakwe-core runs a job against one store and one cache:
+The workspace crates are libraries too, except cakwe-agent, which is a binary embedded into cakwe-vm at build time. cakwe-core runs a job against one store and one cache:
 
 ```rust
 use cakwe_core::{CakweBuilder, Job, RunOptions, Step, StoreSource};
@@ -377,13 +380,13 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
-- Builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding.
-- Errors are split per module under one composing root error per crate (VmError in cakwe-vm, DiskError in cakwe-disk, Error in cakwe-config, ResolveError/PullError in cakwe-image, DigestError/StoreError in cakwe-store). Each type's rustdoc lists its stable code strings.
+- The standalone builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
+- Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError in cakwe-disk, Error in cakwe-config; cakwe-image has ResolveError and PullError, and cakwe-store has DigestError and StoreError). Each type's rustdoc lists its stable code strings.
 - Debug output shows environment keys only, never values.
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.
 - with_progress returns a manager with another progress sink.
 - Outcome.steps holds one FinishedStep per step, with the result and the measured report.
-- boot returns a blocking VmSession for manual control — run its methods on a blocking thread. into_async wraps it in an AsyncVmSession whose exec, stop, and delete methods each run on a blocking thread; call runs any other session method.
+- boot is async and returns a VmSession for manual control whose methods block — run them on a blocking thread. into_async wraps it in an AsyncVmSession whose exec, stop, and delete methods each run on a blocking thread; call runs any other session method.
 
 Run cargo doc --open for the full API.
 
@@ -440,7 +443,7 @@ apt-get install -y --no-install-recommends \
 - On a Debian 13 host, run the same apt-get commands with sudo.
 - On another distribution, install the equivalents: make and gcc, bc, bison, flex, and perl, tar, and git, plus the libelf and OpenSSL development headers. The kernel build uses clang and LLD for both guest arches: install the `clang`, `lld`, and `llvm` packages. An aarch64 library link also needs `gcc-aarch64-linux-gnu` for the GCC runtime objects. A Windows x86_64 link needs `mingw-w64-x86-64-dev` for the MinGW sysroot.
 
-Then install the versioned tools. mise install provides them from mise.toml: Rust stable, cargo-deny, and clang/LLD/LLVM 19.1.7 from the conda backends (`conda:clang`, `conda:lld`, and `conda:llvm-tools`).
+Then install the versioned tools. mise install provides them from mise.toml: Rust 1.100, cargo-deny, and clang/LLD/LLVM 19.1.7 from the conda backends (`conda:clang`, `conda:lld`, and `conda:llvm-tools`).
 `conda:llvm-tools` puts `llvm-ar` and the other `llvm-*` tools on PATH. `conda:llvmdev` does not.
 The 19.1.7 pin matches the clang version that built the guest kernel by hand.
 Newer majors are not tested with kernel 7.3.6 yet.
@@ -482,7 +485,7 @@ cargo build --release --target x86_64-unknown-linux-gnu
 
 - The CLI embeds libkrunfw, the opposite architecture's qemu-user binary (for x86_64-* and aarch64-* targets; see [Foreign-architecture workloads](#foreign-architecture-workloads)), and gvproxy for the build target.
 - Override any of them locally: CAKWE_LIBKRUNFW_BIN for libkrunfw, CAKWE_QEMU_<TARGET>_BIN or CAKWE_QEMU_DIR for qemu, CAKWE_GVPROXY_BIN for gvproxy.
-- Without overrides, the build downloads the pinned payloads (versions.toml) and fails if it cannot obtain one. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
+- Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
 - Guest networking runs through gvproxy with DHCP in the guest. DNS is fixed public resolvers, isolated from your host resolver — host-only names will not resolve in the guest.
 
 - Without the kernel toolchain, set CAKWE_LIBKRUNFW_BIN to embed a prebuilt libkrunfw instead of building from source.
@@ -494,7 +497,7 @@ cargo build --release --target x86_64-unknown-linux-gnu
 ```sh
 cargo fmt                          # no compile/link step: plain cargo
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --workspace   # a few registry tests are ignored without network access
+cargo test --workspace   # registry and KVM boot tests are #[ignore]d; run them with --ignored (needs network/KVM)
 cargo deny check                  # advisories, bans, licenses, and sources with all features
 ```
 
@@ -506,7 +509,7 @@ That is the whole model; the rest is implementation. Disk layout, boot sequence,
 
 ## Supported platforms
 
-> **Tested today:** x86_64-unknown-linux-gnu with KVM. Windows x86_64 (gnu target) also boots and completes the examples/zig job. Everything else below is experimental or blocked — a successful build is not a tested runtime. **The guest is always Linux**, whichever host you run on: macOS, Windows, and Linux in the table below are host targets, never guests.
+> **Tested today:** x86_64-unknown-linux-gnu with KVM. Windows x86_64 (gnu target) also boots and completes the examples/zig job. Everything else below is experimental, blocked, or unsupported — a successful build is not a tested runtime. **The guest is always Linux**, whichever host you run on: macOS, Windows, and Linux in the table below are host targets, never guests.
 
 **Cross-builds:**
 
@@ -589,7 +592,7 @@ cargo build --release --target aarch64-apple-darwin
 - Alpine OCI images are unaffected.
 - A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
 
-The Windows libkrunfw artifacts are not published either.
+The Windows libkrunfw artifacts are not published.
 
 **aarch64 Linux cross-build:**
 
