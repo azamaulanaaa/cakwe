@@ -675,7 +675,7 @@ impl CakweService for Service {
         logging::emit_rpc_started("get_server_info", None, None);
         let reply = pb::ServerInfoReply {
             api_version: "cakwe.v1".to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: crate::version::VERSION.to_owned(),
             embedded: crate::version::list()
                 .iter()
                 .map(embedded_to_proto)

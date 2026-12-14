@@ -10,6 +10,16 @@
 //! The formatter stays platform-free. The `long_version` function appends
 //! the host platform line after the formatter output.
 //!
+//! The `VERSION` constant holds the source-aware version.
+//! The build script sets `CAKWE_VERSION` from the package version.
+//! A publish build holds the plain package version.
+//! A clean git build holds a `+git` suffix.
+//! A dirty git build holds a `+git` suffix and `dirty`.
+//! A build with no git source holds a `+nogit` suffix.
+//! The `-V` flag prints the plain package version.
+//! Clap provides that flag.
+//! That flag reads no constant from this module.
+//!
 //! The conversion between the proto kind enum and this kind enum happens at
 //! the server boundary in the `server` module. The conversion in the other
 //! direction happens at the client print boundary in the `remote` module.
@@ -59,6 +69,15 @@ pub(crate) struct EmbeddedVersionInfo<'a> {
 
 include!(concat!(env!("OUT_DIR"), "/versions_data.rs"));
 
+/// The source-aware version text for this binary.
+///
+/// The build script writes the text in `CAKWE_VERSION`.
+/// A publish build holds the plain package version.
+/// A clean git build holds a `+git` suffix.
+/// A dirty git build holds a `+git` suffix and `dirty`.
+/// A build with no git source holds a `+nogit` suffix.
+pub(crate) const VERSION: &str = env!("CAKWE_VERSION");
+
 /// Return every embedded payload version record.
 pub(crate) fn list() -> &'static [EmbeddedVersionInfo<'static>] {
     EMBEDDED_VERSIONS
@@ -101,7 +120,7 @@ pub(crate) fn format_server_version(
 /// The text ends with the host platform line. The host platform line comes
 /// last. The function has no error case.
 pub(crate) fn long_version() -> String {
-    let block = format_long_version(env!("CARGO_PKG_VERSION"), list());
+    let block = format_long_version(VERSION, list());
     format!("{block}\nhost platform: {}", format_platform())
 }
 
@@ -196,7 +215,9 @@ fn license_suffix(license: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddedKind, EmbeddedVersionInfo, Provenance, format_long_version, long_version};
+    use super::{
+        EmbeddedKind, EmbeddedVersionInfo, Provenance, VERSION, format_long_version, long_version,
+    };
 
     /// Return one pinned entry for the tests.
     fn pinned(
@@ -366,7 +387,11 @@ mod tests {
     fn long_version_starts_with_the_cakwe_version() {
         let text = long_version();
         let first = text.lines().next().unwrap_or_default();
-        assert_eq!(first, format!("cakwe {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(first, format!("cakwe {VERSION}"));
+        assert!(
+            VERSION.starts_with(env!("CARGO_PKG_VERSION")),
+            "version: {VERSION}"
+        );
     }
 
     #[test]

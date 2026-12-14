@@ -39,6 +39,15 @@
 //!
 //! The pinned versions and the licenses live in `versions.toml` at
 //! the workspace root. The Rust driver reads the same file.
+//!
+//! The build sets `CAKWE_VERSION` for the binary crate.
+//! A publish build checks the value `1` or `true` in `CAKWE_PUBLISH`.
+//! A publish build holds the plain package version.
+//! A clean git build adds `+git.<short commit>`.
+//! A dirty git build adds `+git.<short commit>.dirty`.
+//! A build with no git source adds `+nogit`.
+//! The `-V` flag prints the plain package version always.
+//! The `version` command and the server print `CAKWE_VERSION`.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -47,6 +56,8 @@ use std::process::Command;
 
 #[path = "src/payload.rs"]
 mod payload;
+#[path = "src/source_version.rs"]
+mod source_version;
 #[path = "src/versions.rs"]
 mod versions;
 
@@ -80,6 +91,8 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_BIN");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-changed=versions.toml");
+
+    emit_source_version(&manifest);
 
     let versions = read_versions_file(&manifest.join("versions.toml"))?;
 
@@ -224,6 +237,105 @@ fn short_sha256(bytes: &[u8]) -> String {
         let _ = write!(text, "{byte:02x}");
     }
     text
+}
+
+/// One checked git source for the manifest tree.
+struct GitSource {
+    /// The short commit text from git.
+    commit: String,
+    /// The git state is dirty.
+    dirty: bool,
+    /// The git directory for build rerun watches.
+    git_dir: PathBuf,
+}
+
+/// Set `CAKWE_VERSION` for the binary crate.
+///
+/// The function reads `CAKWE_PUBLISH` from the environment.
+/// The function checks the git state of `manifest_dir`.
+/// The function prints one warning for a publish build with no clean git source.
+/// The function prints no error.
+/// Each probe failure falls back to the no-git source.
+fn emit_source_version(manifest_dir: &Path) {
+    println!("cargo:rerun-if-env-changed=CAKWE_PUBLISH");
+    let publish_value = env::var("CAKWE_PUBLISH").ok();
+    let publish = source_version::is_publish_enabled(publish_value.as_deref());
+    let git_source = check_git_source(manifest_dir);
+    if let Some(source) = &git_source {
+        for name in ["HEAD", "index", "packed-refs"] {
+            let watched = source.git_dir.join(name);
+            if watched.exists() {
+                println!("cargo:rerun-if-changed={}", watched.display());
+            }
+        }
+    }
+    if publish {
+        match &git_source {
+            Some(source) if source.dirty => {
+                println!(
+                    "cargo:warning=`CAKWE_PUBLISH` is set for a dirty tree. \
+                     Commit the tree for a clean publish build."
+                );
+            }
+            Some(_) => {}
+            None => {
+                println!(
+                    "cargo:warning=`CAKWE_PUBLISH` is set for a tree with no git source. \
+                     Build from a git checkout for a clean publish build."
+                );
+            }
+        }
+    }
+    let source = if publish {
+        source_version::BuildSource::Published
+    } else if let Some(source) = git_source {
+        if source.dirty {
+            source_version::BuildSource::DirtyGit {
+                commit: source.commit,
+            }
+        } else {
+            source_version::BuildSource::CleanGit {
+                commit: source.commit,
+            }
+        }
+    } else {
+        source_version::BuildSource::NoGit
+    };
+    let version = source_version::format_version(env!("CARGO_PKG_VERSION"), &source);
+    println!("cargo:rustc-env=CAKWE_VERSION={version}");
+}
+
+/// Check the git source of `manifest_dir`.
+///
+/// The function discovers the repository at `manifest_dir`.
+/// The function reads the head commit from the repository.
+/// The function checks each path status in the work tree.
+/// The function returns `None` on each probe failure.
+/// A failure covers a tree with no git repository.
+/// A failure covers a tree with no commit.
+/// A failure covers a short commit text under seven characters.
+/// A failure covers a commit text with a non-hex character.
+/// A failure covers a status read failure.
+fn check_git_source(manifest_dir: &Path) -> Option<GitSource> {
+    let repository = git2::Repository::discover(manifest_dir).ok()?;
+    let head = repository.head().ok()?;
+    let commit_text = head.peel_to_commit().ok()?.id().to_string();
+    let commit = prefix_text(&commit_text, 7);
+    if commit.len() < 7
+        || !commit
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true);
+    let statuses = repository.statuses(Some(&mut options)).ok()?;
+    Some(GitSource {
+        commit,
+        dirty: !statuses.is_empty(),
+        git_dir: repository.path().to_path_buf(),
+    })
 }
 
 /// Write the embedded payload data and the generated manifest.

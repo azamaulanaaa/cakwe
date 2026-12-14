@@ -282,7 +282,7 @@ fn version_subcommand_prints_the_long_block() -> TestResult {
     assert!(output.status.success(), "stderr: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    let expected_first = format!("cakwe {}", env!("CARGO_PKG_VERSION"));
+    let expected_first = format!("cakwe {}", env!("CAKWE_VERSION"));
     assert_eq!(lines.first(), Some(&expected_first.as_str()));
     let expected_last = format!(
         "host platform: {}/{}",

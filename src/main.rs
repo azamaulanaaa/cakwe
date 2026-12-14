@@ -11,6 +11,8 @@ mod payload;
 mod progress;
 mod remote;
 mod server;
+#[cfg(test)]
+mod source_version;
 mod table;
 mod version;
 #[cfg(test)]
@@ -39,8 +41,9 @@ fn main() -> ExitCode {
     }
 
     // Clap handles `-V` and `--version` here and exits before
-    // logging, payload preparation, or dispatch. The `version`
-    // subcommand prints the detailed payload block in `dispatch`.
+    // logging, payload preparation, or dispatch. Those flags print
+    // the plain clap version. The `version` subcommand prints the
+    // source-aware version and the detailed payload block in `dispatch`.
     let cli = <Cli as clap::Parser>::parse();
     let mode = if matches!(cli.command, Command::Serve(_)) {
         logging::LogMode::Server

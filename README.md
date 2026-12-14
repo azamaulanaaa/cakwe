@@ -327,7 +327,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 | config check FILE | Check a configuration file and run no job (- reads stdin) |
 | config fmt [--check] FILE... | Format configuration files in place (- writes formatted text to standard output) |
 | serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE] | Start the job server (default 127.0.0.1:50051) |
-| version | Print this binary's version and embedded payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance; with --server, also print the server block. The -V and --version flags print only the clap default version (`cakwe <version>`) |
+| version | Print this binary's version and embedded payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance. With `--server`, also print the server block. The `-V` and `--version` flags print only the plain clap version (`cakwe <version>`). The `version` command and the server block print the source-aware version. See **Version suffix** below. |
 | completions SHELL | Print a shell completion script for SHELL to standard output |
 
 **Options for ad-hoc run:**
@@ -462,6 +462,20 @@ rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 # On the x86_64 Linux reference host: plain cargo, native target
 cargo build --release --target x86_64-unknown-linux-gnu
 ```
+
+**Version suffix:**
+
+- A normal build adds a source suffix to the version in `cakwe version` and in the server block.
+- A clean git build adds `+git.<short commit>`.
+- A dirty git build adds `.dirty` after the commit.
+- A build with no git source adds `+nogit`.
+- Set `CAKWE_PUBLISH=1` for a publish build.
+- A publish build prints the plain version in the `version` command and in the server block.
+- The `-V` and `--version` flags print the plain version always.
+- An edit with no git command can leave a stale suffix.
+- Commit the tree to refresh the suffix.
+- Stage the tree with `git add` to refresh the suffix.
+- Run `touch build.rs` to refresh the suffix.
 
 **Embedded payloads:**
 
