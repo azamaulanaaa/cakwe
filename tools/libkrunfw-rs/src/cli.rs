@@ -9,6 +9,15 @@
 //! The driver installs the prebuilt library and stops.
 //! The driver reuses a built library in the output directory.
 //! The driver builds from source only when no usable library exists.
+//!
+//! Progress print lines from stamped build modules live in this module by design.
+//! The stage stamp inputs exclude this file.
+//! A print wording change here keeps every stage stamp.
+//! Build modules call the print helpers in this module.
+//!
+//! Error texts stay with the owner error type.
+//! Change error texts in stamped files in one batch only.
+//!
 //! Everything else comes from the environment.
 //! The environment holds `JOBS`, `FORCE`, `LIBKRUNFW_DIR`,
 //! `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
@@ -212,6 +221,55 @@ pub fn spec_text(target: Target, config: &Config) -> String {
 /// Print the specification of one target.
 pub fn print_spec(target: Target, config: &Config) {
     print!("{}", spec_text(target, config));
+}
+
+/// Print the cached kernel reuse line.
+///
+/// The line names the cached kernel image path.
+pub fn print_cached_kernel(kernel_artifact: &Path) {
+    println!(
+        "The build reuses the cached kernel image: {}",
+        kernel_artifact.display()
+    );
+}
+
+/// Print the cached bundle reuse line.
+///
+/// The line names the cached bundle blob path.
+pub fn print_cached_bundle(blob: &Path) {
+    println!("The build reuses the cached bundle: {}", blob.display());
+}
+
+/// Print the cached library lines.
+///
+/// The first line names the cached library path.
+/// The second line gives the `CAKWE_LIBKRUNFW_BIN` setting for the library.
+pub fn print_cached_library(library: &Path) {
+    println!("The build reuses the cached library: {}", library.display());
+    print_embed_hint(library);
+}
+
+/// Print the built library lines.
+///
+/// The first line names the built library path.
+/// The second line gives the `CAKWE_LIBKRUNFW_BIN` setting for the library.
+pub fn print_built_library(library: &Path) {
+    println!("The build made the library: {}", library.display());
+    print_embed_hint(library);
+}
+
+/// Print the bundled report line.
+///
+/// The line starts with the bundled marker.
+pub fn print_bundled(report_line: &str) {
+    println!("bundled {report_line}");
+}
+
+/// Print the embed hint line for one library.
+///
+/// The line names the `CAKWE_LIBKRUNFW_BIN` setting.
+fn print_embed_hint(library: &Path) {
+    println!("Set CAKWE_LIBKRUNFW_BIN={} to embed it.", library.display());
 }
 
 #[cfg(test)]

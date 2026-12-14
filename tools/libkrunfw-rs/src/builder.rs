@@ -7,7 +7,7 @@
 
 use crate::abi_link::{lib_stamp_parts, link_libkrunfw};
 use crate::bundle::BundlerBuilder;
-use crate::cli::CliError;
+use crate::cli::{CliError, print_built_library, print_cached_kernel, print_cached_library};
 use crate::config::{Config, KernelConfig, Versions};
 use crate::error::DriverError;
 use crate::fsutil::{Stage, stage_stamp};
@@ -283,10 +283,7 @@ impl Driver {
 
         let artifact_sha = match kernel_cached {
             Some(sha) => {
-                println!(
-                    "The build reuses the cached kernel image: {}",
-                    kernel_artifact.display()
-                );
+                print_cached_kernel(&kernel_artifact);
                 kernel_builder.check_expected_kernel_image(&sha)?;
                 kernel_builder.ensure_kernel_version(&kernel_version_path)?;
                 sha
@@ -335,14 +332,7 @@ impl Driver {
         )?;
 
         if lib_is_cached(self.rebuild, &stamp_path, &lib_stamp, lib_path) {
-            println!(
-                "The build reuses the cached library: {}",
-                lib_path.display()
-            );
-            println!(
-                "Set CAKWE_LIBKRUNFW_BIN={} to embed it.",
-                lib_path.display()
-            );
+            print_cached_library(lib_path);
             return Ok(lib_path_buf);
         }
 
@@ -356,8 +346,7 @@ impl Driver {
         )?;
 
         write_atomic(&stamp_path, lib_stamp.as_bytes())?;
-        println!("The build made the library: {}", linked.display());
-        println!("Set CAKWE_LIBKRUNFW_BIN={} to embed it.", linked.display());
+        print_built_library(&linked);
         Ok(linked)
     }
 }

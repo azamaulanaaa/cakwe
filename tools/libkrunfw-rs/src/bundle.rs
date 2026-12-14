@@ -12,6 +12,7 @@
 //! Windows guests use 4 KiB pages.
 
 use crate::builder::Rebuild;
+use crate::cli::{print_bundled, print_cached_bundle};
 use crate::fsutil::{Stage, stage_stamp};
 use crate::target::Target;
 use crate::{DriverError, MAX_BUNDLE_INPUT_BYTES};
@@ -376,7 +377,7 @@ impl Bundler {
                 .is_ok_and(|actual| stamp_second_line_matches(&bundle_stamp_path, &actual));
 
         if bundle_cached {
-            println!("The build reuses the cached bundle: {}", blob.display());
+            print_cached_bundle(&blob);
             return Ok(bundle_stamp);
         }
 
@@ -397,7 +398,7 @@ impl Bundler {
         let output = self.bundle(&data)?;
         write_atomic(&blob, &output.blob)?;
         write_atomic(&meta, output.meta_text().as_bytes())?;
-        println!("bundled {}", output.report_line());
+        print_bundled(&output.report_line());
 
         let blob_sha = sha256_file_hex(&blob)?;
         write_stamp_atomic(&bundle_stamp_path, &format!("{bundle_stamp}\n{blob_sha}\n"))?;
