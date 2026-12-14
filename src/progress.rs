@@ -15,6 +15,8 @@
 //! each layer label sits in the same column on each layer line.
 //! The animated bars use the `indicatif` crate. The library computes
 //! the bar width. Plain lines keep the cakwe form.
+//! With an active bar, a force line suspends the bars around the write.
+//! A force line writes straight to standard error with no active bar.
 //!
 //! The lines use ASCII only. The sink must not panic.
 //! A write error drops the line and does not stop the work.
@@ -813,7 +815,7 @@ impl TerminalProgress {
     /// Create a renderer with one mode. Tests use this constructor.
     ///
     /// Animated mode uses a hidden draw target. Tests assert bar
-    /// state and finish messages. Tests assert no terminal bytes.
+    /// state and captured lines. Tests do not assert terminal bytes.
     #[cfg(test)]
     pub(crate) fn with_mode(mode: Mode, verbose: bool) -> Self {
         Self::with_draw_target(mode, verbose, ProgressDrawTarget::hidden())
@@ -833,10 +835,20 @@ impl TerminalProgress {
         self.multi.clone()
     }
 
+    /// Return `true` when one bar is active.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
+    )]
+    pub(crate) fn has_active_bars(&self) -> bool {
+        let state = self.state.lock().expect("progress state lock poisoned");
+        !state.bars.is_empty()
+    }
+
     /// Return `true` when a queued wait is active.
     #[expect(
         clippy::expect_used,
-        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
     )]
     pub(crate) fn queued_active(&self) -> bool {
         let state = self.state.lock().expect("progress state lock poisoned");
@@ -850,7 +862,7 @@ impl TerminalProgress {
     /// A notice after the finish call does nothing.
     #[expect(
         clippy::expect_used,
-        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
     )]
     pub(crate) fn note_queued(&self, reason: &str, position: Option<u32>) {
         let _terminal = self.terminal_lock.lock();
@@ -881,7 +893,7 @@ impl TerminalProgress {
     /// Return `false` after the finish call.
     #[expect(
         clippy::expect_used,
-        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
     )]
     pub(crate) fn tick_queued(&self) -> bool {
         let _terminal = self.terminal_lock.lock();
@@ -899,7 +911,7 @@ impl TerminalProgress {
     /// final line only when a wait was active. Later calls do nothing.
     #[expect(
         clippy::expect_used,
-        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
     )]
     pub(crate) fn finish_queued(&self) {
         let _terminal = self.terminal_lock.lock();
@@ -915,7 +927,7 @@ impl TerminalProgress {
             bar.finish_and_clear();
         }
         let line = format_queued_final_line(&queued.reason, queued.started.elapsed());
-        self.write_line(&line);
+        self.write_line_held(&line, &state);
     }
 
     /// Render the active queued line. The caller holds both locks.
@@ -937,7 +949,7 @@ impl TerminalProgress {
             .last_plain
             .is_none_or(|last| now.duration_since(last) >= QUEUED_PLAIN_INTERVAL);
         if due {
-            self.write_line(&line);
+            self.write_line_held(&line, state);
             if let Some(queued) = &mut state.queued {
                 queued.last_plain = Some(now);
             }
@@ -967,6 +979,7 @@ impl TerminalProgress {
     /// The line shows in each mode. The line is not progress. Step
     /// lines, report lines, warnings, and errors use this call.
     /// An active bar suspends for the line. The bars draw again after.
+    /// With no active bar the line writes straight to standard error.
     pub(crate) fn print_line(&self, line: &str) {
         let _terminal = self.terminal_lock.lock();
         self.write_line(line);
@@ -999,19 +1012,42 @@ impl TerminalProgress {
     }
 
     /// Write one line. The caller holds the terminal lock.
+    ///
+    /// The caller does not hold the state lock.
+    /// The call takes the state lock to test for active bars.
     fn write_line(&self, line: &str) {
+        self.route_line(line, self.has_active_bars());
+    }
+
+    /// Write one line with the state lock held.
+    ///
+    /// The caller holds the terminal lock and the state lock.
+    fn write_line_held(&self, line: &str, state: &State) {
+        self.route_line(line, !state.bars.is_empty());
+    }
+
+    /// Route one line by the active bar state. The caller holds the terminal lock.
+    ///
+    /// An active bar suspends for the line. The bars draw again after.
+    /// With no active bar the line writes straight to standard error.
+    /// The suspended write does not pass through indicatif line counting.
+    /// A long line in a suspended write wraps with no miscounted erasure.
+    fn route_line(&self, line: &str, bars_active: bool) {
         #[cfg(test)]
         self.capture_push(line.to_owned());
-        match &self.multi {
-            Some(multi) => {
-                let _ = multi.println(line);
+        match (&self.multi, line_route(self.multi.is_some(), bars_active)) {
+            (Some(multi), LineRoute::Suspend) => {
+                multi.suspend(|| Self::write_line_to_stderr(line));
             }
-            None => {
-                let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(stderr, "{line}");
-                let _ = stderr.flush();
-            }
+            _ => Self::write_line_to_stderr(line),
         }
+    }
+
+    /// Write one line straight to standard error.
+    fn write_line_to_stderr(line: &str) {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "{line}");
+        let _ = stderr.flush();
     }
 
     /// Clear each active bar. Call this before a result line prints.
@@ -1021,7 +1057,7 @@ impl TerminalProgress {
     /// line starts on a clean line. Transient bars clear at once.
     #[expect(
         clippy::expect_used,
-        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
     )]
     pub(crate) fn finish(&self) {
         let _terminal = self.terminal_lock.lock();
@@ -1109,16 +1145,10 @@ impl TerminalProgress {
             && let Some(key) = finished_bar_key(progress)
             && let Some(bar) = state.bars.remove(&key)
         {
-            #[cfg(test)]
-            self.capture_push(lines[0].clone());
-            bar.finish_with_message(lines[0].clone());
-            for line in &lines[1..] {
-                self.write_line(line);
-            }
-            return;
+            bar.finish_and_clear();
         }
         for line in &lines {
-            self.write_line(line);
+            self.write_line_held(line, state);
         }
     }
 
@@ -1175,7 +1205,7 @@ impl TerminalProgress {
     /// Render one progress value. The call takes the terminal lock.
     #[expect(
         clippy::expect_used,
-        reason = "lock poisoning is fatal; resuming on poisoned progress state can corrupt the render"
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
     )]
     pub(crate) fn report_progress(&self, progress: &UiProgress) {
         let _terminal = self.terminal_lock.lock();
@@ -1315,6 +1345,30 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             *total_bytes,
         )),
         _ => None,
+    }
+}
+
+/// The route for one line write.
+///
+/// A suspended write erases the bars first.
+/// A direct write goes straight to standard error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineRoute {
+    /// Suspend the active bars around the write.
+    Suspend,
+    /// Write straight to standard error.
+    Direct,
+}
+
+/// Return the route for one line write.
+///
+/// A route suspends only with a bar collection and an active bar.
+/// Each other case writes direct.
+fn line_route(multi_present: bool, bars_active: bool) -> LineRoute {
+    if multi_present && bars_active {
+        LineRoute::Suspend
+    } else {
+        LineRoute::Direct
     }
 }
 
@@ -1798,10 +1852,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        BarKey, Mode, State, UiProgress, display_reference, event_lines, format_byte_values,
-        format_queued_elapsed, format_queued_final_line, format_queued_line, layer_count_noun,
-        layer_line, percent, pinned_lines, progress_value, pull_finished_status, repository,
-        select_mode, short_digest, snapshot_progress_line,
+        BarKey, LineRoute, Mode, State, UiProgress, display_reference, event_lines,
+        format_byte_values, format_queued_elapsed, format_queued_final_line, format_queued_line,
+        layer_count_noun, layer_line, line_route, percent, pinned_lines, progress_value,
+        pull_finished_status, repository, select_mode, short_digest, snapshot_progress_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1821,6 +1875,30 @@ mod tests {
             Ok(state) => state.bars.len(),
             Err(_) => 0,
         }
+    }
+
+    #[test]
+    fn line_route_suspends_only_with_active_bars_on_a_bar_collection() {
+        assert_eq!(
+            line_route(true, true),
+            LineRoute::Suspend,
+            "multi present and bars active"
+        );
+        assert_eq!(
+            line_route(true, false),
+            LineRoute::Direct,
+            "multi present and no active bar"
+        );
+        assert_eq!(
+            line_route(false, true),
+            LineRoute::Direct,
+            "no multi and bars active"
+        );
+        assert_eq!(
+            line_route(false, false),
+            LineRoute::Direct,
+            "no multi and no active bar"
+        );
     }
 
     #[test]
@@ -2447,7 +2525,7 @@ mod tests {
     }
 
     #[test]
-    fn a_download_finish_clears_the_bar_and_pins_the_complete_line() {
+    fn a_download_finish_clears_the_bar_and_prints_the_complete_line() {
         let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
         renderer.report_progress(&UiProgress::LayerDownloadStarted {
             index: 0,
@@ -2466,7 +2544,7 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [layer_line(LAYER, "download complete (10B)")],
-            "the finished bar must carry the pinned line"
+            "the finish must print the complete line"
         );
     }
 
@@ -2488,7 +2566,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_download_bar_takes_the_pinned_message() {
+    fn a_finished_download_bar_prints_the_complete_line() {
         let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
         renderer.report_progress(&UiProgress::LayerDownloadProgress {
             index: 0,
@@ -2512,7 +2590,7 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [layer_line(LAYER, "download complete (10B)")],
-            "the finished bar must carry the pinned line"
+            "the finish must print the complete line"
         );
     }
 
@@ -2541,6 +2619,91 @@ mod tests {
             renderer.captured_lines().is_empty(),
             "a transient stage must pin no line"
         );
+    }
+
+    #[test]
+    fn has_active_bars_tracks_the_bar_lifecycle() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        assert!(
+            !renderer.has_active_bars(),
+            "a new renderer has no active bar"
+        );
+        renderer.report_progress(&UiProgress::LayerDownloadStarted {
+            index: 0,
+            total: 1,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+        });
+        assert!(
+            renderer.has_active_bars(),
+            "a started download has an active bar"
+        );
+        renderer.finish();
+        assert!(!renderer.has_active_bars(), "finish clears the active bar");
+    }
+
+    #[test]
+    fn a_force_line_prints_once_with_no_active_bar() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        assert!(
+            !renderer.has_active_bars(),
+            "the force line starts with no active bar"
+        );
+        renderer.print_line("[cakwe] step 1 (build): exit code 0");
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] step 1 (build): exit code 0"],
+            "the force line must print once"
+        );
+    }
+
+    #[test]
+    fn finished_download_lines_print_in_event_order() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::LayerDownloadStarted {
+            index: 0,
+            total: 2,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+        });
+        renderer.report_progress(&UiProgress::LayerDownloadStarted {
+            index: 1,
+            total: 2,
+            digest: AGENT.to_owned(),
+            size_bytes: 20,
+        });
+        assert!(
+            renderer.has_active_bars(),
+            "two started downloads keep bars active"
+        );
+        renderer.report_progress(&UiProgress::LayerDownloaded {
+            index: 0,
+            total: 2,
+            digest: LAYER.to_owned(),
+            size_bytes: 10,
+            elapsed_ms: 0,
+        });
+        assert_eq!(
+            renderer.captured_lines(),
+            [layer_line(LAYER, "download complete (10B)")],
+            "the first finish must print first"
+        );
+        renderer.report_progress(&UiProgress::LayerDownloaded {
+            index: 1,
+            total: 2,
+            digest: AGENT.to_owned(),
+            size_bytes: 20,
+            elapsed_ms: 0,
+        });
+        assert_eq!(
+            renderer.captured_lines(),
+            [
+                layer_line(LAYER, "download complete (10B)"),
+                layer_line(AGENT, "download complete (20B)"),
+            ],
+            "finished lines must keep event order"
+        );
+        assert_eq!(bar_count(&renderer), 0, "both finishes clear both bars");
     }
 
     #[test]
@@ -2891,7 +3054,7 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             ["[cakwe] export: exported 2.00KiB"],
-            "the finished bar must carry the pinned line"
+            "the finish must print the complete line"
         );
     }
 
@@ -2933,7 +3096,7 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             ["[cakwe] snapshot /data: copied 2.00KiB"],
-            "the finished bar must carry the pinned line"
+            "the finish must print the complete line"
         );
     }
 }
