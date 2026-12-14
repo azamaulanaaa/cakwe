@@ -6,6 +6,16 @@
 //! UI layer renders each app line. Each app line starts with the
 //! `[cakwe]` prefix. Guest lines have no prefix.
 //!
+//! Guest bytes pass through the stripper before display.
+//! The stripper strips ANSI escape sequences from guest bytes.
+//! The stripper keeps parser state between chunks.
+//! One escape sequence can split across two chunks.
+//!
+//! The stripper drops control bytes other than line feeds.
+//! The display can change invalid UTF-8 guest bytes.
+//! Captured guest bytes stay exact in the result values.
+//! Only the display path strips bytes.
+//!
 //! Each step prints as one block, in this order:
 //!
 //! 1. The header line `[cakwe] step N (label)`.
@@ -63,6 +73,7 @@ pub(crate) struct StepOutput<'a> {
 /// A stateful printer for guest step output.
 ///
 /// The printer writes guest bytes to standard output as chunks arrive.
+/// The stripper strips escape sequences from guest bytes before display.
 /// The printer emits the block header when the step starts.
 /// The printer emits the end events at the finish of a step.
 /// The client UI layer renders each event as an app line.
@@ -78,8 +89,11 @@ pub(crate) struct StepPrinter<W: Write = std::io::Stdout> {
     bars: Option<MultiProgress>,
     /// The span parent for each emitted event.
     parent: Option<Span>,
-    /// The writer for guest bytes on standard output.
-    writer: W,
+    /// The stripper for guest bytes on standard output.
+    ///
+    /// The stripper strips ANSI escape sequences before display.
+    /// Captured guest bytes stay exact in the result values.
+    writer: strip_ansi_escapes::Writer<W>,
     /// The writer is a terminal. A terminal gets a completed line.
     terminal: bool,
     /// The one-based step position of the active step.
@@ -106,7 +120,7 @@ impl StepPrinter<std::io::Stdout> {
             bars,
             parent: None,
             terminal: std::io::stdout().is_terminal(),
-            writer: std::io::stdout(),
+            writer: strip_ansi_escapes::Writer::new(std::io::stdout()),
             current_index: None,
             header_printed: false,
             stderr_header_printed: false,
@@ -243,8 +257,7 @@ impl<W: Write> StepPrinter<W> {
     /// Write one guest byte block to standard output.
     ///
     /// Animated bars suspend around the write. The caller holds the
-    /// terminal lock. A terminal ends the line for a block with no
-    /// trailing newline. A pipe keeps guest bytes exact.
+    /// terminal lock. The stripper strips escape sequences from the bytes.
     fn write_guest(&mut self, bytes: &[u8]) -> Result<()> {
         let bars = self.bars.clone();
         let writer = &mut self.writer;
@@ -275,7 +288,7 @@ impl<W: Write> StepPrinter<W> {
 
     /// End the line when the guest bytes lack a trailing newline.
     ///
-    /// A pipe keeps guest bytes exact. Only a terminal gets the newline.
+    /// Only a terminal gets the added newline.
     fn complete_line(&mut self, last: Option<u8>) -> Result<()> {
         let lock = self.terminal_lock.clone();
         let _terminal = lock.lock();
@@ -337,7 +350,7 @@ mod tests {
             terminal_lock,
             bars: None,
             parent: None,
-            writer: Vec::new(),
+            writer: strip_ansi_escapes::Writer::new(Vec::new()),
             terminal: false,
             current_index: None,
             header_printed: false,
@@ -349,7 +362,14 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer.clone()));
         let result = tracing::subscriber::with_default(subscriber, || action(&mut printer));
         result?;
-        Ok((printer.writer, renderer.captured_lines()))
+        let writer = match printer.writer.into_inner() {
+            Ok(writer) => writer,
+            Err(error) => error
+                .into_inner()
+                .into_inner()
+                .map_err(std::io::Error::from)?,
+        };
+        Ok((writer, renderer.captured_lines()))
     }
 
     /// Build a finished step value for `index`.
@@ -539,6 +559,41 @@ mod tests {
                 "[cakwe] step 2 (two): exit code 0",
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn escapes_in_a_chunk_never_reach_the_display() -> Result<()> {
+        let escaped: &[u8] =
+            b"\x1b[1;31mred\x1b[0m \x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\ plain\n";
+        let (writer, _lines) = run_with_printer(|printer| {
+            printer.chunk(1, "build", OutputStream::Stdout, escaped)?;
+            printer.finish(finished(1, "build", escaped, b""))
+        })?;
+
+        assert_eq!(writer, b"red link plain\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_escape_sequence_does_not_reach_the_display() -> Result<()> {
+        let (writer, _lines) = run_with_printer(|printer| {
+            printer.chunk(1, "build", OutputStream::Stdout, b"start \x1b[1;3")?;
+            printer.chunk(1, "build", OutputStream::Stdout, b"1mhot\x1b[0m end\n")?;
+            printer.finish(finished(1, "build", b"", b""))
+        })?;
+
+        assert_eq!(writer, b"start hot end\n");
+        Ok(())
+    }
+
+    #[test]
+    fn finish_block_escapes_do_not_reach_the_display() -> Result<()> {
+        let escaped: &[u8] = b"\x1b[2Kclean\r\n\x1b[31merr\x1b[m\n";
+        let (writer, _lines) =
+            run_with_printer(|printer| printer.finish(finished(1, "build", escaped, b"")))?;
+
+        assert_eq!(writer, b"clean\nerr\n");
         Ok(())
     }
 }

@@ -312,6 +312,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 **Output:**
 
 - Progress and app lines go to standard error. Guest output and result lines stay on standard output.
+- The display strips ANSI escape sequences from guest output. The display drops control bytes other than line feeds. Captured guest bytes stay exact.
 - --verbose shows cached layers and disk details.
 - RUST_LOG filters diagnostics (client default: warn).
 
