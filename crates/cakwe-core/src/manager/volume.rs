@@ -184,12 +184,15 @@ pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The agent creates the directory when it is missing. Volumes and
 /// snapshots share this mount mechanics. The command always mounts
-/// read-write.
-pub(crate) fn mount_agent_step(device: &str, path: &str) -> Step {
+/// read-write. A fresh mount wipes the volume contents after the mount.
+pub(crate) fn mount_agent_step(device: &str, path: &str, fresh: bool) -> Step {
     let mut step = Step::new(AGENT);
     step = step.arg("mount");
     step = step.arg(device);
     step = step.arg(path);
+    if fresh {
+        step = step.arg("--fresh");
+    }
     step = step.timeout(TOOL_TIMEOUT);
     step
 }
@@ -207,7 +210,7 @@ pub(crate) fn unmount_agent_step(path: &str) -> Step {
 ///
 /// The agent creates the directory when it is missing.
 pub(crate) fn mount_step(volume: &AttachedVolume, mount: &VolumeMount) -> Step {
-    mount_agent_step(&volume.device(), &mount.path)
+    mount_agent_step(&volume.device(), &mount.path, mount.fresh)
 }
 
 /// Build the guest command that unmounts `mount.path`.
@@ -324,6 +327,22 @@ mod tests {
 
         assert!(VolumeLock::acquire(root.path(), &name).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn mount_agent_step_adds_fresh_only_when_requested() {
+        let fresh_step = mount_agent_step("/dev/vdb", "/data", true);
+        assert_eq!(
+            fresh_step.args,
+            ["mount", "/dev/vdb", "/data", "--fresh"],
+            "a fresh mount passes the wipe flag"
+        );
+        let plain_step = mount_agent_step("/dev/vdb", "/data", false);
+        assert_eq!(
+            plain_step.args,
+            ["mount", "/dev/vdb", "/data"],
+            "a plain mount passes no wipe flag"
+        );
     }
 }
 

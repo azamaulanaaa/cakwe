@@ -7,7 +7,7 @@
 //!
 //! The manager invokes the agent at `/.cakwe/agent` with one subcommand:
 //!
-//! - `mount <device> <path>` creates `path` and mounts `device` on it
+//! - `mount <device> <path> [--fresh]` creates `path` and mounts `device` on it. With `--fresh`, the agent wipes the mount point contents after the mount.
 //! - `umount <path>` unmounts `path`
 //! - `compose-root --lower <device>…` merges the lower disks under the
 //!   current root with overlayfs and pivots to the merged root
@@ -23,6 +23,7 @@
 use std::ffi::CString;
 use std::io::Write;
 use std::net::IpAddr;
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -57,6 +58,9 @@ enum Command {
         /// Mount the filesystem read-only.
         #[arg(long)]
         read_only: bool,
+        /// Wipe the mount point contents after the mount.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Unmount the mount point.
     Umount {
@@ -130,7 +134,8 @@ fn main() -> ExitCode {
             device,
             path,
             read_only,
-        } => mount_volume(&device, &path, read_only),
+            fresh,
+        } => mount_volume(&device, &path, read_only, fresh),
         Command::Umount { path } => unmount_volume(&path),
         Command::ComposeRoot { lowers } => compose_root(&lowers),
         Command::Idle => return idle(),
@@ -159,21 +164,55 @@ fn main() -> ExitCode {
 
 /// Create `path` when it is missing and mount `device` on it.
 ///
+/// A fresh mount wipes the directory contents after the mount.
 /// The mount refuses setuid binaries and device nodes. It still permits
 /// execution, because build caches hold programs such as
 /// `node_modules/.bin/tsc`.
-fn mount_volume(device: &str, path: &str, read_only: bool) -> std::io::Result<()> {
+fn mount_volume(device: &str, path: &str, read_only: bool, fresh: bool) -> std::io::Result<()> {
+    if fresh && read_only {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a fresh mount cannot be read-only",
+        ));
+    }
     std::fs::create_dir_all(path)?;
 
     let device = cstring(device)?;
-    let path = cstring(path)?;
+    let path_c = cstring(path)?;
 
     let mut flags = MountFlags::NOSUID | MountFlags::NODEV;
     if read_only {
         flags |= MountFlags::RDONLY;
     }
 
-    mount(&device, &path, c"ext4", flags, c"").map_err(std::io::Error::from)
+    mount(&device, &path_c, c"ext4", flags, c"").map_err(std::io::Error::from)?;
+    if fresh {
+        wipe_directory_contents(Path::new(path))?;
+    }
+    Ok(())
+}
+
+/// Wipe each entry inside `path`. The function keeps `path` itself.
+///
+/// The function does not follow symlinks. A symlink entry removes the link itself.
+fn wipe_directory_contents(path: &Path) -> std::io::Result<()> {
+    let mut directories = Vec::new();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            directories.push(entry.path());
+        } else {
+            files.push(entry.path());
+        }
+    }
+    for directory in directories {
+        std::fs::remove_dir_all(directory)?;
+    }
+    for file in files {
+        std::fs::remove_file(file)?;
+    }
+    Ok(())
 }
 
 /// Unmount `path`.
@@ -1064,9 +1103,10 @@ fn cstring(text: &str) -> std::io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, dns_servers_from_env, escape_hex, mount_from_fields, parse_cgroup_cpu_usage,
-        parse_cgroup_io, parse_cpu_stat, parse_disk_stats, parse_mem_available, parse_net_dev,
-        reset_peak_files, valid_target, write_resolv_conf_at,
+        Cli, Command, dns_servers_from_env, escape_hex, mount_from_fields, mount_volume,
+        parse_cgroup_cpu_usage, parse_cgroup_io, parse_cpu_stat, parse_disk_stats,
+        parse_mem_available, parse_net_dev, reset_peak_files, valid_target,
+        wipe_directory_contents, write_resolv_conf_at,
     };
     use clap::Parser;
 
@@ -1079,6 +1119,7 @@ mod tests {
                 device: "/dev/vdb".to_owned(),
                 path: "/cache".to_owned(),
                 read_only: false,
+                fresh: false,
             }
         );
         Ok(())
@@ -1094,9 +1135,34 @@ mod tests {
                 device: "/dev/vdb".to_owned(),
                 path: "/data".to_owned(),
                 read_only: true,
+                fresh: false,
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn parses_a_fresh_mount() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe-agent", "mount", "/dev/vdb", "/data", "--fresh"])?;
+        assert_eq!(
+            cli.command,
+            Command::Mount {
+                device: "/dev/vdb".to_owned(),
+                path: "/data".to_owned(),
+                read_only: false,
+                fresh: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_fresh_read_only_mount_is_rejected() {
+        let result = mount_volume("/dev/vdb", "/tmp/cakwe-agent-fresh-read-only", true, true);
+        assert!(
+            matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::InvalidInput),
+            "a fresh read-only mount must fail: {result:?}"
+        );
     }
 
     #[test]
@@ -1166,13 +1232,48 @@ mod tests {
         Ok(())
     }
 
-    fn peak_test_dir(label: &str) -> std::path::PathBuf {
+    #[test]
+    #[cfg(unix)]
+    fn wipe_directory_contents_removes_entries_without_following_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mount = test_dir("clear-mount");
+        let outside = test_dir("clear-outside");
+        let _ = std::fs::remove_dir_all(&mount);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(mount.join("sub"))?;
+        std::fs::write(mount.join("file.txt"), b"data")?;
+        std::fs::write(mount.join("sub/nested.txt"), b"nested")?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(outside.join("keeper.txt"), b"keep")?;
+        std::os::unix::fs::symlink(outside.join("keeper.txt"), mount.join("link-file"))?;
+        std::os::unix::fs::symlink(&outside, mount.join("link-dir"))?;
+        std::os::unix::fs::symlink(&outside, mount.join("sub/link-dir"))?;
+
+        wipe_directory_contents(&mount)?;
+
+        assert!(mount.exists(), "the mount point stays");
+        assert_eq!(
+            std::fs::read_dir(&mount)?.count(),
+            0,
+            "all entries are removed"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("keeper.txt"))?,
+            b"keep",
+            "the symlink target stays intact"
+        );
+        let _ = std::fs::remove_dir_all(&mount);
+        let _ = std::fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    fn test_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("cakwe-agent-{label}-{}", std::process::id()))
     }
 
     #[test]
     fn reset_peaks_writes_zero_to_existing_files() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = peak_test_dir("reset");
+        let directory = test_dir("reset");
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
         std::fs::write(directory.join("memory.peak"), "4096")?;
@@ -1186,7 +1287,7 @@ mod tests {
 
     #[test]
     fn reset_peaks_ignores_missing_files() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = peak_test_dir("reset-missing");
+        let directory = test_dir("reset-missing");
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
 
@@ -1323,7 +1424,7 @@ mod tests {
 
     #[test]
     fn resolv_conf_writes_only_when_empty() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = peak_test_dir("resolv");
+        let directory = test_dir("resolv");
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
         let servers = dns_servers_from_env("100.96.0.1,8.8.8.8");

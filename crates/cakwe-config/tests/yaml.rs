@@ -87,6 +87,7 @@ steps:
       - name: cargo-cache
         path: /root/.cargo/registry
         size: "512MiB"
+        fresh: true
   - name: lint
     cmd: ["cargo", "clippy", "--", "-D", "warnings"]
 "#;
@@ -130,6 +131,7 @@ steps:
         assert_eq!(volumes[0].name, "job-cache");
         assert_eq!(volumes[0].path, "/job-cache");
         assert_eq!(volumes[0].size, Some(2 * 1024 * 1024 * 1024));
+        assert!(!volumes[0].fresh, "the job volume keeps its contents");
 
         assert_eq!(steps.len(), 2);
         let test = &steps[0];
@@ -147,6 +149,7 @@ steps:
         assert_eq!(test.volumes[0].name, "cargo-cache");
         assert_eq!(test.volumes[0].path, "/root/.cargo/registry");
         assert_eq!(test.volumes[0].size, Some(512 * 1024 * 1024));
+        assert!(test.volumes[0].fresh, "the step volume wipes at mount");
 
         // The job layer stays on the job. The lint step gets no copied
         // variables from the test step.

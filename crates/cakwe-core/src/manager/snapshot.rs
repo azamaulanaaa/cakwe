@@ -112,7 +112,7 @@ pub(crate) fn disks(snapshots: &[AttachedSnapshot]) -> Vec<DiskAttachment> {
 /// private per-session copy. The manager discards the copy at the end
 /// of the session.
 pub(crate) fn mount_step(snapshot: &AttachedSnapshot) -> Step {
-    volume::mount_agent_step(&snapshot.device(), &snapshot.mount.path)
+    volume::mount_agent_step(&snapshot.device(), &snapshot.mount.path, false)
 }
 
 /// Build the guest command that unmounts `snapshot`.

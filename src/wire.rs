@@ -202,6 +202,7 @@ fn volume_mount_to_proto(mount: &VolumeMount) -> cakwe_proto::pb::VolumeMount {
         name: mount.volume.as_str().to_owned(),
         path: mount.path.clone(),
         size: mount.size,
+        fresh: mount.fresh,
     }
 }
 
@@ -209,7 +210,7 @@ fn volume_mount_to_proto(mount: &VolumeMount) -> cakwe_proto::pb::VolumeMount {
 fn volume_mount_from_proto(mount: cakwe_proto::pb::VolumeMount) -> Result<VolumeMount> {
     let name: VolumeName = mount.name.parse()?;
     let size = mount.size;
-    let mut mount = VolumeMount::new(name, mount.path);
+    let mut mount = VolumeMount::new(name, mount.path).fresh(mount.fresh);
     if let Some(size) = size {
         mount = mount.size(size);
     }
@@ -1012,6 +1013,7 @@ mod tests {
         sized = sized.size(cakwe_disk::MIN_IMAGE_SIZE);
         let mut inner = VolumeMount::new(volume, "/cache");
         inner = inner.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
+        inner = inner.fresh(true);
         let mut step = Step::sh("cargo test");
         step = step.env("RUSTFLAGS", "-D warnings");
         step = step.env_unset("CI");
@@ -1058,6 +1060,7 @@ mod tests {
         assert_eq!(back.volumes.len(), 1);
         assert_eq!(back.volumes[0].path, "/job-cache");
         assert_eq!(back.volumes[0].size, Some(cakwe_disk::MIN_IMAGE_SIZE));
+        assert!(!back.volumes[0].fresh, "the job volume keeps its contents");
         assert_eq!(back.resources, Resources::new(4, 4096));
         assert_eq!(back.steps.len(), 1);
         let step = &back.steps[0];
@@ -1074,6 +1077,7 @@ mod tests {
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume.as_str(), "cargo:test");
         assert_eq!(step.volumes[0].size, Some(2 * cakwe_disk::MIN_IMAGE_SIZE));
+        assert!(step.volumes[0].fresh, "the step volume wipes at mount");
         assert_eq!(step.network, Some(Network::Enabled));
         Ok(())
     }

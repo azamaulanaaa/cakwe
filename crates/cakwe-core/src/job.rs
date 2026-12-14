@@ -499,6 +499,10 @@ pub struct VolumeMount {
     /// applies when no layer sets a size. An existing volume with a
     /// different size is an error.
     pub size: Option<u64>,
+    /// Wipe the volume contents at mount time.
+    ///
+    /// The mount starts from an empty directory. The default is false.
+    pub fresh: bool,
 }
 
 impl VolumeMount {
@@ -508,6 +512,7 @@ impl VolumeMount {
             volume,
             path: path.into(),
             size: None,
+            fresh: false,
         }
     }
 
@@ -518,6 +523,15 @@ impl VolumeMount {
     /// last call wins.
     pub fn size(mut self, size: u64) -> Self {
         self.size = Some(size);
+        self
+    }
+
+    /// Request a wipe of the volume contents at mount time.
+    ///
+    /// The mount starts from an empty directory.
+    /// Without a call, the mount keeps the contents. The last call wins.
+    pub fn fresh(mut self, fresh: bool) -> Self {
+        self.fresh = fresh;
         self
     }
 }

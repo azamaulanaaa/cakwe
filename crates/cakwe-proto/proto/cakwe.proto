@@ -90,6 +90,9 @@ message VolumeMount {
   // size. An existing volume with a different size is an error. The field
   // is absent when the mount requests no size.
   optional uint64 size = 3;
+  // Wipe the volume contents at mount time. The mount starts from an
+  // empty directory. The field is false when the mount keeps contents.
+  bool fresh = 4;
 }
 
 // One directory snapshot mounted into the whole job. The snapshot id

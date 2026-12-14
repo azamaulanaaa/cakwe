@@ -569,6 +569,11 @@ pub struct VolumeMount {
     /// for a new volume.
     #[serde(default, deserialize_with = "deserialize_size")]
     pub size: Option<u64>,
+    /// Wipe the volume contents at mount time.
+    ///
+    /// The mount starts from an empty directory. The default is false.
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 /// One step in the cakwe configuration.
