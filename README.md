@@ -440,7 +440,8 @@ apt-get install -y --no-install-recommends \
 - On a Debian 13 host, run the same apt-get commands with sudo.
 - On another distribution, install the equivalents: make and gcc, bc, bison, flex, and perl, tar, and git, plus the libelf and OpenSSL development headers. The kernel build uses clang and LLD for both guest arches: install the `clang`, `lld`, and `llvm` packages. An aarch64 library link also needs `gcc-aarch64-linux-gnu` for the GCC runtime objects. A Windows x86_64 link needs `mingw-w64-x86-64-dev` for the MinGW sysroot.
 
-Then install the versioned tools. mise install provides them from mise.toml: Rust stable, cargo-deny, and clang/LLD/LLVM 19.1.7 from the conda backends (`conda:clang`, `conda:lld`, and `conda:llvmdev`).
+Then install the versioned tools. mise install provides them from mise.toml: Rust stable, cargo-deny, and clang/LLD/LLVM 19.1.7 from the conda backends (`conda:clang`, `conda:lld`, and `conda:llvm-tools`).
+`conda:llvm-tools` puts `llvm-ar` and the other `llvm-*` tools on PATH. `conda:llvmdev` does not.
 The 19.1.7 pin matches the clang version that built the guest kernel by hand.
 Newer majors are not tested with kernel 7.3.6 yet.
 On Debian, the apt packages above remain the documented alternative to the mise tools.

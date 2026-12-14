@@ -3,4 +3,4 @@
 rust = "stable"
 "conda:clang" = "19.1.7"
 "conda:lld" = "19.1.7"
-"conda:llvmdev" = "19.1.7"
+"conda:llvm-tools" = "19.1.7"
