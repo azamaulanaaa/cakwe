@@ -1,0 +1,28 @@
+schema = 1
+
+[driver]
+out = "out"
+status = "tested"
+
+[kernel]
+seed_config = "config-libkrunfw_x86_64"
+arch = "x86_64"
+cross_compile = "x86_64-linux-gnu-"
+enable = []
+disable = ["HEADERS_INSTALL"]
+
+[bundle]
+format = "elf"
+input = "vmlinux"
+page_size = 65536
+
+[link]
+target = "x86_64-linux-gnu"
+lib_name = "libkrunfw.so.6.0.0"
+soname = "libkrunfw.so.6"
+args = []
+
+[expected]
+kernel_image_sha256 = "cd893de4c11581bba40d24a78fcb4f24593f67cc913b6e4a194d0bb6e8dbd436"
+clang_version = "19.1.7"
+lld_version = "19.1.7"

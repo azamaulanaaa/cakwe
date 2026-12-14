@@ -7,9 +7,11 @@
 //! The libkrunfw source is selected in this order:
 //!
 //! 1. `CAKWE_LIBKRUNFW_BIN` names a libkrunfw shared library for the target.
-//! 2. Otherwise the build runs the Zig driver in
-//!    `tools/libkrunfw-zig` for the target. The driver builds natively
-//!    or cross-builds, from any host; no host gate applies.
+//! 2. Otherwise the build runs the Rust driver in
+//!    `tools/libkrunfw-rs` for the target, on top of the sibling
+//!    `tools/clang-rs` toolkit crate. The driver builds natively
+//!    or cross-builds from a Linux host. A macOS target builds only
+//!    natively on a macOS host.
 //! 3. Docs.rs builds embed nothing. An explicit file still wins there.
 //!
 //! The CLI also embeds the static qemu-user binary for the opposite
@@ -36,7 +38,7 @@
 //! Docs.rs builds embed none.
 //!
 //! The pinned versions and the licenses live in `versions.toml` at
-//! the workspace root. The Zig driver reads the same file.
+//! the workspace root. The Rust driver reads the same file.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -45,10 +47,10 @@ use std::process::Command;
 
 #[path = "src/payload.rs"]
 mod payload;
-#[path = "src/pinfile.rs"]
-mod pinfile;
+#[path = "src/versions.rs"]
+mod versions;
 
-use pinfile::{VersionsFile, read_kernel_version, read_versions_file};
+use versions::{Versions, read_kernel_version, read_versions_file};
 
 /// The URL prefix for the Debian qemu-user-static packages.
 const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
@@ -104,7 +106,7 @@ fn try_main() -> Result<(), BuildError> {
                     license: versions.libkrunfw_license.clone(),
                 });
             }
-            Source::Build { prefix, .. } => {
+            Source::Build { out, .. } => {
                 let version = versions
                     .libkrunfw_ref
                     .strip_prefix('v')
@@ -119,7 +121,7 @@ fn try_main() -> Result<(), BuildError> {
                     },
                     license: versions.libkrunfw_license.clone(),
                 });
-                let kernel_version = read_kernel_version(&prefix.join("kernel-version.txt"))?;
+                let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
                 version_infos.push(VersionInfo {
                     kind: EmbeddedKind::Kernel,
                     target: String::new(),
@@ -171,7 +173,7 @@ fn libkrunfw_file_name(target: &str) -> &'static str {
 enum EmbeddedKind {
     /// The libkrunfw shared library.
     Libkrunfw,
-    /// The guest kernel inside the Zig-built libkrunfw.
+    /// The guest kernel inside the driver-built libkrunfw.
     Kernel,
     /// One qemu-user binary for the opposite architecture.
     QemuUser,
@@ -277,7 +279,7 @@ fn write_payload_data(
 fn qemu_payload(
     target: &str,
     manifest: &Path,
-    versions: &VersionsFile,
+    versions: &Versions,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
     let Some(qemu_target) = foreign_target(target) else {
         return Ok(None);
@@ -328,7 +330,7 @@ struct GvproxyAsset<'a> {
 }
 
 /// Return the gvproxy release binary for `target`, if one exists.
-fn gvproxy_asset<'a>(target: &str, versions: &'a VersionsFile) -> Option<GvproxyAsset<'a>> {
+fn gvproxy_asset<'a>(target: &str, versions: &'a Versions) -> Option<GvproxyAsset<'a>> {
     let arch = expected_arch(target)?;
     if target.contains("windows") {
         return Some(match arch {
@@ -372,7 +374,7 @@ fn gvproxy_asset<'a>(target: &str, versions: &'a VersionsFile) -> Option<Gvproxy
 fn gvproxy_payload(
     target: &str,
     manifest: &Path,
-    versions: &VersionsFile,
+    versions: &Versions,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
     let Some(asset) = gvproxy_asset(target, versions) else {
         return Ok(None);
@@ -511,7 +513,7 @@ struct QemuPackage<'a> {
 }
 
 /// Return the Debian package for the build target.
-fn qemu_package<'a>(target: &str, versions: &'a VersionsFile) -> QemuPackage<'a> {
+fn qemu_package<'a>(target: &str, versions: &'a Versions) -> QemuPackage<'a> {
     if target.starts_with("x86_64") {
         QemuPackage {
             arch: "amd64",
@@ -651,12 +653,14 @@ fn read_u64(data: &[u8], offset: usize, little: bool) -> u64 {
 enum Source {
     /// Read the file named by `CAKWE_LIBKRUNFW_BIN`.
     Explicit(PathBuf),
-    /// Build the target library with the Zig build.
+    /// Build the target library with the Rust driver.
     Build {
-        /// The workspace root that holds `tools/libkrunfw-zig`.
+        /// The workspace root that holds `tools/libkrunfw-rs`.
         workspace: PathBuf,
-        /// The install prefix for `zig build --prefix`.
-        prefix: PathBuf,
+        /// The driver output directory for the target.
+        out: PathBuf,
+        /// The cargo target directory for the nested driver build.
+        driver_target: PathBuf,
     },
 }
 
@@ -673,23 +677,30 @@ impl Source {
             });
         }
 
-        // The Zig source build runs from any host, natively or
-        // cross-building. The driver selects the toolchain per target.
+        // The Rust source build runs from a Linux host, natively or
+        // cross-building. A macOS target builds only on a macOS host.
+        // The driver selects the toolchain per target.
 
         let workspace =
             PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
-        let prefix = workspace
-            .join("target/libkrunfw-zig/zig-install")
-            .join(target);
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutDir)?);
+        let out = workspace
+            .join("target/libkrunfw")
+            .join(libkrunfw_default_out(target));
+        let driver_target = out_dir.join("libkrunfw-driver-target");
 
-        Ok(Self::Build { workspace, prefix })
+        Ok(Self::Build {
+            workspace,
+            out,
+            driver_target,
+        })
     }
 
     /// Return a short name for this source, for error messages.
     fn origin(&self) -> &'static str {
         match self {
             Self::Explicit(_) => "CAKWE_LIBKRUNFW_BIN",
-            Self::Build { .. } => "the Zig source build",
+            Self::Build { .. } => "the Rust driver build",
         }
     }
 
@@ -708,50 +719,96 @@ impl Source {
                 validate_artifact(&data, path, target)?;
                 Ok(data)
             }
-            Self::Build { workspace, prefix } => {
-                let driver_dir = workspace.join("tools/libkrunfw-zig");
-                println!(
-                    "cargo:rerun-if-changed={}",
-                    driver_dir.join("build.zig").display()
-                );
+            Self::Build {
+                workspace,
+                out,
+                driver_target,
+            } => {
+                let driver_dir = workspace.join("tools/libkrunfw-rs");
                 println!("cargo:rerun-if-changed={}", driver_dir.display());
                 println!(
                     "cargo:rerun-if-changed={}",
-                    workspace.join("target/libkrunfw-zig/zig").display()
+                    workspace.join("tools/clang-rs").display()
+                );
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    workspace.join("target/libkrunfw").display()
                 );
                 println!(
                     "cargo:rerun-if-changed={}",
                     workspace
-                        .join("target/libkrunfw-zig/src/libkrunfw/tarballs")
+                        .join("target/libkrunfw/src/libkrunfw/tarballs")
                         .display()
                 );
                 println!("cargo:rerun-if-env-changed=LIBKRUNFW_DIR");
-                println!("cargo:rerun-if-env-changed=ZIG");
-                println!("cargo:rerun-if-env-changed=CAKWE_LIBKRUNFW_ZIG_CACHE");
-                println!("cargo:rerun-if-changed={}", prefix.join("lib").display());
+                println!("cargo:rerun-if-env-changed=CAKWE_LIBKRUNFW_CACHE");
+                println!("cargo:rerun-if-env-changed=JOBS");
+                println!("cargo:rerun-if-env-changed=FORCE");
+                println!("cargo:rerun-if-changed={}", out.display());
 
-                let zig = env::var_os("ZIG")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("zig"));
-                let option = format!("-Dlibkrunfw-target={target}");
-                let status = Command::new(&zig)
+                // Build the driver with a nested cargo build first.
+                // The nested target directory sits under OUT_DIR.
+                // The host triple pins the nested build to the host,
+                // even under an outer cross build.
+                // Outer rustflags must not leak into the host binary.
+                let cargo = PathBuf::from(env::var_os("CARGO").ok_or(BuildError::MissingCargo)?);
+                let host = env::var_os("HOST");
+                let mut nested = Command::new(&cargo);
+                nested
                     .arg("build")
-                    .arg("--prefix")
-                    .arg(prefix)
-                    .arg(option)
-                    .current_dir(&driver_dir)
-                    .status()
-                    .map_err(|source| BuildError::RunZig {
-                        zig: zig.clone(),
-                        source,
-                    })?;
+                    .arg("--release")
+                    .arg("--manifest-path")
+                    .arg(driver_dir.join("Cargo.toml"))
+                    .arg("--target-dir")
+                    .arg(driver_target.as_path())
+                    .env_remove("CARGO_BUILD_TARGET")
+                    .env_remove("TARGET")
+                    .env_remove("RUSTFLAGS")
+                    .env_remove("CARGO_ENCODED_RUSTFLAGS");
+                if let Some(host) = &host {
+                    nested.arg("--target").arg(host);
+                }
+                let status = nested.status().map_err(|source| BuildError::RunCargo {
+                    cargo: cargo.clone(),
+                    source,
+                })?;
                 if !status.success() {
-                    return Err(BuildError::ZigBuildFailed {
+                    return Err(BuildError::DriverBuildFailed {
                         target: target.to_owned(),
                         status,
                     });
                 }
-                let lib = find_installed_lib(&prefix.join("lib"))?;
+                let exe_name = if cfg!(windows) {
+                    "cakwe-libkrunfw-driver.exe"
+                } else {
+                    "cakwe-libkrunfw-driver"
+                };
+                let exe = match &host {
+                    Some(host) => driver_target
+                        .join(host.to_string_lossy().into_owned())
+                        .join("release")
+                        .join(exe_name),
+                    None => driver_target.join("release").join(exe_name),
+                };
+                let status = Command::new(&exe)
+                    .arg("--target")
+                    .arg(target)
+                    .arg("--driver-dir")
+                    .arg(&driver_dir)
+                    .arg("--out-dir")
+                    .arg(out)
+                    .status()
+                    .map_err(|source| BuildError::RunDriver {
+                        exe: exe.clone(),
+                        source,
+                    })?;
+                if !status.success() {
+                    return Err(BuildError::DriverRunFailed {
+                        target: target.to_owned(),
+                        status,
+                    });
+                }
+                let lib = find_installed_lib(out)?;
                 let data = std::fs::read(&lib).map_err(|source| BuildError::ReadArtifact {
                     path: lib.clone(),
                     source,
@@ -760,6 +817,21 @@ impl Source {
                 Ok(data)
             }
         }
+    }
+}
+
+/// Return the driver default output directory name for `target`.
+///
+/// The names match the target matrix in the Rust driver.
+/// Unsupported targets map to the host Linux name.
+fn libkrunfw_default_out(target: &str) -> &'static str {
+    match target {
+        "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => "out",
+        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => "out-windows",
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => "out-linux-aarch64",
+        "aarch64-pc-windows-gnu" | "aarch64-pc-windows-msvc" => "out-windows-aarch64",
+        "aarch64-apple-darwin" => "out-macos-aarch64",
+        _ => "out",
     }
 }
 
@@ -782,6 +854,7 @@ fn find_installed_lib(dir: &Path) -> Result<PathBuf, BuildError> {
     let entries = std::fs::read_dir(dir).map_err(|_| BuildError::MissingBuiltArtifact {
         path: dir.to_path_buf(),
     })?;
+    let mut found: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let is_lib = path
@@ -789,12 +862,19 @@ fn find_installed_lib(dir: &Path) -> Result<PathBuf, BuildError> {
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("libkrunfw"));
         if is_lib && path.is_file() {
-            return Ok(path);
+            found.push(path);
         }
     }
-    Err(BuildError::MissingBuiltArtifact {
-        path: dir.to_path_buf(),
-    })
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(BuildError::MissingBuiltArtifact {
+            path: dir.to_path_buf(),
+        }),
+        _ => Err(BuildError::AmbiguousBuiltArtifact {
+            dir: dir.to_path_buf(),
+            found,
+        }),
+    }
 }
 
 /// A target architecture that the embedded library must match.
@@ -922,24 +1002,47 @@ enum BuildError {
     },
     /// A payload source or cache failed.
     Payload(Box<payload::build::BuildError>),
-    /// The Zig build cannot start.
-    RunZig {
-        /// The Zig executable that cannot start.
-        zig: PathBuf,
+    /// Cargo did not set `CARGO`.
+    MissingCargo,
+    /// The nested driver build cannot start.
+    RunCargo {
+        /// The cargo executable that cannot start.
+        cargo: PathBuf,
         /// The OS error.
         source: std::io::Error,
     },
-    /// The Zig build exited unsuccessfully.
-    ZigBuildFailed {
+    /// The nested driver build exited unsuccessfully.
+    DriverBuildFailed {
         /// The build target triple.
         target: String,
         /// The exit status.
         status: std::process::ExitStatus,
     },
-    /// The Zig build did not install the expected library.
+    /// The driver binary cannot start.
+    RunDriver {
+        /// The driver executable that cannot start.
+        exe: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
+    },
+    /// The driver binary exited unsuccessfully.
+    DriverRunFailed {
+        /// The build target triple.
+        target: String,
+        /// The exit status.
+        status: std::process::ExitStatus,
+    },
+    /// The driver build did not leave the expected library.
     MissingBuiltArtifact {
         /// The missing library path.
         path: PathBuf,
+    },
+    /// The driver build left more than one candidate library.
+    AmbiguousBuiltArtifact {
+        /// The directory that holds the candidates.
+        dir: PathBuf,
+        /// Every candidate file that the build left behind.
+        found: Vec<PathBuf>,
     },
     /// The embedded copy cannot be written into `OUT_DIR`.
     CopyToOutDir {
@@ -955,7 +1058,7 @@ enum BuildError {
     MissingVersionValue(String),
     /// One line in the shared pin file is outside the subset.
     InvalidVersionLine(usize),
-    /// The Zig driver build wrote no kernel version.
+    /// The Rust driver build wrote no kernel version.
     MissingKernelVersion {
         /// The kernel version file.
         path: PathBuf,
@@ -970,13 +1073,15 @@ impl From<payload::build::BuildError> for BuildError {
     }
 }
 
-impl From<pinfile::PinFileError> for BuildError {
-    fn from(error: pinfile::PinFileError) -> Self {
+impl From<versions::VersionsError> for BuildError {
+    fn from(error: versions::VersionsError) -> Self {
         match error {
-            pinfile::PinFileError::MissingValue(name) => Self::MissingVersionValue(name),
-            pinfile::PinFileError::InvalidLine(line) => Self::InvalidVersionLine(line),
-            pinfile::PinFileError::Read { path, source } => Self::ReadArtifact { path, source },
-            pinfile::PinFileError::MissingKernelVersion { path, source } => {
+            versions::VersionsError::MissingVersionValue { name } => {
+                Self::MissingVersionValue(name)
+            }
+            versions::VersionsError::InvalidVersionLine { line } => Self::InvalidVersionLine(line),
+            versions::VersionsError::Read { path, source } => Self::ReadArtifact { path, source },
+            versions::VersionsError::MissingKernelVersion { path, source } => {
                 Self::MissingKernelVersion { path, source }
             }
         }
@@ -993,7 +1098,7 @@ impl fmt::Display for BuildError {
                 formatter,
                 "The build cannot compile libkrunfw from source for {target}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library for this target. \
-                 Build every variant with `zig build -Dlibkrunfw-target=all`."
+                 Build variants with the driver binary in `tools/libkrunfw-rs`."
             ),
             Self::ArtifactMismatch { path, target } => write!(
                 formatter,
@@ -1042,15 +1147,27 @@ impl fmt::Display for BuildError {
                 "The libkrunfw source {origin} gave no bytes. \
                  Point CAKWE_LIBKRUNFW_BIN at a libkrunfw shared library for this target (ABI 6)"
             ),
-            Self::RunZig { zig, source } => write!(
+            Self::MissingCargo => formatter.write_str("Cargo did not set CARGO."),
+            Self::RunCargo { cargo, source } => write!(
                 formatter,
                 "The build cannot run `{}`: {source}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
-                zig.display()
+                cargo.display()
             ),
-            Self::ZigBuildFailed { target, status } => write!(
+            Self::DriverBuildFailed { target, status } => write!(
                 formatter,
-                "The libkrunfw Zig build for {target} failed with {status}. \
+                "The libkrunfw driver build for {target} failed with {status}. \
+                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead."
+            ),
+            Self::RunDriver { exe, source } => write!(
+                formatter,
+                "The build cannot run the driver `{}`: {source}. \
+                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
+                exe.display()
+            ),
+            Self::DriverRunFailed { target, status } => write!(
+                formatter,
+                "The libkrunfw driver for {target} failed with {status}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead."
             ),
             Self::MissingBuiltArtifact { path } => write!(
@@ -1059,6 +1176,25 @@ impl fmt::Display for BuildError {
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
                 path.display()
             ),
+            Self::AmbiguousBuiltArtifact { dir, found } => {
+                let names: Vec<String> = found
+                    .iter()
+                    .map(|path| {
+                        path.file_name().map_or_else(
+                            || path.display().to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        )
+                    })
+                    .collect();
+                write!(
+                    formatter,
+                    "The libkrunfw source build left {} candidate libraries in `{}` ({}). \
+                     Remove the stale files or set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
+                    found.len(),
+                    dir.display(),
+                    names.join(", ")
+                )
+            }
             Self::Payload(error) => write!(formatter, "{error}"),
             Self::CopyToOutDir { source } => {
                 write!(
@@ -1073,11 +1209,13 @@ impl fmt::Display for BuildError {
                 )
             }
             Self::MissingVersionValue(name) => {
-                pinfile::write_missing_value_message(formatter, name)
+                versions::write_missing_value_message(formatter, name)
             }
-            Self::InvalidVersionLine(line) => pinfile::write_invalid_line_message(formatter, *line),
+            Self::InvalidVersionLine(line) => {
+                versions::write_invalid_line_message(formatter, *line)
+            }
             Self::MissingKernelVersion { path, source } => {
-                pinfile::write_missing_kernel_message(formatter, path, source)
+                versions::write_missing_kernel_message(formatter, path, source)
             }
         }
     }
@@ -1087,7 +1225,8 @@ impl std::error::Error for BuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ReadArtifact { source, .. }
-            | Self::RunZig { source, .. }
+            | Self::RunCargo { source, .. }
+            | Self::RunDriver { source, .. }
             | Self::CopyToOutDir { source }
             | Self::WriteGenerated { source }
             | Self::MissingKernelVersion { source, .. } => Some(source),

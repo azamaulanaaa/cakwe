@@ -1,0 +1,22 @@
+schema = 1
+
+[driver]
+out = "out-windows"
+status = "blocked"
+
+[kernel]
+seed_config = "config-libkrunfw-windows_x86_64"
+arch = "x86_64"
+cross_compile = "x86_64-linux-gnu-"
+enable = []
+disable = ["HEADERS_INSTALL"]
+
+[bundle]
+format = "elf"
+input = "vmlinux"
+page_size = 4096
+
+[link]
+target = "x86_64-windows-gnu"
+lib_name = "libkrunfw.dll"
+args = []

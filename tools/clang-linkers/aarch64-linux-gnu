@@ -1,0 +1,16 @@
+#!/bin/sh
+# Link and compile for aarch64-unknown-linux-gnu with clang and LLD.
+# Debian clang finds the aarch64 headers and libraries without an explicit
+# --sysroot. An explicit --sysroot=/usr/aarch64-linux-gnu breaks the libc
+# linker script, which names absolute paths under that directory.
+# Clang still needs the GCC runtime objects. The -B argument names the
+# directory that holds crtbeginS.o and libgcc.
+crtbegin=$(aarch64-linux-gnu-gcc -print-file-name=crtbeginS.o 2>/dev/null || true)
+case "$crtbegin" in
+  */crtbeginS.o) ;;
+  *)
+    echo "aarch64-linux-gnu-gcc does not name crtbeginS.o. Install gcc-aarch64-linux-gnu and run the build again." >&2
+    exit 1
+    ;;
+esac
+exec clang --target=aarch64-linux-gnu -fuse-ld=lld -B"$(dirname "$crtbegin")" "$@"

@@ -13,14 +13,14 @@ release artifact must include the notices and the source offer below.
 
 ## libkrunfw library and build driver
 
-The libkrunfw shared library and the Zig build driver in
-`tools/libkrunfw-zig/` are licensed under **LGPL-2.1-only**. See
-`tools/libkrunfw-zig/LICENSE` and `tools/libkrunfw-zig/NOTICE`.
+The libkrunfw shared library and the Rust build driver in
+`tools/libkrunfw-rs/` are licensed under **LGPL-2.1-only**. See
+`tools/libkrunfw-rs/LICENSE` and `tools/libkrunfw-rs/NOTICE`.
 
 The driver ports parts of libkrunfw's build code:
 
-- `bundle.zig` ports `bin2cbundle.py`
-- `abi.zig` ports the libkrunfw C ABI wrapper
+- the Rust bundler in `src/bundle.rs` ports `bin2cbundle.py`
+- `abi.c` ports the libkrunfw C ABI wrapper
 
 Keep the upstream attribution and license when you change those files.
 
@@ -88,5 +88,6 @@ and notices for this component.
 ## cargo-deny scope
 
 `cargo deny check` scans Cargo dependencies. It does not scan
-`tools/libkrunfw-zig/` because the driver is not a Cargo crate. Keep this file
-and the driver's `LICENSE`/`NOTICE` in sync when the driver changes.
+`tools/libkrunfw-rs/` because the driver builds in its own workspace. Keep
+this file and the driver's `LICENSE`/`NOTICE` in sync when the driver
+changes.

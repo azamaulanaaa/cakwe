@@ -1,0 +1,323 @@
+# libkrunfw Rust driver
+
+The Rust driver for the libkrunfw source build.
+The build flow has no bash scripts.
+Kbuild still runs through `make`.
+Its recipes use `/bin/sh`.
+That is the only shell left.
+
+The root `build.rs` builds this driver with a nested cargo build.
+The build then runs the driver binary for the selected target.
+Run the driver by hand from the workspace root:
+
+```sh
+cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64
+```
+
+The driver uses the agnostic `clang-rs` toolkit in `tools/clang-rs/`.
+The toolkit owns the clang builder, the linker builder, the downloader
+builder, and the TOML build specification runner.
+This driver is one consumer of the toolkit. It adds the kernel stage,
+the kernel bundler, the ABI wrapper, and the `.config` editor.
+Only Kbuild (`make`, `gcc`, `/bin/sh`, `bc`, `bison`, `flex`, `perl`),
+`git`, and `tar` remain external beside the LLVM tools.
+Source downloads run in process through `ureq`.
+The kernel stage needs eight LLVM tools: `clang`, `ld.lld`,
+`llvm-ar`, `llvm-nm`, `llvm-objcopy`, `llvm-objdump`,
+`llvm-readelf`, and `llvm-strip`.
+Clang links the ABI wrapper.
+A versioned name such as `clang-19` or `ld.lld-19` works when the
+unprefixed name is absent.
+On Debian, the apt packages `clang`, `lld`, and `llvm` provide the tools.
+The aarch64 library link also needs `gcc-aarch64-linux-gnu`.
+That package provides the GCC runtime objects that clang passes to LLD with `-B`.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `src/main.rs` | Binary entry point. Prints one diagnostic line per known error. |
+| `src/lib.rs` | Orchestration. Parses options and calls the builder. |
+| `src/target.rs` | Target tags and config file stems. |
+| `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the shared pins from `versions.toml` at the workspace root. |
+| `../clang-rs/src/clang.rs` | Toolkit clang builder and LLVM tool resolution. The target defaults to the host target. |
+| `src/cli.rs` | Clap options, checks, and spec output. |
+| `src/builder.rs` | Build orchestration. Holds the merged config. Runs the stages. |
+| `src/kernel.rs` | Kernel stage. Prepares the tree. Runs Kbuild. |
+| `src/abi_link.rs` | Link wrapper. Copies `abi.c`. Links the library through the toolkit linker. |
+| `../clang-rs/src/linker.rs` | Toolkit linker builder. Computes the per-target link flags. |
+| `config/*.toml` | One config file per target. See the config section below. |
+| `../clang-rs/src/downloader.rs` | Toolkit downloader builder. Pinned git checkout and kernel tarball over `ureq`. |
+| `src/kernel_config.rs` | Kernel `.config` editor. |
+| `src/bundle.rs` | Bundler builder and bundle stage. Checks the stamp. Writes `blob.bin` and `meta.h`. |
+| `abi.c` | libkrunfw ABI 6 wrapper. Linked with clang. |
+| `../clang-rs/src/exec.rs` | Toolkit process and output helpers. |
+| `src/fsutil.rs` | Stage stamp helpers. Generic file helpers live in `../clang-rs/src/fsutil.rs`. |
+| `../clang-rs/` | The agnostic clang toolkit crate. See its README. |
+| `src/error.rs` | Error codes and messages. |
+| `examples/bundle.rs` | Bundle one image from the command line. The example exists for golden byte checks. |
+
+## Usage
+
+From the workspace root:
+
+```sh
+# Show one target's spec (no build)
+cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --print-spec
+
+# Build one target
+cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64
+
+# Use an already built library (no build)
+cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --libkrunfw-bin target/libkrunfw/out-linux-aarch64/libkrunfw-aarch64-linux.so.6.0.0
+
+# Rebuild one target from source
+cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --force
+```
+
+`--target` accepts a target name or a Rust target triple.
+The root build script passes the same triple it already uses.
+`--libkrunfw-bin` installs a prebuilt library in the output directory.
+The driver does not build from source for it.
+`CAKWE_LIBKRUNFW_BIN` gives the same file.
+Without the flag, the driver reuses the built library in the output
+directory.
+The driver builds from source only when no usable library exists.
+Pass `--force` to rebuild from source.
+The remaining inputs come from the environment: `JOBS`, `FORCE`,
+`LIBKRUNFW_DIR`, `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
+
+## Config
+
+One TOML file per target lives in `config/`.
+The files are `linux-x86_64.toml`, `linux-aarch64.toml`,
+`windows-x86_64.toml`, `windows-aarch64.toml`, and `macos-aarch64.toml`.
+The driver parses the file for the requested target at runtime.
+The merged loader also reads the shared pins in `versions.toml` at the
+workspace root. One `Config` value holds both inputs.
+A bad file fails with `InvalidConfig`.
+Each file starts with `schema = 1`.
+The driver supports schema 1 only.
+
+```toml
+schema = 1
+
+[driver]
+out = "out-linux-aarch64"
+status = "experimental"
+
+[kernel]
+seed_config = "config-libkrunfw_aarch64"
+arch = "arm64"
+cross_compile = "aarch64-linux-gnu-"
+enable = []
+disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+
+[bundle]
+format = "raw"
+input = "arch/arm64/boot/Image"
+page_size = 65536
+
+[link]
+target = "aarch64-linux-gnu"
+lib_name = "libkrunfw-aarch64-linux.so.6.0.0"
+soname = "libkrunfw.so.6"
+args = []
+```
+
+`driver.out` is the default output directory name under the cache.
+`driver.status` is `tested`, `experimental`, or `blocked`.
+`kernel.enable` and `kernel.disable` hold symbol names without the
+`CONFIG_` prefix.
+`HEADERS_INSTALL` is in `disable` for every target.
+The verify step uses the disable list.
+A disabled symbol must be absent from `auto.conf`.
+After configuration the driver applies the full disable list again.
+The old code reapplied only the arch quirks at this point.
+The x86_64 kernel image hash is unchanged by the wider apply.
+`bundle.format` is `elf` or `raw`.
+`link.target` is a stamp and print value.
+Clang triple mapping stays in code in `src/target.rs` and the toolkit linker.
+`link.soname` is optional.
+The linker adds a soname argument only when `soname` is set.
+
+The lists `enable`, `disable`, and `args` default to empty.
+The field `soname` defaults to none.
+The sections `driver`, `kernel`, `bundle`, and `link` are required.
+The section `expected` is optional.
+Unknown fields fail the parse.
+
+### Expected kernel image hash
+
+The optional `[expected]` section pins the built kernel image.
+It holds `kernel_image_sha256`, `clang_version`, and `lld_version`.
+The version values are normalized versions.
+The driver extracts the first `X.Y.Z` text from the first line of each version output.
+No stamp hashes the `[expected]` section.
+Filling the section changes no stamp.
+Filling the section triggers no rebuild.
+
+The section is a drift alarm only.
+A hash mismatch prints a warning.
+The build still succeeds.
+The warning states the toolchain state.
+A changed toolchain version points to a benign upgrade.
+An unchanged toolchain with a drifted hash means a tool, source, or
+config input changed without a stamp change.
+
+## Output layout
+
+By default artifacts go to:
+
+```text
+target/libkrunfw/<default_out>/<lib_name>
+```
+
+Set `--out-dir` to change it.
+
+## Toolchain
+
+The kernel stage always uses LLVM tools.
+Kbuild gets `LLVM=1`, `ARCH=<arch>`, and
+`CROSS_COMPILE=<arch>-linux-gnu-`.
+Kbuild gets `CC`, `LD`, `AR`, `NM`, `OBJCOPY`, `OBJDUMP`, `READELF`,
+and `STRIP` from the resolved LLVM tool set.
+`HOSTCC` stays plain `gcc`, so host tools stay with gcc.
+With `LLVM=1`, Kbuild passes `--target=<triple>` to clang itself.
+The triple follows `ARCH` in `scripts/Makefile.clang`.
+An explicit `CC=clang` needs no `--target` argument of its own.
+The hand probe with `make V=1` confirmed the flag on the compile line.
+
+The driver resolves each tool by its unprefixed name first.
+A versioned name such as `clang-19` wins next.
+The host arch does not change the resolution.
+The driver checks all eight tools before it fetches any source.
+A missing tool error names the apt package for Debian:
+`clang` for clang, `lld` for ld.lld, and `llvm` for the `llvm-*` tools.
+
+The normalized clang and LLD versions enter the kernel stamp for both arches.
+A clang or LLD change rebuilds the kernel once per arch.
+The kernel config stays the same.
+With clang 19, `CONFIG_ARM64_BTI_KERNEL=y` now survives configuration
+on arm64.
+The gcc kernel build did not select that symbol.
+The symbol delta is a deliberate difference of the clang kernel.
+The hand-built clang 19 kernel on the reference host also selected it.
+No config change disables the symbol.
+
+The link step runs clang on a copy of `abi.c` in the output directory.
+The copy sits next to `blob.bin` and `meta.h`.
+The compiler working directory is the output directory.
+The `.incbin` directive in `abi.c` finds `blob.bin` there.
+The `meta.h` header holds the load and entry defines.
+The link commands per target are:
+
+- `linux_amd64`: `clang --target=x86_64-linux-gnu -O2 -shared` with `-Wl,-soname,libkrunfw.so.6`.
+- `linux_arm64`: `clang --target=aarch64-linux-gnu -fuse-ld=lld -B<gcc-lib-dir> -shared` with the same soname.
+  The gcc-lib-dir comes from `aarch64-linux-gnu-gcc -print-file-name=crtbeginS.o`.
+  An explicit `--sysroot=/usr/aarch64-linux-gnu` breaks the link on Debian.
+  The libc linker script under that sysroot names absolute paths.
+  Debian clang finds the aarch64 headers and libraries without the sysroot.
+- `windows_amd64`: `clang --target=x86_64-w64-mingw32 -fuse-ld=lld -shared`.
+  The export table holds `krunfw_get_kernel` and `krunfw_get_version`.
+- `windows_arm64`: `clang --target=aarch64-w64-mingw32 -fuse-ld=lld -shared`.
+  The target stays blocked, as before.
+- `macos_arm64`: `clang -target arm64-apple-darwin -dynamiclib` on a macOS host only.
+
+A macOS library build needs a macOS host.
+The driver fails before any fetch on another host with
+`MacosBuildNeedsMacosHost`.
+A Linux host has no macOS SDK for the dylib link.
+Cross-building a macOS library from Linux is not supported.
+Build the root CLI for macOS on a Mac, or embed a prebuilt library
+with `CAKWE_LIBKRUNFW_BIN`.
+
+## Caching
+
+There is one stamp per stage: kernel, bundle, and library.
+Each stage stamp hashes only the files that stage consumes.
+Toolkit files live under the sibling `clang-rs` crate.
+(`src/kernel.rs`, `src/kernel_config.rs`, `src/config.rs`,
+`../clang-rs/src/exec.rs`, `../clang-rs/src/downloader.rs`,
+`../clang-rs/src/fsutil.rs`, `src/fsutil.rs`, `src/target.rs`,
+`../clang-rs/src/clang.rs`, and `src/builder.rs` for the kernel;
+`src/bundle.rs`, `src/config.rs`, `../clang-rs/src/fsutil.rs`,
+`src/fsutil.rs`, and `src/builder.rs` for the bundle;
+`abi.c`, `src/abi_link.rs`, `../clang-rs/src/linker.rs`, `src/config.rs`,
+`../clang-rs/src/fsutil.rs`, `src/fsutil.rs`, `../clang-rs/src/exec.rs`,
+`src/target.rs`, `../clang-rs/src/clang.rs`, and `src/builder.rs` for the
+library), plus the
+inputs that stage cannot see in its own files: the kernel config
+content, the pinned versions, the target tag, the normalized clang
+and LLD versions for every arch, and the previous
+stage's stamp and output hash.
+
+Each stamp also hashes the canonical JSON of one config section.
+The kernel stamp hashes the `[kernel]` section only.
+The bundle stamp hashes the `[bundle]` section only.
+The library stamp hashes the `[link]` section only.
+The `[expected]` section enters no stamp.
+A link-only change moves the library stamp only.
+A kernel change moves the kernel stamp.
+A bundle change moves the bundle stamp only.
+Later stamps include earlier stamps.
+A kernel change cascades to a new bundle and library.
+A bundler-only or wrapper-only change does not recompile the kernel.
+Changes to orchestration-only files rebuild nothing.
+
+The built kernel image is preserved as `kernel-image` in the output
+directory, outside the shared kernel tree that is deleted on every
+kernel rebuild.
+The kernel stamp file records the SHA-256 of that image.
+The bundle stamp file records the SHA-256 of `blob.bin`.
+A damaged cached kernel image or blob is detected and rebuilt.
+The bundle cache checks that `meta.h` exists.
+The bundle cache does not hash `meta.h`.
+The libkrunfw checkout contributes only its kernel config content to
+the stamps.
+Its path, commit, and dirty state do not invalidate anything.
+The checkout pin lives in `versions.toml` at the workspace root.
+
+The driver directory is explicit in every stamp.
+It cannot accidentally walk the repository.
+
+The driver takes an exclusive lock on `target/libkrunfw/.lock`
+around the whole build.
+Two targets cannot delete each other's kernel tree.
+The kernel tarball downloads to a temporary file, is SHA-256 verified,
+then renamed.
+The download runs in process through `ureq`.
+The stamp is written to a temporary file, synced, then renamed.
+
+## Errors
+
+The driver prints one line for each known error:
+
+```text
+MissingTool: the build cannot find the required tool `ld.lld`. Install the `lld` apt package and run the build again.
+```
+
+The line has two fields: the error name and the message.
+
+## License
+
+The library code and this build driver are licensed under
+**LGPL-2.1-only**, matching libkrunfw.
+See `LICENSE`.
+
+The bundled guest kernel is **GPL-2.0-only**.
+This library stores the kernel image but does not execute code from it,
+so the library is not a derivative work of the kernel.
+
+The Rust bundler in `src/bundle.rs` and the C wrapper in `abi.c`
+are ports of the libkrunfw build code.
+Keep the upstream attribution and license when you change them.
+
+## Notes
+
+- Requires clang, LLD, and the LLVM tools for the kernel and link steps.
+- The source build has no host gate for Linux and Windows targets.
+  It runs natively or cross-building from a Linux host.
+  A macOS library build needs a macOS host and builds natively there.
+- Kbuild needs `make` and `/bin/sh`.
+  The build driver and its helpers are Rust.

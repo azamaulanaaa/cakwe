@@ -15,8 +15,8 @@
 //! libkrunfw build and embedding. This crate loads the system library by
 //! soname, or a directory that the application sets at runtime.
 //!
-//! The script also builds the guest agent for the musl target of the host
-//! architecture and embeds it in this crate. The worker applies
+//! The script also builds the guest agent for the GNU target of the host
+//! architecture as a static binary and embeds it in this crate. The worker applies
 //! the agent bytes as the guest init. `cakwe-core` reuses
 //! the same bytes for the agent layer in every base image. Set
 //! `CAKWE_AGENT_BIN` to a static binary to skip the nested build. A
@@ -129,10 +129,18 @@ fn try_main() -> Result<(), BuildError> {
 /// The guest platform follows the host architecture. The host
 /// architecture is also the architecture that the guest runs. The
 /// agent must be static. By default the script builds the agent for
-/// the musl target with a nested cargo build. `CAKWE_AGENT_BIN` set
-/// copies that static binary instead of the nested build. A docs.rs
-/// build without `CAKWE_AGENT_BIN` writes an empty file. The script
-/// passes the embedded path to the crate as `CAKWE_AGENT_BIN`.
+/// the GNU target with `+crt-static` in a nested cargo build.
+/// Clang compiles and links the nested build.
+/// The script writes a clang wrapper script into `OUT_DIR`.
+/// The script sets the wrapper as the nested build linker and compiler.
+/// `CAKWE_AGENT_BIN` set copies that static binary instead of the
+/// nested build. A docs.rs build without `CAKWE_AGENT_BIN` writes an
+/// empty file. The script passes the embedded path to the crate as
+/// `CAKWE_AGENT_BIN`.
+///
+/// The nested build needs a Linux build host.
+/// A Linux host holds the GNU sysroot that the wrapper uses.
+/// Another host fails with `AgentBuildNeedsLinuxHost`.
 fn build_agent() -> Result<(), BuildError> {
     println!("cargo:rerun-if-changed=../cakwe-agent/src");
     println!("cargo:rerun-if-changed=../cakwe-agent/Cargo.toml");
@@ -165,9 +173,31 @@ fn build_agent() -> Result<(), BuildError> {
         return Ok(());
     }
 
+    if !host_is_linux() {
+        return Err(BuildError::AgentBuildNeedsLinuxHost);
+    }
+    let clang = resolve_tool("clang")?;
+    let ld = resolve_tool("ld.lld")?;
+    let ar = resolve_tool("llvm-ar")?;
+
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").map_err(|_| BuildError::MissingTargetArch)?;
-    let target = format!("{arch}-unknown-linux-musl");
+    let target = format!("{arch}-unknown-linux-gnu");
     let target_dir = out.join("agent-target");
+    let wrapper = write_clang_wrapper(&out, &arch, &clang, &ld)?;
+
+    let linker_env = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.replace('-', "_").to_ascii_uppercase()
+    );
+    let cc_env = format!("CC_{}", target.replace('-', "_"));
+    let cxx_env = format!("CXX_{}", target.replace('-', "_"));
+    let ar_env = format!("AR_{}", target.replace('-', "_"));
+    let rustflags = match env::var("RUSTFLAGS") {
+        Ok(existing) if !existing.is_empty() => {
+            format!("{existing} -C target-feature=+crt-static")
+        }
+        _ => "-C target-feature=+crt-static".to_owned(),
+    };
 
     let status = Command::new(std::env::var("CARGO").map_err(|_| BuildError::MissingCargo)?)
         .args([
@@ -180,6 +210,12 @@ fn build_agent() -> Result<(), BuildError> {
             "--target-dir",
         ])
         .arg(&target_dir)
+        .env(&linker_env, &wrapper)
+        .env(&cc_env, &wrapper)
+        .env(&cxx_env, &wrapper)
+        .env(&ar_env, &ar)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("RUSTFLAGS", rustflags)
         .status()
         .map_err(|error| BuildError::RunAgentBuild { source: error })?;
 
@@ -196,6 +232,159 @@ fn build_agent() -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Return true when the build host is a Linux host.
+fn host_is_linux() -> bool {
+    match env::var("HOST") {
+        Ok(host) => host.contains("linux"),
+        Err(_) => cfg!(target_os = "linux"),
+    }
+}
+
+/// Return true when `tool` resolves to an executable file on PATH.
+fn tool_available(tool: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&path_var) {
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir
+        };
+        let path = candidate.join(tool);
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            if metadata.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return the apt package that provides one LLVM tool.
+fn llvm_package(tool: &str) -> &'static str {
+    match tool {
+        "clang" => "clang",
+        "ld.lld" => "lld",
+        _ => "llvm",
+    }
+}
+
+/// Resolve one LLVM tool by name.
+///
+/// An unprefixed name wins when present.
+/// A versioned name wins next, such as `clang-19` or `ld.lld-19`.
+///
+/// # Errors
+///
+/// The function returns `MissingTool` with the unprefixed name.
+/// The error names the apt package that provides the tool.
+fn resolve_tool(name: &str) -> Result<String, BuildError> {
+    let mut candidates: Vec<String> = vec![name.to_owned()];
+    for version in [19_u32, 20, 21, 18, 17] {
+        candidates.push(format!("{name}-{version}"));
+    }
+    for candidate in &candidates {
+        if tool_available(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(BuildError::MissingTool {
+        tool: name.to_owned(),
+        package: llvm_package(name).to_owned(),
+    })
+}
+
+/// Write the clang wrapper script for one guest arch into `OUT_DIR`.
+///
+/// The wrapper invokes the resolved `clang` name.
+/// The wrapper passes the resolved LLD name with `--ld-path`.
+/// A native guest arch needs no `--target` argument.
+/// A cross guest arch uses `--target=<arch>-linux-gnu`.
+/// The cross form takes a `-B` directory from the cross GCC tool.
+/// The directory holds `crtbeginS.o` and the `libgcc` archives.
+///
+/// # Errors
+///
+/// The function returns `UnsupportedGuestArch` for an arch outside the set.
+/// The function returns `MissingTool` when a cross build lacks its GCC tool.
+/// The function returns `WriteWrapper` for a write failure.
+fn write_clang_wrapper(
+    out: &std::path::Path,
+    arch: &str,
+    clang: &str,
+    ld: &str,
+) -> Result<PathBuf, BuildError> {
+    let host_arch = env::var("HOST")
+        .ok()
+        .and_then(|host| host.split('-').next().map(str::to_owned))
+        .unwrap_or_else(|| {
+            if cfg!(target_arch = "aarch64") {
+                "aarch64".to_owned()
+            } else {
+                "x86_64".to_owned()
+            }
+        });
+    let script = if arch == host_arch {
+        format!("#!/bin/sh\nexec {clang} --ld-path={ld} \"$@\"\n")
+    } else if arch == "aarch64" || arch == "x86_64" {
+        let gcc = format!("{arch}-linux-gnu-gcc");
+        let package = format!("gcc-{arch}-linux-gnu");
+        let found = Command::new(&gcc)
+            .args(["-print-file-name=crtbeginS.o"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .filter(|text| text.contains("/crtbeginS.o"));
+        let Some(crtbegin) = found else {
+            return Err(BuildError::MissingTool { tool: gcc, package });
+        };
+        let dir = std::path::Path::new(&crtbegin)
+            .parent()
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_default();
+        format!(
+            "#!/bin/sh\nexec {clang} --target={arch}-linux-gnu --ld-path={ld} -B\"{dir}\" \"$@\"\n"
+        )
+    } else {
+        return Err(BuildError::UnsupportedGuestArch {
+            arch: arch.to_owned(),
+        });
+    };
+    let wrapper = out.join("clang-linker");
+    std::fs::write(&wrapper, script).map_err(|source| BuildError::WriteWrapper {
+        path: wrapper.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&wrapper)
+            .map_err(|source| BuildError::WriteWrapper {
+                path: wrapper.clone(),
+                source,
+            })?
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, permissions).map_err(|source| {
+            BuildError::WriteWrapper {
+                path: wrapper.clone(),
+                source,
+            }
+        })?;
+    }
+    Ok(wrapper)
+}
+
 /// An error from this build script.
 #[derive(Debug)]
 enum BuildError {
@@ -209,8 +398,29 @@ enum BuildError {
     MissingCargo,
     /// The nested agent build stopped with an error.
     AgentBuildFailed {
-        /// The musl target of the agent build.
+        /// The GNU target of the agent build.
         target: String,
+    },
+    /// The build host is not a Linux host.
+    AgentBuildNeedsLinuxHost,
+    /// A required tool is not available.
+    MissingTool {
+        /// The tool name that the build needs.
+        tool: String,
+        /// The apt package that provides the tool.
+        package: String,
+    },
+    /// The guest arch is outside the supported set.
+    UnsupportedGuestArch {
+        /// The guest architecture.
+        arch: String,
+    },
+    /// The clang wrapper script cannot be written.
+    WriteWrapper {
+        /// The wrapper script path.
+        path: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
     },
     /// The agent binary copy stopped with an error.
     CopyAgentBinary {
@@ -261,6 +471,26 @@ impl fmt::Display for BuildError {
             Self::RunAgentBuild { source } => {
                 write!(formatter, "could not run the agent build command: {source}")
             }
+            Self::AgentBuildNeedsLinuxHost => write!(
+                formatter,
+                "the guest agent build needs a Linux host with clang, LLD, and a GNU sysroot. \
+                 Build on a Linux host or set CAKWE_AGENT_BIN to a static binary."
+            ),
+            Self::MissingTool { tool, package } => write!(
+                formatter,
+                "the guest agent build cannot find the required tool `{tool}`. \
+                 Install the `{package}` apt package or set CAKWE_AGENT_BIN to a static binary."
+            ),
+            Self::UnsupportedGuestArch { arch } => write!(
+                formatter,
+                "the guest agent build does not support the `{arch}` architecture. \
+                 Build for x86_64 or aarch64 or set CAKWE_AGENT_BIN to a static binary."
+            ),
+            Self::WriteWrapper { path, source } => write!(
+                formatter,
+                "could not write the clang wrapper script at `{}`: {source}",
+                path.display()
+            ),
         }
     }
 }
@@ -270,12 +500,16 @@ impl std::error::Error for BuildError {
         match self {
             Self::CopyAgentBinary { source, .. }
             | Self::WriteAgentFile { source, .. }
+            | Self::WriteWrapper { source, .. }
             | Self::RunAgentBuild { source } => Some(source),
             Self::MissingTarget
             | Self::MissingOutDir
             | Self::MissingTargetArch
             | Self::MissingCargo
-            | Self::AgentBuildFailed { .. } => None,
+            | Self::AgentBuildFailed { .. }
+            | Self::AgentBuildNeedsLinuxHost
+            | Self::MissingTool { .. }
+            | Self::UnsupportedGuestArch { .. } => None,
         }
     }
 }

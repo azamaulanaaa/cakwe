@@ -19,7 +19,7 @@
 pub(crate) enum EmbeddedKind {
     /// The libkrunfw shared library.
     Libkrunfw,
-    /// The guest kernel inside the Zig-built libkrunfw.
+    /// The guest kernel inside the driver-built libkrunfw.
     Kernel,
     /// One qemu-user binary for the opposite architecture.
     QemuUser,

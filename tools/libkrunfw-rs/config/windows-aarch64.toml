@@ -1,0 +1,22 @@
+schema = 1
+
+[driver]
+out = "out-windows-aarch64"
+status = "blocked"
+
+[kernel]
+seed_config = "config-libkrunfw_aarch64"
+arch = "arm64"
+cross_compile = "aarch64-linux-gnu-"
+enable = ["HYPERV"]
+disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+
+[bundle]
+format = "raw"
+input = "arch/arm64/boot/Image"
+page_size = 4096
+
+[link]
+target = "aarch64-windows-gnu"
+lib_name = "libkrunfw-aarch64-windows.dll"
+args = []

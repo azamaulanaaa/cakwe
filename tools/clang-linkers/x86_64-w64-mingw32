@@ -1,0 +1,4 @@
+#!/bin/sh
+# Link and compile for x86_64-pc-windows-gnu with clang and LLD.
+# Debian clang finds the MinGW sysroot at /usr/x86_64-w64-mingw32.
+exec clang --target=x86_64-w64-mingw32 -fuse-ld=lld "$@"

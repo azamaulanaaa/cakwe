@@ -1,5 +1,6 @@
 [tools]
 "cargo:cargo-deny" = "latest"
-"cargo:cargo-zigbuild" = "latest"
 rust = "stable"
-zig = "0.17.1"
+"conda:clang" = "19.1.7"
+"conda:lld" = "19.1.7"
+"conda:llvmdev" = "19.1.7"

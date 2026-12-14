@@ -141,8 +141,8 @@ pub const LIBKRUNFW_PLATFORM_STATUS: &str = match option_env!("CAKWE_LIBKRUNFW_P
 
 /// The static guest agent binary for the build target.
 ///
-/// The build script builds the agent for the musl target of the host
-/// architecture. Set `CAKWE_AGENT_BIN` at build time to embed a
+/// The build script builds the agent for the GNU target of the host
+/// architecture as a static binary. Set `CAKWE_AGENT_BIN` at build time to embed a
 /// different static binary. A docs.rs build without `CAKWE_AGENT_BIN`
 /// embeds an empty file.
 pub const AGENT_BINARY: &[u8] = include_bytes!(env!("CAKWE_AGENT_BIN"));

@@ -1,5 +1,5 @@
 # Pinned payload versions and licenses for the cakwe CLI.
-# The Zig driver and the root build script read this one file.
+# The Rust driver and the root build script read this one file.
 # Each section holds string assignments only.
 # Comment lines and blank lines are allowed.
 

@@ -1,0 +1,12 @@
+# Clang linkers for the cross targets that plain cargo supports.
+# The wrapper paths are relative to the workspace root.
+# Cargo resolves a relative linker path against the directory that holds
+# the .cargo directory for this file. The native target needs no entry.
+# The detached driver crate in tools/libkrunfw-rs builds for the host
+# target only, so these entries do not change its build.
+
+[target.aarch64-unknown-linux-gnu]
+linker = "tools/clang-linkers/aarch64-linux-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "tools/clang-linkers/x86_64-w64-mingw32"

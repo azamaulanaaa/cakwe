@@ -800,8 +800,8 @@ mod tests {
 
     #[test]
     fn a_step_label_is_the_name_or_the_program() {
-        let mut step = Step::new("zig");
-        assert_eq!(step.label(), "zig");
+        let mut step = Step::new("program");
+        assert_eq!(step.label(), "program");
 
         step = step.name("build");
         assert_eq!(step.name, "build");

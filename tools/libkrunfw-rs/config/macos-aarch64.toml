@@ -1,0 +1,22 @@
+schema = 1
+
+[driver]
+out = "out-macos-aarch64"
+status = "experimental"
+
+[kernel]
+seed_config = "config-libkrunfw_aarch64"
+arch = "arm64"
+cross_compile = "aarch64-linux-gnu-"
+enable = []
+disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+
+[bundle]
+format = "raw"
+input = "arch/arm64/boot/Image"
+page_size = 65536
+
+[link]
+target = "arm64-apple-darwin"
+lib_name = "libkrunfw-aarch64-macos.dylib"
+args = []

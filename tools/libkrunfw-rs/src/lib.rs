@@ -1,0 +1,412 @@
+//! Build libkrunfw from source with the Rust driver.
+//!
+//! Kbuild still compiles the guest kernel.
+//! The driver supplies the LLVM toolchain, the kernel bundle, and the
+//! wrapper link.
+//! Clang compiles and links the ABI wrapper.
+//! The driver installs a named prebuilt library when one is given.
+//! Otherwise the driver builds from source, reusing stage caches
+//! only when the stage stamps match.
+//!
+//! Run from the repository root:
+//!
+//! ```text
+//! cargo run --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --print-spec
+//! cargo run --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64
+//! ```
+//!
+//! Environment variables: `JOBS`, `FORCE`, `LIBKRUNFW_DIR`,
+//! `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
+//!
+//! Module layout:
+//!
+//! - `target` holds the libkrunfw target tags.
+//! - `config` holds the merged target config and the shared pins.
+//! - `bundle` holds the kernel bundle builder and the bundle stage.
+//! - `abi_link` holds the libkrunfw link wrapper over the toolkit linker.
+//! - `builder` holds the build orchestration.
+//! - `kernel` holds the kernel stage.
+//! - `kernel_config` holds the kernel `.config` editor.
+//! - `cli` holds the clap options, the checks, and the output.
+//! - `fsutil` holds the stage stamp helpers.
+//! - `error` holds the top-level error type.
+//!
+//! The agnostic clang, linker, and downloader builders live in the
+//! sibling `clang-rs` toolkit crate. This module stitches plain values
+//! from the merged config into the toolkit builders and the stages.
+
+pub(crate) mod bundle;
+pub(crate) mod config;
+pub(crate) mod target;
+
+pub(crate) mod abi_link;
+pub(crate) mod builder;
+pub(crate) mod cli;
+pub(crate) mod error;
+pub(crate) mod fsutil;
+pub(crate) mod kernel;
+pub(crate) mod kernel_config;
+
+pub use builder::Rebuild;
+pub use bundle::{
+    BundleError, BundleFormat, BundleOutput, Bundler, BundlerBuilder, bundle, parse_format,
+};
+pub use clang_rs::MAX_DOWNLOAD_BYTES as MAX_BUNDLE_INPUT_BYTES;
+pub use clang_rs::fsutil::{FsError, read_file_limited, sha256_hex};
+pub use cli::Args;
+pub use config::{Config, ConfigError, Status, Versions};
+pub use error::DriverError;
+pub use kernel::KernelError;
+pub use target::Target;
+
+/// One failure of [`run_with_args`].
+///
+/// A parse failure is a command line problem.
+/// A config failure is a config file problem.
+/// A driver failure is a build problem.
+#[derive(Debug)]
+pub enum RunError {
+    /// A command line parse failure.
+    Parse(cli::CliError),
+    /// A merged config failure.
+    Config(ConfigError),
+    /// A build driver failure.
+    Driver(DriverError),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(error) => write!(formatter, "{error}"),
+            Self::Config(error) => write!(formatter, "{error}"),
+            Self::Driver(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Parse(error) => Some(error),
+            Self::Config(error) => Some(error),
+            Self::Driver(error) => Some(error),
+        }
+    }
+}
+
+impl From<DriverError> for RunError {
+    fn from(error: DriverError) -> Self {
+        Self::Driver(error)
+    }
+}
+
+use clang_rs::fsutil::{path_exists, write_atomic};
+use std::path::{Path, PathBuf};
+
+/// Run the driver with parsed command line options.
+///
+/// The function loads the merged target config and the shared pins.
+/// The function prints the target status warning.
+/// The function stops after the spec print when `--print-spec` is set.
+/// The function installs a named prebuilt library and stops.
+/// The function builds from source. Stage caches reuse outputs
+/// only when the stage stamps match.
+/// Pass `--force` or set `FORCE=1` to rebuild every stage.
+///
+/// # Errors
+///
+/// The function returns the error of the first failed step.
+pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
+    let target = args.target;
+
+    let root = std::env::current_dir()
+        .map_err(|source| FsError::WorkingDirectory { source })
+        .map_err(DriverError::from)?;
+    let driver_arg = match &args.driver_dir {
+        Some(dir) => dir.clone(),
+        None => detect_driver_dir(&root).map_err(RunError::Parse)?,
+    };
+    let driver = absolute_path(&root, &driver_arg);
+    // The driver lives in tools/libkrunfw-rs. Its cache and source tree
+    // belong to the workspace, not to the directory it runs in.
+    let workspace = workspace_root(&driver).unwrap_or_else(|| root.clone());
+
+    let config = config::load_config(&driver, &workspace.join("versions.toml"), target)
+        .map_err(RunError::Config)?;
+
+    if args.print_spec {
+        cli::print_status(target, &config);
+        cli::print_spec(target, &config);
+        return Ok(());
+    }
+
+    // The status warning (experimental, blocked) prints for every build,
+    // native and cross alike. Linux and Windows targets build natively
+    // or cross-build from a Linux host. A macOS target builds only
+    // natively on a macOS host.
+    cli::print_status(target, &config);
+
+    let cache = match std::env::var_os("CAKWE_LIBKRUNFW_CACHE") {
+        Some(dir) => absolute_path(&workspace, &PathBuf::from(dir)),
+        None => workspace.join("target/libkrunfw"),
+    };
+    // Keep the driver's artifacts under the cache by default. An explicit
+    // --out-dir wins.
+    let out = match &args.out_dir {
+        Some(dir) => absolute_path(&root, dir),
+        None => cache.join(&config.driver.out),
+    };
+
+    // A named prebuilt library wins.
+    // The driver installs the file and stops.
+    // The driver runs no tool check and no kernel build for it.
+    if let Some(source) = prebuilt_library_path(args.libkrunfw_bin.as_deref(), &root) {
+        cli::check_prebuilt_library(&source).map_err(RunError::Parse)?;
+        let installed = install_prebuilt_library(&source, &out, &config.link.lib_name)?;
+        println!("The driver uses the prebuilt library: {}", source.display());
+        println!(
+            "The driver installs the library at: {}",
+            installed.display()
+        );
+        println!(
+            "Set CAKWE_LIBKRUNFW_BIN={} to embed it.",
+            installed.display()
+        );
+        return Ok(());
+    }
+
+    let force = args.force || std::env::var("FORCE").is_ok_and(|value| value == "1");
+
+    let src = match std::env::var_os("LIBKRUNFW_DIR") {
+        Some(dir) => absolute_path(&workspace, &PathBuf::from(dir)),
+        None => cache.join("src/libkrunfw"),
+    };
+    let jobs = match args.jobs {
+        Some(jobs) => jobs,
+        None => jobs_from_env().map_err(RunError::Parse)?,
+    };
+    if jobs == 0 {
+        return Err(RunError::Parse(cli::CliError::InvalidNumber {
+            value: "0".to_owned(),
+        }));
+    }
+    let rebuild = if force {
+        Rebuild::Force
+    } else {
+        Rebuild::Reuse
+    };
+
+    let driver = builder::DriverBuilder::new(
+        target,
+        builder::Paths {
+            cache,
+            src,
+            driver,
+            out,
+        },
+        config,
+    )
+    .jobs(jobs)
+    .rebuild(rebuild)
+    .build()?;
+    driver.run()?;
+    Ok(())
+}
+
+/// Return the absolute path of the named prebuilt library.
+///
+/// The flag gives the path first.
+/// The `CAKWE_LIBKRUNFW_BIN` environment value gives the path second.
+/// The function returns `None` when no source names a path.
+/// The function makes a relative path absolute against `root`.
+fn prebuilt_library_path(flag: Option<&Path>, root: &Path) -> Option<PathBuf> {
+    let named = match flag {
+        Some(path) => path.to_path_buf(),
+        None => PathBuf::from(std::env::var_os("CAKWE_LIBKRUNFW_BIN")?),
+    };
+    Some(absolute_path(root, &named))
+}
+
+/// Install one prebuilt library file in the output directory.
+///
+/// The function creates the output directory.
+/// The function removes stale library files from the directory.
+/// The function copies the source file to the library name.
+/// The function copies no file when the source is the installed file.
+///
+/// # Errors
+///
+/// The function returns the error of the first failed step.
+fn install_prebuilt_library(
+    source: &Path,
+    out: &Path,
+    lib_name: &str,
+) -> Result<PathBuf, DriverError> {
+    builder::create_dir_all(out)?;
+    builder::remove_stale_libkrunfw_outputs(out, lib_name)?;
+    let installed = out.join(lib_name);
+    if same_file(source, &installed) {
+        return Ok(installed);
+    }
+    let data = read_file_limited(source, MAX_BUNDLE_INPUT_BYTES)?;
+    write_atomic(&installed, &data)?;
+    Ok(installed)
+}
+
+/// Return true when two paths name the same file.
+///
+/// The function compares canonical paths first.
+/// The function compares the given paths second.
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Return the job count from `JOBS` or the CPU count.
+///
+/// # Errors
+///
+/// The function returns `InvalidNumber` for a bad or zero value.
+fn jobs_from_env() -> Result<usize, cli::CliError> {
+    if let Ok(value) = std::env::var("JOBS") {
+        let jobs = value
+            .parse::<usize>()
+            .map_err(|_| cli::CliError::InvalidNumber {
+                value: value.clone(),
+            })?;
+        if jobs < 1 {
+            return Err(cli::CliError::InvalidNumber { value });
+        }
+        return Ok(jobs);
+    }
+    Ok(std::thread::available_parallelism().map_or(builder::DEFAULT_JOBS, |count| count.get()))
+}
+
+/// Return the absolute form of `path` against `cwd`.
+fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    }
+    std::path::absolute(cwd.join(path)).unwrap_or_else(|_| cwd.join(path))
+}
+
+/// Return the workspace root for the conventional driver location.
+///
+/// The driver lives at `<workspace>/tools/libkrunfw-rs`.
+/// Anything else keeps the caller directory as the root.
+fn workspace_root(driver: &Path) -> Option<PathBuf> {
+    if driver
+        .file_name()
+        .is_some_and(|name| name != "libkrunfw-rs")
+    {
+        return None;
+    }
+    let tools_dir = driver.parent()?;
+    if tools_dir.file_name().is_some_and(|name| name != "tools") {
+        return None;
+    }
+    tools_dir.parent().map(Path::to_path_buf)
+}
+
+/// Find the directory that holds the driver sources.
+///
+/// The compile time manifest directory is the first candidate.
+/// The conventional tools location is the second candidate.
+///
+/// # Errors
+///
+/// The function returns `DriverDirNotFound` when no candidate holds the
+/// driver sources.
+fn detect_driver_dir(root: &Path) -> Result<PathBuf, cli::CliError> {
+    let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if is_driver_dir(&compiled) {
+        return Ok(compiled);
+    }
+    let fallback = root.join("tools/libkrunfw-rs");
+    if is_driver_dir(&fallback) {
+        return Ok(fallback);
+    }
+    Err(cli::CliError::DriverDirNotFound {
+        root: root.to_path_buf(),
+    })
+}
+
+/// Return true when `dir` holds the driver sources.
+fn is_driver_dir(dir: &Path) -> bool {
+    path_exists(&dir.join("abi.c"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{install_prebuilt_library, is_driver_dir, workspace_root};
+    use std::path::PathBuf;
+
+    type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    fn temp_dir(label: &str) -> TestResult<PathBuf> {
+        let dir = std::env::temp_dir().join(format!(
+            "cakwe-libkrunfw-driver-lib-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn workspace_root_reads_the_conventional_location() {
+        assert_eq!(
+            workspace_root(&PathBuf::from("/ws/tools/libkrunfw-rs")),
+            Some(PathBuf::from("/ws"))
+        );
+        assert_eq!(workspace_root(&PathBuf::from("/ws/somewhere-else")), None);
+        assert_eq!(
+            workspace_root(&PathBuf::from("/ws/libkrunfw-rs/tools")),
+            None
+        );
+    }
+
+    #[test]
+    fn is_driver_dir_reads_the_abi_marker() {
+        let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(is_driver_dir(&here));
+        assert!(!is_driver_dir(&here.join("src")));
+    }
+
+    #[test]
+    fn install_prebuilt_library_copies_to_the_lib_name() -> TestResult<()> {
+        let dir = temp_dir("install")?;
+        let source = dir.join("prebuilt.so");
+        std::fs::write(&source, b"prebuilt bytes")?;
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out)?;
+        std::fs::write(out.join("libkrunfw.so.5"), b"stale")?;
+
+        let installed = install_prebuilt_library(&source, &out, "libkrunfw.so.6.0.0")?;
+
+        assert_eq!(installed, out.join("libkrunfw.so.6.0.0"));
+        assert_eq!(std::fs::read(&installed)?, b"prebuilt bytes");
+        assert!(
+            !out.join("libkrunfw.so.5").exists(),
+            "the stale library must go"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_prebuilt_library_keeps_the_installed_file() -> TestResult<()> {
+        let dir = temp_dir("install-same")?;
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out)?;
+        let installed = out.join("libkrunfw.so.6.0.0");
+        std::fs::write(&installed, b"installed bytes")?;
+
+        let result = install_prebuilt_library(&installed, &out, "libkrunfw.so.6.0.0")?;
+
+        assert_eq!(result, installed);
+        assert_eq!(std::fs::read(&installed)?, b"installed bytes");
+        Ok(())
+    }
+}
