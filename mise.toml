@@ -1,6 +1,6 @@
 [tools]
 "cargo:cargo-deny" = "latest"
-rust = "stable"
+rust = "1.100"
 "conda:clang" = "19.1.7"
 "conda:lld" = "19.1.7"
 "conda:llvm-tools" = "19.1.7"
