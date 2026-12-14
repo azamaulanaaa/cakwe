@@ -973,7 +973,7 @@ mod tests {
         build: impl FnOnce(&mut Writer<FileStorage>) -> Result<()>,
     ) -> Result<PathBuf> {
         let raw = directory.join("volume.ext4");
-        let geometry = GeometryBuilder::new(MIN_IMAGE_SIZE).build()?;
+        let geometry = GeometryBuilder::new().build(MIN_IMAGE_SIZE)?;
         let storage = FileStorage::create(&raw, MIN_IMAGE_SIZE)?;
         let mut writer = Writer::create(storage, geometry, [0; 16])?;
         build(&mut writer)?;
@@ -1273,7 +1273,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let raw = directory.path().join("volume.ext4");
         {
-            let geometry = GeometryBuilder::new(MIN_IMAGE_SIZE).build()?;
+            let geometry = GeometryBuilder::new().build(MIN_IMAGE_SIZE)?;
             let storage = FileStorage::create(&raw, MIN_IMAGE_SIZE)?;
             let mut writer = Writer::create(storage, geometry, [0; 16])?;
             {
@@ -1537,7 +1537,7 @@ mod error_tests {
 
         let directory = tempfile::tempdir()?;
         let raw = directory.path().join("volume.ext4");
-        let geometry = GeometryBuilder::new(MIN_IMAGE_SIZE).build()?;
+        let geometry = GeometryBuilder::new().build(MIN_IMAGE_SIZE)?;
         let storage = FileStorage::create(&raw, MIN_IMAGE_SIZE)?;
         let mut writer = Writer::create(storage, geometry, [1; 16])?;
         {

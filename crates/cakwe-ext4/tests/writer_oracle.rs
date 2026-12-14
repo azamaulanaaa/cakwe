@@ -28,7 +28,7 @@ fn a_writer_built_image_is_clean_under_e2fsck() -> Result<(), Box<dyn std::error
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("image.ext4");
     let total_bytes = 128 * 1024 * 1024;
-    let geometry = GeometryBuilder::new(total_bytes).build()?;
+    let geometry = GeometryBuilder::new().build(total_bytes)?;
     let storage = FileStorage::create(&path, total_bytes)?;
     let mut writer = Writer::create(storage, geometry, [4; 16])?;
 
@@ -102,9 +102,9 @@ fn a_writer_built_image_is_clean_under_e2fsck() -> Result<(), Box<dyn std::error
 
     // A 1024-byte block image with 255-byte names needs an interior node.
     let path2 = directory.path().join("image2.ext4");
-    let geometry2 = GeometryBuilder::new(8 * 1024 * 1024)
+    let geometry2 = GeometryBuilder::new()
         .block_size(cakwe_ext4::BlockSize::Size1024)
-        .build()?;
+        .build(8 * 1024 * 1024)?;
     let mut writer2 = Writer::create(
         cakwe_ext4::FileStorage::create(&path2, 8 * 1024 * 1024)?,
         geometry2,

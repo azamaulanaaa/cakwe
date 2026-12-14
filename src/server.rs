@@ -15,8 +15,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use cakwe_core::{
-    AdmissionPolicy, Cakwe as CoreCakwe, CancelToken, ImageId, Network, Progress, RunOptions,
-    VolumeName,
+    AdmissionPolicy, Cakwe as CoreCakwe, CakweBuilder, CancelToken, ImageId, Network, Progress,
+    RunOptions, StoreSource, VolumeName,
 };
 use cakwe_progress::ProgressThrottle;
 use cakwe_proto::pb;
@@ -91,9 +91,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let auth_present = token.is_some();
     let started = Instant::now();
 
-    let mut builder = CoreCakwe::builder();
-    builder = builder.store_dir(cli.store_dir());
-    builder = builder.cache_dir(cli.cache_dir());
+    let mut builder = CakweBuilder::new();
     builder = builder.network(Network::from_enabled(!args.no_network));
     builder = builder.admission_policy(serve_admission_policy(args));
     if let Some(binary) = cli.gvproxy_bin() {
@@ -105,7 +103,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if let Some(directory) = crate::payload::directory("cakwe-libkrunfw") {
         builder = builder.library_dir(directory);
     }
-    let cakwe = builder.build()?;
+    let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     let service = Service {
         cakwe,
         live: Arc::new(LiveMonitors::default()),

@@ -8,7 +8,10 @@
 //! cargo run -p cakwe-core --example data_flow -- ./store ./cache
 //! ```
 
-use cakwe_core::{Cakwe, Job, RunOptions, SnapshotMount, Step, is_worker, spool_dir, worker_main};
+use cakwe_core::{
+    CakweBuilder, Job, RunOptions, SnapshotMount, Step, StoreSource, is_worker, spool_dir,
+    worker_main,
+};
 
 fn main() -> anyhow::Result<()> {
     // The VM runs in a supervised worker that re-execs this binary. Dispatch
@@ -33,7 +36,7 @@ async fn run() -> anyhow::Result<()> {
         anyhow::anyhow!("the data_flow example needs a store directory and a cache directory")
     })?;
 
-    let manager = Cakwe::builder().store_dir(store).cache_dir(cache).build()?;
+    let manager = CakweBuilder::new().build(StoreSource::Directory(store.into()), cache)?;
 
     let image = manager.pull("alpine:3.20").await?;
 

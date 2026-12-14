@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 
 use anyhow::Result;
-use cakwe_disk::{DiskBuilder, JobDiskBuilder};
+use cakwe_disk::{DiskBuilder, create_job};
 use cakwe_store::{Digest, Store};
 use object_store::memory::InMemory;
 use tar::{Builder as TarBuilder, EntryType, Header};
@@ -44,10 +44,10 @@ async fn creates_a_writable_job_overlay() -> Result<()> {
     let layer = layer_tar("etc/hostname", b"alpine")?;
     let digest = Digest::hash_bytes(&layer);
 
-    let mut builder = DiskBuilder::new(store);
+    let mut builder = DiskBuilder::new();
 
     builder = builder.layer(Cursor::new(layer), digest);
-    let base = builder.build().await?;
+    let base = builder.build(store).await?;
 
     let workdir = tempfile::tempdir()?;
     let base_path = workdir.path().join("base.qcow2");
@@ -56,7 +56,7 @@ async fn creates_a_writable_job_overlay() -> Result<()> {
     assert_qcow2(&base_path)?;
 
     let job_path = workdir.path().join("job.qcow2");
-    let job = JobDiskBuilder::new(&base_path, &job_path).build().await?;
+    let job = create_job(&base_path, &job_path)?;
 
     assert!(job.path().exists());
     assert_eq!(job.size(), base.size());

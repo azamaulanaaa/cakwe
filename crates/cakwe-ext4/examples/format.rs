@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::path::PathBuf::from,
     );
     let total_bytes = 128 * 1024 * 1024;
-    let geometry = GeometryBuilder::new(total_bytes).build()?;
+    let geometry = GeometryBuilder::new().build(total_bytes)?;
     let mut storage = FileStorage::create(&path, total_bytes)?;
     cakwe_ext4::format_image(&mut storage, &geometry, [1; 16])?;
     let formatted = path.display();

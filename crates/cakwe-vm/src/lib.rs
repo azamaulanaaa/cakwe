@@ -20,12 +20,11 @@
 //! use cakwe_vm::{Control, ExecRequest, VmBuilder};
 //!
 //! let socket = std::path::PathBuf::from("/tmp/cakwe.sock");
-//! let builder = VmBuilder::new("/work/job.qcow2")
-//!     .control(Control::unix_socket(socket))
+//! let builder = VmBuilder::new()
 //!     .vcpus(2)
 //!     .memory_mib(2048)
 //!     .control_timeout(Duration::from_secs(30));
-//! let vm = builder.start()?;
+//! let vm = builder.start("/work/job.qcow2", Control::unix_socket(socket))?;
 //!
 //! // The first argument is `argv[0]`; without one, the program path is used.
 //! let mut request = ExecRequest::new("/bin/echo");
@@ -52,8 +51,8 @@
 //! The type is `#[non_exhaustive]`, so another transport can be added
 //! without breaking callers.
 //!
-//! Use [`VmBuilder::new`] with [`VmBuilder::control`] to choose the
-//! control endpoint. The builder is transport-agnostic.
+//! Pass the control endpoint to [`VmBuilder::start`] or [`VmBuilder::build`].
+//! The builder is transport-agnostic.
 //!
 //! The host client behind [`Vm::exec`] is this crate's own client on
 //! every host. It speaks the wire protocol over `socket2` AF_UNIX

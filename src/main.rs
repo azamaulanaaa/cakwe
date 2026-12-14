@@ -24,7 +24,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
-use cakwe_core::{Cakwe, ImageId, Network, PullOptions, RunOptions, VolumeName};
+use cakwe_core::{
+    Cakwe, CakweBuilder, ImageId, Network, PullOptions, RunOptions, StoreSource, VolumeName,
+};
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
@@ -32,7 +34,7 @@ use tracing::Instrument as _;
 
 fn main() -> ExitCode {
     if cakwe_vm::is_worker() {
-        logging::init(logging::Logging::builder().mode(logging::LogMode::Client));
+        logging::init(logging::LoggingBuilder::new().mode(logging::LogMode::Client));
         if let Err(error) = cakwe_vm::worker_main() {
             logging::emit_error("cakwe-vm", error.code(), &error.to_string());
             return exit_code(error.exit_code());
@@ -50,7 +52,11 @@ fn main() -> ExitCode {
     } else {
         logging::LogMode::Client
     };
-    logging::init(logging::Logging::builder().mode(mode).verbose(cli.verbose));
+    logging::init(
+        logging::LoggingBuilder::new()
+            .mode(mode)
+            .verbose(cli.verbose.into()),
+    );
     if let Err(error) = payload::prepare_all() {
         logging::emit_error("cakwe", error.code(), &error.to_string());
         return ExitCode::FAILURE;
@@ -261,9 +267,7 @@ fn build_cakwe_with_progress(
     network: bool,
     progress_sink: cakwe_core::Progress,
 ) -> Result<Cakwe> {
-    let mut builder = Cakwe::builder();
-    builder = builder.store_dir(cli.store_dir());
-    builder = builder.cache_dir(cli.cache_dir());
+    let mut builder = CakweBuilder::new();
     builder = builder.network(Network::from_enabled(network));
     builder = builder.progress(progress_sink);
     if let Some(binary) = cli.gvproxy_bin() {
@@ -275,7 +279,7 @@ fn build_cakwe_with_progress(
     if let Some(directory) = payload::directory("cakwe-libkrunfw") {
         builder = builder.library_dir(directory);
     }
-    Ok(builder.build()?)
+    Ok(builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?)
 }
 
 /// Read a configuration file as YAML text. Use `-` for the standard input.
@@ -431,9 +435,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // The job network state stays on the job. The manager gate keeps
     // its default here so a step can enable network in a default-off
     // job. The core combines the manager gate with the job state.
-    let mut builder = Cakwe::builder();
-    builder = builder.store_dir(cli.store_dir());
-    builder = builder.cache_dir(cli.cache_dir());
+    let mut builder = CakweBuilder::new();
     builder = builder.progress(logging::progress_sink(Some(span.clone())));
     if let Some(binary) = cli.gvproxy_bin() {
         builder = builder.gvproxy_bin(binary);
@@ -444,7 +446,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     if let Some(directory) = payload::directory("cakwe-libkrunfw") {
         builder = builder.library_dir(directory);
     }
-    let manager = builder.build()?;
+    let manager = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     let queued_renderer = renderer.clone();
     let printer = std::sync::Arc::new(std::sync::Mutex::new(
         output::StepPrinter::new(renderer).parent_span(span.clone()),

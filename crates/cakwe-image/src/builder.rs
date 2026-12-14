@@ -64,10 +64,10 @@ impl PullError {
 /// Pass one [`Resolver`] to many builders to reuse its client and pool.
 /// Each setter consumes the builder. [`ImageBuilder::pull`] consumes
 /// the builder. A builder cannot pull twice.
+/// The `new` value starts with the default values.
 pub struct ImageBuilder {
-    source: ImageSource,
+    platform: Platform,
     auth: RegistryAuth,
-    store: Store,
     resolver: Resolver,
     progress: Progress,
 }
@@ -76,9 +76,8 @@ impl std::fmt::Debug for ImageBuilder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ImageBuilder")
-            .field("source", &self.source)
+            .field("platform", &self.platform)
             .field("auth", &"<redacted>")
-            .field("store", &self.store)
             .field("resolver", &self.resolver)
             .field("progress", &self.progress)
             .finish_non_exhaustive()
@@ -86,30 +85,31 @@ impl std::fmt::Debug for ImageBuilder {
 }
 
 impl ImageBuilder {
-    /// Create a builder for `reference`.
+    /// Create a builder with the default values.
     ///
     /// The guest platform defaults to [`Platform::guest`]. The registry auth
     /// defaults to anonymous.
-    /// # Errors
-    ///
-    /// Returns [`PullError::Resolve`] when the reference is not valid.
-    pub fn new(reference: &str, store: Store) -> std::result::Result<Self, PullError> {
-        Ok(Self {
-            source: ImageSource::parse(reference, Platform::guest())?,
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            platform: Platform::guest(),
             auth: RegistryAuth::Anonymous,
-            store,
             resolver: Resolver::new(),
             progress: Progress::noop(),
-        })
+        }
     }
 
     /// Set the guest platform.
+    ///
+    /// The default is [`Platform::guest`]. The last call wins.
     pub fn platform(mut self, platform: Platform) -> Self {
-        self.source = self.source.with_platform(platform);
+        self.platform = platform;
         self
     }
 
     /// Set the registry credentials.
+    ///
+    /// The default is anonymous auth. The last call wins.
     pub fn auth(mut self, auth: RegistryAuth) -> Self {
         self.auth = auth;
         self
@@ -119,12 +119,13 @@ impl ImageBuilder {
     ///
     /// The caller can reuse one resolver across pulls. The connection pool
     /// stays warm across those pulls.
+    /// The default holds a fresh resolver. The last call wins.
     pub fn resolver(mut self, resolver: Resolver) -> Self {
         self.resolver = resolver;
         self
     }
 
-    /// Set the progress sink. The default sink drops each event.
+    /// Set the progress sink. The default sink drops each event. The last call wins.
     pub fn progress(mut self, progress: Progress) -> Self {
         self.progress = progress;
         self
@@ -132,6 +133,7 @@ impl ImageBuilder {
 
     /// Pull the image into the store.
     ///
+    /// The method takes the image reference and the store.
     /// The function stores the manifest, the config, and every layer. A layer
     /// that is already in the store is not downloaded again. The function
     /// downloads layers in parallel with a bounded number in flight. The
@@ -141,23 +143,31 @@ impl ImageBuilder {
     ///
     /// Returns [`PullError::Store`] when a store operation fails.
     /// Returns [`PullError::Stream`] when a layer write fails.
-    /// Returns a [`ResolveError`] variant when resolution fails.
-    pub async fn pull(self) -> std::result::Result<PulledImage, PullError> {
-        self.pull_with(self.resolver.client()).await
+    /// Returns a [`ResolveError`] variant when the reference or resolution is not valid.
+    pub async fn pull(
+        self,
+        reference: &str,
+        store: Store,
+    ) -> std::result::Result<PulledImage, PullError> {
+        let source = ImageSource::parse(reference, self.platform.clone())?;
+        self.pull_with(self.resolver.client(), &source, &store)
+            .await
     }
 
     /// Pull the image into the store with one registry client.
     async fn pull_with<C: RegistryClient>(
         &self,
         client: &C,
+        source: &ImageSource,
+        store: &Store,
     ) -> std::result::Result<PulledImage, PullError> {
-        let reference = self.source.reference().to_string();
+        let reference = source.reference().to_string();
         self.progress.report(&ProgressEvent::PullStarted {
             reference: reference.clone(),
         });
-        let resolved = resolve_with(client, &self.source, &self.auth).await?;
+        let resolved = resolve_with(client, source, &self.auth).await?;
         let metadata = resolved.metadata;
-        let image_existed = self.store.has(&metadata.manifest_digest).await?;
+        let image_existed = store.has(&metadata.manifest_digest).await?;
         self.progress.report(&ProgressEvent::ManifestResolved {
             manifest_digest: metadata.manifest_digest.to_string(),
             platform: metadata.source.platform().to_string(),
@@ -165,15 +175,14 @@ impl ImageBuilder {
             total_layer_bytes: metadata.total_layer_bytes(),
         });
 
-        self.store
+        store
             .put_bytes(&metadata.manifest_digest, &resolved.manifest_bytes)
             .await?;
-        self.store
+        store
             .put_bytes(&metadata.config_digest, &resolved.config_bytes)
             .await?;
 
-        let pinned = self
-            .source
+        let pinned = source
             .reference()
             .clone_with_digest(metadata.manifest_digest.to_string());
 
@@ -190,9 +199,10 @@ impl ImageBuilder {
             .collect();
         let futures = layers.into_iter().map(move |(index, layer)| {
             let client = client;
+            let store = store;
             async move {
                 builder
-                    .fetch_layer(client, pinned, &layer, index, total)
+                    .fetch_layer(client, pinned, &layer, index, total, store)
                     .await
             }
         });
@@ -207,7 +217,7 @@ impl ImageBuilder {
 
         Ok(PulledImage {
             metadata,
-            store: self.store.clone(),
+            store: store.clone(),
         })
     }
 
@@ -222,8 +232,9 @@ impl ImageBuilder {
         layer: &LayerMetadata,
         index: usize,
         total: usize,
+        store: &Store,
     ) -> std::result::Result<LayerOutcome, PullError> {
-        if self.store.has(&layer.digest).await? {
+        if store.has(&layer.digest).await? {
             self.progress.report(&ProgressEvent::LayerCached {
                 index,
                 total,
@@ -232,7 +243,7 @@ impl ImageBuilder {
             });
             return Ok(LayerOutcome::Cached);
         }
-        self.pull_layer(client, reference, layer, index, total)
+        self.pull_layer(client, reference, layer, index, total, store)
             .await?;
         Ok(LayerOutcome::Downloaded)
     }
@@ -245,6 +256,7 @@ impl ImageBuilder {
         layer: &LayerMetadata,
         index: usize,
         total: usize,
+        store: &Store,
     ) -> std::result::Result<(), PullError> {
         let digest = layer.digest.to_string();
         self.progress.report(&ProgressEvent::LayerDownloadStarted {
@@ -255,7 +267,7 @@ impl ImageBuilder {
         });
         let started = Instant::now();
         let writer = CountingWriter::new(
-            self.store.writer(&layer.digest),
+            store.writer(&layer.digest),
             self.progress.clone(),
             index,
             total,
@@ -276,6 +288,12 @@ impl ImageBuilder {
             elapsed: started.elapsed(),
         });
         Ok(())
+    }
+}
+
+impl Default for ImageBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -455,7 +473,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ImageBuilder, LayerOutcome, MAX_LAYER_DOWNLOADS_IN_FLIGHT, PullError,
+        ImageBuilder, ImageSource, LayerOutcome, MAX_LAYER_DOWNLOADS_IN_FLIGHT, PullError,
         run_layer_futures_bounded,
     };
     use crate::Digest;
@@ -604,10 +622,12 @@ mod tests {
         assert_eq!(error.code(), "image.stream");
     }
 
-    fn offline_builder(store: Store) -> Result<ImageBuilder, Box<dyn std::error::Error>> {
-        let builder = ImageBuilder::new("example.com/test/banner:latest", store)?
-            .platform(Platform::linux_amd64());
-        Ok(builder)
+    fn offline_builder(
+        store: Store,
+    ) -> Result<(ImageBuilder, ImageSource, Store), Box<dyn std::error::Error>> {
+        let source = ImageSource::parse("example.com/test/banner:latest", Platform::linux_amd64())?;
+        let builder = ImageBuilder::new().platform(Platform::linux_amd64());
+        Ok((builder, source, store))
     }
 
     #[tokio::test]
@@ -616,8 +636,8 @@ mod tests {
         let store = Store::new(InMemory::new());
         let layer_digest = Digest::parse(&canned.layer_digest)?;
         store.put_bytes(&layer_digest, &canned.layer_bytes).await?;
-        let builder = offline_builder(store)?;
-        let pulled = builder.pull_with(&fake).await?;
+        let (builder, source, store) = offline_builder(store)?;
+        let pulled = builder.pull_with(&fake, &source, &store).await?;
         assert_eq!(
             pulled.metadata().manifest_digest.to_string(),
             canned.manifest_digest
@@ -642,13 +662,13 @@ mod tests {
         fake.add_blob(&canned.layer_digest, b"wrong bytes".to_vec());
         let store = Store::new(InMemory::new());
         let layer_digest = Digest::parse(&canned.layer_digest)?;
-        let builder = offline_builder(store)?;
-        let error = builder.pull_with(&fake).await.err();
+        let (builder, source, store) = offline_builder(store)?;
+        let error = builder.pull_with(&fake, &source, &store).await.err();
         assert!(matches!(
             error,
             Some(PullError::Resolve(ResolveError::Registry(_)))
         ));
-        assert_eq!(builder.store.get_bytes(&layer_digest).await?, None);
+        assert_eq!(store.get_bytes(&layer_digest).await?, None);
         Ok(())
     }
 
@@ -656,8 +676,8 @@ mod tests {
     async fn pull_pins_layer_requests_to_the_manifest_digest()
     -> Result<(), Box<dyn std::error::Error>> {
         let (fake, canned) = seeded_fake_image();
-        let builder = offline_builder(Store::new(InMemory::new()))?;
-        let pulled = builder.pull_with(&fake).await?;
+        let (builder, source, store) = offline_builder(Store::new(InMemory::new()))?;
+        let pulled = builder.pull_with(&fake, &source, &store).await?;
         assert_eq!(pulled.metadata().layers.len(), 1);
         let requests = fake.blob_requests();
         assert!(
@@ -689,11 +709,11 @@ mod tests {
         // internal seam constructs a new builder instead. The seam
         // itself borrows, so one builder can fail and then succeed.
         let (fake, canned) = seeded_fake_image();
-        let builder = offline_builder(Store::new(InMemory::new()))?;
+        let (builder, source, store) = offline_builder(Store::new(InMemory::new()))?;
         fake.set_fail_manifests(true);
-        assert!(builder.pull_with(&fake).await.is_err());
+        assert!(builder.pull_with(&fake, &source, &store).await.is_err());
         fake.set_fail_manifests(false);
-        let pulled = builder.pull_with(&fake).await?;
+        let pulled = builder.pull_with(&fake, &source, &store).await?;
         assert_eq!(
             pulled.metadata().manifest_digest.to_string(),
             canned.manifest_digest
@@ -703,7 +723,7 @@ mod tests {
 
     #[test]
     fn builder_debug_redacts_registry_auth() -> Result<(), Box<dyn std::error::Error>> {
-        let mut builder = offline_builder(Store::new(InMemory::new()))?;
+        let (mut builder, _source, _store) = offline_builder(Store::new(InMemory::new()))?;
         builder = builder.auth(RegistryAuth::Basic(
             "user".to_owned(),
             "s3cr3t-value".to_owned(),
@@ -714,6 +734,76 @@ mod tests {
             "debug output must redact the password: {debug}"
         );
         assert!(debug.contains("ImageBuilder"), "debug output: {debug}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_new_builder_holds_the_default_values() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let first_reports = Arc::new(AtomicUsize::new(0));
+        let second_reports = Arc::new(AtomicUsize::new(0));
+        let first_sink = {
+            let count = first_reports.clone();
+            cakwe_progress::Progress::from_closure(move |_event| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let second_sink = {
+            let count = second_reports.clone();
+            cakwe_progress::Progress::from_closure(move |_event| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let builder = ImageBuilder::new()
+            .auth(RegistryAuth::Basic(
+                "user".to_owned(),
+                "first-secret".to_owned(),
+            ))
+            .auth(RegistryAuth::Anonymous)
+            .progress(first_sink)
+            .progress(second_sink);
+        assert_eq!(builder.platform, Platform::guest());
+        assert!(
+            matches!(builder.auth, RegistryAuth::Anonymous),
+            "the last auth call wins"
+        );
+        let _client = builder.resolver.client();
+        builder
+            .progress
+            .report(&cakwe_progress::ProgressEvent::PullStarted {
+                reference: "test".to_owned(),
+            });
+        assert_eq!(
+            first_reports.load(Ordering::SeqCst),
+            0,
+            "the first progress sink loses"
+        );
+        assert_eq!(
+            second_reports.load(Ordering::SeqCst),
+            1,
+            "the last progress sink wins"
+        );
+    }
+
+    #[test]
+    fn the_last_platform_call_wins() {
+        let builder = ImageBuilder::new()
+            .platform(Platform::linux_amd64())
+            .platform(Platform::guest());
+        assert_eq!(builder.platform, Platform::guest());
+    }
+
+    #[tokio::test]
+    async fn pull_rejects_an_invalid_reference() -> Result<(), Box<dyn std::error::Error>> {
+        let result = ImageBuilder::new()
+            .pull(" ", Store::new(InMemory::new()))
+            .await;
+        assert!(
+            matches!(result, Err(PullError::Resolve(_))),
+            "an invalid reference must fail: {result:?}"
+        );
         Ok(())
     }
 }

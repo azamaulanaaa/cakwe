@@ -14,97 +14,61 @@ use crate::admission::{AdmissionMode, AdmissionPolicy, AdmissionScheduler, press
 use crate::error::{Error, HostError, Result};
 use crate::job::Network;
 
-/// A builder for [`Cakwe`].
-///
-/// Each setter consumes the builder and returns it.
-/// [`CakweBuilder::build`] consumes the builder.
-/// A builder cannot build twice.
-/// The store and the cache directory are required. [`CakweBuilder::build`]
-/// fails when either is missing, and creates the directories that do not exist.
-pub struct CakweBuilder {
-    source: Option<Source>,
-    cache_dir: Option<PathBuf>,
-    idle: Option<Vec<String>>,
-    network: Option<Network>,
-    gvproxy_bin: Option<PathBuf>,
-    qemu_dir: Option<PathBuf>,
-    library_dirs: Vec<PathBuf>,
-    progress: Option<Progress>,
-    admission_policy: Option<AdmissionPolicy>,
-}
-
 /// Where the object store comes from.
-#[derive(Clone)]
-enum Source {
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum StoreSource {
     /// Use the store the caller supplied.
     Store(Store),
     /// Create a local store in this directory.
     Directory(PathBuf),
 }
 
+/// A builder for [`Cakwe`].
+///
+/// Each setter consumes the builder and returns it.
+/// [`CakweBuilder::build`] consumes the builder.
+/// A builder cannot build twice.
+/// The `new` value starts with the default values.
+/// The build method takes the store source and the cache directory.
+pub struct CakweBuilder {
+    idle: Vec<String>,
+    network: Network,
+    gvproxy_bin: Option<PathBuf>,
+    qemu_dir: Option<PathBuf>,
+    library_dirs: Vec<PathBuf>,
+    progress: Progress,
+    admission_policy: AdmissionPolicy,
+}
+
 impl std::fmt::Debug for CakweBuilder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CakweBuilder")
-            .field("source_present", &self.source.is_some())
-            .field("cache_dir", &self.cache_dir)
-            .field("idle_present", &self.idle.is_some())
+            .field("idle", &self.idle)
             .field("network", &self.network)
             .field("gvproxy_bin", &self.gvproxy_bin)
             .field("qemu_dir", &self.qemu_dir)
             .field("library_dirs", &self.library_dirs)
-            .field("progress_present", &self.progress.is_some())
-            .field("admission_policy_present", &self.admission_policy.is_some())
+            .field("progress", &self.progress)
+            .field("admission_policy", &self.admission_policy)
             .finish()
     }
 }
 
 impl CakweBuilder {
-    /// Create an empty builder.
-    pub(crate) fn new() -> Self {
+    /// Create a builder with the default values.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
-            source: None,
-            cache_dir: None,
-            idle: None,
-            network: None,
+            idle: vec![super::agent::PATH.to_owned(), "idle".to_owned()],
+            network: Network::default(),
             gvproxy_bin: None,
             qemu_dir: None,
             library_dirs: Vec::new(),
-            progress: None,
-            admission_policy: None,
+            progress: Progress::noop(),
+            admission_policy: AdmissionPolicy::default(),
         }
-    }
-
-    /// Use `store` as the object store.
-    ///
-    /// Build a custom store with [`Store::new`] over an `object_store`
-    /// backend. The backend type comes from the `object_store` crate.
-    /// Add that crate as a direct dependency to implement a custom
-    /// store. The backend error type is re-exported as
-    /// [`crate::ObjectStoreError`]. A store from [`Cakwe::store`]
-    /// needs no extra dependency.
-    pub fn store(mut self, store: Store) -> Self {
-        self.source = Some(Source::Store(store));
-        self
-    }
-
-    /// Create a local object store in `store_dir`.
-    ///
-    /// The directory is created by [`CakweBuilder::build`] when it is
-    /// missing.
-    pub fn store_dir(mut self, store_dir: impl Into<PathBuf>) -> Self {
-        self.source = Some(Source::Directory(store_dir.into()));
-        self
-    }
-
-    /// Set the cache directory.
-    ///
-    /// The directory holds prepared base disks and per-VM temporary
-    /// directories. Its internal layout is not part of the API. The directory
-    /// is created by [`CakweBuilder::build`] when it is missing.
-    pub fn cache_dir(mut self, cache_dir: impl Into<PathBuf>) -> Self {
-        self.cache_dir = Some(cache_dir.into());
-        self
     }
 
     /// Set the idle workload that keeps the guest alive.
@@ -115,9 +79,9 @@ impl CakweBuilder {
     /// agent is in every base image, so the default works without a shell. Use
     /// this method when the image must run a different entrypoint. The setting
     /// applies to every job that the manager runs, so use a separate manager
-    /// when jobs need different idle workloads.
+    /// when jobs need different idle workloads. The last call wins.
     pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.idle = Some(argv.into_iter().map(Into::into).collect());
+        self.idle = argv.into_iter().map(Into::into).collect();
         self
     }
 
@@ -130,7 +94,7 @@ impl CakweBuilder {
     /// This manager value also wins against an enabled step value.
     /// Code cannot change this value for a running VM. The last call wins.
     pub fn network(mut self, network: Network) -> Self {
-        self.network = Some(network);
+        self.network = network;
         self
     }
 
@@ -142,7 +106,7 @@ impl CakweBuilder {
     /// The VM worker attaches a virtio-net device backed by it.
     /// Without a value the supervisor reads `CAKWE_GVPROXY_BIN`, then a
     /// `gvproxy` binary on `PATH`. The binary is `gvproxy.exe` on Windows.
-    /// The last call wins.
+    /// The default is no value. The last call wins.
     pub fn gvproxy_bin(mut self, binary: impl Into<PathBuf>) -> Self {
         self.gvproxy_bin = Some(binary.into());
         self
@@ -154,7 +118,7 @@ impl CakweBuilder {
     /// qemu. The directory must contain `qemu-<target>-static` files, for
     /// example `qemu-aarch64-static`. The manager checks this directory before
     /// the environment and the host path. A missing file falls back to those
-    /// sources. The last call wins.
+    /// sources. The default is no value. The last call wins.
     pub fn qemu_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.qemu_dir = Some(directory.into());
         self
@@ -166,6 +130,7 @@ impl CakweBuilder {
     /// The manager does not inspect the directory. Directories are passed to
     /// the worker in call order, and each is prepended to the loader path, so
     /// the last directory has the highest priority.
+    /// The default holds no directories. Calls accumulate in call order.
     pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.library_dirs.push(directory.into());
         self
@@ -176,7 +141,7 @@ impl CakweBuilder {
     /// The default sink drops each event. A per-call progress method
     /// replaces this sink for that one call. The last call wins.
     pub fn progress(mut self, progress: Progress) -> Self {
-        self.progress = Some(progress);
+        self.progress = progress;
         self
     }
 
@@ -186,77 +151,90 @@ impl CakweBuilder {
     /// The default policy waits with no operator limit.
     /// The last call wins.
     pub fn admission_policy(mut self, policy: AdmissionPolicy) -> Self {
-        self.admission_policy = Some(policy);
+        self.admission_policy = policy;
         self
     }
 
-    /// Set the admission mode for the manager. The last call wins.
+    /// Set the admission mode for the manager.
+    ///
+    /// The default is [`AdmissionMode::Wait`]. The last call wins.
     ///
     /// The call changes the mode of the current policy.
     /// Use [`CakweBuilder::admission_policy`] to replace the whole policy.
     pub fn admission_mode(mut self, mode: AdmissionMode) -> Self {
-        let mut policy = self.admission_policy.take().unwrap_or_default();
+        let mut policy = std::mem::take(&mut self.admission_policy);
         policy = policy.mode(mode);
-        self.admission_policy = Some(policy);
+        self.admission_policy = policy;
         self
     }
 
-    /// Set the operator vCPU limit. The last call wins.
+    /// Set the operator vCPU limit.
+    ///
+    /// The default sets no vCPU limit. The last call wins.
     pub fn max_vcpus(mut self, limit: u32) -> Self {
-        let mut policy = self.admission_policy.take().unwrap_or_default();
+        let mut policy = std::mem::take(&mut self.admission_policy);
         policy = policy.max_vcpus(limit);
-        self.admission_policy = Some(policy);
+        self.admission_policy = policy;
         self
     }
 
-    /// Set the operator memory limit in MiB. The last call wins.
+    /// Set the operator memory limit in MiB.
+    ///
+    /// The default sets no memory limit. The last call wins.
     pub fn max_memory_mib(mut self, limit: u32) -> Self {
-        let mut policy = self.admission_policy.take().unwrap_or_default();
+        let mut policy = std::mem::take(&mut self.admission_policy);
         policy = policy.max_memory_mib(limit);
-        self.admission_policy = Some(policy);
+        self.admission_policy = policy;
         self
     }
 
-    /// Set the operator concurrent job limit. The last call wins.
+    /// Set the operator concurrent job limit.
+    ///
+    /// The default sets no concurrent job limit. The last call wins.
     pub fn max_concurrent_jobs(mut self, limit: usize) -> Self {
-        let mut policy = self.admission_policy.take().unwrap_or_default();
+        let mut policy = std::mem::take(&mut self.admission_policy);
         policy = policy.max_concurrent_jobs(limit);
-        self.admission_policy = Some(policy);
+        self.admission_policy = policy;
         self
     }
 
-    /// Set the operator queued job limit. The last call wins.
+    /// Set the operator queued job limit.
+    ///
+    /// The default sets no queued job limit. The last call wins.
     pub fn max_queued_jobs(mut self, limit: usize) -> Self {
-        let mut policy = self.admission_policy.take().unwrap_or_default();
+        let mut policy = std::mem::take(&mut self.admission_policy);
         policy = policy.max_queued_jobs(limit);
-        self.admission_policy = Some(policy);
+        self.admission_policy = policy;
         self
     }
 
-    /// Set the CPU overcommit factor. The last call wins.
+    /// Set the CPU overcommit factor.
+    ///
+    /// The default is 1.0. The last call wins.
     pub fn cpu_overcommit(mut self, factor: f64) -> Self {
-        let mut policy = self.admission_policy.take().unwrap_or_default();
+        let mut policy = std::mem::take(&mut self.admission_policy);
         policy = policy.cpu_overcommit(factor);
-        self.admission_policy = Some(policy);
+        self.admission_policy = policy;
         self
     }
 
     /// Build the manager.
     ///
+    /// The method takes the store source and the cache directory.
     /// The method consumes the builder.
     ///
-    /// Fails when the store or the cache directory is missing. Creates the
-    /// store directory and the cache directory when they do not exist.
+    /// `StoreSource::Store` uses the supplied store.
+    /// `StoreSource::Directory` creates a local store in the directory.
+    /// The cache directory holds prepared base disks and per-VM temporary directories.
+    /// Creates the store directory and the cache directory when they do not exist.
     /// # Errors
     ///
-    /// Returns [`crate::Error`] when no store is set.
-    /// Returns [`crate::Error`] when no cache directory is set.
     /// Returns [`crate::Error`] when the admission policy is not valid.
     /// Returns [`crate::Error`] when a directory cannot be created.
-    pub fn build(self) -> Result<Cakwe> {
+    /// Returns [`crate::Error`] when the local store cannot be created.
+    /// Returns [`crate::Error`] when the agent binary cannot be prepared.
+    pub fn build(self, source: StoreSource, cache_dir: impl Into<PathBuf>) -> Result<Cakwe> {
         let Self {
-            source,
-            cache_dir,
             idle,
             network,
             gvproxy_bin,
@@ -265,20 +243,16 @@ impl CakweBuilder {
             progress,
             admission_policy,
         } = self;
-        let admission_policy = admission_policy.unwrap_or_default();
+        let cache_dir = cache_dir.into();
         admission_policy.validate()?;
-        let source = source.ok_or(Error::Host(HostError::MissingStore))?;
-        let cache_dir = cache_dir.ok_or(Error::Host(HostError::MissingCacheDir))?;
 
         let store = match source {
-            Source::Store(store) => store,
-            Source::Directory(store_dir) => local_store(&store_dir)?,
+            StoreSource::Store(store) => store,
+            StoreSource::Directory(store_dir) => local_store(&store_dir)?,
         };
 
         std::fs::create_dir_all(&cache_dir)?;
         let agent = Arc::new(Agent::new()?);
-        let idle = idle.or_else(|| Some(vec![super::agent::PATH.to_owned(), "idle".to_owned()]));
-        let network = network.unwrap_or_default();
         let host_info = crate::host::HostInfo::probe();
         let admission = Arc::new(AdmissionScheduler::new(
             admission_policy,
@@ -289,17 +263,23 @@ impl CakweBuilder {
         Ok(Cakwe {
             store,
             cache_dir,
-            idle,
+            idle: Some(idle),
             network,
             gvproxy_bin,
             qemu_dir,
             library_dirs,
             agent,
             injected: Arc::new(Mutex::new(HashMap::new())),
-            progress: progress.unwrap_or_else(Progress::noop),
+            progress,
             host_info,
             admission,
         })
+    }
+}
+
+impl Default for CakweBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

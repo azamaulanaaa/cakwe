@@ -65,9 +65,8 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
         resources,
         disks,
     } = start;
-    let mut builder = VmBuilder::new(root.upper().to_path_buf());
+    let mut builder = VmBuilder::new();
     builder = builder
-        .control(Control::unix_socket(socket.to_path_buf()))
         .network(cakwe_vm::Network::from_enabled(network.is_enabled()))
         .vcpus(resources.vcpus)
         .memory_mib(resources.memory_mib)
@@ -88,7 +87,10 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
         builder = builder.library_dir(directory);
     }
 
-    let vm = builder.start()?;
+    let vm = builder.start(
+        root.upper().to_path_buf(),
+        Control::unix_socket(socket.to_path_buf()),
+    )?;
     vm.probe()?;
     Ok(vm)
 }
@@ -179,12 +181,12 @@ mod tests {
     use super::*;
 
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
-        let mut builder = cakwe_vm::VmBuilder::new("/missing/job.qcow2");
-        builder = builder
-            .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
-            .vcpus(0);
+        let builder = cakwe_vm::VmBuilder::new().vcpus(0);
         builder
-            .build()
+            .build(
+                "/missing/job.qcow2",
+                cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"),
+            )
             .map_err(cakwe_vm::VmError::from)
             .err()
             .ok_or_else(|| "the vm config must fail".into())

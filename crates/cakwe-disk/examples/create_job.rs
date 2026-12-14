@@ -4,7 +4,7 @@
 //! cargo run -p cakwe-disk --example create_job -- alpine:3.20
 //! ```
 
-use cakwe_disk::{DiskBuilder, JobDiskBuilder};
+use cakwe_disk::{DiskBuilder, create_job};
 use cakwe_image::{ImageBuilder, Store};
 use object_store::local::LocalFileSystem;
 
@@ -19,10 +19,10 @@ async fn main() -> anyhow::Result<()> {
     let objects = LocalFileSystem::new_with_prefix(&cache)?;
     let store = Store::new(objects);
 
-    let image = ImageBuilder::new(&reference, store)?.pull().await?;
+    let image = ImageBuilder::new().pull(&reference, store).await?;
     println!("pulled {} layers", image.metadata().layers.len());
 
-    let mut builder = DiskBuilder::new(image.store().clone());
+    let mut builder = DiskBuilder::new();
 
     builder = builder.stored_layers(
         image
@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
             .iter()
             .map(|layer| layer.digest.clone()),
     );
-    let base = builder.build().await?;
+    let base = builder.build(image.store().clone()).await?;
 
     println!(
         "stored {} (qcow2 {} bytes virtual, gzip {} bytes)",
@@ -46,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
     println!("wrote {} bytes to {}", size, base_path.display());
 
     let job_path = workdir.path().join("job.qcow2");
-    let job = JobDiskBuilder::new(&base_path, &job_path).build().await?;
+    let job = create_job(&base_path, &job_path)?;
     println!(
         "created {} ({} bytes virtual)",
         job.path().display(),

@@ -14,7 +14,7 @@
 //! [`RootBuilder`] makes one correct root. The builder rejects a root
 //! with a duplicate disk. The builder rejects a root with a missing
 //! disk file. The builder rejects a root with too many lower disks.
-//! The type system rejects a root with no lower disk.
+//! The build method takes the upper disk and the rootfs disk.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -131,75 +131,53 @@ impl RootDisks {
 }
 
 /// Build a [`RootDisks`] value in the one correct way.
-#[derive(Debug)]
-pub struct RootBuilder<M> {
-    pub(crate) mode: M,
-}
-
-/// The mode that waits for the rootfs lower disk.
-#[derive(Debug)]
-pub struct FromUpper {
-    upper: PathBuf,
-}
-
-/// The mode that holds the upper disk and the lower disks.
 ///
-/// The first lower disk is the rootfs base disk. The last lower disk
-/// is the newest warm layer.
+/// The build method takes the upper disk and the rootfs disk.
+/// [`RootBuilder::build`] consumes the builder.
+/// A builder cannot build twice.
+/// The `new` value holds no warm layers.
 #[derive(Debug)]
-pub struct FromLowers {
-    upper: PathBuf,
-    lowers: Vec<PathBuf>,
+pub struct RootBuilder {
+    /// The warm layer disks in promotion order.
+    warm_layers: Vec<PathBuf>,
 }
 
-impl RootBuilder<FromUpper> {
-    /// Start with the blank upper disk.
-    ///
-    /// Make the upper disk with [`create_blank_upper`]. Then call
-    /// [`lower`](Self::lower) one time. The call adds the rootfs disk.
-    pub fn new(upper: impl Into<PathBuf>) -> Self {
+impl RootBuilder {
+    /// Create a builder with no warm layers.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
-            mode: FromUpper {
-                upper: upper.into(),
-            },
+            warm_layers: Vec::new(),
         }
     }
 
-    /// Add the rootfs disk. This call is mandatory.
-    ///
-    /// The call changes the builder to a state with one lower disk.
-    /// Only that state has a `build` method. A root with no lower
-    /// disk cannot exist.
-    pub fn lower(self, rootfs: impl Into<PathBuf>) -> RootBuilder<FromLowers> {
-        RootBuilder {
-            mode: FromLowers {
-                upper: self.mode.upper,
-                lowers: vec![rootfs.into()],
-            },
-        }
-    }
-}
-
-impl RootBuilder<FromLowers> {
     /// Add one warm layer. Call the method in promotion order.
     ///
+    /// The default holds no warm layers. Calls accumulate in call order.
     /// The first warm layer is the oldest layer. The last warm layer
     /// is the newest layer. Each warm layer is one blank upper disk
     /// from one successful job. The guest mounts each warm layer
     /// read-only.
     pub fn warm_layer(mut self, layer: impl Into<PathBuf>) -> Self {
-        self.mode.lowers.push(layer.into());
+        self.warm_layers.push(layer.into());
         self
     }
 
     /// Return the root disks. Check the disk files and the counts.
+    ///
+    /// The method takes the upper disk path and the rootfs disk path.
+    /// The rootfs disk is the first lower disk.
+    /// The warm layers follow in promotion order.
+    ///
     /// # Errors
     ///
     /// Returns [`RootError::DuplicateRootDisk`] when one path appears twice.
     /// Returns [`RootError::TooManyLowers`] when the lower count is too large.
     /// Returns [`RootError::RootDiskMissing`] when one disk file does not exist.
-    pub fn build(self) -> Result<RootDisks> {
-        let FromLowers { upper, lowers } = self.mode;
+    pub fn build(self, upper: impl Into<PathBuf>, rootfs: impl Into<PathBuf>) -> Result<RootDisks> {
+        let upper = upper.into();
+        let mut lowers = vec![rootfs.into()];
+        lowers.extend(self.warm_layers);
         validate_distinct(&upper, &lowers)?;
         if lowers.len() > MAX_LOWERS {
             return Err(RootError::TooManyLowers {
@@ -212,6 +190,12 @@ impl RootBuilder<FromLowers> {
             check_disk_file(lower)?;
         }
         Ok(RootDisks { upper, lowers })
+    }
+}
+
+impl Default for RootBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -446,15 +430,28 @@ mod tests {
         let (agent_tar, agent_digest) = agent_layer()?;
         create_blank_upper(&upper, GROUP_ALIGN, &agent_tar, &agent_digest)?;
 
-        let root = RootBuilder::new(&upper)
-            .lower(&rootfs)
+        let root = RootBuilder::new()
             .warm_layer(&oldest)
             .warm_layer(&newest)
-            .build()?;
+            .build(&upper, &rootfs)?;
 
         assert_eq!(root.upper(), upper.as_path());
         let expected = vec![rootfs, oldest, newest];
         assert_eq!(root.lowers(), expected.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn the_root_builds_with_no_warm_layers() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let rootfs = empty_file(directory.path(), "rootfs.qcow2")?;
+        let upper = empty_file(directory.path(), "upper.qcow2")?;
+
+        let root = RootBuilder::new().build(&upper, &rootfs)?;
+
+        assert_eq!(root.upper(), upper.as_path());
+        assert_eq!(root.lowers(), [rootfs].as_slice());
         Ok(())
     }
 
@@ -464,10 +461,9 @@ mod tests {
         let rootfs = empty_file(directory.path(), "rootfs.qcow2")?;
         let upper = empty_file(directory.path(), "upper.qcow2")?;
 
-        let error = RootBuilder::new(&upper)
-            .lower(&rootfs)
+        let error = RootBuilder::new()
             .warm_layer(&rootfs)
-            .build()
+            .build(&upper, &rootfs)
             .err()
             .ok_or("the duplicate disk must fail")?;
 
@@ -488,13 +484,16 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let rootfs = empty_file(directory.path(), "rootfs.qcow2")?;
         let upper = empty_file(directory.path(), "upper.qcow2")?;
-        let mut builder = RootBuilder::new(&upper).lower(&rootfs);
+        let mut builder = RootBuilder::new();
         for index in 0..MAX_LOWERS {
             let layer = empty_file(directory.path(), &format!("warm-{index}.qcow2"))?;
             builder = builder.warm_layer(layer);
         }
 
-        let error = builder.build().err().ok_or("the lower count must fail")?;
+        let error = builder
+            .build(&upper, &rootfs)
+            .err()
+            .ok_or("the lower count must fail")?;
 
         assert_eq!(error.code(), "disk.too_many_lowers");
         assert_eq!(
@@ -516,9 +515,8 @@ mod tests {
         let upper = empty_file(directory.path(), "upper.qcow2")?;
         let missing = directory.path().join("missing.qcow2");
 
-        let error = RootBuilder::new(&upper)
-            .lower(&missing)
-            .build()
+        let error = RootBuilder::new()
+            .build(&upper, &missing)
             .err()
             .ok_or("the missing disk must fail")?;
 

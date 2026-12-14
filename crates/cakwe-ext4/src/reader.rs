@@ -905,7 +905,7 @@ mod tests {
     type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     fn formatted_storage(total_bytes: u64) -> TestResult<(MemoryStorage, Geometry)> {
-        let geometry = GeometryBuilder::new(total_bytes).build()?;
+        let geometry = GeometryBuilder::new().build(total_bytes)?;
         let mut storage = MemoryStorage::try_new(total_bytes)?;
         format_image(&mut storage, &geometry, [6; 16])?;
         Ok((storage, geometry))
@@ -920,7 +920,7 @@ mod tests {
         use std::io::Write as _;
 
         use crate::writer::{Meta, Writer};
-        let geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let geometry = GeometryBuilder::new().build(128 * 1024 * 1024)?;
         let mut writer = Writer::create(
             MemoryStorage::try_new(128 * 1024 * 1024)?,
             geometry,
@@ -947,9 +947,9 @@ mod tests {
         use std::io::Write as _;
 
         use crate::writer::{Meta, Writer};
-        let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+        let geometry = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
-            .build()?;
+            .build(8 * 1024 * 1024)?;
         let block_bytes = u64::from(geometry.block_size().bytes());
         let mut writer =
             Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
@@ -1040,9 +1040,9 @@ mod tests {
 
     #[test]
     fn a_1024_byte_block_image_opens() -> TestResult<()> {
-        let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+        let geometry = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
-            .build()?;
+            .build(8 * 1024 * 1024)?;
         let mut storage = MemoryStorage::try_new(8 * 1024 * 1024)?;
         format_image(&mut storage, &geometry, [6; 16])?;
         let mut reader = Reader::open(storage)?;
@@ -1093,7 +1093,7 @@ mod tests {
 
     #[test]
     fn corrupt_inline_xattr_entries_are_rejected() -> TestResult<()> {
-        let base_geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let base_geometry = GeometryBuilder::new().build(128 * 1024 * 1024)?;
         let base = inline_inode(&base_geometry)?.as_bytes().to_vec();
         let mut bad_magic = base.clone();
         bad_magic[160..164].fill(0);
@@ -1311,9 +1311,9 @@ mod tests {
             ),
         ];
         for (field, value, mutate) in cases {
-            let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+            let geometry = GeometryBuilder::new()
                 .block_size(BlockSize::Size1024)
-                .build()?;
+                .build(8 * 1024 * 1024)?;
             let mut storage = MemoryStorage::try_new(8 * 1024 * 1024)?;
             format_image(&mut storage, &geometry, [6; 16])?;
             let mut bytes = [0_u8; 1024];
@@ -1338,7 +1338,7 @@ mod tests {
 
     #[test]
     fn a_truncated_image_reports_a_block_count_mismatch() -> TestResult<()> {
-        let geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let geometry = GeometryBuilder::new().build(128 * 1024 * 1024)?;
         let mut storage = MemoryStorage::try_new(64 * 1024 * 1024)?;
         let mut full = MemoryStorage::try_new(128 * 1024 * 1024)?;
         format_image(&mut full, &geometry, [6; 16])?;

@@ -352,13 +352,11 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 The workspace crates are libraries too. cakwe-core runs a job against one store and one cache:
 
 ```rust
-use cakwe_core::{Cakwe, Job, RunOptions, Step};
+use cakwe_core::{CakweBuilder, Job, RunOptions, Step, StoreSource};
 
 async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    let manager = Cakwe::builder()
-        .store_dir("./store")
-        .cache_dir("./cache")
-        .build()?;
+    let manager =
+        CakweBuilder::new().build(StoreSource::Directory("./store".into()), "./cache")?;
     let job = Job::new("alpine:3.22").step(Step::sh("echo hello"));
 
     // Run with the defaults.

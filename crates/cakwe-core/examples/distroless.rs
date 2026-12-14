@@ -15,7 +15,8 @@
 use std::time::Duration;
 
 use cakwe_core::{
-    Cakwe, Job, MIN_IMAGE_SIZE, Step, VolumeMount, VolumeName, is_worker, worker_main,
+    CakweBuilder, Job, MIN_IMAGE_SIZE, Step, StoreSource, VolumeMount, VolumeName, is_worker,
+    worker_main,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -45,7 +46,7 @@ async fn run() -> anyhow::Result<()> {
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "gcr.io/distroless/static-debian12:latest".to_owned());
 
-    let manager = Cakwe::builder().store_dir(store).cache_dir(cache).build()?;
+    let manager = CakweBuilder::new().build(StoreSource::Directory(store.into()), cache)?;
 
     let image = manager.pull(&reference).await?;
     println!(

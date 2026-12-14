@@ -53,12 +53,12 @@ async fn stores_layer_bytes_and_builds() -> Result<()> {
     let first_digest = Digest::hash_bytes(&first);
     let second_digest = Digest::hash_bytes(&second);
 
-    let mut builder = DiskBuilder::new(store.clone());
+    let mut builder = DiskBuilder::new();
 
     builder = builder.layer(Cursor::new(first), first_digest.clone());
 
     builder = builder.layer(Cursor::new(second), second_digest.clone());
-    let base = builder.build().await?;
+    let base = builder.build(store.clone()).await?;
 
     // The builder stored the layer bytes, like image content.
     assert!(store.has(&first_digest).await?);
@@ -86,12 +86,12 @@ async fn uses_layers_that_are_already_stored() -> Result<()> {
     store.put_bytes(&first_digest, &first).await?;
     store.put_bytes(&second_digest, &second).await?;
 
-    let mut builder = DiskBuilder::new(store.clone());
+    let mut builder = DiskBuilder::new();
 
     builder = builder.stored_layer(first_digest);
 
     builder = builder.stored_layer(second_digest);
-    let base = builder.build().await?;
+    let base = builder.build(store.clone()).await?;
 
     let workdir = tempfile::tempdir()?;
     let restored = workdir.path().join("restored.qcow2");
@@ -108,10 +108,10 @@ async fn rejects_layer_bytes_that_do_not_match_the_digest() -> Result<()> {
     let first = layer_tar("etc/first", b"one")?;
     let wrong = Digest::hash_bytes(b"other");
 
-    let mut builder = DiskBuilder::new(store);
+    let mut builder = DiskBuilder::new();
 
     builder = builder.layer(Cursor::new(first), wrong);
-    let result = builder.build().await;
+    let result = builder.build(store).await;
 
     assert!(result.is_err(), "the builder accepted wrong bytes");
     Ok(())
@@ -126,12 +126,12 @@ async fn sets_the_disk_size() -> Result<()> {
     let digest = Digest::hash_bytes(&layer);
     let wanted = 8 * GROUP_ALIGN;
 
-    let mut builder = DiskBuilder::new(store);
+    let mut builder = DiskBuilder::new();
 
     builder = builder.layer(Cursor::new(layer), digest);
 
     builder = builder.size(wanted);
-    let base = builder.build().await?;
+    let base = builder.build(store).await?;
 
     assert_eq!(base.size(), wanted);
 
@@ -153,12 +153,12 @@ async fn rejects_a_size_that_is_not_a_block_group() -> Result<()> {
     let layer = layer_tar("etc/hostname", b"alpine")?;
     let digest = Digest::hash_bytes(&layer);
 
-    let mut builder = DiskBuilder::new(store);
+    let mut builder = DiskBuilder::new();
 
     builder = builder.layer(Cursor::new(layer), digest);
 
     builder = builder.size(GROUP_ALIGN / 2);
-    let result = builder.build().await;
+    let result = builder.build(store).await;
 
     assert!(result.is_err(), "the builder accepted an unaligned size");
     Ok(())
@@ -170,12 +170,12 @@ async fn rejects_a_size_that_is_too_small() -> Result<()> {
     let layer = layer_tar("etc/hostname", b"alpine")?;
     let digest = Digest::hash_bytes(&layer);
 
-    let mut builder = DiskBuilder::new(store);
+    let mut builder = DiskBuilder::new();
 
     builder = builder.layer(Cursor::new(layer), digest);
 
     builder = builder.size(0);
-    let result = builder.build().await;
+    let result = builder.build(store).await;
 
     assert!(result.is_err(), "the builder accepted a zero size");
     Ok(())
@@ -187,11 +187,11 @@ async fn builds_and_stores_an_alpine_base() -> Result<()> {
     use cakwe_image::ImageBuilder;
 
     let store = Store::new(InMemory::new());
-    let image = ImageBuilder::new("alpine:3.20", store.clone())?
-        .pull()
+    let image = ImageBuilder::new()
+        .pull("alpine:3.20", store.clone())
         .await?;
 
-    let mut builder = DiskBuilder::new(store.clone());
+    let mut builder = DiskBuilder::new();
 
     builder = builder.stored_layers(
         image
@@ -200,7 +200,7 @@ async fn builds_and_stores_an_alpine_base() -> Result<()> {
             .iter()
             .map(|layer| layer.digest.clone()),
     );
-    let base = builder.build().await?;
+    let base = builder.build(store.clone()).await?;
 
     assert!(store.has(base.digest()).await?);
     assert!(base.stored_size() > 0);

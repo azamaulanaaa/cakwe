@@ -90,11 +90,11 @@ pub(crate) async fn base_disk(
     let layers = image.layers.clone();
     let build_progress = progress.clone();
     let disk = build_on_blocking_thread(move || async move {
-        let mut builder = DiskBuilder::new(store);
+        let mut builder = DiskBuilder::new();
         builder = builder.stored_layers(layers);
         builder = builder.layer(bytes, digest);
         builder = builder.progress(build_progress);
-        builder.build().await
+        builder.build(store).await
     })
     .await?;
 

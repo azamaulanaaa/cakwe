@@ -593,29 +593,27 @@ impl Geometry {
 
 /// A builder for one [`Geometry`].
 ///
-/// The constructor takes the image size in bytes.
+/// The build method takes the image size in bytes.
 /// Each setter consumes the builder and returns it.
 /// The last call to one setter wins.
 /// The [`GeometryBuilder::build`] method validates every value and
 /// consumes the builder. A builder cannot build twice.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct GeometryBuilder {
-    total_bytes: u64,
     block_size: BlockSize,
     inode_size: InodeSize,
     log_groups_per_flex: u8,
 }
 
 impl GeometryBuilder {
-    /// Create a builder for an image with `total_bytes` bytes.
+    /// Create a builder with the default spec values.
     ///
     /// The default block size is 4096 bytes.
     /// The default inode size is 256 bytes.
     /// The default log groups per flex is 4.
     #[must_use]
-    pub fn new(total_bytes: u64) -> Self {
+    pub fn new() -> Self {
         Self {
-            total_bytes,
             block_size: BlockSize::default(),
             inode_size: InodeSize::default(),
             log_groups_per_flex: MAX_LOG_GROUPS_PER_FLEX,
@@ -654,6 +652,8 @@ impl GeometryBuilder {
 
     /// Build the geometry for the image.
     ///
+    /// The method takes the image size in bytes.
+    ///
     /// # Errors
     ///
     /// Returns [`GeometryError::UnsupportedBlockSize`] when the block size is
@@ -671,7 +671,7 @@ impl GeometryBuilder {
     /// groups per flex is larger than 4.
     /// Returns [`GeometryError::MetadataTooLarge`] when the group metadata fills
     /// one whole group.
-    pub fn build(self) -> std::result::Result<Geometry, GeometryError> {
+    pub fn build(self, total_bytes: u64) -> std::result::Result<Geometry, GeometryError> {
         if self.block_size.bytes() > BlockSize::Size4096.bytes() {
             return Err(GeometryError::UnsupportedBlockSize(self.block_size.bytes()));
         }
@@ -689,27 +689,27 @@ impl GeometryBuilder {
         let block_bytes = u64::from(self.block_size.bytes());
         let blocks_per_group = 8 * block_bytes;
         let group_bytes = blocks_per_group * block_bytes;
-        if self.total_bytes < group_bytes {
-            return Err(GeometryError::SizeTooSmall(self.total_bytes));
+        if total_bytes < group_bytes {
+            return Err(GeometryError::SizeTooSmall(total_bytes));
         }
-        if !self.total_bytes.is_multiple_of(group_bytes) {
-            return Err(GeometryError::InvalidSize(self.total_bytes));
+        if !total_bytes.is_multiple_of(group_bytes) {
+            return Err(GeometryError::InvalidSize(total_bytes));
         }
-        let blocks = u32::try_from(self.total_bytes / block_bytes)
-            .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+        let blocks = u32::try_from(total_bytes / block_bytes)
+            .map_err(|_| GeometryError::SizeTooLarge(total_bytes))?;
         let groups = blocks
             / u32::try_from(blocks_per_group)
-                .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+                .map_err(|_| GeometryError::SizeTooLarge(total_bytes))?;
         if groups > 65536 {
             return Err(GeometryError::UnsupportedGroupCount(groups));
         }
         let inodes_per_group = Geometry::expected_inodes_per_group(self.block_size);
         let inodes = groups
             .checked_mul(inodes_per_group)
-            .ok_or(GeometryError::SizeTooLarge(self.total_bytes))?;
+            .ok_or(GeometryError::SizeTooLarge(total_bytes))?;
         let descriptor_bytes = u64::from(groups) * u64::from(GROUP_DESCRIPTOR_SIZE);
         let descriptor_table_blocks = u32::try_from(descriptor_bytes.div_ceil(block_bytes))
-            .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+            .map_err(|_| GeometryError::SizeTooLarge(total_bytes))?;
         let inode_table_blocks =
             u64::from(inodes_per_group) * u64::from(self.inode_size.bytes()) / block_bytes;
         // Metadata within the first flex group excludes the boot block
@@ -726,7 +726,7 @@ impl GeometryBuilder {
             });
         }
         let stored_inode_table_blocks = u32::try_from(inode_table_blocks)
-            .map_err(|_| GeometryError::SizeTooLarge(self.total_bytes))?;
+            .map_err(|_| GeometryError::SizeTooLarge(total_bytes))?;
         Ok(Geometry {
             blocks,
             groups,
@@ -738,6 +738,12 @@ impl GeometryBuilder {
             inode_size: self.inode_size,
             log_groups_per_flex: self.log_groups_per_flex,
         })
+    }
+}
+
+impl Default for GeometryBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -769,7 +775,7 @@ mod tests {
     use crate::spec::{BlockSize, GROUP_SIZE, INODES_PER_GROUP, InodeSize};
 
     fn geometry(total_bytes: u64) -> std::result::Result<Geometry, GeometryError> {
-        GeometryBuilder::new(total_bytes).build()
+        GeometryBuilder::new().build(total_bytes)
     }
 
     fn group_bytes(block_size: BlockSize) -> u64 {
@@ -793,9 +799,9 @@ mod tests {
             BlockSize::Size2048,
             BlockSize::Size4096,
         ] {
-            let geometry = GeometryBuilder::new(group_bytes(block_size))
+            let geometry = GeometryBuilder::new()
                 .block_size(block_size)
-                .build()?;
+                .build(group_bytes(block_size))?;
             assert_eq!(geometry.block_size(), block_size);
             assert_eq!(geometry.blocks(), 8 * block_size.bytes());
             assert_eq!(geometry.groups(), 1);
@@ -814,9 +820,9 @@ mod tests {
             InodeSize::Size2048,
             InodeSize::Size4096,
         ] {
-            let geometry = GeometryBuilder::new(GROUP_SIZE)
+            let geometry = GeometryBuilder::new()
                 .inode_size(inode_size)
-                .build()?;
+                .build(GROUP_SIZE)?;
             assert_eq!(geometry.inode_size(), inode_size);
             assert_eq!(geometry.inodes_per_group(), INODES_PER_GROUP);
             assert_eq!(
@@ -829,10 +835,10 @@ mod tests {
 
     #[test]
     fn the_builder_blocks_an_inode_larger_than_the_block() {
-        let result = GeometryBuilder::new(group_bytes(BlockSize::Size1024))
+        let result = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
             .inode_size(InodeSize::Size2048)
-            .build();
+            .build(group_bytes(BlockSize::Size1024));
         assert!(matches!(
             result,
             Err(GeometryError::InodeSizeTooLarge {
@@ -845,9 +851,9 @@ mod tests {
     #[test]
     fn the_builder_blocks_a_group_count_that_would_fill_metadata() {
         // The group-count limit fires before the metadata check.
-        let result = GeometryBuilder::new(262_145 * group_bytes(BlockSize::Size1024))
+        let result = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
-            .build();
+            .build(262_145 * group_bytes(BlockSize::Size1024));
         assert!(matches!(
             result,
             Err(GeometryError::UnsupportedGroupCount(262_145))
@@ -855,11 +861,23 @@ mod tests {
     }
 
     #[test]
+    fn the_builder_blocks_metadata_that_fills_the_group() {
+        let result = GeometryBuilder::new()
+            .block_size(BlockSize::Size1024)
+            .inode_size(InodeSize::Size1024)
+            .build(16 * group_bytes(BlockSize::Size1024));
+        assert!(matches!(
+            result,
+            Err(GeometryError::MetadataTooLarge { .. })
+        ));
+    }
+
+    #[test]
     fn the_largest_supported_sizes_do_not_overflow() -> std::result::Result<(), GeometryError> {
-        let geometry = GeometryBuilder::new(GROUP_SIZE)
+        let geometry = GeometryBuilder::new()
             .block_size(BlockSize::Size4096)
             .inode_size(InodeSize::Size4096)
-            .build()?;
+            .build(GROUP_SIZE)?;
         assert_eq!(geometry.inode_table_blocks(), 8192);
         assert_eq!(geometry.data_start_block(0)?, 8196);
         Ok(())
@@ -867,20 +885,20 @@ mod tests {
 
     #[test]
     fn the_last_inode_size_call_wins() -> std::result::Result<(), GeometryError> {
-        let geometry = GeometryBuilder::new(GROUP_SIZE)
+        let geometry = GeometryBuilder::new()
             .inode_size(InodeSize::Size128)
             .inode_size(InodeSize::Size256)
-            .build()?;
+            .build(GROUP_SIZE)?;
         assert_eq!(geometry.inode_size(), InodeSize::Size256);
         Ok(())
     }
 
     #[test]
     fn the_last_block_size_call_wins() -> std::result::Result<(), GeometryError> {
-        let geometry = GeometryBuilder::new(GROUP_SIZE)
+        let geometry = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
             .block_size(BlockSize::Size4096)
-            .build()?;
+            .build(GROUP_SIZE)?;
         assert_eq!(geometry.block_size(), BlockSize::Size4096);
         Ok(())
     }
@@ -914,9 +932,9 @@ mod tests {
     #[test]
     fn a_1024_byte_block_layout_puts_the_superblock_in_block_one()
     -> std::result::Result<(), GeometryError> {
-        let geometry = GeometryBuilder::new(group_bytes(BlockSize::Size1024))
+        let geometry = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
-            .build()?;
+            .build(group_bytes(BlockSize::Size1024))?;
         assert_eq!(geometry.first_data_block(), 1);
         assert_eq!(geometry.superblock_block(0)?, Some(1));
         assert_eq!(geometry.descriptor_table_block(0)?, Some(2));
@@ -1024,9 +1042,9 @@ mod tests {
     }
     #[test]
     fn the_builder_blocks_a_block_size_larger_than_4096() {
-        let result = GeometryBuilder::new(group_bytes(BlockSize::Size8192))
+        let result = GeometryBuilder::new()
             .block_size(BlockSize::Size8192)
-            .build();
+            .build(group_bytes(BlockSize::Size8192));
         assert!(matches!(
             result,
             Err(GeometryError::UnsupportedBlockSize(8192))
@@ -1035,9 +1053,9 @@ mod tests {
 
     #[test]
     fn the_builder_blocks_a_log_groups_per_flex_larger_than_4() {
-        let result = GeometryBuilder::new(GROUP_SIZE)
+        let result = GeometryBuilder::new()
             .log_groups_per_flex(5)
-            .build();
+            .build(GROUP_SIZE);
         assert!(matches!(
             result,
             Err(GeometryError::UnsupportedLogGroupsPerFlex(5))
@@ -1046,10 +1064,10 @@ mod tests {
 
     #[test]
     fn the_last_log_groups_per_flex_call_wins() -> std::result::Result<(), GeometryError> {
-        let geometry = GeometryBuilder::new(GROUP_SIZE)
+        let geometry = GeometryBuilder::new()
             .log_groups_per_flex(0)
             .log_groups_per_flex(4)
-            .build()?;
+            .build(GROUP_SIZE)?;
         assert_eq!(geometry.log_groups_per_flex(), 4);
         Ok(())
     }
@@ -1057,9 +1075,9 @@ mod tests {
     #[test]
     fn a_1024_byte_block_groups_start_after_the_boot_block()
     -> std::result::Result<(), GeometryError> {
-        let geometry = GeometryBuilder::new(2 * group_bytes(BlockSize::Size1024))
+        let geometry = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
-            .build()?;
+            .build(2 * group_bytes(BlockSize::Size1024))?;
         assert_eq!(geometry.first_data_block(), 1);
         assert_eq!(geometry.group_start_block(0)?, 1);
         assert_eq!(geometry.group_start_block(1)?, 8193);
@@ -1111,22 +1129,22 @@ mod tests {
 
     #[test]
     fn consuming_setters_chain_and_the_last_call_wins() -> std::result::Result<(), GeometryError> {
-        let first = GeometryBuilder::new(GROUP_SIZE)
+        let first = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
-            .build()?;
+            .build(GROUP_SIZE)?;
         assert_eq!(first.block_size(), BlockSize::Size1024);
-        let second = GeometryBuilder::new(GROUP_SIZE)
+        let second = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
             .block_size(BlockSize::Size4096)
-            .build()?;
+            .build(GROUP_SIZE)?;
         assert_eq!(second.block_size(), BlockSize::Size4096);
         Ok(())
     }
     #[test]
     fn the_builder_blocks_a_group_count_past_the_limit() {
-        let result = GeometryBuilder::new(65_537 * group_bytes(BlockSize::Size1024))
+        let result = GeometryBuilder::new()
             .block_size(BlockSize::Size1024)
-            .build();
+            .build(65_537 * group_bytes(BlockSize::Size1024));
         assert!(matches!(
             result,
             Err(GeometryError::UnsupportedGroupCount(65_537))

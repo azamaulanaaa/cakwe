@@ -101,6 +101,19 @@ impl From<Qcow2Error> for DiskError {
     }
 }
 
+/// One pending layer in call order.
+enum PendingLayer {
+    /// Layer bytes and the digest.
+    Buffered {
+        /// The layer bytes reader.
+        bytes: Box<dyn Read + Send + 'static>,
+        /// The layer digest.
+        digest: Digest,
+    },
+    /// One stored layer digest.
+    Stored(Digest),
+}
+
 /// Builds and stores the immutable disk.
 ///
 /// The builder composes separate parts:
@@ -109,6 +122,10 @@ impl From<Qcow2Error> for DiskError {
 /// - [`Ext4Disk`] writes the raw ext4 image
 /// - [`crate::convert`] writes the qcow2 artifact
 /// - [`StoredDisk::store`] stores the artifact
+///
+/// The `new` value holds no layers.
+/// The build method takes the store.
+/// A builder cannot build twice.
 ///
 /// It does not know about registries, image manifests, or image metadata.
 ///
@@ -120,16 +137,15 @@ impl From<Qcow2Error> for DiskError {
 ///
 /// # async fn example(store: Store, bytes: Vec<u8>, digest: Digest)
 /// # -> Result<(), cakwe_disk::DiskError> {
-/// let mut builder = DiskBuilder::new(store);
+/// let mut builder = DiskBuilder::new();
 /// builder = builder.layer(Cursor::new(bytes), digest);
-/// let disk = builder.build().await?;
+/// let disk = builder.build(store).await?;
 /// println!("{}", disk.digest());
 /// # Ok(())
 /// # }
 /// ```
 pub struct DiskBuilder {
-    store: Store,
-    layers: OciLayers,
+    layers: Vec<PendingLayer>,
     workdir: Option<PathBuf>,
     size: Option<u64>,
     min_size: Option<u64>,
@@ -145,11 +161,11 @@ impl std::fmt::Debug for DiskBuilder {
 }
 
 impl DiskBuilder {
-    /// Create a builder that stores the immutable disk in `store`.
-    pub fn new(store: Store) -> Self {
+    /// Create a builder with no layers.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
-            layers: OciLayers::new(store.clone()),
-            store,
+            layers: Vec::new(),
             workdir: None,
             size: None,
             min_size: None,
@@ -162,28 +178,37 @@ impl DiskBuilder {
     /// The builder reads the bytes once, checks them against `digest`, and
     /// stores them when the store does not have the digest. Add the layers in
     /// application order, from the base layer to the top layer.
+    /// Calls accumulate in call order.
     pub fn layer(mut self, bytes: impl Read + Send + 'static, digest: Digest) -> Self {
-        self.layers = self.layers.layer(bytes, digest);
+        self.layers.push(PendingLayer::Buffered {
+            bytes: Box::new(bytes),
+            digest,
+        });
         self
     }
 
     /// Add one layer that is already in the store.
+    ///
+    /// Calls accumulate in call order.
     pub fn stored_layer(mut self, digest: Digest) -> Self {
-        self.layers = self.layers.stored_layer(digest);
+        self.layers.push(PendingLayer::Stored(digest));
         self
     }
 
     /// Add several layers that are already in the store.
     ///
     /// The function adds the layers in the order of the iterator.
+    /// Calls accumulate in call order.
     pub fn stored_layers(mut self, digests: impl IntoIterator<Item = Digest>) -> Self {
-        self.layers = self.layers.stored_layers(digests);
+        self.layers
+            .extend(digests.into_iter().map(PendingLayer::Stored));
         self
     }
 
     /// Write the temporary files into `path`.
     ///
     /// The builder uses a temporary directory when this method is not called.
+    /// The last call wins.
     pub fn workdir(mut self, path: impl Into<PathBuf>) -> Self {
         self.workdir = Some(path.into());
         self
@@ -196,7 +221,7 @@ impl DiskBuilder {
     ///
     /// The value must be a multiple of one ext4 block group (128 MiB) and at
     /// least the planned size for the layers. When this method is not called,
-    /// the builder uses the planned size.
+    /// the builder uses the planned size. The last call wins.
     pub fn size(mut self, bytes: u64) -> Self {
         self.size = Some(bytes);
         self
@@ -208,12 +233,13 @@ impl DiskBuilder {
     /// [`size`](Self::size), and this minimum. Use this for a per-job
     /// minimum (for example from a `disk_mib` resource) where the planned
     /// size varies with the image layers.
+    /// The default sets no minimum. The last call wins.
     pub fn min_size(mut self, bytes: u64) -> Self {
         self.min_size = Some(bytes);
         self
     }
 
-    /// Set the progress sink. The default sink drops each event.
+    /// Set the progress sink. The default sink drops each event. The last call wins.
     pub fn progress(mut self, progress: Progress) -> Self {
         self.progress = progress;
         self
@@ -221,6 +247,7 @@ impl DiskBuilder {
 
     /// Build the disk and store the artifact.
     ///
+    /// The method takes the store.
     /// The method consumes the builder. Layer preparation moves the
     /// owned layer readers into the materialized files.
     /// The function blocks the async thread while it writes files. Use a
@@ -234,15 +261,21 @@ impl DiskBuilder {
     /// Returns [`DiskError::Io`] when a file operation fails.
     /// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
     /// Returns [`crate::OciError::Zstd`] when a zstd layer is not valid.
-    pub async fn build(self) -> Result<StoredDisk> {
-        let DiskBuilder {
-            store,
-            layers,
+    pub async fn build(self, store: Store) -> Result<StoredDisk> {
+        let Self {
+            layers: pending_layers,
             workdir,
             size,
             min_size,
             progress,
         } = self;
+        let mut layers = OciLayers::new(store.clone());
+        for pending in pending_layers {
+            layers = match pending {
+                PendingLayer::Buffered { bytes, digest } => layers.layer(bytes, digest),
+                PendingLayer::Stored(digest) => layers.stored_layer(digest),
+            };
+        }
 
         let (directory, _temporary) = match workdir {
             Some(path) => (path, None),
@@ -254,6 +287,12 @@ impl DiskBuilder {
 
         let image = build_image(layers, &directory, size, min_size, &progress).await?;
         StoredDisk::store_with_progress(store, &image, directory.as_path(), &progress).await
+    }
+}
+
+impl Default for DiskBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -387,9 +426,130 @@ mod error_tests {
 
         let planned = crate::plan_size(0);
         let store = cakwe_store::Store::new(InMemory::new());
-        let builder = DiskBuilder::new(store).size(1).size(planned);
-        let disk = builder.build().await?;
+        let builder = DiskBuilder::new().size(1).size(planned);
+        let disk = builder.build(store).await?;
         assert_eq!(disk.size(), planned);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_layers_keep_call_order() {
+        use std::io::Cursor;
+
+        use super::{DiskBuilder, PendingLayer};
+
+        let first = Digest::hash_bytes(b"first");
+        let second = Digest::hash_bytes(b"second");
+        let third = Digest::hash_bytes(b"third");
+        let builder = DiskBuilder::new()
+            .stored_layer(first.clone())
+            .layer(Cursor::new(b"second bytes"), second.clone())
+            .stored_layers([third.clone()]);
+        let digests: Vec<Digest> = builder
+            .layers
+            .iter()
+            .map(|layer| match layer {
+                PendingLayer::Buffered { digest, .. } => digest.clone(),
+                PendingLayer::Stored(digest) => digest.clone(),
+            })
+            .collect();
+        assert_eq!(digests, [first, second, third]);
+    }
+
+    #[test]
+    fn the_last_workdir_call_wins() {
+        use super::DiskBuilder;
+
+        let builder = DiskBuilder::new().workdir("/first").workdir("/second");
+        assert_eq!(builder.workdir, Some(PathBuf::from("/second")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_builder_builds_the_planned_size()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use object_store::memory::InMemory;
+
+        use super::DiskBuilder;
+
+        let planned = crate::plan_size(0);
+        let store = cakwe_store::Store::new(InMemory::new());
+        let disk = DiskBuilder::new().build(store).await?;
+        assert_eq!(disk.size(), planned);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_min_size_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use object_store::memory::InMemory;
+
+        use super::DiskBuilder;
+
+        let planned = crate::plan_size(0);
+        let minimum = planned + crate::GROUP_ALIGN;
+        let store = cakwe_store::Store::new(InMemory::new());
+        let builder = DiskBuilder::new().min_size(planned).min_size(minimum);
+        let disk = builder.build(store).await?;
+        assert_eq!(disk.size(), minimum);
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_progress_call_wins() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::DiskBuilder;
+
+        let first_reports = Arc::new(AtomicUsize::new(0));
+        let second_reports = Arc::new(AtomicUsize::new(0));
+        let first_sink = {
+            let count = first_reports.clone();
+            cakwe_progress::Progress::from_closure(move |_event| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let second_sink = {
+            let count = second_reports.clone();
+            cakwe_progress::Progress::from_closure(move |_event| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let builder = DiskBuilder::new()
+            .progress(first_sink)
+            .progress(second_sink);
+        builder
+            .progress
+            .report(&cakwe_progress::ProgressEvent::PullStarted {
+                reference: "test".to_owned(),
+            });
+        assert_eq!(
+            first_reports.load(Ordering::SeqCst),
+            0,
+            "the first progress sink loses"
+        );
+        assert_eq!(
+            second_reports.load(Ordering::SeqCst),
+            1,
+            "the last progress sink wins"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_builder_rejects_a_size_below_the_plan()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use object_store::memory::InMemory;
+
+        use super::{DiskBuilder, DiskError};
+
+        let store = cakwe_store::Store::new(InMemory::new());
+        let result = DiskBuilder::new().size(1).build(store).await;
+        assert!(
+            matches!(
+                result,
+                Err(DiskError::Size(crate::SizeError::SizeTooSmall { .. }))
+            ),
+            "a size below the plan must fail: {result:?}"
+        );
         Ok(())
     }
 }

@@ -287,12 +287,6 @@ pub enum HostError {
     /// The runtime could not be created.
     #[error("the manager could not create the Tokio runtime: {0}")]
     Runtime(#[source] std::io::Error),
-    /// The builder has no object store.
-    #[error("the builder has no object store")]
-    MissingStore,
-    /// The builder has no cache directory.
-    #[error("the builder has no cache directory")]
-    MissingCacheDir,
     /// A step output reader thread panicked.
     #[error("the step output reader thread stopped before it finished")]
     ReaderPanicked,
@@ -497,8 +491,6 @@ impl HostError {
             Self::Io(_) => "core.io",
             Self::Join(_) => "core.task_join",
             Self::Runtime(_) => "core.runtime",
-            Self::MissingStore => "core.missing_store",
-            Self::MissingCacheDir => "core.missing_cache_dir",
             Self::ReaderPanicked => "core.reader_panicked",
         }
     }
@@ -647,12 +639,12 @@ mod tests {
 
     /// Build one VM error.
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
-        let mut builder = cakwe_vm::VmBuilder::new("/missing/job.qcow2");
-        builder = builder
-            .control(cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"))
-            .vcpus(0);
+        let builder = cakwe_vm::VmBuilder::new().vcpus(0);
         builder
-            .build()
+            .build(
+                "/missing/job.qcow2",
+                cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"),
+            )
             .map_err(cakwe_vm::VmError::from)
             .err()
             .ok_or_else(|| "the vm config must fail".into())
@@ -794,8 +786,6 @@ mod tests {
             HostError::Io(std::io::Error::other("test failure")).into(),
             HostError::Join(join_error()?).into(),
             HostError::Runtime(std::io::Error::other("test failure")).into(),
-            HostError::MissingStore.into(),
-            HostError::MissingCacheDir.into(),
             HostError::ReaderPanicked.into(),
             GuestError::AgentNotStarted {
                 disk: "cache".to_owned(),
@@ -889,9 +879,9 @@ mod tests {
             .count();
         assert_eq!(inputs, 16);
         assert_eq!(resources, 12);
-        assert_eq!(hosts, 15);
+        assert_eq!(hosts, 13);
         assert_eq!(guests, 12);
-        assert_eq!(errors.len(), 57);
+        assert_eq!(errors.len(), 55);
         Ok(())
     }
 
@@ -947,14 +937,6 @@ mod tests {
                 "the base disk `{}` is not in the cache. Pull the image to build the base disk.",
                 "a".repeat(64)
             )
-        );
-        assert_eq!(
-            HostError::MissingStore.to_string(),
-            "the builder has no object store"
-        );
-        assert_eq!(
-            HostError::MissingCacheDir.to_string(),
-            "the builder has no cache directory"
         );
         assert_eq!(
             GuestError::SnapshotSpoolNotFound(std::path::PathBuf::from("/tmp/snapshot.tar"))

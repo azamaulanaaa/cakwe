@@ -27,10 +27,10 @@
 //! use cakwe_ext4::{BlockSize, GeometryBuilder, InodeSize};
 //!
 //! # fn example() -> Result<(), cakwe_ext4::GeometryError> {
-//! let geometry = GeometryBuilder::new(128 * 1024 * 1024)
+//! let geometry = GeometryBuilder::new()
 //!     .block_size(BlockSize::Size4096)
 //!     .inode_size(InodeSize::Size256)
-//!     .build()?;
+//!     .build(128 * 1024 * 1024)?;
 //! assert_eq!(geometry.groups(), 1);
 //! assert_eq!(geometry.data_start_block(0)?, 516);
 //! Ok(())

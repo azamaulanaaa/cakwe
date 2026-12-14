@@ -55,7 +55,7 @@ mod volume;
 
 use agent::Agent;
 pub use async_session::AsyncVmSession;
-pub use builder::CakweBuilder;
+pub use builder::{CakweBuilder, StoreSource};
 use emulator::BinfmtRegistration;
 use image::ImageRecord;
 pub use options::{PullOptions, RunOptions};
@@ -73,7 +73,7 @@ use session::{SessionDisks, SessionEnv};
 /// resource methods are public, so the cache layout, the base key, and the VM
 /// wiring can change without breaking a caller.
 ///
-/// Build a manager with [`Cakwe::builder`].
+/// Build a manager with [`CakweBuilder::new`].
 ///
 /// The current executable must dispatch [`crate::worker_main`] when
 /// [`crate::is_worker`] is true; the VM runs in a supervised worker
@@ -125,11 +125,6 @@ impl std::fmt::Debug for Cakwe {
 }
 
 impl Cakwe {
-    /// Return a builder for a manager.
-    pub fn builder() -> CakweBuilder {
-        CakweBuilder::new()
-    }
-
     /// Return the store.
     ///
     /// Use the store to pre-seed layers, or to inspect what a job pulled.
@@ -1458,11 +1453,11 @@ fn build_root(prepared: &Prepared, disk_mib: u32, upper: &Path) -> Result<RootDi
     let agent_tar = cursor.into_inner();
     create_blank_upper(upper, size, &agent_tar, &digest)?;
 
-    let mut builder = RootBuilder::new(upper).lower(&prepared.base);
+    let mut builder = RootBuilder::new();
     for layer in &prepared.warm_layers {
         builder = builder.warm_layer(layer);
     }
-    Ok(builder.build()?)
+    Ok(builder.build(upper, &prepared.base)?)
 }
 
 /// Return the read-only block devices for the lower disks of `root`.
@@ -1637,31 +1632,13 @@ mod tests {
     }
 
     #[test]
-    fn build_requires_a_store() {
-        let result = Cakwe::builder().cache_dir(std::env::temp_dir()).build();
-        assert!(matches!(result, Err(Error::Host(HostError::MissingStore))));
-    }
-
-    #[test]
-    fn build_requires_a_cache_dir() {
-        let store = Store::new(object_store::memory::InMemory::new());
-        let result = Cakwe::builder().store(store).build();
-        assert!(matches!(
-            result,
-            Err(Error::Host(HostError::MissingCacheDir))
-        ));
-    }
-
-    #[test]
     fn build_creates_the_directories() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store_dir = root.path().join("objects");
         let cache_dir = root.path().join("cache");
 
-        let manager = Cakwe::builder()
-            .store_dir(&store_dir)
-            .cache_dir(&cache_dir)
-            .build()?;
+        let manager =
+            CakweBuilder::new().build(StoreSource::Directory(store_dir.clone()), &cache_dir)?;
 
         assert!(store_dir.is_dir());
         assert!(cache_dir.is_dir());
@@ -1672,10 +1649,10 @@ mod tests {
     #[test]
     fn network_is_enabled_by_default() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         assert!(manager.network_enabled());
         Ok(())
@@ -1684,11 +1661,10 @@ mod tests {
     #[test]
     fn network_disabled_disables_network_for_new_vms() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .network(Network::Disabled)
-            .build()?;
+        let manager = CakweBuilder::new().network(Network::Disabled).build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         assert!(!manager.network_enabled());
         Ok(())
@@ -1697,24 +1673,138 @@ mod tests {
     #[test]
     fn gvproxy_bin_is_unset_by_default() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         assert_eq!(manager.gvproxy_bin, None, "the proxy binary starts unset");
         Ok(())
     }
 
     #[test]
+    fn builder_idle_defaults_to_the_agent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+
+        assert_eq!(
+            manager.idle,
+            Some(vec![super::agent::PATH.to_owned(), "idle".to_owned()])
+        );
+        assert_eq!(
+            manager.qemu_dir, None,
+            "the default qemu directory is unset"
+        );
+        assert!(
+            manager.library_dirs.is_empty(),
+            "the default holds no library directories"
+        );
+        manager
+            .progress
+            .report(&cakwe_progress::ProgressEvent::PullStarted {
+                reference: "test".to_owned(),
+            });
+        Ok(())
+    }
+
+    #[test]
+    fn builder_defaults_and_last_calls_win() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir()?;
+        let first_reports = Arc::new(AtomicUsize::new(0));
+        let second_reports = Arc::new(AtomicUsize::new(0));
+        let first_sink = {
+            let count = first_reports.clone();
+            Progress::from_closure(move |_event| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let second_sink = {
+            let count = second_reports.clone();
+            Progress::from_closure(move |_event| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let manager = CakweBuilder::new()
+            .idle(["first"])
+            .idle(["/bin/sh", "-c", "exec sleep 3600"])
+            .qemu_dir(root.path().join("qemu-first"))
+            .qemu_dir(root.path().join("qemu-second"))
+            .library_dir(root.path().join("lib-first"))
+            .library_dir(root.path().join("lib-second"))
+            .progress(first_sink)
+            .progress(second_sink)
+            .admission_mode(AdmissionMode::FailFast)
+            .admission_mode(AdmissionMode::Wait)
+            .max_vcpus(2)
+            .max_vcpus(4)
+            .build(
+                StoreSource::Directory(root.path().join("objects")),
+                root.path().join("cache"),
+            )?;
+
+        assert_eq!(
+            manager.idle,
+            Some(vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "exec sleep 3600".to_owned(),
+            ])
+        );
+        assert_eq!(
+            manager.qemu_dir,
+            Some(root.path().join("qemu-second")),
+            "the last qemu directory wins"
+        );
+        assert_eq!(
+            manager.library_dirs,
+            [
+                root.path().join("lib-first"),
+                root.path().join("lib-second"),
+            ],
+            "library directories accumulate in call order"
+        );
+        let policy = manager.admission.policy();
+        assert_eq!(policy.mode, AdmissionMode::Wait);
+        assert_eq!(policy.max_vcpus, Some(4));
+        assert_eq!(policy.max_memory_mib, None);
+        assert_eq!(policy.max_concurrent_jobs, None);
+        assert_eq!(policy.max_queued_jobs, None);
+        assert_eq!(policy.cpu_overcommit, 1.0);
+
+        manager
+            .progress
+            .report(&cakwe_progress::ProgressEvent::PullStarted {
+                reference: "test".to_owned(),
+            });
+        assert_eq!(
+            first_reports.load(Ordering::SeqCst),
+            0,
+            "the first progress sink loses"
+        );
+        assert_eq!(
+            second_reports.load(Ordering::SeqCst),
+            1,
+            "the last progress sink wins"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn gvproxy_bin_setters_last_call_wins() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
+        let manager = CakweBuilder::new()
             .gvproxy_bin("/first/gvproxy")
             .gvproxy_bin("/second/gvproxy")
-            .build()?;
+            .build(
+                StoreSource::Directory(root.path().join("objects")),
+                root.path().join("cache"),
+            )?;
 
         assert_eq!(
             manager.gvproxy_bin.as_deref(),
@@ -1727,12 +1817,13 @@ mod tests {
     #[test]
     fn network_setters_last_call_wins() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
+        let manager = CakweBuilder::new()
             .network(Network::Disabled)
             .network(Network::Enabled)
-            .build()?;
+            .build(
+                StoreSource::Directory(root.path().join("objects")),
+                root.path().join("cache"),
+            )?;
 
         assert!(manager.network_enabled());
         Ok(())
@@ -1741,10 +1832,10 @@ mod tests {
     #[test]
     fn host_info_reports_one_cpu_at_the_minimum() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         assert!(manager.host_info().logical_cpus >= 1);
         assert_eq!(manager.running_jobs(), 0);
@@ -1755,11 +1846,10 @@ mod tests {
     #[test]
     fn build_rejects_a_zero_admission_limit() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let result = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .max_vcpus(0)
-            .build();
+        let result = CakweBuilder::new().max_vcpus(0).build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        );
 
         assert!(matches!(
             result,
@@ -1773,11 +1863,12 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut policy = AdmissionPolicy::new();
         policy = policy.max_vcpus(1);
-        let mut builder = Cakwe::builder();
-        builder = builder.store_dir(root.path().join("objects"));
-        builder = builder.cache_dir(root.path().join("cache"));
+        let mut builder = CakweBuilder::new();
         builder = builder.admission_policy(policy);
-        let manager = builder.build()?;
+        let manager = builder.build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let mut job = Job::new("alpine:3.20");
         job = job.resources(Resources::new(2, 2048));
 
@@ -1794,10 +1885,10 @@ mod tests {
     #[tokio::test]
     async fn reports_empty_stats() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         assert_eq!(manager.stats().await?, Stats::default());
         assert!(manager.images().await?.is_empty());
@@ -1807,10 +1898,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         let result = manager.run(&Job::new("")).await;
 
@@ -1824,10 +1915,10 @@ mod tests {
     #[tokio::test]
     async fn run_with_rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         let result = manager.run_with(&Job::new(""), RunOptions::new()).await;
 
@@ -1841,10 +1932,10 @@ mod tests {
     #[tokio::test]
     async fn run_with_options_rejects_an_empty_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         let mut options = RunOptions::new();
         options = options.on_sample(|_sample| {});
@@ -1860,10 +1951,10 @@ mod tests {
     #[tokio::test]
     async fn run_with_rejects_a_preset_cancel_token() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let cancel = CancelToken::new();
         cancel.cancel();
 
@@ -1882,10 +1973,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_unknown_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let id = ImageId::new("0".repeat(64));
 
         assert!(matches!(
@@ -1907,10 +1998,8 @@ mod tests {
     async fn remove_image_removes_the_base_disk() -> Result<()> {
         let root = tempfile::tempdir()?;
         let cache = root.path().join("cache");
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(&cache)
-            .build()?;
+        let manager = CakweBuilder::new()
+            .build(StoreSource::Directory(root.path().join("objects")), &cache)?;
         let record = ImageRecord {
             reference: "test:image".to_owned(),
             platform: Platform::linux_amd64(),
@@ -1941,10 +2030,10 @@ mod tests {
     #[tokio::test]
     async fn a_foreign_record_without_a_base_does_not_need_qemu() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let platform = if Platform::guest() == Platform::linux_amd64() {
             Platform::linux_arm64()
         } else {
@@ -1970,10 +2059,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn creates_lists_and_removes_a_volume() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let name: VolumeName = "test:cache".parse()?;
         let size = cakwe_disk::MIN_IMAGE_SIZE;
 
@@ -2001,10 +2090,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn attach_creates_a_missing_volume_and_checks_the_size() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let name: VolumeName = "auto-cache".parse()?;
         let directory = tempfile::tempdir()?;
         let request = volume::VolumeRequest {
@@ -2048,10 +2137,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn attach_uses_the_default_size_for_a_new_volume() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let name: VolumeName = "default-cache".parse()?;
         let directory = tempfile::tempdir()?;
         let request = volume::VolumeRequest {
@@ -2080,10 +2169,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn exports_a_volume_to_a_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let name: VolumeName = "test:cache".parse()?;
         let target = root.path().join("cache-out");
 
@@ -2161,10 +2250,10 @@ mod tests {
     #[tokio::test]
     async fn prune_removes_a_base_without_an_index_record() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let bases = manager.cache_dir().join("bases");
         std::fs::create_dir_all(&bases)?;
         let base = bases.join(format!("{}.qcow2", "a".repeat(64)));
@@ -2198,10 +2287,10 @@ mod tests {
     #[tokio::test]
     async fn prune_skips_the_store_sweep_while_a_pull_runs() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let orphan = cakwe_store::Digest::hash_bytes(b"orphan");
         manager
             .store()
@@ -2225,10 +2314,10 @@ mod tests {
     #[tokio::test]
     async fn removes_a_base_disk_by_key() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let bases = manager.cache_dir().join("bases");
         std::fs::create_dir_all(&bases)?;
         let key = "b".repeat(64);
@@ -2252,10 +2341,10 @@ mod tests {
     #[tokio::test]
     async fn remove_refuses_a_base_disk_of_an_indexed_image() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = Cakwe::builder()
-            .store_dir(root.path().join("objects"))
-            .cache_dir(root.path().join("cache"))
-            .build()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
         let record = image::ImageRecord {
             reference: "docker.io/library/alpine:3.22".to_owned(),
             platform: Platform::linux_amd64(),

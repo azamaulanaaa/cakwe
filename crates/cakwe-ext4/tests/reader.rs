@@ -8,9 +8,9 @@ use cakwe_ext4::{
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn formatted(total_bytes: u64, block_size: BlockSize) -> TestResult<MemoryStorage> {
-    let geometry = GeometryBuilder::new(total_bytes)
+    let geometry = GeometryBuilder::new()
         .block_size(block_size)
-        .build()?;
+        .build(total_bytes)?;
     let mut storage = MemoryStorage::try_new(total_bytes)?;
     cakwe_ext4::format_image(&mut storage, &geometry, [6; 16])?;
     Ok(storage)
@@ -54,9 +54,9 @@ fn an_unsupported_feature_bit_is_rejected() -> TestResult<()> {
 
 #[test]
 fn a_truncated_image_reports_a_block_count_mismatch() -> TestResult<()> {
-    let geometry: Geometry = GeometryBuilder::new(16 * 1024 * 1024)
+    let geometry: Geometry = GeometryBuilder::new()
         .block_size(BlockSize::Size1024)
-        .build()?;
+        .build(16 * 1024 * 1024)?;
     let mut full = MemoryStorage::try_new(16 * 1024 * 1024)?;
     cakwe_ext4::format_image(&mut full, &geometry, [6; 16])?;
     let mut storage = MemoryStorage::try_new(8 * 1024 * 1024)?;

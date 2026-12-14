@@ -35,9 +35,7 @@
 //! use cakwe_image::{ImageBuilder, Store};
 //!
 //! # async fn example(store: Store) -> Result<(), cakwe_image::PullError> {
-//! let image = ImageBuilder::new("alpine:3.20", store)?
-//!     .pull()
-//!     .await?;
+//! let image = ImageBuilder::new().pull("alpine:3.20", store).await?;
 //! println!("{} layers", image.metadata().layers.len());
 //! # Ok(())
 //! # }

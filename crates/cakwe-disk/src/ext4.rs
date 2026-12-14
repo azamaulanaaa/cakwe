@@ -163,7 +163,7 @@ impl Ext4Disk {
             return Err(SizeError::InvalidSize(size).into());
         }
 
-        let geometry = GeometryBuilder::new(size).build()?;
+        let geometry = GeometryBuilder::new().build(size)?;
         let storage = FileStorage::create(path, size)?;
         let writer = Writer::create(storage, geometry, uuid_from_seed(seed).into_bytes())?;
 

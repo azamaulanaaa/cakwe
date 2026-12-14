@@ -33,9 +33,9 @@
 //!
 //! # async fn example(store: Store, bytes: Vec<u8>, digest: Digest)
 //! # -> Result<(), cakwe_disk::DiskError> {
-//! let mut builder = DiskBuilder::new(store);
+//! let mut builder = DiskBuilder::new();
 //! builder = builder.layer(Cursor::new(bytes), digest);
-//! let disk = builder.build().await?;
+//! let disk = builder.build(store).await?;
 //! println!("{}", disk.digest());
 //! # Ok(())
 //! # }
@@ -166,14 +166,11 @@ pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use export::{ExportError, Exported, export_to_dir, extract_tar_to_dir, write_tar};
 pub use ext4::{Ext4Disk, Ext4Error, Ext4Image};
-pub use job::{JobDisk, JobDiskBuilder, create_job};
+pub use job::{JobDisk, create_job};
 pub use oci::{LayerFile, LayerPlan, OciError, OciLayers, PreparedLayers, file_layer, files_layer};
 pub use qcow2::size as qcow2_size;
 pub use qcow2::{Qcow2Error, QcowImage, convert, convert_with_progress};
-pub use root::{
-    FromLowers, FromUpper, MAX_LOWERS, RootBuilder, RootDisks, RootError, UpperDisk,
-    create_blank_upper,
-};
+pub use root::{MAX_LOWERS, RootBuilder, RootDisks, RootError, UpperDisk, create_blank_upper};
 pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, SizeError, plan_size};
 pub use snapshot::{SnapshotError, build_snapshot_qcow2, spool_dir, spool_dir_with_progress};
 pub use store::StoredDisk;

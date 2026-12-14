@@ -14,8 +14,8 @@ use object_store::memory::InMemory;
 #[ignore = "requires network access to a registry"]
 async fn pulls_alpine_into_the_store() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::new(InMemory::new());
-    let image = ImageBuilder::new("alpine:3.20", store.clone())?
-        .pull()
+    let image = ImageBuilder::new()
+        .pull("alpine:3.20", store.clone())
         .await?;
     let metadata = image.metadata();
 
@@ -40,7 +40,7 @@ async fn pulls_into_a_local_store() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let local = LocalFileSystem::new_with_prefix(directory.path())?;
     let store = Store::new(local);
-    let image = ImageBuilder::new("alpine:3.20", store)?.pull().await?;
+    let image = ImageBuilder::new().pull("alpine:3.20", store).await?;
     let metadata = image.metadata();
 
     assert!(image.store().has(&metadata.manifest_digest).await?);
@@ -55,10 +55,10 @@ async fn pulls_into_a_local_store() -> Result<(), Box<dyn std::error::Error>> {
 #[ignore = "requires network access to a registry"]
 async fn pulls_the_same_image_twice() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::new(InMemory::new());
-    let first = ImageBuilder::new("alpine:3.20", store.clone())?
-        .pull()
+    let first = ImageBuilder::new()
+        .pull("alpine:3.20", store.clone())
         .await?;
-    let second = ImageBuilder::new("alpine:3.20", store)?.pull().await?;
+    let second = ImageBuilder::new().pull("alpine:3.20", store).await?;
 
     assert_eq!(
         first.metadata().manifest_digest,

@@ -10,10 +10,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The builder takes each spec value as an enum.
     // The defaults are the supported subset values.
-    let geometry = GeometryBuilder::new(total_bytes)
+    let geometry = GeometryBuilder::new()
         .block_size(BlockSize::Size4096)
         .inode_size(InodeSize::Size256)
-        .build()?;
+        .build(total_bytes)?;
 
     let blocks = geometry.blocks();
     let groups = geometry.groups();
@@ -26,17 +26,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Each block size and inode size is supported.
     // A 1024-byte block puts the superblock in block 1.
-    let small = GeometryBuilder::new(8 * 1024 * 1024)
+    let small = GeometryBuilder::new()
         .block_size(BlockSize::Size1024)
-        .build()?;
+        .build(8 * 1024 * 1024)?;
     let superblock_at = small.superblock_block(0)?;
     println!("1024-byte blocks: superblock at block {superblock_at:?}");
 
     // The builder blocks an invalid spec combination at build time.
-    let blocked = GeometryBuilder::new(total_bytes)
+    let blocked = GeometryBuilder::new()
         .block_size(BlockSize::Size1024)
         .inode_size(InodeSize::Size2048)
-        .build();
+        .build(total_bytes);
     match blocked {
         Err(error) => {
             let code = error.code();

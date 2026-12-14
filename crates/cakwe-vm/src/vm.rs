@@ -794,12 +794,14 @@ impl Drop for Vm {
 
 impl VmBuilder {
     /// Build the configuration and start the supervised VM.
+    ///
+    /// The method takes the root disk path and the control endpoint.
+    ///
     /// # Errors
     ///
-    /// Returns [`crate::ConfigError::MissingControl`] when no control endpoint is set.
     /// Returns the errors that [`Vm::start`] returns.
-    pub fn start(self) -> Result<Vm> {
-        let config = self.build()?;
+    pub fn start(self, root_disk: impl Into<PathBuf>, control: Control) -> Result<Vm> {
+        let config = self.build(root_disk, control)?;
         Vm::start(&config)
     }
 }

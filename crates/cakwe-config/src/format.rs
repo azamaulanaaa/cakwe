@@ -66,7 +66,7 @@ pub enum LineBreak {
 
 /// The options for YAML formatting.
 ///
-/// Start with [`FormatOptions::builder`]. The default value uses an indent
+/// Start with [`FormatOptionsBuilder::new`]. The default value uses an indent
 /// width of 2. The default value uses LF line breaks. The default value
 /// sets no print width limit. No limit means no line wraps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,11 +77,6 @@ pub struct FormatOptions {
 }
 
 impl FormatOptions {
-    /// Return a builder for the options.
-    pub fn builder() -> FormatOptionsBuilder {
-        FormatOptionsBuilder::default()
-    }
-
     /// Return the indent width, in spaces.
     #[must_use]
     pub fn indent_width(&self) -> usize {
@@ -119,6 +114,7 @@ impl Default for FormatOptions {
 /// Each setter consumes the builder and returns it. The last call
 /// wins. [`FormatOptionsBuilder::build`] consumes the builder.
 /// A builder cannot build twice.
+/// The `new` value starts with the default options.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FormatOptionsBuilder {
     indent_width: usize,
@@ -127,8 +123,20 @@ pub struct FormatOptionsBuilder {
 }
 
 impl FormatOptionsBuilder {
+    /// Create a builder with the default options.
+    #[must_use]
+    pub fn new() -> Self {
+        let options = FormatOptions::default();
+        Self {
+            indent_width: options.indent_width,
+            print_width: options.print_width,
+            line_break: options.line_break,
+        }
+    }
+
     /// Set the indent width, in spaces.
     ///
+    /// The default is 2 spaces.
     /// Valid values are 1 to 8. The last call wins.
     pub fn indent_width(mut self, indent_width: usize) -> Self {
         self.indent_width = indent_width;
@@ -137,6 +145,7 @@ impl FormatOptionsBuilder {
 
     /// Set the print width limit.
     ///
+    /// The default is [`usize::MAX`].
     /// A valid value is greater than zero. The value [`usize::MAX`] sets
     /// no limit. The formatter then wraps no line. The last call wins.
     pub fn print_width(mut self, print_width: usize) -> Self {
@@ -146,6 +155,7 @@ impl FormatOptionsBuilder {
 
     /// Set the line break style.
     ///
+    /// The default is [`LineBreak::Lf`].
     /// The last call wins.
     pub fn line_break(mut self, line_break: LineBreak) -> Self {
         self.line_break = line_break;
@@ -177,11 +187,7 @@ impl FormatOptionsBuilder {
 
 impl Default for FormatOptionsBuilder {
     fn default() -> Self {
-        Self {
-            indent_width: DEFAULT_INDENT_WIDTH,
-            print_width: usize::MAX,
-            line_break: LineBreak::Lf,
-        }
+        Self::new()
     }
 }
 
@@ -471,7 +477,7 @@ const _: () = {
 };
 #[cfg(test)]
 mod tests {
-    use super::{FormatError, FormatOptions, LineBreak, format_yaml};
+    use super::{FormatError, FormatOptions, FormatOptionsBuilder, LineBreak, format_yaml};
     use crate::CakweConfig;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -637,7 +643,7 @@ mod tests {
 
     #[test]
     fn format_options_builder_uses_the_defaults() -> TestResult {
-        let options = FormatOptions::builder().build()?;
+        let options = FormatOptionsBuilder::new().build()?;
         assert_eq!(options, FormatOptions::default());
         assert_eq!(options.indent_width(), 2);
         assert_eq!(options.print_width(), usize::MAX);
@@ -646,9 +652,25 @@ mod tests {
     }
 
     #[test]
+    fn format_options_builder_last_call_wins() -> TestResult {
+        let options = FormatOptionsBuilder::new()
+            .indent_width(3)
+            .indent_width(5)
+            .print_width(10)
+            .print_width(20)
+            .line_break(LineBreak::Crlf)
+            .line_break(LineBreak::Lf)
+            .build()?;
+        assert_eq!(options.indent_width(), 5);
+        assert_eq!(options.print_width(), 20);
+        assert_eq!(options.line_break(), LineBreak::Lf);
+        Ok(())
+    }
+
+    #[test]
     fn format_options_builder_rejects_an_invalid_indent_width() {
         for width in [0_usize, 9] {
-            let result = FormatOptions::builder().indent_width(width).build();
+            let result = FormatOptionsBuilder::new().indent_width(width).build();
             assert!(
                 matches!(&result, Err(FormatError::InvalidIndentWidth(value)) if *value == width),
                 "the indent width must fail: {result:?}"
@@ -658,7 +680,7 @@ mod tests {
 
     #[test]
     fn format_options_builder_rejects_a_zero_print_width() {
-        let result = FormatOptions::builder().print_width(0).build();
+        let result = FormatOptionsBuilder::new().print_width(0).build();
         assert!(
             matches!(result, Err(FormatError::InvalidPrintWidth(0))),
             "a zero print width must fail: {result:?}"
@@ -667,7 +689,7 @@ mod tests {
 
     #[test]
     fn format_yaml_uses_the_builder_indent_width() -> TestResult {
-        let options = FormatOptions::builder().indent_width(4).build()?;
+        let options = FormatOptionsBuilder::new().indent_width(4).build()?;
         let formatted = format_yaml("env:\n  CI: \"true\"\n", &options)?;
         assert_eq!(formatted, "env:\n    CI: \"true\"\n");
         Ok(())
@@ -675,7 +697,7 @@ mod tests {
 
     #[test]
     fn format_yaml_uses_crlf_line_breaks() -> TestResult {
-        let options = FormatOptions::builder()
+        let options = FormatOptionsBuilder::new()
             .line_break(LineBreak::Crlf)
             .build()?;
         let formatted = format_yaml("env:\n  CI: \"true\"\n", &options)?;

@@ -516,10 +516,10 @@ mod tests {
                 2,
             ),
         ] {
-            let geometry = GeometryBuilder::new(total)
+            let geometry = GeometryBuilder::new()
                 .block_size(block_size)
                 .inode_size(inode_size)
-                .build()?;
+                .build(total)?;
             let mut storage = MemoryStorage::try_new(total)?;
             format_image(&mut storage, &geometry, [3; 16])?;
             let mut bytes = [0_u8; 1024];
@@ -539,7 +539,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::directory::parse_block;
         use crate::inode::Inode;
-        let geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let geometry = GeometryBuilder::new().build(128 * 1024 * 1024)?;
         let mut storage = MemoryStorage::try_new(128 * 1024 * 1024)?;
         format_image(&mut storage, &geometry, [5; 16])?;
 
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn a_wrong_storage_length_is_rejected() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let geometry = GeometryBuilder::new().build(128 * 1024 * 1024)?;
         let mut storage = MemoryStorage::try_new(4096)?;
         let result = format_image(&mut storage, &geometry, [1; 16]);
         assert!(matches!(
@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn a_formatted_image_round_trips_through_the_reader_types()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let geometry = GeometryBuilder::new(128 * 1024 * 1024).build()?;
+        let geometry = GeometryBuilder::new().build(128 * 1024 * 1024)?;
         let mut storage = MemoryStorage::try_new(128 * 1024 * 1024)?;
         format_image(&mut storage, &geometry, [9; 16])?;
 

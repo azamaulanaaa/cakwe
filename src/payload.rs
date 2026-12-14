@@ -2,7 +2,7 @@
 //!
 //! The build side resolves bytes from an explicit file, a direct download, or
 //! a file inside a Debian package. The runtime side extracts embedded bytes to
-//! a content-addressed directory. Both sides use a builder.
+//! a content-addressed directory. The build side uses a builder.
 #![allow(unexpected_cfgs)]
 
 /// Build-time payload support.
@@ -28,7 +28,7 @@ pub(crate) mod build {
     }
 
     /// A source for one build payload.
-    enum Source {
+    pub(crate) enum Source {
         /// Bytes that the caller already loaded.
         Bytes(Vec<u8>),
         /// A file on the host.
@@ -51,86 +51,62 @@ pub(crate) mod build {
         },
     }
 
+    // The build script context runs no unit tests for this builder.
     /// A builder for one payload that the build embeds.
+    ///
+    /// Each setter consumes the builder and returns it.
+    /// [`BuildPayloadBuilder::build`] consumes the builder.
+    /// A builder cannot build twice.
+    /// The `new` value holds no cache root.
     pub(crate) struct BuildPayloadBuilder {
-        /// The cache directory name for extraction.
-        cache: &'static str,
-        /// The file name on disk.
-        file_name: String,
         /// The build cache directory for downloads.
         cache_root: Option<PathBuf>,
-        /// The payload source.
-        source: Option<Source>,
     }
 
     impl BuildPayloadBuilder {
-        /// Create a builder for one payload.
-        pub(crate) fn new(cache: &'static str, file_name: impl Into<String>) -> Self {
-            Self {
-                cache,
-                file_name: file_name.into(),
-                cache_root: None,
-                source: None,
-            }
+        /// Create a builder with no cache root.
+        #[must_use]
+        pub(crate) fn new() -> Self {
+            Self { cache_root: None }
         }
 
         /// Set the build cache directory for downloads.
+        ///
+        /// The default holds no cache root. The last call wins.
         pub(crate) fn cache_root(mut self, root: impl Into<PathBuf>) -> Self {
             self.cache_root = Some(root.into());
             self
         }
 
-        /// Use bytes that the caller already loaded.
-        pub(crate) fn bytes(mut self, bytes: Vec<u8>) -> Self {
-            self.source = Some(Source::Bytes(bytes));
-            self
-        }
-
-        /// Read the payload from a host file.
-        pub(crate) fn file(mut self, path: impl Into<PathBuf>) -> Self {
-            self.source = Some(Source::File(path.into()));
-            self
-        }
-
-        /// Download the payload and check its SHA-256.
-        pub(crate) fn download(
-            mut self,
-            url: impl Into<String>,
-            sha256: impl Into<String>,
-        ) -> Self {
-            self.source = Some(Source::Download {
-                url: url.into(),
-                sha256: sha256.into(),
-            });
-            self
-        }
-
-        /// Download a Debian package and extract `member` from it.
-        pub(crate) fn download_deb(
-            mut self,
-            url: impl Into<String>,
-            sha256: impl Into<String>,
-            member: impl Into<String>,
-        ) -> Self {
-            self.source = Some(Source::Deb {
-                url: url.into(),
-                sha256: sha256.into(),
-                member: member.into(),
-            });
-            self
-        }
-
         /// Resolve the payload bytes.
-        pub(crate) fn build(self) -> Result<BuildPayload, BuildError> {
-            let Self {
-                cache,
-                file_name,
-                cache_root,
-                source,
-            } = self;
-            let Some(source) = source else {
-                return Err(BuildError::MissingSource { cache });
-            };
+        ///
+        /// The method takes the cache name, the file name, and the source.
+        /// The cache name names the extraction cache directory.
+        /// The file name names the file on disk.
+        /// The call reads a host file, downloads a payload, or extracts a Debian package.
+        /// The call writes verified downloads into the build cache.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`BuildError::MissingCacheRoot`] when a download source has no cache root.
+        /// Returns [`BuildError::EmptyPayload`] when the resolved bytes are empty.
+        /// Returns [`BuildError::ReadFile`] when a host file cannot be read.
+        /// Returns [`BuildError::Download`] when a download cannot start.
+        /// Returns [`BuildError::DownloadRead`] when a download cannot be read.
+        /// Returns [`BuildError::ChecksumMismatch`] when a download has the wrong SHA-256.
+        /// Returns [`BuildError::CacheDir`] when a cache directory cannot be created.
+        /// Returns [`BuildError::WriteCache`] when a cache file cannot be written.
+        /// Returns [`BuildError::Decompress`] when a Debian package cannot be decompressed.
+        /// Returns [`BuildError::ReadDeb`] when a Debian package cannot be read.
+        /// Returns [`BuildError::MissingDebMember`] when a Debian package has no `data.tar.xz` member.
+        /// Returns [`BuildError::MissingDebFile`] when a Debian package has no matching binary.
+        pub(crate) fn build(
+            self,
+            cache: &'static str,
+            file_name: impl Into<String>,
+            source: Source,
+        ) -> Result<BuildPayload, BuildError> {
+            let Self { cache_root } = self;
             let bytes = match source {
                 Source::Bytes(bytes) => bytes,
                 Source::File(path) => read_file(&path)?,
@@ -148,9 +124,15 @@ pub(crate) mod build {
             }
             Ok(BuildPayload {
                 cache,
-                file_name,
+                file_name: file_name.into(),
                 bytes,
             })
+        }
+    }
+
+    impl Default for BuildPayloadBuilder {
+        fn default() -> Self {
+            Self::new()
         }
     }
 
@@ -224,11 +206,6 @@ pub(crate) mod build {
     /// An error from resolving a build payload.
     #[derive(Debug)]
     pub(crate) enum BuildError {
-        /// The builder has no source.
-        MissingSource {
-            /// The cache name of the payload.
-            cache: &'static str,
-        },
         /// The builder has no cache root for a download.
         MissingCacheRoot {
             /// The cache name of the payload.
@@ -308,10 +285,6 @@ pub(crate) mod build {
     impl std::fmt::Display for BuildError {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::MissingSource { cache } => write!(
-                    formatter,
-                    "The {cache} payload has no source. Set its file or download URL."
-                ),
                 Self::MissingCacheRoot { cache } => write!(
                     formatter,
                     "The {cache} payload needs a build cache directory for its download."
@@ -549,60 +522,21 @@ mod runtime {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    /// A builder for one extracted payload.
+    /// Extract `bytes` and return the payload handle.
     ///
-    /// Set the bytes, cache name, and file name. The builder extracts the
-    /// bytes as a real file on the host at a stable path.
-    pub(crate) struct PayloadBuilder {
-        /// The payload bytes.
-        bytes: Option<&'static [u8]>,
-        /// The cache directory name.
-        cache: Option<&'static str>,
-        /// The file name on disk.
-        file_name: Option<&'static str>,
-    }
-
-    impl PayloadBuilder {
-        /// Create an empty payload builder.
-        pub(crate) fn new() -> Self {
-            Self {
-                bytes: None,
-                cache: None,
-                file_name: None,
-            }
-        }
-
-        /// Set the payload bytes.
-        pub(crate) fn bytes(mut self, bytes: &'static [u8]) -> Self {
-            self.bytes = Some(bytes);
-            self
-        }
-
-        /// Set the cache directory name.
-        pub(crate) fn cache(mut self, cache: &'static str) -> Self {
-            self.cache = Some(cache);
-            self
-        }
-
-        /// Set the file name on disk.
-        pub(crate) fn file_name(mut self, file_name: &'static str) -> Self {
-            self.file_name = Some(file_name);
-            self
-        }
-
-        /// Extract the payload and return its directory.
-        ///
-        /// The call returns `None` when the builder sets no bytes.
-        pub(crate) fn build(self) -> Result<Option<Payload>, Error> {
-            let Some(bytes) = self.bytes else {
-                return Ok(None);
-            };
-            let cache = self.cache.ok_or(Error::MissingCache)?;
-            let file_name = self.file_name.ok_or(Error::MissingFileName)?;
-            let directory = ensure_extracted(cache, file_name, bytes)
-                .map_err(|source| Error::Io { cache, source })?;
-            Ok(Some(Payload { directory }))
-        }
+    /// The function extracts the bytes as a real file on the host at a stable path.
+    ///
+    /// # Errors
+    ///
+    /// The function returns [`Error::Io`] when the extraction write fails.
+    pub(crate) fn extract_payload(
+        bytes: &'static [u8],
+        cache: &'static str,
+        file_name: &'static str,
+    ) -> Result<Payload, Error> {
+        let directory = ensure_extracted(cache, file_name, bytes)
+            .map_err(|source| Error::Io { cache, source })?;
+        Ok(Payload { directory })
     }
 
     /// One extracted payload.
@@ -622,12 +556,6 @@ mod runtime {
     /// An error from preparing an embedded payload.
     #[derive(Debug, thiserror::Error)]
     pub(crate) enum Error {
-        /// The builder has no cache directory name.
-        #[error("the payload cache name is not set. Set the cache name before the build.")]
-        MissingCache,
-        /// The builder has no file name.
-        #[error("the payload file name is not set. Set the file name before the build.")]
-        MissingFileName,
         /// The cache directory cannot be created or written.
         #[error(
             "the {cache} payload cache could not be used: {source}. Check the temp directory permissions."
@@ -645,8 +573,6 @@ mod runtime {
         /// Return a stable code for this error.
         pub(crate) fn code(&self) -> &str {
             match self {
-                Self::MissingCache => "cli.missing_payload_cache",
-                Self::MissingFileName => "cli.missing_payload_file_name",
                 Self::Io { .. } => "cli.io",
             }
         }
@@ -736,14 +662,7 @@ mod runtime {
     pub(crate) fn prepare_all() -> Result<(), Error> {
         let mut directories = BTreeMap::new();
         for embedded in crate::embedded::list() {
-            let Some(payload) = PayloadBuilder::new()
-                .bytes(embedded.bytes)
-                .cache(embedded.cache)
-                .file_name(embedded.file_name)
-                .build()?
-            else {
-                continue;
-            };
+            let payload = extract_payload(embedded.bytes, embedded.cache, embedded.file_name)?;
             directories.insert(embedded.cache, payload.directory().to_path_buf());
         }
         let _ = DIRECTORIES.set(directories);
@@ -761,7 +680,7 @@ pub(crate) use runtime::{directory, prepare_all};
 
 #[cfg(test)]
 mod tests {
-    use super::runtime::{Error, PayloadBuilder, fnv1a};
+    use super::runtime::{Error, extract_payload, fnv1a};
 
     #[test]
     fn fnv1a_is_stable() {
@@ -770,16 +689,8 @@ mod tests {
     }
 
     #[test]
-    fn builder_extracts_the_named_file() -> Result<(), Box<dyn std::error::Error>> {
-        let payload = PayloadBuilder::new()
-            .bytes(b"fake payload")
-            .cache("cakwe-payload-test")
-            .file_name("payload.bin")
-            .build()?;
-        assert!(payload.is_some(), "the builder must return a payload");
-        let Some(payload) = payload else {
-            return Ok(());
-        };
+    fn extract_payload_writes_the_named_file() -> Result<(), Box<dyn std::error::Error>> {
+        let payload = extract_payload(b"fake payload", "cakwe-payload-test", "payload.bin")?;
 
         let extracted = std::fs::read(payload.directory().join("payload.bin"))?;
         assert_eq!(
@@ -791,18 +702,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn builder_marks_the_extracted_file_executable() -> Result<(), Box<dyn std::error::Error>> {
+    fn extract_payload_marks_the_file_executable() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
-        let payload = PayloadBuilder::new()
-            .bytes(b"fake payload")
-            .cache("cakwe-payload-test-exec")
-            .file_name("payload.bin")
-            .build()?;
-        assert!(payload.is_some(), "the builder must return a payload");
-        let Some(payload) = payload else {
-            return Ok(());
-        };
+        let payload = extract_payload(b"fake payload", "cakwe-payload-test-exec", "payload.bin")?;
         let mode = std::fs::metadata(payload.directory().join("payload.bin"))?
             .permissions()
             .mode();
@@ -810,37 +713,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn builder_requires_a_cache_and_file_name() -> Result<(), Box<dyn std::error::Error>> {
-        assert!(matches!(
-            PayloadBuilder::new().bytes(b"fake").build(),
-            Err(Error::MissingCache)
-        ));
-        assert!(matches!(
-            PayloadBuilder::new()
-                .bytes(b"fake")
-                .cache("cakwe-test")
-                .build(),
-            Err(Error::MissingFileName)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn builder_returns_none_without_bytes() -> Result<(), Box<dyn std::error::Error>> {
-        assert!(PayloadBuilder::new().build()?.is_none());
-        Ok(())
-    }
-
     fn all_runtime_errors() -> Vec<Error> {
-        vec![
-            Error::MissingCache,
-            Error::MissingFileName,
-            Error::Io {
-                cache: "cakwe-test",
-                source: std::io::Error::other("test failure"),
-            },
-        ]
+        vec![Error::Io {
+            cache: "cakwe-test",
+            source: std::io::Error::other("test failure"),
+        }]
     }
 
     #[test]

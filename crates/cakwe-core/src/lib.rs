@@ -163,13 +163,14 @@
 //! # Example
 //!
 //! ```no_run
-//! use cakwe_core::{Job, Cakwe, Step};
+//! use cakwe_core::{CakweBuilder, Job, Step, StoreSource};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut builder = Cakwe::builder();
-//! builder = builder.store_dir("/var/lib/cakwe/objects");
-//! builder = builder.cache_dir("/var/lib/cakwe/cache");
-//! let manager = builder.build()?;
+//! let builder = CakweBuilder::new();
+//! let manager = builder.build(
+//!     StoreSource::Directory("/var/lib/cakwe/objects".into()),
+//!     "/var/lib/cakwe/cache",
+//! )?;
 //! let mut step = Step::new("/bin/sh");
 //! step = step.arg("-c");
 //! step = step.arg("echo hello from the guest");
@@ -213,7 +214,9 @@ pub use job::{
     FinishedStep, Job, Network, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, StepResult, VolumeMount,
 };
-pub use manager::{AsyncVmSession, Cakwe, CakweBuilder, PullOptions, RunOptions, VmSession};
+pub use manager::{
+    AsyncVmSession, Cakwe, CakweBuilder, PullOptions, RunOptions, StoreSource, VmSession,
+};
 pub use monitoring::{
     CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,
     MountSnapshot, MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation,

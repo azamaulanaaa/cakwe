@@ -16,7 +16,7 @@ use cakwe_ext4::{Meta, SpecialKind, WriteError, Writer, Xattr};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn writer(total_bytes: u64) -> Result<Writer<MemoryStorage>> {
-    let geometry = GeometryBuilder::new(total_bytes).build()?;
+    let geometry = GeometryBuilder::new().build(total_bytes)?;
     Ok(Writer::create(
         MemoryStorage::try_new(total_bytes)?,
         geometry,
@@ -209,10 +209,10 @@ fn a_file_that_falls_back_after_a_refinish_keeps_its_contents() -> Result<()> {
 #[test]
 fn a_small_file_on_a_128_byte_inode_is_not_inline() -> Result<()> {
     let total = 16 * 1024 * 1024;
-    let geometry = GeometryBuilder::new(total)
+    let geometry = GeometryBuilder::new()
         .block_size(BlockSize::Size1024)
         .inode_size(InodeSize::Size128)
-        .build()?;
+        .build(total)?;
     let mut writer = writer_with(total, geometry)?;
     let number = {
         let mut file = writer.create_file(b"/small", Meta::new(0o644))?;
@@ -232,10 +232,10 @@ fn a_small_file_on_a_128_byte_inode_is_not_inline() -> Result<()> {
 #[test]
 fn an_inline_file_on_a_4096_byte_inode_reads_back() -> Result<()> {
     let total = 128 * 1024 * 1024;
-    let geometry = GeometryBuilder::new(total)
+    let geometry = GeometryBuilder::new()
         .block_size(BlockSize::Size4096)
         .inode_size(InodeSize::Size4096)
-        .build()?;
+        .build(total)?;
     let mut writer = writer_with(total, geometry)?;
     let data = pattern(300);
     let number = {
@@ -430,9 +430,9 @@ fn unsupported_xattr_names_are_rejected_on_create() -> Result<()> {
 
 #[test]
 fn out_of_inodes_is_reported_when_the_table_fills() -> Result<()> {
-    let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+    let geometry = GeometryBuilder::new()
         .block_size(BlockSize::Size1024)
-        .build()?;
+        .build(8 * 1024 * 1024)?;
     let mut writer = Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
     for index in 0..501 {
         let path = format!("/f{index}");
@@ -448,9 +448,9 @@ fn out_of_inodes_is_reported_when_the_table_fills() -> Result<()> {
 
 #[test]
 fn out_of_space_is_reported_when_the_image_fills() -> Result<()> {
-    let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+    let geometry = GeometryBuilder::new()
         .block_size(BlockSize::Size1024)
-        .build()?;
+        .build(8 * 1024 * 1024)?;
     let mut writer = Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
     let mut file = writer.create_file(b"/big", Meta::new(0o644))?;
     let chunk = [0xA_u8; 1024];
@@ -579,9 +579,9 @@ fn a_large_directory_is_indexed_and_reads_back() -> Result<()> {
 
 #[test]
 fn a_directory_with_an_interior_node_reads_back() -> Result<()> {
-    let geometry = GeometryBuilder::new(8 * 1024 * 1024)
+    let geometry = GeometryBuilder::new()
         .block_size(cakwe_ext4::BlockSize::Size1024)
-        .build()?;
+        .build(8 * 1024 * 1024)?;
     let mut writer = Writer::create(MemoryStorage::try_new(8 * 1024 * 1024)?, geometry, [8; 16])?;
     writer.mkdir(b"/big", Meta::new(0o755))?;
     for index in 0..400_u32 {

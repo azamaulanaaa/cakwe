@@ -149,14 +149,11 @@ fn try_main() -> Result<(), BuildError> {
                 });
             }
         }
-        payloads.push(
-            payload::build::BuildPayloadBuilder::new(
-                "cakwe-libkrunfw",
-                libkrunfw_file_name(&target),
-            )
-            .bytes(data)
-            .build()?,
-        );
+        payloads.push(payload::build::BuildPayloadBuilder::new().build(
+            "cakwe-libkrunfw",
+            libkrunfw_file_name(&target),
+            payload::build::Source::Bytes(data),
+        )?);
         if let Some((payload, version_info)) = qemu_payload(&target, &manifest, &versions)? {
             payloads.push(payload);
             version_infos.push(version_info);
@@ -397,11 +394,10 @@ fn qemu_payload(
         return Ok(None);
     };
     let file_name = format!("qemu-{qemu_target}-static");
-    let mut builder = payload::build::BuildPayloadBuilder::new("cakwe-qemu", file_name.clone())
-        .cache_root(qemu_cache_dir(manifest));
+    let builder = payload::build::BuildPayloadBuilder::new().cache_root(qemu_cache_dir(manifest));
     let explicit = explicit_qemu(qemu_target, &file_name);
-    builder = match &explicit {
-        Some(path) => builder.file(path.clone()),
+    let source = match &explicit {
+        Some(path) => payload::build::Source::File(path.clone()),
         None => {
             let package = qemu_package(target, versions);
             let deb_name = format!(
@@ -409,10 +405,14 @@ fn qemu_payload(
                 versions.qemu_version, package.arch
             );
             let url = format!("{QEMU_URL_PREFIX}/{deb_name}");
-            builder.download_deb(url, package.sha256, file_name.clone())
+            payload::build::Source::Deb {
+                url,
+                sha256: package.sha256.to_owned(),
+                member: file_name.clone(),
+            }
         }
     };
-    let payload = builder.build()?;
+    let payload = builder.build("cakwe-qemu", file_name, source)?;
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: EmbeddedKind::QemuUser,
@@ -491,20 +491,23 @@ fn gvproxy_payload(
     let Some(asset) = gvproxy_asset(target, versions) else {
         return Ok(None);
     };
-    let mut builder = payload::build::BuildPayloadBuilder::new("cakwe-gvproxy", asset.file_name)
-        .cache_root(gvproxy_cache_dir(manifest));
+    let builder =
+        payload::build::BuildPayloadBuilder::new().cache_root(gvproxy_cache_dir(manifest));
     let explicit = env::var_os("CAKWE_GVPROXY_BIN").map(PathBuf::from);
-    builder = match &explicit {
-        Some(path) => builder.file(path.clone()),
+    let source = match &explicit {
+        Some(path) => payload::build::Source::File(path.clone()),
         None => {
             let url = format!(
                 "{GVPROXY_URL_PREFIX}/v{}/{}",
                 versions.gvproxy_version, asset.asset
             );
-            builder.download(url, asset.sha256)
+            payload::build::Source::Download {
+                url,
+                sha256: asset.sha256.to_owned(),
+            }
         }
     };
-    let payload = builder.build()?;
+    let payload = builder.build("cakwe-gvproxy", asset.file_name, source)?;
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: EmbeddedKind::Gvproxy,

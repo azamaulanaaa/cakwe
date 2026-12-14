@@ -32,9 +32,6 @@ pub enum ConfigError {
     /// The idle command is empty.
     #[error("the idle command is empty")]
     EmptyIdle,
-    /// The control endpoint is not set.
-    #[error("the control endpoint is not set")]
-    MissingControl,
     /// A disk id is empty.
     #[error("the disk id is empty")]
     DiskIdEmpty,
@@ -71,7 +68,6 @@ impl ConfigError {
             Self::InvalidVcpus => "vm.invalid_vcpus",
             Self::InvalidMemory => "vm.invalid_memory",
             Self::EmptyIdle => "vm.empty_idle",
-            Self::MissingControl => "vm.missing_control",
             Self::DiskIdEmpty => "vm.disk_id_empty",
             Self::DiskIdIsRoot => "vm.disk_id_is_root",
             Self::DuplicateDiskId { .. } => "vm.duplicate_disk_id",
@@ -92,7 +88,6 @@ impl ConfigError {
             Self::InvalidVcpus
             | Self::InvalidMemory
             | Self::EmptyIdle
-            | Self::MissingControl
             | Self::DiskIdEmpty
             | Self::DiskIdIsRoot
             | Self::DuplicateDiskId { .. }
@@ -109,6 +104,15 @@ impl ConfigError {
 /// that is actually running. A `trap` around a foreground `sleep` would defer
 /// the trap until the sleep returns and make a graceful stop impossible.
 const DEFAULT_IDLE: &[&str] = &["/bin/sh", "-c", "exec sleep 3600"];
+
+/// The default vCPU count.
+const DEFAULT_VCPUS: u8 = 2;
+/// The default guest memory size in MiB.
+const DEFAULT_MEMORY_MIB: u32 = 2048;
+/// The default control endpoint wait.
+const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The default graceful shutdown wait.
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Guest network access at VM boot.
 ///
@@ -211,6 +215,9 @@ impl VmConfig {
         if self.idle.is_empty() {
             return Err(ConfigError::EmptyIdle);
         }
+        if Instant::now().checked_add(self.control_timeout).is_none() {
+            return Err(ConfigError::InvalidTimeout(self.control_timeout));
+        }
         if Instant::now().checked_add(self.shutdown_timeout).is_none() {
             return Err(ConfigError::InvalidTimeout(self.shutdown_timeout));
         }
@@ -264,23 +271,28 @@ impl VmConfig {
 }
 
 impl VmBuilder {
-    /// Create a builder for `root_disk`.
-    pub fn new(root_disk: impl Into<PathBuf>) -> Self {
+    /// Create a builder with the default values.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
-            root_disk: root_disk.into(),
-            control: None,
-            vcpus: 2,
-            memory_mib: 2048,
-            control_timeout: Duration::from_secs(30),
-            shutdown_timeout: Duration::from_secs(10),
+            vcpus: DEFAULT_VCPUS,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            control_timeout: DEFAULT_CONTROL_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
-            network: Network::Enabled,
+            network: Network::default(),
             console: Console::new(),
             disks: Vec::new(),
             dns_servers: Vec::new(),
             network_proxy: None,
             library_dirs: Vec::new(),
         }
+    }
+}
+
+impl Default for VmBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -324,13 +336,14 @@ impl VmConfig {
 
 /// Builds a [`crate::Vm`] or its [`VmConfig`].
 ///
-/// Each setter consumes the builder and returns it. The last call
-/// to one setter wins. [`VmBuilder::build`] consumes the builder.
+/// Each setter consumes the builder and returns it.
+/// The last call to one replace setter wins.
+/// Accumulating setters add in call order.
+/// [`VmBuilder::build`] consumes the builder.
 /// A builder cannot build twice.
+/// The `new` value starts with the default values.
 #[derive(Clone, Debug)]
 pub struct VmBuilder {
-    root_disk: PathBuf,
-    control: Option<Control>,
     vcpus: u8,
     memory_mib: u32,
     control_timeout: Duration,
@@ -345,37 +358,41 @@ pub struct VmBuilder {
 }
 
 impl VmBuilder {
-    /// Set the host control endpoint.
-    pub fn control(mut self, control: Control) -> Self {
-        self.control = Some(control);
-        self
-    }
-
     /// Set the number of vCPUs.
+    ///
+    /// The default is 2. The last call wins.
     pub fn vcpus(mut self, vcpus: u8) -> Self {
         self.vcpus = vcpus;
         self
     }
 
     /// Set the guest memory in MiB.
+    ///
+    /// The default is 2048 MiB. The last call wins.
     pub fn memory_mib(mut self, memory_mib: u32) -> Self {
         self.memory_mib = memory_mib;
         self
     }
 
     /// Set how long to wait for the guest control endpoint.
+    ///
+    /// The default is 30 seconds. The last call wins.
     pub fn control_timeout(mut self, timeout: Duration) -> Self {
         self.control_timeout = timeout;
         self
     }
 
     /// Set how long to wait for a graceful stop before killing the worker.
+    ///
+    /// The default is 10 seconds. The last call wins.
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;
         self
     }
 
     /// Set the idle workload that keeps the guest alive.
+    ///
+    /// The default is `/bin/sh -c exec sleep 3600`. The last call wins.
     pub fn idle(mut self, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.idle = argv.into_iter().map(Into::into).collect();
         self
@@ -398,6 +415,7 @@ impl VmBuilder {
     /// The worker reads this value at VM boot. The guest agent
     /// writes the servers to `/etc/resolv.conf` when the file has
     /// no content. Code cannot change this value for a running VM.
+    /// The default holds no DNS servers. The last call wins.
     pub fn dns_servers(mut self, servers: impl IntoIterator<Item = IpAddr>) -> Self {
         self.dns_servers = servers.into_iter().collect();
         self
@@ -422,24 +440,31 @@ impl VmBuilder {
     /// generic hook for a runtime library such as libkrunfw. Add the system
     /// default by leaving the list empty. Multiple directories are prepended
     /// in call order, so the last directory has the highest priority.
+    /// The default holds no directories. Calls accumulate in call order.
     pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.library_dirs.push(directory.into());
         self
     }
 
     /// Set the console output destinations.
+    ///
+    /// The default holds the standard console destinations. The last call wins.
     pub fn console(mut self, console: Console) -> Self {
         self.console = console;
         self
     }
 
     /// Attach one qcow2 block device.
+    ///
+    /// The default holds no disks. Calls accumulate in call order.
     pub fn disk(mut self, disk: DiskAttachment) -> Self {
         self.disks.push(disk);
         self
     }
 
     /// Attach several qcow2 block devices.
+    ///
+    /// The default holds no disks. Calls accumulate in iterator order.
     pub fn disks(mut self, disks: impl IntoIterator<Item = DiskAttachment>) -> Self {
         self.disks.extend(disks);
         self
@@ -447,19 +472,19 @@ impl VmBuilder {
 
     /// Build the configuration.
     ///
-    /// The control endpoint is required.
+    /// The method takes the root disk path and the control endpoint.
+    ///
     /// # Errors
     ///
-    /// Returns [`crate::ConfigError::MissingControl`] when no control endpoint is set.
     /// Returns [`crate::ConfigError::InvalidVcpus`] when the vCPU count is zero.
     /// Returns [`crate::ConfigError::InvalidMemory`] when the memory is zero.
     /// Returns [`crate::ConfigError::EmptyIdle`] when the idle command is empty.
     /// Returns [`crate::ConfigError::InvalidTimeout`] when a timeout is too large.
+    /// Returns [`crate::ConfigError::InvalidControlPath`] when the control socket
+    /// path exceeds the host address limit.
     /// Returns disk id errors when an attachment id is not valid.
-    pub fn build(self) -> Result<VmConfig> {
+    pub fn build(self, root_disk: impl Into<PathBuf>, control: Control) -> Result<VmConfig> {
         let Self {
-            root_disk,
-            control,
             vcpus,
             memory_mib,
             control_timeout,
@@ -472,10 +497,9 @@ impl VmBuilder {
             network_proxy,
             library_dirs,
         } = self;
-        let control = control.ok_or(ConfigError::MissingControl)?;
 
         let config = VmConfig {
-            root_disk,
+            root_disk: root_disk.into(),
             control,
             vcpus,
             memory_mib,
@@ -507,25 +531,125 @@ mod tests {
     use crate::console::ConsoleOutput;
 
     #[test]
-    fn builder_requires_a_control_endpoint() {
-        let result = VmBuilder::new("/missing/job.qcow2").build();
-        assert!(matches!(result, Err(ConfigError::MissingControl)));
+    fn builder_uses_the_default_values() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = VmBuilder::new().build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
+        assert_eq!(config.vcpus(), 2);
+        assert_eq!(config.memory_mib(), 2048);
+        assert!(config.network_enabled(), "the default network is enabled");
+        assert_eq!(config.control_timeout, Duration::from_secs(30));
+        assert_eq!(config.shutdown_timeout, Duration::from_secs(10));
+        assert_eq!(config.idle, ["/bin/sh", "-c", "exec sleep 3600"]);
+        assert!(
+            matches!(config.console().stdout_output(), ConsoleOutput::Inherit),
+            "the default stdout inherits"
+        );
+        assert!(
+            matches!(config.console().stderr_output(), ConsoleOutput::Inherit),
+            "the default stderr inherits"
+        );
+        assert!(config.disks().is_empty(), "the default holds no disks");
+        assert!(
+            config.dns_servers().is_empty(),
+            "the default holds no DNS servers"
+        );
+        assert!(
+            config.library_dirs().is_empty(),
+            "the default holds no library directories"
+        );
+        Ok(())
     }
 
     #[test]
     fn the_builder_rejects_zero_vcpus() {
-        let result = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .vcpus(0)
-            .build();
+        let result = VmBuilder::new().vcpus(0).build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        );
         assert!(matches!(result, Err(ConfigError::InvalidVcpus)));
     }
 
     #[test]
+    fn the_builder_rejects_zero_memory() {
+        let result = VmBuilder::new().memory_mib(0).build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        );
+        assert!(matches!(result, Err(ConfigError::InvalidMemory)));
+    }
+
+    #[test]
+    fn the_builder_last_calls_win_and_accumulate_in_order()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let first_disk = tempfile::NamedTempFile::new()?;
+        let second_disk = tempfile::NamedTempFile::new()?;
+        let console = Console::new().stdout(ConsoleOutput::Null);
+        let config = VmBuilder::new()
+            .vcpus(1)
+            .vcpus(4)
+            .memory_mib(1024)
+            .memory_mib(4096)
+            .control_timeout(Duration::from_secs(5))
+            .control_timeout(Duration::from_secs(7))
+            .shutdown_timeout(Duration::from_secs(3))
+            .shutdown_timeout(Duration::from_secs(2))
+            .idle(["first"])
+            .idle(["/bin/sh", "-c", "exec sleep 3600"])
+            .dns_servers([std::net::IpAddr::from([1, 1, 1, 1])])
+            .dns_servers([std::net::IpAddr::from([8, 8, 8, 8])])
+            .console(console)
+            .console(Console::new())
+            .disk(DiskAttachment::new("vdb", first_disk.path()))
+            .disk(DiskAttachment::new("vdc", second_disk.path()))
+            .library_dir("/first")
+            .library_dir("/second")
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            )?;
+        assert_eq!(config.vcpus(), 4);
+        assert_eq!(config.memory_mib(), 4096);
+        assert_eq!(config.control_timeout, Duration::from_secs(7));
+        assert_eq!(config.shutdown_timeout, Duration::from_secs(2));
+        assert_eq!(config.idle, ["/bin/sh", "-c", "exec sleep 3600"]);
+        assert_eq!(
+            config.dns_servers(),
+            [std::net::IpAddr::from([8, 8, 8, 8])].as_slice()
+        );
+        assert!(
+            matches!(config.console().stdout_output(), ConsoleOutput::Inherit),
+            "the last console call wins"
+        );
+        let disk_ids: Vec<&str> = config.disks().iter().map(|disk| disk.id()).collect();
+        assert_eq!(disk_ids, ["vdb", "vdc"], "disks accumulate in call order");
+        assert_eq!(
+            config.library_dirs(),
+            [PathBuf::from("/first"), PathBuf::from("/second")].as_slice(),
+            "library directories accumulate in call order"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_builder_rejects_an_out_of_range_control_timeout() {
+        let result = VmBuilder::new().control_timeout(Duration::MAX).build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        );
+        assert!(
+            matches!(result, Err(ConfigError::InvalidTimeout(timeout)) if timeout == Duration::MAX),
+            "an out of range control timeout must fail: {result:?}"
+        );
+    }
+
+    #[test]
     fn builder_accepts_a_control_endpoint() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .build()?;
+        let config = VmBuilder::new().build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
         assert_eq!(
             config.control(),
             &Control::UnixSocket(PathBuf::from("/tmp/cakwe.sock"))
@@ -537,10 +661,9 @@ mod tests {
     fn includes_console_configuration() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
         let console = Console::new().stdout(ConsoleOutput::Null);
-        let config = VmBuilder::new(file.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let config = VmBuilder::new()
             .console(console)
-            .build()?;
+            .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
         assert!(matches!(
             config.console().stdout_output(),
@@ -551,10 +674,10 @@ mod tests {
 
     #[test]
     fn includes_library_directories() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .library_dir("/tmp/cakwe-lib")
-            .build()?;
+        let config = VmBuilder::new().library_dir("/tmp/cakwe-lib").build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
         assert_eq!(config.library_dirs(), [PathBuf::from("/tmp/cakwe-lib")]);
         Ok(())
     }
@@ -563,10 +686,9 @@ mod tests {
     fn validates_disk_attachments() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
-        let config = VmBuilder::new(root.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let config = VmBuilder::new()
             .disk(DiskAttachment::new("vdb", disk.path()))
-            .build()?;
+            .build(root.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
         config.validate()?;
         Ok(())
@@ -577,10 +699,9 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
-        let result = VmBuilder::new(root.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let result = VmBuilder::new()
             .disk(DiskAttachment::new("vda", disk.path()))
-            .build();
+            .build(root.path(), Control::unix_socket("/tmp/cakwe.sock"));
 
         assert!(matches!(result, Err(ConfigError::DiskIdIsRoot)));
         Ok(())
@@ -588,9 +709,10 @@ mod tests {
 
     #[test]
     fn rejects_a_missing_root_disk() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .build()?;
+        let config = VmBuilder::new().build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
         assert!(matches!(
             config.validate(),
             Err(ConfigError::MissingRootDisk(_))
@@ -601,10 +723,9 @@ mod tests {
     #[test]
     fn rejects_zero_vcpus() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let result = VmBuilder::new(file.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let result = VmBuilder::new()
             .vcpus(0)
-            .build();
+            .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"));
         assert!(matches!(result, Err(ConfigError::InvalidVcpus)));
         Ok(())
     }
@@ -613,10 +734,9 @@ mod tests {
     fn rejects_a_shutdown_timeout_that_overflows_an_instant()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let result = VmBuilder::new(file.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let result = VmBuilder::new()
             .shutdown_timeout(Duration::MAX)
-            .build();
+            .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"));
         assert!(matches!(result, Err(ConfigError::InvalidTimeout(_))));
         Ok(())
     }
@@ -624,10 +744,9 @@ mod tests {
     #[test]
     fn rejects_an_empty_idle_command() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let result = VmBuilder::new(file.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let result = VmBuilder::new()
             .idle(Vec::<String>::new())
-            .build();
+            .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"));
         assert!(matches!(result, Err(ConfigError::EmptyIdle)));
         Ok(())
     }
@@ -637,11 +756,10 @@ mod tests {
     {
         let file = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
-        let config = VmBuilder::new(file.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let config = VmBuilder::new()
             .shutdown_timeout(Duration::from_secs(3))
             .disk(DiskAttachment::new("vdb", disk.path()))
-            .build()?;
+            .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
         let json = serde_json::to_vec(&config)?;
         let decoded: VmConfig = serde_json::from_slice(&json)?;
@@ -656,10 +774,9 @@ mod tests {
     fn network_proxy_fields_round_trip_through_the_worker_config()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let config = VmBuilder::new(file.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let config = VmBuilder::new()
             .network_proxy("/opt/gvproxy")
-            .build()?;
+            .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
         let json = serde_json::to_vec(&config)?;
         let decoded: VmConfig = serde_json::from_slice(&json)?;
@@ -676,9 +793,7 @@ mod tests {
     #[test]
     fn rejects_an_overlong_control_socket_path() {
         let long = format!("/{}.sock", "x".repeat(108));
-        let result = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket(long))
-            .build();
+        let result = VmBuilder::new().build("/missing/job.qcow2", Control::unix_socket(long));
         assert!(
             matches!(result, Err(ConfigError::InvalidControlPath(_))),
             "a 108+ byte socket path must be rejected"
@@ -687,29 +802,33 @@ mod tests {
 
     #[test]
     fn network_is_enabled_by_default() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .build()?;
+        let config = VmBuilder::new().build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
         assert!(config.network_enabled());
         Ok(())
     }
 
     #[test]
     fn network_proxy_is_unset_by_default() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .build()?;
+        let config = VmBuilder::new().build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
         assert_eq!(config.network_proxy, None, "the proxy binary starts unset");
         Ok(())
     }
 
     #[test]
     fn network_proxy_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let config = VmBuilder::new()
             .network_proxy("/first/gvproxy")
             .network_proxy("/second/gvproxy")
-            .build()?;
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            )?;
         assert_eq!(
             config.network_proxy.as_deref(),
             Some(std::path::Path::new("/second/gvproxy")),
@@ -720,11 +839,13 @@ mod tests {
 
     #[test]
     fn network_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let config = VmBuilder::new()
             .network(Network::Disabled)
             .network(Network::Enabled)
-            .build()?;
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            )?;
 
         assert!(config.network_enabled());
         Ok(())
@@ -733,10 +854,10 @@ mod tests {
     #[test]
     fn disabled_network_round_trips_through_the_worker_config()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new("/missing/job.qcow2")
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
-            .network(Network::Disabled)
-            .build()?;
+        let config = VmBuilder::new().network(Network::Disabled).build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
 
         let json = serde_json::to_vec(&config)?;
         let decoded: VmConfig = serde_json::from_slice(&json)?;
@@ -753,10 +874,9 @@ mod tests {
             .iter()
             .map(|text| text.parse())
             .collect::<std::result::Result<_, _>>()?;
-        let config = VmBuilder::new(file.path())
-            .control(Control::unix_socket("/tmp/cakwe.sock"))
+        let config = VmBuilder::new()
             .dns_servers(dns.iter().copied())
-            .build()?;
+            .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
         let json = serde_json::to_vec(&config)?;
         let decoded: VmConfig = serde_json::from_slice(&json)?;
@@ -780,7 +900,6 @@ mod error_tests {
             ConfigError::InvalidVcpus,
             ConfigError::InvalidMemory,
             ConfigError::EmptyIdle,
-            ConfigError::MissingControl,
             ConfigError::DiskIdEmpty,
             ConfigError::DiskIdIsRoot,
             ConfigError::DuplicateDiskId {
@@ -803,7 +922,7 @@ mod error_tests {
     #[test]
     fn codes_are_unique() {
         let errors = all_errors();
-        assert_eq!(errors.len(), 12);
+        assert_eq!(errors.len(), 11);
         let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
@@ -857,7 +976,6 @@ mod error_tests {
             (ConfigError::InvalidVcpus, 2),
             (ConfigError::InvalidMemory, 2),
             (ConfigError::EmptyIdle, 2),
-            (ConfigError::MissingControl, 2),
             (ConfigError::DiskIdEmpty, 2),
             (ConfigError::DiskIdIsRoot, 2),
             (

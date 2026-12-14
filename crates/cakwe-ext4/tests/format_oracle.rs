@@ -43,10 +43,10 @@ fn formatted_images_are_clean_under_e2fsck() -> Result<(), Box<dyn std::error::E
     .enumerate()
     {
         let path = directory.path().join(format!("image-{index}.ext4"));
-        let geometry = GeometryBuilder::new(*total_bytes)
+        let geometry = GeometryBuilder::new()
             .block_size(*block_size)
             .inode_size(*inode_size)
-            .build()?;
+            .build(*total_bytes)?;
         let mut storage = FileStorage::create(&path, *total_bytes)?;
         cakwe_ext4::format_image(&mut storage, &geometry, [4; 16])?;
         drop(storage);

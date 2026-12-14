@@ -7,7 +7,8 @@
 //! ```
 
 use cakwe_core::{
-    Cakwe, Job, MIN_IMAGE_SIZE, RunOptions, Step, VolumeMount, VolumeName, is_worker, worker_main,
+    CakweBuilder, Job, MIN_IMAGE_SIZE, RunOptions, Step, StoreSource, VolumeMount, VolumeName,
+    is_worker, worker_main,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -37,7 +38,7 @@ async fn run() -> anyhow::Result<()> {
         )
     })?;
 
-    let manager = Cakwe::builder().store_dir(store).cache_dir(cache).build()?;
+    let manager = CakweBuilder::new().build(StoreSource::Directory(store.into()), cache)?;
 
     let info = manager.pull("alpine:3.20").await?;
     println!(

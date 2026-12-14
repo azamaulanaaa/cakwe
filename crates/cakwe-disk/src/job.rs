@@ -10,38 +10,6 @@ use imago::qcow2::{Qcow2, Qcow2CreateBuilder};
 
 use crate::builder::{DiskError, Result};
 
-/// Builds a job overlay over an existing disk.
-#[derive(Debug)]
-pub struct JobDiskBuilder {
-    base: PathBuf,
-    path: PathBuf,
-}
-
-impl JobDiskBuilder {
-    /// Create a builder for a job overlay.
-    ///
-    /// `base` is a local qcow2 image. `path` is the overlay to write.
-    pub fn new(base: impl Into<PathBuf>, path: impl Into<PathBuf>) -> Self {
-        Self {
-            base: base.into(),
-            path: path.into(),
-        }
-    }
-
-    /// Create the overlay.
-    ///
-    /// The method consumes the builder.
-    /// The function writes the absolute base path into the overlay header, so
-    /// the base must stay at that path while the job runs.
-    /// # Errors
-    ///
-    /// Returns [`crate::DiskError::InvalidPath`] when the base path is not valid UTF-8.
-    /// Returns [`crate::DiskError::Io`] when a file operation fails.
-    pub async fn build(self) -> Result<JobDisk> {
-        create_job(&self.base, &self.path)
-    }
-}
-
 /// A writable job disk.
 ///
 /// The disk is a qcow2 overlay. Its backing file is a qcow2 base image. The
@@ -123,6 +91,5 @@ pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
-    assert_send_sync::<JobDiskBuilder>();
     assert_send_sync::<JobDisk>();
 };

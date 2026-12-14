@@ -38,10 +38,10 @@ pub(crate) async fn resolve(
     platform: &Platform,
     progress: &Progress,
 ) -> Result<PulledImage> {
-    Ok(ImageBuilder::new(reference, store.clone())?
+    Ok(ImageBuilder::new()
         .platform(platform.clone())
         .progress(progress.clone())
-        .pull()
+        .pull(reference, store.clone())
         .await?)
 }
 

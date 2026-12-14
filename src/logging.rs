@@ -117,6 +117,33 @@ pub(crate) enum LogMode {
     Client,
 }
 
+/// The detail level for client progress lines.
+///
+/// The flag form stays at the caller edge.
+/// Builders take the enum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Verbose {
+    /// Show warnings and errors only.
+    #[default]
+    Quiet,
+    /// Show progress detail lines.
+    Verbose,
+}
+
+impl From<bool> for Verbose {
+    /// Convert one flag to the enum.
+    fn from(flag: bool) -> Self {
+        if flag { Self::Verbose } else { Self::Quiet }
+    }
+}
+
+impl Verbose {
+    /// Return `true` when the value shows progress detail.
+    const fn is_verbose(self) -> bool {
+        matches!(self, Self::Verbose)
+    }
+}
+
 /// The output format of the server log layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServerFormat {
@@ -152,14 +179,6 @@ pub(crate) struct Logging {
 }
 
 impl Logging {
-    /// Create a logging builder with the client defaults.
-    pub(crate) fn builder() -> LoggingBuilder {
-        LoggingBuilder {
-            mode: LogMode::Client,
-            verbose: false,
-        }
-    }
-
     /// Return the filter directive for this configuration.
     fn directive(&self) -> String {
         resolve_directive(self.mode, self.verbose, self.rust_log.as_deref())
@@ -171,28 +190,45 @@ impl Logging {
 /// Set each field with one call. Call [`Self::build`] for the config.
 /// The `build` call reads the `RUST_LOG` variable and the
 /// `CAKWE_LOG_FORMAT` variable.
+/// The `new` value starts with the default values.
+/// A builder cannot build twice.
 #[derive(Debug)]
 pub(crate) struct LoggingBuilder {
     /// The process mode.
     mode: LogMode,
-    /// The verbose flag from the command line.
-    verbose: bool,
+    /// The detail level for client progress lines.
+    verbose: Verbose,
 }
 
 impl LoggingBuilder {
+    /// Create a builder with the default values.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            mode: LogMode::Client,
+            verbose: Verbose::default(),
+        }
+    }
+
     /// Set the process mode.
+    ///
+    /// The default is [`LogMode::Client`]. The last call wins.
     pub(crate) fn mode(mut self, mode: LogMode) -> Self {
         self.mode = mode;
         self
     }
 
-    /// Set the verbose flag.
-    pub(crate) fn verbose(mut self, verbose: bool) -> Self {
+    /// Set the detail level.
+    ///
+    /// The default is [`Verbose::Quiet`]. The last call wins.
+    pub(crate) fn verbose(mut self, verbose: Verbose) -> Self {
         self.verbose = verbose;
         self
     }
 
     /// Resolve the environment value and return the configuration.
+    ///
+    /// The call reads the `RUST_LOG` variable and the `CAKWE_LOG_FORMAT` variable.
     pub(crate) fn build(self) -> Logging {
         let rust_log = std::env::var("RUST_LOG")
             .ok()
@@ -201,10 +237,16 @@ impl LoggingBuilder {
             resolve_server_format(std::env::var("CAKWE_LOG_FORMAT").ok().as_deref());
         Logging {
             mode: self.mode,
-            verbose: self.verbose,
+            verbose: self.verbose.is_verbose(),
             rust_log,
             server_format,
         }
+    }
+}
+
+impl Default for LoggingBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1880,11 +1922,11 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        LogMode, ServerFormat, UiLayer, emit_empty_notice, emit_error, emit_export_skipped_warning,
-        emit_job_queued, emit_job_report, emit_progress, emit_rpc_finished, emit_server_shutdown,
-        emit_server_started, emit_step_finished, emit_step_report, emit_step_started,
-        emit_step_stderr_header, emit_step_truncated, resolve_directive, resolve_server_format,
-        server_fmt_layer, server_json_layer,
+        LogMode, LoggingBuilder, ServerFormat, UiLayer, Verbose, emit_empty_notice, emit_error,
+        emit_export_skipped_warning, emit_job_queued, emit_job_report, emit_progress,
+        emit_rpc_finished, emit_server_shutdown, emit_server_started, emit_step_finished,
+        emit_step_report, emit_step_started, emit_step_stderr_header, emit_step_truncated,
+        resolve_directive, resolve_server_format, server_fmt_layer, server_json_layer,
     };
     use crate::progress::{Mode, TerminalProgress};
 
@@ -1931,6 +1973,36 @@ mod tests {
         report.disk_read_bytes = 512;
         report.disk_written_bytes = 1024;
         report
+    }
+
+    #[test]
+    fn verbose_defaults_to_quiet_and_converts_both_ways() {
+        assert_eq!(Verbose::default(), Verbose::Quiet);
+        assert_eq!(Verbose::from(true), Verbose::Verbose);
+        assert_eq!(Verbose::from(false), Verbose::Quiet);
+        assert!(
+            Verbose::Verbose.is_verbose(),
+            "the verbose variant shows detail"
+        );
+        assert!(
+            !Verbose::Quiet.is_verbose(),
+            "the quiet variant drops detail"
+        );
+    }
+
+    #[test]
+    fn logging_builder_defaults_and_the_last_call_wins() {
+        let builder = LoggingBuilder::new();
+        assert_eq!(builder.mode, LogMode::Client);
+        assert_eq!(builder.verbose, Verbose::Quiet);
+
+        let builder = builder
+            .mode(LogMode::Server)
+            .mode(LogMode::Client)
+            .verbose(Verbose::Verbose)
+            .verbose(Verbose::Quiet);
+        assert_eq!(builder.mode, LogMode::Client);
+        assert_eq!(builder.verbose, Verbose::Quiet);
     }
 
     #[test]
