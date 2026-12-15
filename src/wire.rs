@@ -250,9 +250,8 @@ fn resources_from_proto(resources: cakwe_proto::pb::Resources) -> Result<Resourc
             max: u64::from(u32::MAX),
         });
     }
-    let mut resources = Resources::new(vcpus, resources.memory_mib);
-    resources = resources.with_disk_mib(resources.disk_mib);
-    Ok(resources)
+    let disk_mib = resources.disk_mib;
+    Ok(Resources::new(vcpus, resources.memory_mib).with_disk_mib(disk_mib))
 }
 
 /// Convert env pairs to wire entries. The order stays as in the list.
@@ -1000,8 +999,9 @@ mod tests {
         config_step_names, job_from_proto, job_queued_from_proto, job_queued_to_proto,
         job_report_from_proto, job_report_to_proto, job_to_proto, monitor_sample_from_proto,
         monitor_sample_to_proto, progress_from_proto, progress_to_proto, resources_from_proto,
-        step_output_chunk_from_proto, step_output_chunk_to_proto, step_report_from_proto,
-        step_report_to_proto, step_started_from_proto, step_started_to_proto,
+        resources_to_proto, step_output_chunk_from_proto, step_output_chunk_to_proto,
+        step_report_from_proto, step_report_to_proto, step_started_from_proto,
+        step_started_to_proto,
     };
     use crate::error::Result;
     use cakwe_config::CakweConfig;
@@ -1125,6 +1125,19 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn resources_round_trip_through_the_wire() -> Result<()> {
+        let core = Resources::new(4, 4096).with_disk_mib(8192);
+        let wire = resources_to_proto(&core);
+        assert_eq!(
+            wire.disk_mib, 8192,
+            "the wire value must carry the disk size"
+        );
+        let back = resources_from_proto(wire)?;
+        assert_eq!(back, core, "the round trip must keep the disk size");
+        Ok(())
     }
 
     #[test]
