@@ -1031,6 +1031,10 @@ impl CakweService for Service {
                 let progress_events = events.clone();
                 let progress_span = inner_span.clone();
                 let progress_state = progress_log_state.clone();
+                let total_steps = u32::try_from(job.steps.len()).unwrap_or(u32::MAX);
+                let finished_sent = Arc::new(AtomicBool::new(false));
+                let finish_events = step_events.clone();
+                let early_finished_sent = finished_sent.clone();
                 let progress = Progress::from_closure(move |event| {
                     let wire_event = pb::RunJobEvent {
                         event: Some(pb::run_job_event::Event::Progress(wire::progress_to_proto(
@@ -1103,6 +1107,39 @@ impl CakweService for Service {
                                 )),
                             };
                             let _sent = step_events.try_send(Ok(event));
+                            // Send the finished event as soon as the
+                            // final step reports. The core return waits
+                            // for session teardown and volume saves. Large
+                            // volumes make that wait long. The client
+                            // exits on the finished event while teardown
+                            // continues in this task. A failed step ends
+                            // the step loop in core, so it also sends.
+                            let step_failed = !finished_step.result.success();
+                            if index == total_steps || step_failed {
+                                let exit_code = if step_failed {
+                                    if finished_step.result.timed_out {
+                                        wire::TIMEOUT_EXIT_CODE
+                                    } else {
+                                        finished_step.result.code
+                                    }
+                                } else {
+                                    0
+                                };
+                                let finished_event = pb::RunJobEvent {
+                                    event: Some(pb::run_job_event::Event::JobFinished(
+                                        pb::JobFinished {
+                                            image_id: String::new(),
+                                            exit_code,
+                                            report: None,
+                                        },
+                                    )),
+                                };
+                                if !early_finished_sent.swap(true, Ordering::SeqCst)
+                                    && finish_events.try_send(Ok(finished_event)).is_err()
+                                {
+                                    early_finished_sent.store(false, Ordering::SeqCst);
+                                }
+                            }
                         });
                         options = options.on_sample(move |sample| {
                             let proto_sample = wire::monitor_sample_to_proto(&sample, Some(job_id));
@@ -1222,8 +1259,13 @@ impl CakweService for Service {
                         }
                     }
                 };
-                let sent = events.send(Ok(event)).await;
-                let _ = sent;
+                // An early finished event from the step sink already
+                // closed the client side. A teardown error after that
+                // event reaches only the server rpc log line. The
+                // client keeps the step exit code from the early event.
+                if !finished_sent.swap(true, Ordering::SeqCst) {
+                    let _sent = events.send(Ok(event)).await;
+                }
             }
             .instrument(task_span),
         );
