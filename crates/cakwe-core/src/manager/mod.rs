@@ -31,7 +31,7 @@ use crate::admission::{
 };
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
-    FinishedStep, Job, Network, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
+    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, VolumeMount,
 };
 use crate::monitoring::StepReport;
@@ -85,14 +85,14 @@ use session::{SessionDisks, SessionEnv};
 /// different entrypoint.
 ///
 /// Guest network access is a setting at VM boot. Use
-/// [`CakweBuilder::network`] with [`Network::Disabled`] to disable network
+/// [`CakweBuilder::network`] with `false` to disable network
 /// access for every VM. Code cannot change this value for a running VM.
 #[derive(Clone)]
 pub struct Cakwe {
     store: Store,
     cache_dir: PathBuf,
     idle: Option<Vec<String>>,
-    network: Network,
+    network: bool,
     /// The application-provided guest network proxy binary.
     gvproxy_bin: Option<PathBuf>,
     /// The application-provided qemu directory for foreign workloads.
@@ -146,7 +146,7 @@ impl Cakwe {
     /// Return `true` when a new VM gets guest network access at boot.
     #[must_use]
     pub fn network_enabled(&self) -> bool {
-        self.network.is_enabled()
+        self.network
     }
 
     /// Return the host facts from the build time probe.
@@ -841,7 +841,7 @@ impl Cakwe {
         )
         .await?;
         let network = self.network;
-        let network_default = network.is_enabled();
+        let network_default = network;
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -1129,14 +1129,9 @@ impl Cakwe {
             env: job.env.clone(),
             env_unset: job.env_unset.clone(),
         };
-        let network_default = self.network.is_enabled() && job.network.is_enabled();
-        let step_enables_network = job
-            .steps
-            .iter()
-            .any(|step| step.network == Some(Network::Enabled));
-        let network = Network::from_enabled(
-            network_default || (self.network.is_enabled() && step_enables_network),
-        );
+        let network_default = self.network && job.network;
+        let step_enables_network = job.steps.iter().any(|step| step.network == Some(true));
+        let network = network_default || (self.network && step_enables_network);
         let on_output: Option<OutputCallback> = on_output.map(|callback| {
             Arc::new(Mutex::new(Some(
                 Box::new(callback) as Box<dyn FnMut(StepOutputChunk) + Send>
@@ -1531,7 +1526,7 @@ struct ExecuteRequest {
     snapshots: Vec<SnapshotMount>,
     job_volumes: Vec<VolumeMount>,
     env: SessionEnv,
-    network: Network,
+    network: bool,
     /// The job default network state for the steps.
     network_default: bool,
     resources: Resources,
@@ -1551,7 +1546,7 @@ struct SessionStart<'a> {
     job_volumes: Vec<VolumeMount>,
     snapshots: Vec<snapshot::AttachedSnapshot>,
     /// Guest network access in the VM at boot.
-    network: Network,
+    network: bool,
     /// The default network state the steps restore after each step.
     network_default: bool,
     /// The VM resource limits.
@@ -1661,7 +1656,7 @@ mod tests {
     #[test]
     fn network_disabled_disables_network_for_new_vms() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = CakweBuilder::new().network(Network::Disabled).build(
+        let manager = CakweBuilder::new().network(false).build(
             StoreSource::Directory(root.path().join("objects")),
             root.path().join("cache"),
         )?;
@@ -1817,13 +1812,10 @@ mod tests {
     #[test]
     fn network_setters_last_call_wins() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let manager = CakweBuilder::new()
-            .network(Network::Disabled)
-            .network(Network::Enabled)
-            .build(
-                StoreSource::Directory(root.path().join("objects")),
-                root.path().join("cache"),
-            )?;
+        let manager = CakweBuilder::new().network(false).network(true).build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
 
         assert!(manager.network_enabled());
         Ok(())

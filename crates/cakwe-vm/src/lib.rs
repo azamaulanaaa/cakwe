@@ -161,7 +161,7 @@ pub(crate) mod worker;
 
 pub use client::{ControlError as ControllerError, Controller};
 pub use config::ConfigError;
-pub use config::{Network, VmBuilder, VmConfig};
+pub use config::{VmBuilder, VmConfig};
 pub use console::{Console, ConsoleOutput};
 pub use control::Control;
 pub use disk::DiskAttachment;

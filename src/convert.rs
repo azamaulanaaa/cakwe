@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cakwe_config::{CakweConfig, CakweConfigStep};
-use cakwe_core::{Job, Network, Platform, SnapshotMount, Step, VolumeMount, VolumeName};
+use cakwe_core::{Job, Platform, SnapshotMount, Step, VolumeMount, VolumeName};
 use cakwe_progress::Progress;
 
 use crate::cli::RunArgs;
@@ -89,7 +89,7 @@ pub(crate) fn job_from_config(
     let mut converted = cakwe_core::Resources::new(resources.vcpus, resources.memory_mib);
     converted = converted.with_disk_mib(disk_mib);
     job = job.resources(converted);
-    job = job.network(Network::from_enabled(network));
+    job = job.network(network);
     Ok((job, spools))
 }
 
@@ -136,7 +136,7 @@ fn step_from_config(
         core_step = core_step.volume(volume_from_config(volume)?);
     }
     if let Some(enabled) = step.network {
-        core_step = core_step.network(Network::from_enabled(enabled));
+        core_step = core_step.network(enabled);
     }
 
     Ok(core_step)
@@ -240,7 +240,7 @@ pub(crate) fn job_from_run_args(
     }
 
     job = job.resources(resources);
-    job = job.network(Network::from_enabled(network));
+    job = job.network(network);
     Ok((job, spools))
 }
 
@@ -517,7 +517,7 @@ steps:
             &Progress::noop(),
         )?;
 
-        assert!(!job.network.is_enabled());
+        assert!(!job.network);
         assert_eq!(job.env, [("CI".to_owned(), "true".to_owned())]);
         assert_eq!(job.env_unset, ["IMAGE_ONLY"]);
         assert_eq!(job.steps.len(), 2);
@@ -630,7 +630,7 @@ steps:
         );
         assert_eq!(
             job.steps[1].network,
-            Some(cakwe_core::Network::Disabled),
+            Some(false),
             "the second step disables network for itself only"
         );
         assert_eq!(job.snapshots.len(), 1);
@@ -685,7 +685,7 @@ steps:
         let mut expected = cakwe_core::Resources::new(4, 4096);
         expected = expected.with_disk_mib(8192);
         assert_eq!(job.resources, expected);
-        assert!(!job.network.is_enabled());
+        assert!(!job.network);
         Ok(())
     }
 
@@ -715,10 +715,7 @@ steps:
         let (job, _spools) =
             super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
 
-        assert!(
-            !job.network.is_enabled(),
-            "network access is disabled by default"
-        );
+        assert!(!job.network, "network access is disabled by default");
         assert_eq!(job.resources, cakwe_core::Resources::default());
         assert_eq!(job.image, "alpine:3.20");
         assert!(job.env.is_empty());
@@ -758,7 +755,7 @@ steps:
         let mut expected = cakwe_core::Resources::new(4, 4096);
         expected = expected.with_disk_mib(8192);
         assert_eq!(job.resources, expected);
-        assert!(job.network.is_enabled(), "--network enables network access");
+        assert!(job.network, "--network enables network access");
 
         let args = run_args(&["--vcpus", "8", "alpine:3.20", "true"])?;
         let (job, _spools) =
@@ -770,7 +767,7 @@ steps:
             job.resources, expected,
             "a flag that is not passed keeps the default"
         );
-        assert!(!job.network.is_enabled());
+        assert!(!job.network);
         Ok(())
     }
 

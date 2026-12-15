@@ -89,9 +89,9 @@
 //! job value for that step only. The session freezes or resumes the
 //! guest network proxy on the host to apply the override. Code cannot
 //! change the manager setting for a running VM.
-//! [`CakweBuilder::network`] with [`Network::Disabled`] disables network
+//! [`CakweBuilder::network`] with `false` disables network
 //! access for every VM on one manager. That manager value also wins
-//! against a step value. [`Job::network`] with [`Network::Disabled`]
+//! against a step value. [`Job::network`] with `false`
 //! disables network access for one job by default.
 //!
 //! # Admission
@@ -211,7 +211,7 @@ pub use cakwe_vm::{VmError, VmState, WorkerError, is_worker, worker_main};
 pub use error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 pub use host::HostInfo;
 pub use job::{
-    FinishedStep, Job, Network, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
+    FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, StepResult, VolumeMount,
 };
 pub use manager::{

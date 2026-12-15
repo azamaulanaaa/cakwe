@@ -312,7 +312,7 @@ impl Vm {
         // proxy when the VM stops or drops.
         let mut network_proxy = None;
         let mut proxied_config = None;
-        if config.network.is_enabled() {
+        if config.network {
             let proxy = crate::network_proxy::NetworkProxy::spawn(config.network_proxy.as_deref())?;
             let mut owned = config.clone();
             owned.network_socket = Some(proxy.socket_path().to_path_buf());

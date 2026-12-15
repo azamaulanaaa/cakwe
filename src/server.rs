@@ -15,8 +15,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use cakwe_core::{
-    AdmissionPolicy, Cakwe as CoreCakwe, CakweBuilder, CancelToken, ImageId, Network, Progress,
-    RunOptions, StoreSource, VolumeName,
+    AdmissionPolicy, Cakwe as CoreCakwe, CakweBuilder, CancelToken, ImageId, Progress, RunOptions,
+    StoreSource, VolumeName,
 };
 use cakwe_progress::ProgressThrottle;
 use cakwe_proto::pb;
@@ -92,7 +92,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let started = Instant::now();
 
     let mut builder = CakweBuilder::new();
-    builder = builder.network(Network::from_enabled(!args.no_network));
+    builder = builder.network(!args.no_network);
     builder = builder.admission_policy(serve_admission_policy(args));
     if let Some(binary) = cli.gvproxy_bin() {
         builder = builder.gvproxy_bin(binary);

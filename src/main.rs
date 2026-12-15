@@ -24,9 +24,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
-use cakwe_core::{
-    Cakwe, CakweBuilder, ImageId, Network, PullOptions, RunOptions, StoreSource, VolumeName,
-};
+use cakwe_core::{Cakwe, CakweBuilder, ImageId, PullOptions, RunOptions, StoreSource, VolumeName};
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
@@ -268,7 +266,7 @@ fn build_cakwe_with_progress(
     progress_sink: cakwe_core::Progress,
 ) -> Result<Cakwe> {
     let mut builder = CakweBuilder::new();
-    builder = builder.network(Network::from_enabled(network));
+    builder = builder.network(network);
     builder = builder.progress(progress_sink);
     if let Some(binary) = cli.gvproxy_bin() {
         builder = builder.gvproxy_bin(binary);

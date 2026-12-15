@@ -18,44 +18,11 @@ use cakwe_image::Platform;
 use crate::monitoring::{JobReport, StepReport};
 use crate::resource::{ImageId, VolumeName};
 
-/// Guest network access for a VM or for one step.
+/// The default guest network state.
 ///
-/// The default is [`Network::Enabled`]. A VM reads the job value at boot.
-/// A step value applies at step run time. The session freezes or resumes
-/// the guest network proxy on the host to apply a step value.
-///
-/// The core crate defines the enum. The VM crate defines a matching enum
-/// for the VM builder. The manager converts the value at the crate boundary.
-/// The job module keeps no dependency on the VM crate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[non_exhaustive]
-pub enum Network {
-    /// Guest network access is enabled.
-    #[default]
-    Enabled,
-    /// Guest network access is disabled.
-    Disabled,
-}
-
-impl Network {
-    /// Return `true` when guest network access is enabled.
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-
-    /// Return the setting for one enabled flag.
-    ///
-    /// The function converts a wire or file flag to the enum.
-    /// Builders and setters take the enum. The flag form stays at the edge.
-    pub const fn from_enabled(enabled: bool) -> Self {
-        if enabled {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
-}
+/// `true` enables guest network access.
+/// `false` disables guest network access.
+pub(crate) const DEFAULT_NETWORK: bool = true;
 
 /// The VM resource limits for one job.
 ///
@@ -147,13 +114,16 @@ pub struct Job {
     pub resources: Resources,
     /// Guest network access in the job VM.
     ///
-    /// The VM reads this value at boot. The value is the default for
-    /// every step. A step value overrides this value for that step
-    /// only.
-    /// [`crate::CakweBuilder::network`] with [`Network::Disabled`] disables
-    /// network access for every job. That setting also wins against an
-    /// enabled step value.
-    pub network: Network,
+    /// Pass `true` to enable guest network access.
+    /// Pass `false` to disable guest network access.
+    /// The default is `true`.
+    /// The VM reads this value at boot.
+    /// The value is the default for every step.
+    /// A step value overrides this value for that step only.
+    /// [`crate::CakweBuilder::network`] with `false` disables network
+    /// access for every job.
+    /// That setting also wins against an enabled step value.
+    pub network: bool,
 }
 
 impl std::fmt::Debug for Job {
@@ -191,7 +161,7 @@ impl Default for Job {
             snapshots: Vec::new(),
             volumes: Vec::new(),
             resources: Resources::default(),
-            network: Network::Enabled,
+            network: DEFAULT_NETWORK,
         }
     }
 }
@@ -208,7 +178,7 @@ impl Job {
             snapshots: Vec::new(),
             volumes: Vec::new(),
             resources: Resources::default(),
-            network: Network::Enabled,
+            network: DEFAULT_NETWORK,
         }
     }
 
@@ -289,11 +259,14 @@ impl Job {
 
     /// Set guest network access in the job VM.
     ///
-    /// The VM reads this value at boot. The last call wins.
+    /// Pass `true` to enable guest network access.
+    /// Pass `false` to disable guest network access.
+    /// The default is `true`.
+    /// The last call wins.
+    /// The VM reads this value at boot.
     /// [`crate::Cakwe::run`] combines this value with the manager value.
-    /// The job VM has network access only if both values are
-    /// [`Network::Enabled`].
-    pub fn network(mut self, network: Network) -> Self {
+    /// The job VM has network access only if both values are `true`.
+    pub fn network(mut self, network: bool) -> Self {
         self.network = network;
         self
     }
@@ -353,7 +326,7 @@ pub struct Step {
     /// The value overrides the job network state for this step. The
     /// next step receives the job value again. `None` keeps the job
     /// value for this step.
-    pub network: Option<Network>,
+    pub network: Option<bool>,
 }
 
 impl std::fmt::Debug for Step {
@@ -476,10 +449,13 @@ impl Step {
 
     /// Set the guest network state for this step only.
     ///
-    /// Without a call, the step keeps the job network state. The
-    /// value overrides the job network state for this step. The
-    /// next step receives the job value again. The last call wins.
-    pub fn network(mut self, network: Network) -> Self {
+    /// Pass `true` to enable guest network access for this step.
+    /// Pass `false` to disable guest network access for this step.
+    /// Without a call, the step keeps the job network state.
+    /// The value overrides the job network state for this step.
+    /// The next step receives the job value again.
+    /// The last call wins.
+    pub fn network(mut self, network: bool) -> Self {
         self.network = Some(network);
         self
     }
@@ -758,7 +734,7 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        FinishedStep, ImageId, Job, Network, Outcome, Resources, SnapshotMount, Step, StepResult,
+        FinishedStep, ImageId, Job, Outcome, Resources, SnapshotMount, Step, StepResult,
         VolumeMount, VolumeName,
     };
 
@@ -952,9 +928,8 @@ mod tests {
 
     #[test]
     fn job_enables_network_by_default() {
-        assert_eq!(Job::new("alpine:3.20").network, Network::Enabled);
-        assert_eq!(Job::default().network, Network::Enabled);
-        assert!(Job::new("alpine:3.20").network.is_enabled());
+        assert!(Job::new("alpine:3.20").network, "a new job enables network");
+        assert!(Job::default().network, "a default job enables network");
     }
 
     #[test]
@@ -964,31 +939,22 @@ mod tests {
 
     #[test]
     fn step_network_last_call_wins() {
+        assert_eq!(Step::new("true").network(false).network, Some(false));
         assert_eq!(
-            Step::new("true").network(Network::Disabled).network,
-            Some(Network::Disabled)
-        );
-        assert_eq!(
-            Step::new("true")
-                .network(Network::Disabled)
-                .network(Network::Enabled)
-                .network,
-            Some(Network::Enabled)
+            Step::new("true").network(false).network(true).network,
+            Some(true)
         );
     }
 
     #[test]
     fn job_network_setters_last_call_wins() {
-        assert_eq!(
-            Job::new("alpine:3.20").network(Network::Disabled).network,
-            Network::Disabled
+        assert!(
+            !Job::new("alpine:3.20").network(false).network,
+            "the last network call must win"
         );
-        assert_eq!(
-            Job::new("alpine:3.20")
-                .network(Network::Disabled)
-                .network(Network::Enabled)
-                .network,
-            Network::Enabled
+        assert!(
+            Job::new("alpine:3.20").network(false).network(true).network,
+            "the last network call must win"
         );
     }
 }

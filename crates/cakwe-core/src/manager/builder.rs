@@ -12,7 +12,7 @@ use super::Cakwe;
 use super::agent::Agent;
 use crate::admission::{AdmissionMode, AdmissionPolicy, AdmissionScheduler, pressure_blocks};
 use crate::error::{Error, HostError, Result};
-use crate::job::Network;
+use crate::job::DEFAULT_NETWORK;
 
 /// Where the object store comes from.
 #[derive(Clone, Debug)]
@@ -33,7 +33,7 @@ pub enum StoreSource {
 /// The build method takes the store source and the cache directory.
 pub struct CakweBuilder {
     idle: Vec<String>,
-    network: Network,
+    network: bool,
     gvproxy_bin: Option<PathBuf>,
     qemu_dir: Option<PathBuf>,
     library_dirs: Vec<PathBuf>,
@@ -62,7 +62,7 @@ impl CakweBuilder {
     pub fn new() -> Self {
         Self {
             idle: vec![super::agent::PATH.to_owned(), "idle".to_owned()],
-            network: Network::default(),
+            network: DEFAULT_NETWORK,
             gvproxy_bin: None,
             qemu_dir: None,
             library_dirs: Vec::new(),
@@ -87,13 +87,17 @@ impl CakweBuilder {
 
     /// Set guest network access in every new VM.
     ///
-    /// Guest network access is enabled by default. The VM reads this value
-    /// at boot. [`crate::Job::network`] with [`Network::Disabled`] also
-    /// disables network access for one job. [`Network::Disabled`] on this
-    /// manager wins against [`Network::Enabled`] in [`crate::Job`].
+    /// Pass `true` to enable guest network access.
+    /// Pass `false` to disable guest network access.
+    /// The default is `true`.
+    /// The last call wins.
+    /// The VM reads this value at boot.
+    /// [`crate::Job::network`] with `false` also disables network
+    /// access for one job.
+    /// A `false` value on this manager wins against a `true` job value.
     /// This manager value also wins against an enabled step value.
-    /// Code cannot change this value for a running VM. The last call wins.
-    pub fn network(mut self, network: Network) -> Self {
+    /// Code cannot change this value for a running VM.
+    pub fn network(mut self, network: bool) -> Self {
         self.network = network;
         self
     }

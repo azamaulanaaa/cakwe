@@ -109,45 +109,12 @@ const DEFAULT_IDLE: &[&str] = &["/bin/sh", "-c", "exec sleep 3600"];
 const DEFAULT_VCPUS: u8 = 2;
 /// The default guest memory size in MiB.
 const DEFAULT_MEMORY_MIB: u32 = 2048;
+/// The default guest network state.
+const DEFAULT_NETWORK: bool = true;
 /// The default control endpoint wait.
 const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The default graceful shutdown wait.
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Guest network access at VM boot.
-///
-/// The default is [`Network::Enabled`]. A VM reads the value at boot.
-/// Code cannot change the value for a running VM. An enabled VM gets
-/// a virtio-net device through the guest network proxy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum Network {
-    /// Guest network access is enabled.
-    #[default]
-    Enabled,
-    /// Guest network access is disabled.
-    Disabled,
-}
-
-impl Network {
-    /// Return `true` when guest network access is enabled.
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-
-    /// Return the setting for one enabled flag.
-    ///
-    /// The function converts a wire or file flag to the enum.
-    /// Builders take the enum. The flag form stays at the edge.
-    pub const fn from_enabled(enabled: bool) -> Self {
-        if enabled {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
-}
 
 /// The largest socket path length in bytes for the host socket address.
 ///
@@ -166,7 +133,7 @@ pub struct VmConfig {
     pub(crate) control_timeout: Duration,
     pub(crate) shutdown_timeout: Duration,
     pub(crate) idle: Vec<String>,
-    pub(crate) network: Network,
+    pub(crate) network: bool,
     pub(crate) console: Console,
     pub(crate) disks: Vec<DiskAttachment>,
     #[serde(default)]
@@ -280,7 +247,7 @@ impl VmBuilder {
             control_timeout: DEFAULT_CONTROL_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             idle: DEFAULT_IDLE.iter().map(|arg| (*arg).to_owned()).collect(),
-            network: Network::default(),
+            network: DEFAULT_NETWORK,
             console: Console::new(),
             disks: Vec::new(),
             dns_servers: Vec::new(),
@@ -306,7 +273,7 @@ impl VmConfig {
     /// Return `true` when the worker enables guest network access at VM boot.
     #[must_use]
     pub fn network_enabled(&self) -> bool {
-        self.network.is_enabled()
+        self.network
     }
 
     /// Return the number of vCPUs in the configuration.
@@ -349,7 +316,7 @@ pub struct VmBuilder {
     control_timeout: Duration,
     shutdown_timeout: Duration,
     idle: Vec<String>,
-    network: Network,
+    network: bool,
     console: Console,
     disks: Vec<DiskAttachment>,
     dns_servers: Vec<IpAddr>,
@@ -400,12 +367,15 @@ impl VmBuilder {
 
     /// Set guest network access at VM boot.
     ///
+    /// Pass `true` to enable guest network access.
+    /// Pass `false` to disable guest network access.
+    /// The default is `true`.
+    /// The last call wins.
     /// The supervisor spawns the network proxy from
     /// [`Self::network_proxy`] and the worker attaches a virtio-net device.
-    /// The default is [`Network::Enabled`]. The last call wins.
-    /// The worker reads this value at VM boot. Code cannot change this
-    /// value for a running VM.
-    pub fn network(mut self, network: Network) -> Self {
+    /// The worker reads this value at VM boot.
+    /// Code cannot change this value for a running VM.
+    pub fn network(mut self, network: bool) -> Self {
         self.network = network;
         self
     }
@@ -523,7 +493,6 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
     assert_send_sync::<VmBuilder>();
     assert_send_sync::<VmConfig>();
-    assert_send_sync::<Network>();
 };
 #[cfg(test)]
 mod tests {
@@ -839,13 +808,10 @@ mod tests {
 
     #[test]
     fn network_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new()
-            .network(Network::Disabled)
-            .network(Network::Enabled)
-            .build(
-                "/missing/job.qcow2",
-                Control::unix_socket("/tmp/cakwe.sock"),
-            )?;
+        let config = VmBuilder::new().network(false).network(true).build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        )?;
 
         assert!(config.network_enabled());
         Ok(())
@@ -854,7 +820,7 @@ mod tests {
     #[test]
     fn disabled_network_round_trips_through_the_worker_config()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().network(Network::Disabled).build(
+        let config = VmBuilder::new().network(false).build(
             "/missing/job.qcow2",
             Control::unix_socket("/tmp/cakwe.sock"),
         )?;

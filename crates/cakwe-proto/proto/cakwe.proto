@@ -143,8 +143,11 @@ message Job {
   repeated EnvEntry env = 3;
   repeated string env_unset = 4;
   repeated SnapshotMount snapshots = 5;
-  // Guest network access for the job. False sends no network device.
-  bool network = 6;
+  // Guest network access for the job. True enables a network device.
+  // False sends no network device.
+  // An absent field means true. The absent value matches the core
+  // job default.
+  optional bool network = 6;
   repeated VolumeMount volumes = 7;
   Resources resources = 8;
   // The workload platform, for example `linux/arm64`. Absent means the guest

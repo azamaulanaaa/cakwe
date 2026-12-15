@@ -628,9 +628,7 @@ impl VmSession {
         // The step network value overrides the job default for this
         // step only. A failed toggle fails the step before it runs.
         // The restore after the step puts the job default back.
-        let effective_network = step
-            .network
-            .map_or(self.network_default, |network| network.is_enabled());
+        let effective_network = step.network.unwrap_or(self.network_default);
         if let Err(error) = self.apply_network(effective_network) {
             let _ = unmount_all(vm, &mounted, self.cancel.as_ref());
             self.monitor.clear_current_step();
