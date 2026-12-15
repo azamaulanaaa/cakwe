@@ -465,7 +465,7 @@ mod tests {
              kernel arch: arm64\n\
              bundle:      raw (65536-byte pages)\n\
              library:     libkrunfw-aarch64-linux.so.6.0.0\n\
-             status:      experimental\n\
+             status:      tested\n\
              \n"
         );
         Ok(())

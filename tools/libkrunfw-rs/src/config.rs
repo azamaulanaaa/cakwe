@@ -581,7 +581,7 @@ mod tests {
     fn linux_arm64_config_matches_the_matrix() -> TestResult<()> {
         let config = load(Target::Aarch64_Linux)?;
         assert_eq!(config.driver.out, "out-linux-aarch64");
-        assert_eq!(config.driver.status, Status::Experimental);
+        assert_eq!(config.driver.status, Status::Tested);
         assert_eq!(config.kernel.seed_config, "config-libkrunfw_aarch64");
         assert_eq!(config.kernel.arch, "arm64");
         assert_eq!(config.kernel.cross_compile, "aarch64-linux-gnu-");

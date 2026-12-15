@@ -104,7 +104,7 @@ schema = 1
 
 [driver]
 out = "out-linux-aarch64"
-status = "experimental"
+status = "tested"
 
 [kernel]
 seed_config = "config-libkrunfw_aarch64"

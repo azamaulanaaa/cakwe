@@ -557,7 +557,7 @@ CC_x86_64_pc_windows_gnu=$PWD/tools/clang-linkers/x86_64-w64-mingw32 \
 |---|---|---|
 | x86_64-unknown-linux-gnu | Tested | Tested, working (VM boot) |
 | x86_64-unknown-linux-musl | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot dlopen |
-| aarch64-unknown-linux-gnu | Experimental warning; nested linker below | Guest control server did not answer, cross-built and native alike (600s timeout also failed); workers now surface the early guest boot log (PL011 serial + loglevel=8) in the failure tail |
+| aarch64-unknown-linux-gnu | Tested | Tested, working (VM boot) |
 | aarch64-unknown-linux-musl | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot dlopen |
 | aarch64-apple-darwin | Experimental warning; build on a macOS host only (the driver fails on Linux before any fetch); no full macOS-host build has run on a Mac yet | Not tested; no successful macOS-host runtime test yet — the guest would still be Linux |
 | x86_64-pc-windows-gnu | Experimental warning | Working: boots under WHP and completes the examples/zig job (2026-12-11). Guest networking now uses virtio-net through gvproxy. That path is not yet re-verified on a Windows host |

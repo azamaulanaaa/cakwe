@@ -2,7 +2,7 @@ schema = 1
 
 [driver]
 out = "out-linux-aarch64"
-status = "experimental"
+status = "tested"
 
 [kernel]
 seed_config = "config-libkrunfw_aarch64"
@@ -23,6 +23,6 @@ soname = "libkrunfw.so.6"
 args = []
 
 [expected]
-kernel_image_sha256 = "0a65c0c80b1074d7166e38e20fc13c950a567c90739587046b6819c9c4f43202"
+kernel_image_sha256 = "2c08d53b2e2719bcf97500ad7cfc602ad68ba53091dbc08effde4c95cf3c5f58"
 clang_version = "19.1.7"
 lld_version = "19.1.7"

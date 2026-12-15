@@ -7,8 +7,8 @@
 //! works there is unknown.
 //! Musl hosts build with
 //! a warning: the default musl target is static, and static musl cannot load
-//! libkrunfw with `dlopen`. AArch64 Linux builds with a warning. The VM starts.
-//! The guest control server never answers. No platform state stops the build.
+//! libkrunfw with `dlopen`. AArch64 Linux is tested. The VM starts and
+//! the guest control server answers. No platform state stops the build.
 //! Every non-tested state warns and proceeds.
 //!
 //! libkrunfw itself is not built or embedded here. The `cakwe` CLI owns the
@@ -58,12 +58,11 @@ fn platform_state(target: &str) -> PlatformState {
         PlatformState::Blocked
     } else if target.contains("windows") && target.contains("msvc") {
         PlatformState::Unsupported
-    } else if target.starts_with("x86_64-unknown-linux") {
-        PlatformState::Tested
-    } else if target.starts_with("aarch64-unknown-linux")
-        || target == "aarch64-apple-darwin"
-        || target.contains("windows")
+    } else if target.starts_with("x86_64-unknown-linux")
+        || target.starts_with("aarch64-unknown-linux")
     {
+        PlatformState::Tested
+    } else if target == "aarch64-apple-darwin" || target.contains("windows") {
         PlatformState::Experimental
     } else {
         PlatformState::Unsupported
@@ -75,9 +74,7 @@ fn platform_note(state: PlatformState, target: &str) -> &'static str {
     match state {
         PlatformState::Tested => "VM boot verified",
         PlatformState::Experimental => {
-            if target.starts_with("aarch64-unknown-linux") {
-                "guest control server does not answer"
-            } else if target == "aarch64-apple-darwin" {
+            if target == "aarch64-apple-darwin" {
                 "no successful build or runtime test yet"
             } else if target == "x86_64-pc-windows-gnu" {
                 "VM boots under WHP on x86_64 and runs steps (gnu target)"
