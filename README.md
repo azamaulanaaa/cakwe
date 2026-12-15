@@ -455,7 +455,7 @@ rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 - Newer majors are not tested with kernel 7.3.6 yet.
 - Clang and LLD drive the kernel build, the guest agent build, and both cross links. The `[env]` section in `mise.toml` sets `CC` to clang and `CXX` to `clang++-19`. It also sets the x86_64 native linker to clang. Shell activation or `mise exec` applies those values. Plain cargo sets no native linker in `.cargo/config.toml`.
 - The aarch64 library link needs no gcc driver invocation. The build locates `crtbeginS.o` and the libgcc archives from the conda cross gcc package in `mise.toml`. A clang query runs first. The known install locations give the directory when the query names no path.
-- The Windows x86_64 library link also keeps one apt package: `mingw-w64-x86-64-dev` for the MinGW sysroot. No conda package provides that sysroot today.
+- The Windows x86_64 library link also keeps three apt packages. `mingw-w64-x86-64-dev` provides the MinGW sysroot headers and libraries. `binutils-mingw-w64-x86-64` provides `dlltool`. `gcc-mingw-w64-x86-64` provides the libgcc archives. No conda package provides that sysroot today.
 
 - The guest agent builds for the GNU target of the guest arch as a static binary.
 - The cakwe-vm build script generates its clang wrappers in the output directory.

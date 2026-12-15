@@ -411,7 +411,7 @@ steps:
 }
 
 #[test]
-fn reject_zero_resources() {
+fn zero_vcpus_parses_and_zero_memory_fails() {
     let vcpus = r#"
 version: "1"
 image: alpine
@@ -427,10 +427,11 @@ resources:
 steps: []
 "#;
 
-    assert!(matches!(
-        CakweConfig::from_yaml(vcpus),
-        Err(Error::Config(ConfigError::ZeroVcpus))
-    ));
+    let zero_parsed = CakweConfig::from_yaml(vcpus);
+    assert!(
+        matches!(zero_parsed, Ok(CakweConfig::V1 { .. })),
+        "zero vCPUs must parse for host-budget resolution: {zero_parsed:?}"
+    );
     assert!(matches!(
         CakweConfig::from_yaml(memory_mib),
         Err(Error::Config(ConfigError::ZeroMemoryMib))

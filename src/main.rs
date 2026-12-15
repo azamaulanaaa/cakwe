@@ -414,7 +414,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // The spool tempdir owns the snapshot tar files. Keep the guard
     // until the run call returns. The manager builds each snapshot
     // disk from its spool file during the run call.
-    let (job, _spools) = if let Some(file) = &args.file {
+    let (mut job, _spools) = if let Some(file) = &args.file {
         if args.has_adhoc_options() {
             return Err(Error::ConflictingRunMode);
         }
@@ -445,6 +445,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         builder = builder.library_dir(directory);
     }
     let manager = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
+    job.resources.vcpus = convert::resolve_vcpus(job.resources.vcpus, manager.budget_vcpus())?;
     let queued_renderer = renderer.clone();
     let printer = std::sync::Arc::new(std::sync::Mutex::new(
         output::StepPrinter::new(renderer).parent_span(span.clone()),

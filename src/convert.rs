@@ -93,6 +93,26 @@ pub(crate) fn job_from_config(
     Ok((job, spools))
 }
 
+/// Resolve a vCPU request against the executing host budget.
+///
+/// A nonzero request passes through unchanged. A zero request becomes
+/// the host budget, clamped to 255. A zero request with no known
+/// budget is an error.
+///
+/// # Errors
+///
+/// Returns [`Error::ZeroVcpusNoBudget`] when the request is zero and
+/// `budget` is `None` or `Some(0)`.
+pub(crate) fn resolve_vcpus(requested: u8, budget: Option<u32>) -> Result<u8> {
+    if requested != 0 {
+        return Ok(requested);
+    }
+    let budget = budget
+        .filter(|budget| *budget > 0)
+        .ok_or(Error::ZeroVcpusNoBudget)?;
+    Ok(u8::try_from(budget.min(u32::from(u8::MAX))).unwrap_or(u8::MAX))
+}
+
 /// Convert one config step to a core step.
 ///
 /// The config step sets `cmd` or `run`. The config parse rejects a step
@@ -687,6 +707,43 @@ steps:
         assert_eq!(job.resources, expected);
         assert!(!job.network);
         Ok(())
+    }
+
+    #[test]
+    fn zero_vcpus_stays_zero_in_the_converted_job() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+resources:
+  vcpus: 0
+steps:
+  - name: test
+    cmd: ["true"]
+"#;
+        let (job, _spools) = super::job_from_config(
+            CakweConfig::from_yaml(yaml)?,
+            std::path::Path::new("."),
+            &Progress::noop(),
+        )?;
+        assert_eq!(job.resources.vcpus, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_vcpus_maps_zero_to_the_budget_and_passes_nonzero_through() {
+        assert_eq!(super::resolve_vcpus(0, Some(11)).ok(), Some(11));
+        assert_eq!(super::resolve_vcpus(4, Some(11)).ok(), Some(4));
+        assert_eq!(super::resolve_vcpus(4, None).ok(), Some(4));
+        assert_eq!(super::resolve_vcpus(0, Some(300)).ok(), Some(255));
+        let missing = super::resolve_vcpus(0, None);
+        assert!(
+            matches!(missing, Err(Error::ZeroVcpusNoBudget)),
+            "a zero request with no budget must fail: {missing:?}"
+        );
+        assert!(matches!(
+            super::resolve_vcpus(0, Some(0)),
+            Err(Error::ZeroVcpusNoBudget)
+        ));
     }
 
     #[test]

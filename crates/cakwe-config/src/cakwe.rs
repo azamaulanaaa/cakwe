@@ -112,9 +112,6 @@ pub enum ConfigError {
     /// One list has a duplicate mount path.
     #[error("`{0}` is a duplicate mount path. Give each mount a different path.")]
     DuplicateMountPath(String),
-    /// The `vcpus` value is zero.
-    #[error("the `vcpus` value is zero. Set `vcpus` to a value greater than zero.")]
-    ZeroVcpus,
     /// The `memory_mib` value is zero.
     #[error("the `memory_mib` value is zero. Set `memory_mib` to a value greater than zero.")]
     ZeroMemoryMib,
@@ -154,7 +151,6 @@ impl ConfigError {
             Self::InvalidSnapshotDir(_) => "config.invalid_snapshot_dir",
             Self::InvalidMountPath(_) => "config.invalid_mount_path",
             Self::DuplicateMountPath(_) => "config.duplicate_mount_path",
-            Self::ZeroVcpus => "config.zero_vcpus",
             Self::ZeroMemoryMib => "config.zero_memory_mib",
             Self::InvalidSize(_) => "config.invalid_size",
             Self::InvalidTimeout(_) => "config.invalid_timeout",
@@ -480,9 +476,6 @@ impl CakweConfig {
                 context: "every step".to_owned(),
             });
         }
-        if resources.vcpus == 0 {
-            return Err(ConfigError::ZeroVcpus);
-        }
         if resources.memory_mib == 0 {
             return Err(ConfigError::ZeroMemoryMib);
         }
@@ -498,6 +491,9 @@ impl CakweConfig {
 #[non_exhaustive]
 pub struct Resources {
     /// The number of virtual CPUs.
+    ///
+    /// Zero means the executing host vCPU budget. The binary resolves
+    /// zero at run time. An omitted value defaults to 2.
     pub vcpus: u8,
     /// The guest memory size, in MiB.
     pub memory_mib: u32,
@@ -1079,7 +1075,6 @@ mod tests {
             ConfigError::InvalidSnapshotDir(String::new()),
             ConfigError::InvalidMountPath("relative".to_owned()),
             ConfigError::DuplicateMountPath("/data".to_owned()),
-            ConfigError::ZeroVcpus,
             ConfigError::ZeroMemoryMib,
             ConfigError::InvalidSize("nope".to_owned()),
             ConfigError::InvalidTimeout("nope".to_owned()),
@@ -1095,7 +1090,7 @@ mod tests {
     #[test]
     fn config_codes_are_unique() {
         let errors = all_config_errors();
-        assert_eq!(errors.len(), 23);
+        assert_eq!(errors.len(), 22);
         let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
@@ -1210,6 +1205,23 @@ mod tests {
             .err()
             .ok_or("the uppercase timeout must fail")?;
         assert_eq!(error.code(), "config.invalid_timeout");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_vcpus_parses_and_omitted_vcpus_defaults_to_two()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let zero = CakweConfig::from_yaml(
+            "version: \"1\"\nimage: alpine\nresources:\n  vcpus: 0\nsteps:\n  - name: test\n    cmd: [\"true\"]\n",
+        )?;
+        let CakweConfig::V1 { resources, .. } = zero;
+        assert_eq!(resources.vcpus, 0);
+
+        let omitted = CakweConfig::from_yaml(
+            "version: \"1\"\nimage: alpine\nsteps:\n  - name: test\n    cmd: [\"true\"]\n",
+        )?;
+        let CakweConfig::V1 { resources, .. } = omitted;
+        assert_eq!(resources.vcpus, 2);
         Ok(())
     }
 

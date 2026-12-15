@@ -986,7 +986,7 @@ impl CakweService for Service {
             );
             return Err(fail(error));
         }
-        let (job, names) = match wire::job_from_proto(wire_job, &spools) {
+        let (mut job, names) = match wire::job_from_proto(wire_job, &spools) {
             Ok(job) => job,
             Err(error) => {
                 logging::emit_rpc_finished(
@@ -1001,6 +1001,22 @@ impl CakweService for Service {
                 return Err(fail(error));
             }
         };
+        job.resources.vcpus =
+            match crate::convert::resolve_vcpus(job.resources.vcpus, self.cakwe.budget_vcpus()) {
+                Ok(vcpus) => vcpus,
+                Err(error) => {
+                    logging::emit_rpc_finished(
+                        "run_job",
+                        Some(&job_image),
+                        Some(&span),
+                        started,
+                        "error",
+                        &error.code(),
+                        "",
+                    );
+                    return Err(fail(error));
+                }
+            };
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(64);
         let cakwe = self.cakwe.clone();

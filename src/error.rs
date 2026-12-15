@@ -52,6 +52,11 @@ pub(crate) enum Error {
         /// The largest accepted value.
         max: u64,
     },
+    /// The `vcpus` value is zero and the host has no vCPU budget.
+    #[error(
+        "the `vcpus` value is zero and this host has no vCPU budget. Set `vcpus` to an explicit value."
+    )]
+    ZeroVcpusNoBudget,
     /// The environment assignment has no `=` separator.
     #[error("`{0}` is not a valid environment assignment. Set the value as `NAME=value`.")]
     InvalidEnvironmentAssignment(String),
@@ -195,6 +200,7 @@ impl Error {
             Self::UnsupportedConfigVersion => "cli.unsupported_config_version",
             Self::Platform(error) => error.code(),
             Self::InvalidResource { .. } => "cli.invalid_resource",
+            Self::ZeroVcpusNoBudget => "cli.zero_vcpus_no_budget",
             Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
             Self::InvalidEnvironmentLine { .. } => "cli.invalid_environment_line",
             Self::InvalidEnvironmentVariableName(_) => "cli.invalid_environment_variable_name",
@@ -265,6 +271,7 @@ mod tests {
                 value: 256,
                 max: 255,
             },
+            Error::ZeroVcpusNoBudget,
             Error::InvalidEnvironmentAssignment("FOO".to_owned()),
             Error::InvalidEnvironmentLine {
                 file: "test.env".to_owned(),
@@ -313,9 +320,9 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         let errors = all_errors();
-        // 36 enum variants. `Platform` is sampled twice, once for each
+        // 37 enum variants. `Platform` is sampled twice, once for each
         // platform error shape. The wrap variants carry one sample each.
-        assert_eq!(errors.len(), 37);
+        assert_eq!(errors.len(), 38);
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
@@ -394,6 +401,11 @@ mod tests {
             }
             .to_string(),
             "the resource `vcpus` has the value 256. Use a value from 1 to 255."
+        );
+        assert_eq!(
+            Error::ZeroVcpusNoBudget.to_string(),
+            "the `vcpus` value is zero and this host has no vCPU budget. \
+             Set `vcpus` to an explicit value."
         );
         assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");
         let remote = Error::Remote {

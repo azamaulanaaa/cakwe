@@ -233,11 +233,12 @@ fn resources_to_proto(resources: &Resources) -> cakwe_proto::pb::Resources {
 
 /// Convert wire resources to the core form.
 ///
-/// A zero value or a vCPU count above 255 is an error.
+/// Zero vCPUs pass through. The server resolves zero to its host
+/// budget. A vCPU count above 255 is an error. A zero `memory_mib`
+/// value is an error.
 fn resources_from_proto(resources: cakwe_proto::pb::Resources) -> Result<Resources> {
     let vcpus = u8::try_from(resources.vcpus)
         .ok()
-        .filter(|vcpus| *vcpus > 0)
         .ok_or_else(|| Error::InvalidResource {
             field: "vcpus",
             value: u64::from(resources.vcpus),
@@ -1098,14 +1099,15 @@ mod tests {
 
     #[test]
     fn resources_from_proto_rejects_out_of_range_values() {
-        assert!(matches!(
-            resources_from_proto(cakwe_proto::pb::Resources {
-                vcpus: 0,
-                memory_mib: 2048,
-                disk_mib: 0,
-            }),
-            Err(crate::error::Error::InvalidResource { field: "vcpus", .. })
-        ));
+        let zero = resources_from_proto(cakwe_proto::pb::Resources {
+            vcpus: 0,
+            memory_mib: 2048,
+            disk_mib: 0,
+        });
+        assert!(
+            matches!(zero, Ok(resources) if resources.vcpus == 0),
+            "zero vCPUs must pass through for server-side resolution: {zero:?}"
+        );
         assert!(matches!(
             resources_from_proto(cakwe_proto::pb::Resources {
                 vcpus: 256,
