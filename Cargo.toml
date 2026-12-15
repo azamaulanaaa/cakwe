@@ -42,6 +42,7 @@ dbg_macro = "deny"
 
 [build-dependencies]
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+libz-sys = { version = "1", features = ["stock-zlib"] }
 lzma-rs = "0.3"
 sha2 = "0.10"
 tar = "0.4"

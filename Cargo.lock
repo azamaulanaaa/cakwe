@@ -241,6 +241,7 @@ dependencies = [
  "clap_complete",
  "git2",
  "indicatif",
+ "libz-sys",
  "lzma-rs",
  "sha2 0.10.9",
  "strip-ansi-escapes",
