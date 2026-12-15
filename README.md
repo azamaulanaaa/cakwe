@@ -169,7 +169,10 @@ cakwe run --data-dir ./fixtures:/data alpine:3.20 ls /data
 
 Put this file at the root of the snapshot directory to exclude paths:
 
-- It is read at the root only, and never enters the guest.
+- It is read at the root and in each subdirectory the walk enters.
+- A nested file governs the subtree below its directory.
+- A deeper file wins over a shallower file.
+- It never enters the guest, at any level.
 - Each line is one pattern.
 
 Pattern rules:
@@ -177,8 +180,8 @@ Pattern rules:
 - Blank lines match nothing. A # starts a comment.
 - A pattern starting with ! negates a match. The last matching pattern decides.
 - A trailing / matches directories only.
-- A leading /, or a / in the middle, anchors at the snapshot root.
-- A pattern without / matches the basename at any depth.
+- A leading /, or a / in the middle, anchors at the directory that holds the file.
+- A pattern without / matches the basename at any depth below that directory.
 - Single-character wildcards do not cross /; a ** segment matches zero or more path segments; bracket expressions are character classes.
 - A backslash before a leading # or ! removes the special meaning.
 - Cakwe does not descend into an excluded directory, so a negation cannot include a file inside one.

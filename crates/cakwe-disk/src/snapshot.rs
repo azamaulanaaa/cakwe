@@ -13,7 +13,11 @@
 //! # The `.cakweignore` file
 //!
 //! The spool step reads `.cakweignore` at the root of the snapshot
-//! directory only. The file never enters the guest.
+//! directory. The spool step also reads `.cakweignore` in each
+//! subdirectory it enters. A nested file governs the subtree below
+//! its directory. Patterns in a nested file anchor at that directory.
+//! A deeper file wins over a shallower file. A `.cakweignore` file
+//! at any entered level never enters the guest.
 //!
 //! Each line holds one pattern. The spool step ignores a blank line. The
 //! spool step ignores a line that starts with `#`.
@@ -24,9 +28,10 @@
 //!
 //! A trailing `/` matches directories only.
 //!
-//! A leading `/` anchors the pattern at the snapshot root. A pattern with
-//! a `/` in the middle also anchors at the snapshot root. A pattern
-//! without a `/` matches the basename at any depth.
+//! A leading `/` anchors the pattern at the directory that holds the
+//! ignore file. A pattern with a `/` in the middle also anchors at
+//! that directory. A pattern without a `/` matches the basename at
+//! any depth below that directory.
 //!
 //! The character `*` matches zero or more characters. The character `*`
 //! does not cross `/`. The character `?` matches one character. The
@@ -169,9 +174,9 @@ pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
 /// The function never follows a symbolic link. A symbolic link to a
 /// directory is not descended. A broken symbolic link is preserved.
 ///
-/// The function reads `.cakweignore` at the root of `source` only. The
-/// `.cakweignore` file never enters the tar file. The function does not
-/// descend into an excluded directory.
+/// The function reads `.cakweignore` at the root of `source` and in
+/// each subdirectory it enters. Ignore files never enter the tar file.
+/// The function does not descend into an excluded directory.
 ///
 /// The parent directory of `tar_path` must exist. The function creates
 /// `tar_path` and replaces the file at `tar_path` when the file exists.
@@ -205,8 +210,8 @@ pub fn spool_dir_with_progress(
         return Err(SnapshotError::InvalidSnapshotDir(source.to_path_buf()));
     }
 
-    let rules = read_ignore_rules(&root.join(".cakweignore"))?;
-    let total_bytes = snapshot_total_bytes(&root, "", &rules)?;
+    let mut rules = vec![read_rule_set(&root, "")?];
+    let total_bytes = snapshot_total_bytes(&root, "", &mut rules)?;
     progress.report(&ProgressEvent::SnapshotSpoolStarted {
         label: label.to_owned(),
         total_bytes,
@@ -220,7 +225,7 @@ pub fn spool_dir_with_progress(
         progress: progress.clone(),
         throttle: ProgressThrottle::new(),
     };
-    walk(&root, "", &rules, &mut builder, &mut state)?;
+    walk(&root, "", &mut rules, &mut builder, &mut state)?;
     builder.finish()?;
     progress.report(&ProgressEvent::SnapshotSpoolFinished {
         label: label.to_owned(),
@@ -293,17 +298,38 @@ struct IgnoreRule {
     negated: bool,
     /// The pattern matches directories only.
     dir_only: bool,
-    /// The pattern anchors at the snapshot root.
+    /// The pattern anchors at the directory that holds the ignore file.
     anchored: bool,
     /// The pattern segments, split at `/`.
     segments: Vec<String>,
 }
 
+/// One `.cakweignore` file scope.
+///
+/// The base is the snapshot-relative directory that holds the file.
+/// An empty base is the snapshot root.
+struct RuleSet {
+    base: String,
+    rules: Vec<IgnoreRule>,
+}
+
+/// Read the ignore file scope for one directory.
+///
+/// The function reads `.cakweignore` inside `directory`.
+/// A missing file gives an empty rule list.
+fn read_rule_set(directory: &Path, base: &str) -> Result<RuleSet> {
+    Ok(RuleSet {
+        base: base.to_owned(),
+        rules: read_ignore_rules(&directory.join(".cakweignore"))?,
+    })
+}
+
 /// Read the ignore rules from `path`.
 ///
-/// Return no rules when the file does not exist. Return no rules when
-/// the path is a directory. The walk excludes the root `.cakweignore`
-/// entry in all cases.
+/// Return no rules when the file does not exist.
+/// Return no rules when the path is not a regular file.
+/// A symbolic link counts as not a regular file.
+/// The walk excludes a `.cakweignore` file at each entered level.
 fn read_ignore_rules(path: &Path) -> Result<Vec<IgnoreRule>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -312,7 +338,7 @@ fn read_ignore_rules(path: &Path) -> Result<Vec<IgnoreRule>> {
         }
         Err(error) => return Err(ignore_metadata_error(error)),
     };
-    if metadata.is_dir() {
+    if !metadata.is_file() {
         return Ok(Vec::new());
     }
     let text = std::fs::read_to_string(path)?;
@@ -376,26 +402,39 @@ fn parse_ignore_rules(text: &str) -> Vec<IgnoreRule> {
     rules
 }
 
-/// Return `true` when `relative` is excluded by `rules`.
+/// Return `true` when `relative` is excluded by `rule_sets`.
 ///
+/// Sets apply from the shallowest to the deepest directory.
 /// The last matching rule decides. A normal rule excludes. A negated
 /// rule includes. The `is_dir` value is `true` only for a real directory.
 /// A symbolic link to a directory is not a directory for this check.
-fn is_ignored(rules: &[IgnoreRule], relative: &str, is_dir: bool) -> bool {
-    let path_segments: Vec<&str> = relative.split('/').collect();
+fn is_ignored(rule_sets: &[RuleSet], relative: &str, is_dir: bool) -> bool {
     let mut ignored = false;
-    for rule in rules {
-        if rule.dir_only && !is_dir {
-            continue;
-        }
-        let matched = if rule.anchored {
-            match_segments(&rule.segments, &path_segments)
+    for set in rule_sets {
+        let remainder = if set.base.is_empty() {
+            relative
+        } else if let Some(rest) = relative
+            .strip_prefix(set.base.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            rest
         } else {
-            let basename = path_segments.last().copied().unwrap_or_default();
-            segment_match(&rule.segments[0], basename)
+            continue;
         };
-        if matched {
-            ignored = !rule.negated;
+        let path_segments: Vec<&str> = remainder.split('/').collect();
+        for rule in &set.rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let matched = if rule.anchored {
+                match_segments(&rule.segments, &path_segments)
+            } else {
+                let basename = path_segments.last().copied().unwrap_or_default();
+                segment_match(&rule.segments[0], basename)
+            };
+            if matched {
+                ignored = !rule.negated;
+            }
         }
     }
     ignored
@@ -579,9 +618,9 @@ impl Read for CountingReader<'_> {
 /// Return the total regular file bytes below `directory`.
 ///
 /// The count obeys the same ignore rules as the spool walk. The count
-/// skips the root `.cakweignore` entry. A symbolic link counts zero
+/// skips each entered `.cakweignore` entry. A symbolic link counts zero
 /// bytes. The function does not descend into a symbolic link.
-fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &[IgnoreRule]) -> Result<u64> {
+fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &mut Vec<RuleSet>) -> Result<u64> {
     let mut total = 0_u64;
     let mut entries: Vec<std::fs::DirEntry> = Vec::new();
     for entry in std::fs::read_dir(directory)? {
@@ -599,19 +638,21 @@ fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &[IgnoreRule]) ->
         } else {
             format!("{prefix}/{name}")
         };
-        if relative == ".cakweignore" {
-            continue;
-        }
-
         let metadata = entry.metadata()?;
         let file_type = metadata.file_type();
         let is_dir = file_type.is_dir();
+        if name == ".cakweignore" && !is_dir {
+            continue;
+        }
         if is_ignored(rules, &relative, is_dir) {
             continue;
         }
 
         if is_dir {
-            total = total.saturating_add(snapshot_total_bytes(&entry.path(), &relative, rules)?);
+            rules.push(read_rule_set(&entry.path(), &relative)?);
+            let result = snapshot_total_bytes(&entry.path(), &relative, rules);
+            rules.pop();
+            total = total.saturating_add(result?);
         } else if file_type.is_symlink() {
             continue;
         } else if file_type.is_file() {
@@ -630,7 +671,7 @@ fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &[IgnoreRule]) ->
 fn walk<W: std::io::Write>(
     directory: &Path,
     prefix: &str,
-    rules: &[IgnoreRule],
+    rules: &mut Vec<RuleSet>,
     builder: &mut Builder<W>,
     state: &mut SpoolState,
 ) -> Result<()> {
@@ -651,20 +692,22 @@ fn walk<W: std::io::Write>(
         } else {
             format!("{prefix}/{name}")
         };
-        if relative == ".cakweignore" {
-            continue;
-        }
-
         let metadata = entry.metadata()?;
         let file_type = metadata.file_type();
         let is_dir = file_type.is_dir();
+        if name == ".cakweignore" && !is_dir {
+            continue;
+        }
         if is_ignored(rules, &relative, is_dir) {
             continue;
         }
 
         if is_dir {
             append_header(builder, &relative, &metadata, EntryType::Directory, 0)?;
-            walk(&entry.path(), &relative, rules, builder, state)?;
+            rules.push(read_rule_set(&entry.path(), &relative)?);
+            let result = walk(&entry.path(), &relative, rules, builder, state);
+            rules.pop();
+            result?;
         } else if file_type.is_symlink() {
             let target = std::fs::read_link(entry.path())?;
             let target_text = target
@@ -748,8 +791,8 @@ mod tests {
     use tar::{Archive, EntryType};
 
     use super::{
-        IgnoreRule, build_snapshot_qcow2, is_ignored, parse_ignore_rules, plan_snapshot_size,
-        spool_dir, spool_dir_with_progress,
+        IgnoreRule, RuleSet, build_snapshot_qcow2, is_ignored, parse_ignore_rules,
+        plan_snapshot_size, spool_dir, spool_dir_with_progress,
     };
     use super::{Result, SnapshotError};
     use crate::export::export_to_dir;
@@ -960,6 +1003,98 @@ mod tests {
     }
 
     #[test]
+    fn spool_progress_total_obeys_a_nested_ignore_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        std::fs::create_dir_all(source.join("sub"))?;
+        std::fs::write(source.join("sub/.cakweignore"), "*.log\n")?;
+        std::fs::write(source.join("sub/keep.txt"), "keep")?;
+        std::fs::write(source.join("sub/drop.log"), vec![b'x'; 20 * 1024 * 1024])?;
+        std::fs::write(source.join("top.log"), "top")?;
+        let out = tempfile::tempdir()?;
+
+        let events = spool_with_progress_capture(&source, out.path())?;
+
+        assert!(
+            matches!(
+                events.first(),
+                Some(ProgressEvent::SnapshotSpoolStarted { total_bytes: 7, .. })
+            ),
+            "the nested ignored file must not count: {events:?}"
+        );
+        drop(directory);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_includes_a_directory_named_ignore_file() -> Result<()> {
+        let (source_dir, source) =
+            source_with(&[(".cakweignore/inner.txt", "x"), ("keep.txt", "keep")])?;
+        let out = tempfile::tempdir()?;
+
+        let paths = tar_paths(&source, out.path())?;
+
+        assert_eq!(
+            paths,
+            [".cakweignore", ".cakweignore/inner.txt", "keep.txt"]
+        );
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_nested_wildcard_leaves_only_the_holding_directory() -> Result<()> {
+        let (source_dir, source) = source_with(&[
+            ("sub/.cakweignore", "*\n"),
+            ("sub/file.txt", "x"),
+            ("top.txt", "top"),
+        ])?;
+        let out = tempfile::tempdir()?;
+
+        let paths = tar_paths(&source, out.path())?;
+
+        assert_eq!(paths, ["sub", "top.txt"]);
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_excludes_ignore_files_at_every_level() -> Result<()> {
+        let (source_dir, source) = source_with(&[
+            (".cakweignore", "*.log\n"),
+            ("a/.cakweignore", "x.txt\n"),
+            ("a/x.txt", "x"),
+            ("a/b/.cakweignore", "y.txt\n"),
+            ("a/b/y.txt", "y"),
+            ("a/b/keep.txt", "keep"),
+            ("keep.txt", "keep"),
+        ])?;
+        let out = tempfile::tempdir()?;
+
+        let paths = tar_paths(&source, out.path())?;
+
+        assert_eq!(paths, ["a", "a/b", "a/b/keep.txt", "keep.txt"]);
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_skips_a_symlink_named_ignore_file() -> Result<()> {
+        let (source_dir, source) = source_with(&[("keep.txt", "keep"), ("drop.txt", "drop")])?;
+        let target = source.join("rules.txt");
+        std::fs::write(&target, "drop.txt\n")?;
+        std::os::unix::fs::symlink(&target, source.join(".cakweignore"))?;
+        let out = tempfile::tempdir()?;
+
+        let paths = tar_paths(&source, out.path())?;
+
+        assert_eq!(paths, ["drop.txt", "keep.txt", "rules.txt"]);
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
     fn spool_excludes_the_ignore_file_itself() -> Result<()> {
         let (source_dir, source) =
             source_with(&[(".cakweignore", "*.log\n"), ("keep.txt", "keep")])?;
@@ -985,6 +1120,58 @@ mod tests {
         let paths = tar_paths(&source, out.path())?;
 
         assert_eq!(paths, ["sub", "sub/keep.txt"]);
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_reads_a_nested_ignore_file_in_a_subdirectory() -> Result<()> {
+        let (source_dir, source) = source_with(&[
+            ("sub/.cakweignore", "*.log\n"),
+            ("sub/a.log", "x"),
+            ("sub/keep.txt", "keep"),
+            ("top.log", "top"),
+        ])?;
+        let out = tempfile::tempdir()?;
+
+        let paths = tar_paths(&source, out.path())?;
+
+        assert_eq!(paths, ["sub", "sub/keep.txt", "top.log"]);
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_nested_negation_overrides_a_root_pattern() -> Result<()> {
+        let (source_dir, source) = source_with(&[
+            (".cakweignore", "*.log\n"),
+            ("sub/.cakweignore", "!keep.log\n"),
+            ("sub/keep.log", "keep"),
+            ("sub/drop.log", "x"),
+            ("top.log", "x"),
+        ])?;
+        let out = tempfile::tempdir()?;
+
+        let paths = tar_paths(&source, out.path())?;
+
+        assert_eq!(paths, ["sub", "sub/keep.log"]);
+        drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_anchors_a_nested_leading_slash_pattern_at_its_directory() -> Result<()> {
+        let (source_dir, source) = source_with(&[
+            ("sub/.cakweignore", "/only.txt\n"),
+            ("sub/only.txt", "x"),
+            ("sub/deep/only.txt", "deep"),
+            ("only.txt", "root"),
+        ])?;
+        let out = tempfile::tempdir()?;
+
+        let paths = tar_paths(&source, out.path())?;
+
+        assert_eq!(paths, ["only.txt", "sub", "sub/deep", "sub/deep/only.txt"]);
         drop(source_dir);
         Ok(())
     }
@@ -1242,8 +1429,12 @@ mod tests {
 
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].segments, rule.segments);
-        assert!(is_ignored(&rules, "a/b.log", false));
-        assert!(!is_ignored(&rules, "a/b.txt", false));
+        let sets = vec![RuleSet {
+            base: String::new(),
+            rules,
+        }];
+        assert!(is_ignored(&sets, "a/b.log", false));
+        assert!(!is_ignored(&sets, "a/b.txt", false));
     }
 
     #[test]
@@ -1384,6 +1575,35 @@ mod error_tests {
         let directory = tempfile::tempdir()?;
         let rules = read_ignore_rules(&directory.path().join("absent"))?;
         assert!(rules.is_empty(), "a missing ignore file has no rules");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_ignore_file_reads_as_no_rules() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("target.txt");
+        std::fs::write(&target, "*.log\n")?;
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        let rules = read_ignore_rules(&link)?;
+        assert!(rules.is_empty(), "a symlink must give no rules");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_directory_reads_as_no_rules() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("targetdir");
+        std::fs::create_dir(&target)?;
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        let rules = read_ignore_rules(&link)?;
+        assert!(
+            rules.is_empty(),
+            "a symlink to a directory must give no rules"
+        );
         Ok(())
     }
 }
