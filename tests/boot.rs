@@ -311,3 +311,105 @@ steps:
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires KVM and network access to a registry"]
+fn volumes_save_after_failed_and_timed_out_steps() -> TestResult<()> {
+    assert!(
+        kvm_available(),
+        "/dev/kvm not found: boot tests require KVM; run on a host with KVM"
+    );
+    let (store, cache) = test_dirs("save-on-fail")?;
+    let root = store.parent().ok_or("the store path has no parent")?;
+
+    let volume = r#"    volumes:
+      - name: save-on-fail
+        path: /cache
+        size: 128MiB
+"#;
+
+    // A successful step writes a marker. The job saves the volume.
+    let success = root.join("save-success.yaml");
+    std::fs::write(
+        &success,
+        format!(
+            r#"version: "1"
+image: alpine:3.22
+steps:
+  - name: write
+    run: echo marker-success > /cache/success.txt
+{volume}"#
+        ),
+    )?;
+    let args = vec!["--file".to_owned(), success.to_string_lossy().into_owned()];
+    let output = run_cakwe(&args, &store, &cache)?;
+    assert_markers(&output, &[])?;
+
+    // A failed step writes a marker and exits nonzero. The job still
+    // saves the volume.
+    let failed = root.join("save-failed.yaml");
+    std::fs::write(
+        &failed,
+        format!(
+            r#"version: "1"
+image: alpine:3.22
+steps:
+  - name: write
+    run: echo marker-failed > /cache/failed.txt; exit 3
+{volume}"#
+        ),
+    )?;
+    let args = vec!["--file".to_owned(), failed.to_string_lossy().into_owned()];
+    let output = run_cakwe(&args, &store, &cache)?;
+    assert!(
+        !output.status.success(),
+        "the failing job must exit nonzero:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A timed-out step writes a marker and then sleeps past its timeout.
+    // The job still saves the volume.
+    let timed_out = root.join("save-timeout.yaml");
+    std::fs::write(
+        &timed_out,
+        format!(
+            r#"version: "1"
+image: alpine:3.22
+steps:
+  - name: write
+    run: echo marker-timeout > /cache/timeout.txt; sleep 30
+    timeout: "2s"
+{volume}"#
+        ),
+    )?;
+    let args = vec![
+        "--file".to_owned(),
+        timed_out.to_string_lossy().into_owned(),
+    ];
+    let output = run_cakwe(&args, &store, &cache)?;
+    assert!(
+        !output.status.success(),
+        "the timed-out job must exit nonzero:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A reader job mounts the same volume. Every marker must be present.
+    let reader = root.join("save-read.yaml");
+    std::fs::write(
+        &reader,
+        format!(
+            r#"version: "1"
+image: alpine:3.22
+steps:
+  - name: read
+    run: cat /cache/success.txt /cache/failed.txt /cache/timeout.txt
+{volume}"#
+        ),
+    )?;
+    let args = vec!["--file".to_owned(), reader.to_string_lossy().into_owned()];
+    let output = run_cakwe(&args, &store, &cache)?;
+    assert_markers(
+        &output,
+        &["marker-success", "marker-failed", "marker-timeout"],
+    )
+}

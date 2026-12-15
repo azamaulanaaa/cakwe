@@ -1239,9 +1239,12 @@ impl Cakwe {
 
     /// Boot a prepared image and run the steps until one fails.
     ///
-    /// A successful job stops the VM and saves the attached volumes. A failed
-    /// job stops the VM and discards them, so a broken build never overwrites a
-    /// good cache.
+    /// The job stops the VM and then saves the attached volumes. The save
+    /// runs after every outcome: success, a failed or timed-out step, a
+    /// cancel, and an exec error. A failed stop skips the save. The code
+    /// logs a stop or save error on a failed job. The error does not hide
+    /// the step results or the original error. A mount with `fresh: true`
+    /// starts from an empty volume instead.
     #[expect(
         clippy::expect_used,
         reason = "lock poisoning is fatal; a poisoned step-output callback lock must not drop output silently"
@@ -1283,10 +1286,12 @@ impl Cakwe {
         }
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;
+        let mut pending_error: Option<Error> = None;
 
         for (position, step) in steps.iter().enumerate() {
             if session.is_cancelled() {
-                return Err(Error::Cancelled);
+                pending_error = Some(Error::Cancelled);
+                break;
             }
             let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
             current_step.store(index, Ordering::Relaxed);
@@ -1294,7 +1299,13 @@ impl Cakwe {
                 on_step_start(StartedStep::new(index, step.label()));
             }
             let reports_before = session.step_reports().len();
-            let result = session.exec(step)?;
+            let result = match session.exec(step) {
+                Ok(result) => result,
+                Err(error) => {
+                    pending_error = Some(error);
+                    break;
+                }
+            };
             let step_failed = !result.success();
             let report = step_report_for(reports_before, session.step_reports());
             let finished = FinishedStep::new(result, report);
@@ -1309,16 +1320,38 @@ impl Cakwe {
         }
 
         let job_report = session.job_report();
+        let failed_or_errored = failed || pending_error.is_some();
 
-        session.stop()?;
-        if session.is_cancelled() {
-            return Err(Error::Cancelled);
+        // Always stop first. The save runs only after a successful stop.
+        // Capture a teardown error. A cancel can land during the stop or
+        // the save. The recheck after teardown catches it.
+        enum TeardownFailure {
+            Stop(Error),
+            Save(Error),
         }
-        if !failed {
-            session.save_volumes()?;
+        let failure = match session.stop() {
+            Ok(()) => session.save_volumes().err().map(TeardownFailure::Save),
+            Err(error) => Some(TeardownFailure::Stop(error)),
+        };
+        if pending_error.is_none() && session.is_cancelled() {
+            pending_error = Some(Error::Cancelled);
+        }
+        if let Some(failure) = failure {
+            let (error, message) = match failure {
+                TeardownFailure::Stop(error) => (error, "the session stop failed"),
+                TeardownFailure::Save(error) => (error, "the volume save failed"),
+            };
+            if failed_or_errored || pending_error.is_some() {
+                tracing::warn!(error = %error, "{message}");
+            } else {
+                return Err(error);
+            }
         }
 
-        Ok((results, job_report))
+        match pending_error {
+            Some(error) => Err(error),
+            None => Ok((results, job_report)),
+        }
     }
 }
 

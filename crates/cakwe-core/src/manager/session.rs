@@ -97,8 +97,8 @@ pub(crate) struct SessionEnv {
 /// host directory.
 ///
 /// A manual session does not save volume changes: `stop` and `delete` discard
-/// them. The recipe [`crate::Cakwe::run`] saves the volumes after a successful
-/// job.
+/// them. The recipe [`crate::Cakwe::run`] saves the volumes after the VM
+/// stops, whatever the outcome.
 pub struct VmSession {
     id: VmId,
     image: ImageId,
@@ -314,7 +314,9 @@ impl VmSession {
         };
 
         let mounted: Vec<&VolumeMount> = self.job_volumes.iter().collect();
-        unmount_all(vm, &mounted, self.cancel.as_ref())
+        // Teardown ignores the cancel token. A cancelled token must not
+        // fail the unmount and skip the save.
+        unmount_all(vm, &mounted, None)
     }
 
     /// Mount every attached snapshot for the session.
@@ -365,11 +367,13 @@ impl VmSession {
 
         let mut failure = None;
         for entry in self.snapshots.iter().rev() {
+            // Teardown ignores the cancel token, as in unmount_job_volumes.
+            // A cancel must not fail stop and skip the save.
             match agent_step(
                 vm,
                 &snapshot::unmount_step(entry),
                 entry.mount.path.as_str(),
-                self.cancel.as_ref(),
+                None,
             ) {
                 Ok(result) if result.code == 0 => {}
                 Ok(result) => {
@@ -675,7 +679,10 @@ impl VmSession {
             None
         };
 
-        let unmounted = unmount_all(vm, &mounted, self.cancel.as_ref()).and(restored);
+        // Teardown ignores the cancel token, as in stop. A cancelled
+        // token must not leave the step volume mounted at the save. The
+        // match below keeps a step error ahead of the unmount result.
+        let unmounted = unmount_all(vm, &mounted, None).and(restored);
 
         if matches!((&result, &unmounted), (Ok(_), Ok(()))) {
             let time_taken = step_started_at.elapsed();
@@ -761,8 +768,9 @@ impl VmSession {
 
     /// Save the attached volumes to the store.
     ///
-    /// The function is for the manager's recipe after a successful job. It
-    /// requires a stopped or paused VM so that every volume is quiescent.
+    /// The function serves the manager's recipe. The recipe calls it after
+    /// the VM stops, whatever the job outcome. It requires a stopped or
+    /// paused VM so that every volume is quiescent.
     pub(crate) fn save_volumes(&self) -> Result<()> {
         if self.volumes.is_empty() {
             return Ok(());

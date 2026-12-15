@@ -6,9 +6,13 @@
 //!
 //! This module also holds the shared attached-disk mechanics: the slot
 //! allocation, the device id rule, and the agent mount steps. Snapshot
-//! attachment in [`super::snapshot`] uses the same mechanics. A volume
-//! is named, stored, locked, and saved back on success. A snapshot is
-//! unnamed, ephemeral, built from a spool file, and discarded.
+//! attachment in [`super::snapshot`] uses the same mechanics. The manager
+//! stores a volume by name. The manager locks the volume for the job. The
+//! manager saves the volume after the job stops.
+//!
+//! A snapshot has no name.
+//! The manager builds a snapshot from a spool file. The manager discards
+//! a snapshot after the job.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

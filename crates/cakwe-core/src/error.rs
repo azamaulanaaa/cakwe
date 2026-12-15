@@ -39,9 +39,9 @@ pub enum Error {
     SessionStopped,
     /// The caller cancelled the job before it finished.
     ///
-    /// The job stops at the next cancellation check. A running
-    /// guest step is killed, the session is torn down, and volume
-    /// changes are discarded.
+    /// The job stops at the next cancellation check. The job kills the
+    /// running guest step. The job stops the session. The job saves the
+    /// volume changes.
     #[error("the caller cancelled the job")]
     Cancelled,
 }

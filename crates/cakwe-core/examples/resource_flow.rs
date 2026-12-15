@@ -88,8 +88,8 @@ async fn run() -> anyhow::Result<()> {
         stats.volume_bytes
     );
 
-    // A recipe that writes to the volume. run() saves the volume after a
-    // successful job.
+    // A recipe that writes to the volume. run() saves the volume after the
+    // VM stops, whatever the outcome.
     let mut writer_step = Step::sh("echo PERSISTED > /cache/file");
     writer_step = writer_step.volume(VolumeMount::new(volume_name.clone(), "/cache"));
     let mut writer = Job::new("alpine:3.20");

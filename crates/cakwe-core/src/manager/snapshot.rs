@@ -9,11 +9,14 @@
 //! Internally, a snapshot is an ephemeral prefilled volume. Both
 //! volumes and snapshots share the slot allocation, the device id
 //! rule, the block attachment, and the agent mount steps in
-//! [`super::volume`]. The two kinds differ in three points only. The
-//! source differs: a volume materializes from the store, and a
-//! snapshot builds from a spool file. The persistence differs: a
-//! volume saves back on success, and a snapshot is discarded. The
-//! mount scope differs: a volume mounts for one step, and a snapshot
+//! [`super::volume`]. The two kinds differ in three points only.
+//!
+//! The source differs: a volume materializes from the store, and a
+//! snapshot builds from a spool file. The persistence differs. The
+//! manager saves a volume after the job stops. The manager discards a
+//! snapshot after the job.
+//!
+//! The mount scope differs: a volume mounts for one step, and a snapshot
 //! mounts for the whole job. Snapshots never use the store, a volume
 //! lock, or the save-back path.
 //!

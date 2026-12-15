@@ -4,7 +4,7 @@ Fast, ephemeral CI jobs in lightweight VMs — from the OCI images you already u
 
 Define a job once in YAML, or run a single command. Run it on your laptop with one binary and no daemon, or submit the same job to the same binary running as a server on your CI machines. There is no cluster and no separate agent to install and operate.
 
-Every run starts clean, isolated from your host and from the previous run. Only the named volumes you choose — your build caches — carry over, and only after a successful job.
+Every run starts clean, isolated from your host and from the previous run. The job saves the named volumes you choose — your build caches — after every job.
 
 ## Quickstart
 
@@ -25,11 +25,11 @@ Global options go before the subcommand — for example, set a store and cache d
 
 ## Features
 
-- **A clean run, every time.** Each job starts fresh, and its changes are thrown away when the job ends — leftover files from the last run cannot affect the next one. Only named volumes carry over, and only after a successful job.
+- **A clean run, every time.** Each job starts fresh. The job discards its other changes when it ends. Leftover files from the last run cannot affect the next one. The job saves named volumes after every job.
 - **CI-shaped jobs.** Run a single command, or a multi-step YAML pipeline whose steps run in order and stop at the first failure. Exit codes propagate (124 after a timeout), and each step can have its own timeout (300s, 5m, 1h).
 - **Deploys in minutes.** One binary, no daemon for local runs, no cluster to operate. The same binary is the CLI and the optional job server, so scaling out is just more machines running the same binary.
 - **Fast repeat runs.** Images are pulled and prepared once and reused across jobs, so repeat runs skip straight to starting your job.
-- **Build caches without polluting them.** Named volumes carry caches (Cargo, npm, build directories, …) between jobs. A successful job saves its cache; a failed or timed-out job discards it.
+- **Build caches between jobs.** Named volumes carry caches (Cargo, npm, build directories, …) between jobs. A job saves its cache when it ends. A failed job saves its partial writes too. Set `fresh: true` on the mount for a guaranteed clean cache.
 - **Bring your code, keep your host clean.** A directory snapshot is taken as the job starts and mounted writable inside the job — builds and code generators can write freely, but nothing ever writes back to your host directory.
 - **Works with minimal images.** The injected agent runs as the guest PID 1, so distroless and shell-less images work out of the box; only a shell-script step needs a shell in the image.
 - **Test on the other architecture.** Run an arm64 image on an x86_64 host to smoke-test multi-arch builds without separate hardware (arm64 hosts are experimental; see [Supported platforms](#supported-platforms)). See [Foreign-architecture workloads](#foreign-architecture-workloads).
@@ -506,7 +506,7 @@ cargo deny check                  # advisories, bans, licenses, and sources with
 
 ### How it works (behind the curtain)
 
-Cakwe pulls each image once and builds a reusable base disk from it. Every job then boots in a fresh microVM on a blank writable disk: the injected agent, running as the guest PID 1, merges the base disk underneath that writable layer, mounts the job's volumes and snapshots, and runs the steps. When the job ends the writable disk is discarded — so runs cannot pollute each other, the base disk, or your host — and volume changes are kept only after a successful job. A foreign-architecture image runs in the same VM with its programs emulated.
+Cakwe pulls each image once and builds a reusable base disk from it. Every job then boots in a fresh microVM on a blank writable disk: the injected agent, running as the guest PID 1, merges the base disk underneath that writable layer, mounts the job's volumes and snapshots, and runs the steps. When the job ends, the manager discards the writable disk. Runs cannot pollute each other, the base disk, or your host. The job saves volume changes whatever the outcome. A foreign-architecture image runs in the same VM with its programs emulated.
 
 That is the whole model; the rest is implementation. Disk layout, boot sequence, caching, and sizing rules live in the crate documentation and code — start there if you need them. You do not need any of it to use cakwe.
 

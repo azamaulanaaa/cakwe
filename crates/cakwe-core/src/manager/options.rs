@@ -129,8 +129,9 @@ impl RunOptions {
     /// The run checks the token while admission waits, between
     /// the setup phases, between steps, and during each guest
     /// step. Cancellation kills the running guest step, stops
-    /// the session, and discards volume changes. The run then
-    /// returns [`crate::Error::Cancelled`]. The last call wins.
+    /// the session, and saves volume changes. The run then
+    /// returns [`crate::Error::Cancelled`]. With no token, the run does
+    /// not cancel. The last call wins.
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
         self

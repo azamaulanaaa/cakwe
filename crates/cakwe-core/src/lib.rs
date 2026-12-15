@@ -53,9 +53,12 @@
 //! image works because every base image contains the agent. A mount that
 //! cannot start the agent fails with [`crate::Error`].
 //!
-//! A successful job saves the volume after the VM stops. A failed or timed-out
-//! job discards the changes, so a broken build cannot overwrite a good cache.
-//! A manual [`VmSession`] discards volume changes on `stop` or `delete`.
+//! The job saves the volume after the VM stops, whatever the outcome. A
+//! failed or timed-out job saves its changes too. A broken build can
+//! therefore leave partial writes in the cache for the next job. A mount
+//! with `fresh: true` clears the volume at mount time. Use it when a job
+//! needs a clean cache. A manual [`VmSession`] still discards volume
+//! changes on `stop` or `delete`.
 //!
 //! # Snapshots
 //!
