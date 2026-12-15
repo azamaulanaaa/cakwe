@@ -185,8 +185,11 @@ impl Clang {
         let mut argv: Vec<String> = vec![
             self.program.display().to_string(),
             format!("--target={}", self.target.clang_triple()),
-            "-c".to_owned(),
         ];
+        if let Some(sysroot) = mingw_sysroot_for(self.target) {
+            argv.push(format!("--sysroot={}", sysroot.display()));
+        }
+        argv.push("-c".to_owned());
         argv.extend(args.iter().cloned());
         argv.push("-o".to_owned());
         argv.push(output.display().to_string());
@@ -211,6 +214,46 @@ impl Clang {
             version: version.into(),
         }
     }
+}
+
+/// Return the MinGW sysroot path for one Windows target, when one exists.
+///
+/// A Debian clang finds the directory by default.
+/// A conda clang needs the explicit `--sysroot` argument.
+/// The function returns `None` for a non-Windows target.
+/// The function returns `None` when the directory holds no includes.
+pub(crate) fn mingw_sysroot_for(target: Target) -> Option<PathBuf> {
+    if target.os() != Os::Windows {
+        return None;
+    }
+    let root = PathBuf::from("/usr/x86_64-w64-mingw32");
+    if root.join("include").is_dir() {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+/// Return the MinGW gcc library directory for one Windows target, when one exists.
+///
+/// The directory holds `libgcc.a` and `libgcc_s.a`.
+/// A Debian clang finds the directory by default.
+/// A conda clang needs the explicit `-B` and `-L` arguments.
+/// The function returns `None` for a non-Windows target.
+/// The function returns `None` when no version directory holds `libgcc.a`.
+pub(crate) fn mingw_gcc_lib_dir_for(target: Target) -> Option<PathBuf> {
+    if target.os() != Os::Windows {
+        return None;
+    }
+    let root = PathBuf::from("/usr/lib/gcc/x86_64-w64-mingw32");
+    let entries = std::fs::read_dir(&root).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("libgcc.a").is_file())
+        .collect();
+    dirs.sort();
+    dirs.pop()
 }
 
 /// Resolve the clang program from the builder value.

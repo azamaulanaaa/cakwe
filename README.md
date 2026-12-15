@@ -427,32 +427,32 @@ The apt package names below are Debian 13 names. Debian 13 is the reference syst
 - You normally do not run the agent build yourself.
 - cargo fmt and cargo deny stay plain cargo: they do not compile or link.
 
-### Prerequisites: system packages for libkrunfw
+### Prerequisites: mise first
 
 - A release build compiles libkrunfw and the guest kernel from source. Install the kernel toolchain below before the first build, or the build stops with MissingTool.
-- Inside debian:13-slim (running as root):
+- Install the three bootstrap items first: `mise`, `curl`, and `git`. Inside debian:13-slim (running as root), the bootstrap install is:
 
 ```sh
 apt-get update
-apt-get install -y --no-install-recommends \
-  bc bison build-essential ca-certificates clang flex git libelf-dev \
-  libssl-dev lld llvm mingw-w64-x86-64-dev perl pkg-config tar xz-utils zstd \
-  gcc-aarch64-linux-gnu
+apt-get install -y --no-install-recommends curl git
+curl -fsSL https://mise.run | sh
 ```
 
-- On a Debian 13 host, run the same apt-get commands with sudo.
-- On another distribution, install the equivalents: make and gcc, bc, bison, flex, and perl, tar, and git, plus the libelf and OpenSSL development headers. The kernel build uses clang and LLD for both guest arches: install the `clang`, `lld`, and `llvm` packages. An aarch64 library link also needs `gcc-aarch64-linux-gnu` for the GCC runtime objects. A Windows x86_64 link needs `mingw-w64-x86-64-dev` for the MinGW sysroot.
-
-Then install the versioned tools. mise install provides them from mise.toml: Rust 1.100, cargo-deny, and clang/LLD/LLVM 19.1.7 from the conda backends (`conda:clang`, `conda:lld`, and `conda:llvm-tools`).
-`conda:llvm-tools` puts `llvm-ar` and the other `llvm-*` tools on PATH. `conda:llvmdev` does not.
-The 19.1.7 pin matches the clang version that built the guest kernel by hand.
-Newer majors are not tested with kernel 7.3.6 yet.
-On Debian, the apt packages above remain the documented alternative to the mise tools.
+- On a Debian 13 host, run the same apt-get command with sudo. Then run the same curl command.
+- Then install every other tool from `mise.toml`:
 
 ```sh
 mise install
 rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 ```
+
+- `mise.toml` pins Rust 1.100 and cargo-deny. It also pins the full kernel and build toolchain from the conda backends: clang, LLD, and LLVM tools at 19.1.7, plus binutils, make, bc, bison, flex, perl, pkg-config, tar, xz, zstd, git, elfutils, openssl, and ca-certificates.
+- `conda:llvm-tools` puts `llvm-ar` and the other `llvm-*` tools on PATH. `conda:llvmdev` does not.
+- The 19.1.7 pin matches the clang version that built the guest kernel by hand.
+- Newer majors are not tested with kernel 7.3.6 yet.
+- Clang and LLD drive the kernel build, the guest agent build, and both cross links. The `[env]` section in `mise.toml` sets `CC` to clang and `CXX` to `clang++-19`. It also sets the x86_64 native linker to clang. Shell activation or `mise exec` applies those values. Plain cargo sets no native linker in `.cargo/config.toml`.
+- The aarch64 library link needs no gcc driver invocation. The build locates `crtbeginS.o` and the libgcc archives from the conda cross gcc package in `mise.toml`. A clang query runs first. The known install locations give the directory when the query names no path.
+- The Windows x86_64 library link also keeps one apt package: `mingw-w64-x86-64-dev` for the MinGW sysroot. No conda package provides that sysroot today.
 
 - The guest agent builds for the GNU target of the guest arch as a static binary.
 - The cakwe-vm build script generates its clang wrappers in the output directory.

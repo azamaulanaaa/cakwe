@@ -309,13 +309,17 @@ fn resolve_tool(name: &str) -> Result<String, BuildError> {
 /// The wrapper passes the resolved LLD name with `--ld-path`.
 /// A native guest arch needs no `--target` argument.
 /// A cross guest arch uses `--target=<arch>-linux-gnu`.
-/// The cross form takes a `-B` directory from the cross GCC tool.
+/// The cross form takes a `-B` directory from the runtime probe.
+/// The probe asks clang for the object path first.
+/// The probe then searches the known install locations.
+/// No gcc driver runs at any step.
 /// The directory holds `crtbeginS.o` and the `libgcc` archives.
+/// A conda cross install also gives a `--sysroot` argument.
 ///
 /// # Errors
 ///
 /// The function returns `UnsupportedGuestArch` for an arch outside the set.
-/// The function returns `MissingTool` when a cross build lacks its GCC tool.
+/// The function returns `MissingTool` when a cross build lacks the runtime object.
 /// The function returns `WriteWrapper` for a write failure.
 fn write_clang_wrapper(
     out: &std::path::Path,
@@ -336,24 +340,17 @@ fn write_clang_wrapper(
     let script = if arch == host_arch {
         format!("#!/bin/sh\nexec {clang} --ld-path={ld} \"$@\"\n")
     } else if arch == "aarch64" || arch == "x86_64" {
-        let gcc = format!("{arch}-linux-gnu-gcc");
-        let package = format!("gcc-{arch}-linux-gnu");
-        let found = Command::new(&gcc)
-            .args(["-print-file-name=crtbeginS.o"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .filter(|text| text.contains("/crtbeginS.o"));
-        let Some(crtbegin) = found else {
-            return Err(BuildError::MissingTool { tool: gcc, package });
+        let Some((dir, sysroot)) = find_runtime_dir(clang, arch) else {
+            return Err(BuildError::MissingTool {
+                tool: "crtbeginS.o".to_owned(),
+                package: "gcc-aarch64-linux-gnu or conda:gcc_linux-aarch64".to_owned(),
+            });
         };
-        let dir = std::path::Path::new(&crtbegin)
-            .parent()
-            .map(|parent| parent.display().to_string())
+        let sysroot_arg = sysroot
+            .map(|value| format!("--sysroot=\"{value}\" "))
             .unwrap_or_default();
         format!(
-            "#!/bin/sh\nexec {clang} --target={arch}-linux-gnu --ld-path={ld} -B\"{dir}\" \"$@\"\n"
+            "#!/bin/sh\nexec {clang} --target={arch}-linux-gnu {sysroot_arg}--ld-path={ld} -B\"{dir}\" -L\"{dir}\" \"$@\"\n"
         )
     } else {
         return Err(BuildError::UnsupportedGuestArch {
@@ -383,6 +380,118 @@ fn write_clang_wrapper(
         })?;
     }
     Ok(wrapper)
+}
+
+/// Find the cross runtime directory and its sysroot value, when one exists.
+///
+/// The function asks clang for the object path first.
+/// The function then searches the known install locations.
+/// No gcc driver runs at any step.
+/// The sysroot value comes from a conda cross install layout.
+fn find_runtime_dir(clang: &str, arch: &str) -> Option<(String, Option<String>)> {
+    let target_arg = format!("--target={arch}-linux-gnu");
+    if let Ok(output) = Command::new(clang)
+        .args([&target_arg, "-print-file-name=crtbeginS.o"])
+        .output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if let Some(dir) = lib_dir_from_crtbegin(&text) {
+            let path = PathBuf::from(&dir);
+            return Some((dir, sysroot_for_lib_dir(&path)));
+        }
+    }
+    for root in runtime_search_roots(clang) {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs.iter().rev() {
+            if dir.join("crtbeginS.o").is_file() {
+                let text = dir.display().to_string();
+                return Some((text.clone(), sysroot_for_lib_dir(dir)));
+            }
+        }
+    }
+    None
+}
+
+/// Return the search roots for one runtime directory probe.
+///
+/// The roots cover the Debian cross installs.
+/// The roots cover the clang install tree.
+/// The roots cover the mise conda cross installs.
+fn runtime_search_roots(clang: &str) -> Vec<PathBuf> {
+    let mut roots = vec![
+        PathBuf::from("/usr/lib/gcc-cross/aarch64-linux-gnu"),
+        PathBuf::from("/usr/lib/gcc/aarch64-linux-gnu"),
+    ];
+    if let Some(prefix) = std::path::Path::new(clang)
+        .parent()
+        .and_then(|path| path.parent())
+    {
+        roots.push(prefix.join("lib/gcc/aarch64-conda-linux-gnu"));
+        roots.push(prefix.join("lib/gcc/aarch64-linux-gnu"));
+        roots.push(prefix.join("lib/gcc-cross/aarch64-linux-gnu"));
+    }
+    if let Some(data_dir) = mise_data_dir() {
+        let installs = data_dir.join("installs/conda-gcc-linux-aarch64");
+        if let Ok(entries) = std::fs::read_dir(&installs) {
+            for entry in entries.flatten() {
+                roots.push(entry.path().join("lib/gcc/aarch64-conda-linux-gnu"));
+            }
+        }
+    }
+    roots
+}
+
+/// Return the mise data directory, when the process can tell it.
+fn mise_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("MISE_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    let home = env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".local/share/mise"))
+}
+
+/// Return the cross sysroot path for one library directory, when one exists.
+///
+/// The function walks the ancestors of the library directory.
+/// An ancestor that holds `aarch64-conda-linux-gnu/sysroot` gives the path.
+fn sysroot_for_lib_dir(lib_dir: &std::path::Path) -> Option<String> {
+    for ancestor in lib_dir.ancestors() {
+        let candidate = ancestor.join("aarch64-conda-linux-gnu/sysroot");
+        if candidate.is_dir() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
+/// Return the parent directory of one `crtbeginS.o` path.
+///
+/// The function returns `None` for a bare file name.
+/// The function returns `None` for a path to another file.
+fn lib_dir_from_crtbegin(text: &str) -> Option<String> {
+    let path = std::path::Path::new(text.trim());
+    if path.file_name().is_none_or(|name| name != "crtbeginS.o") {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.display().to_string())
 }
 
 /// An error from this build script.

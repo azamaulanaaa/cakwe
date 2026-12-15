@@ -55,6 +55,6 @@ pub use fsutil::{
     stamp_first_line_matches, stamp_inputs, stamp_matches, stamp_second_line_matches,
     target_stamp_inputs, write_atomic, write_stamp_atomic,
 };
-pub use linker::{LinkKind, Linker, LinkerBuilder, LinkerError, gcc_runtime_dir};
+pub use linker::{LinkKind, Linker, LinkerBuilder, LinkerError, RuntimeDir, runtime_dir};
 pub use spec::{BuildSection, BuildSpec, Dependency, SpecDetail, SpecError, SpecKind};
 pub use target::{Arch, Os, Target};

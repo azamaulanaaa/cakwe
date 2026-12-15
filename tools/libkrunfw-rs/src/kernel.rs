@@ -176,7 +176,7 @@ impl<'a> KernelBuilder<'a> {
             format!("CROSS_COMPILE={}", self.config.kernel.cross_compile),
             format!("-j{}", self.jobs),
             format!("CC={}", self.clang.program().display()),
-            "HOSTCC=gcc".to_owned(),
+            format!("HOSTCC={}", self.clang.program().display()),
             format!("LD={}", self.tools.ld()),
             format!("AR={}", self.tools.ar()),
             format!("NM={}", self.tools.nm()),
@@ -193,11 +193,22 @@ impl<'a> KernelBuilder<'a> {
         }
 
         // Kbuild runs with a cleared host environment. Host variables must
-        // not leak into the kernel build as hidden inputs. Only PATH
-        // crosses, so tool names and shell recipes still resolve.
+        // not leak into the kernel build as hidden inputs. Only PATH,
+        // PKG_CONFIG_PATH, and LD_LIBRARY_PATH cross. Tool names still
+        // resolve. The libelf probe still resolves. Built host tools
+        // still load the conda libelf library at run time. The mise
+        // environment sets the last two variables.
         let mut kbuild_env: Vec<(String, String)> = Vec::new();
         if let Some(path) = std::env::var_os("PATH") {
             kbuild_env.push(("PATH".to_owned(), path.to_string_lossy().into_owned()));
+        }
+        if let Some(path) = std::env::var_os("PKG_CONFIG_PATH").filter(|path| !path.is_empty()) {
+            let value = path.to_string_lossy().into_owned();
+            kbuild_env.push(("PKG_CONFIG_PATH".to_owned(), value));
+        }
+        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH").filter(|path| !path.is_empty()) {
+            let value = path.to_string_lossy().into_owned();
+            kbuild_env.push(("LD_LIBRARY_PATH".to_owned(), value));
         }
         let kbuild_env_refs: Vec<(&str, &str)> = kbuild_env
             .iter()
@@ -403,7 +414,7 @@ fn ensure_kernel_version(paths: &Paths, version_path: &Path) -> Result<(), Drive
 ///
 /// The function returns `MissingTool` for the first missing tool.
 fn require_build_tools() -> Result<(), ClangError> {
-    for tool in ["make", "gcc", "tar", "bc", "bison", "flex", "perl"] {
+    for tool in ["make", "tar", "bc", "bison", "flex", "perl"] {
         check_tool(tool)?;
     }
     Ok(())

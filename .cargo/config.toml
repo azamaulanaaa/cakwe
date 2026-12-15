@@ -10,3 +10,13 @@ linker = "tools/clang-linkers/aarch64-linux-gnu"
 
 [target.x86_64-pc-windows-gnu]
 linker = "tools/clang-linkers/x86_64-w64-mingw32"
+
+# Cross C compilation goes through the same wrappers as the cross links.
+# The wrappers add the target sysroot that the C compilations need for
+# system headers. The native target needs no entry. Plain cargo sets the
+# native compiler from the mise environment.
+[env]
+CC_aarch64_unknown_linux_gnu = { value = "tools/clang-linkers/aarch64-linux-gnu", relative = true }
+CXX_aarch64_unknown_linux_gnu = { value = "tools/clang-linkers/aarch64-linux-gnu", relative = true }
+CC_x86_64_pc_windows_gnu = { value = "tools/clang-linkers/x86_64-w64-mingw32", relative = true }
+CXX_x86_64_pc_windows_gnu = { value = "tools/clang-linkers/x86_64-w64-mingw32", relative = true }

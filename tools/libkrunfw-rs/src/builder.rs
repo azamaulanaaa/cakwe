@@ -18,9 +18,10 @@ use clang_rs::fsutil::{
     FsError, path_exists, sha256_file_hex, stamp_first_line_matches, stamp_matches,
     stamp_second_line_matches, write_atomic,
 };
-use clang_rs::linker::gcc_runtime_dir;
+use clang_rs::linker::runtime_dir;
 use clang_rs::{
-    Clang, ClangBuilder, Downloader, DownloaderBuilder, DownloaderError, LlvmTools, SourceKind,
+    Clang, ClangBuilder, Downloader, DownloaderBuilder, DownloaderError, LlvmTools, RuntimeDir,
+    SourceKind,
 };
 use std::path::{Path, PathBuf};
 
@@ -121,7 +122,7 @@ impl DriverBuilder {
     /// The function builds the clang value for the target.
     /// The function resolves the LLVM tools before any fetch.
     /// The function captures the clang and LLD versions.
-    /// The function probes the aarch64 GCC directory for a Linux arm64 target.
+    /// The function probes the aarch64 runtime directory for a Linux arm64 target.
     ///
     /// # Errors
     ///
@@ -140,11 +141,11 @@ impl DriverBuilder {
         check_tool("git")?;
         let tools = LlvmTools::resolve()?;
         let downloader = DownloaderBuilder::new().build()?;
-        // The aarch64 Linux link needs the GCC cross runtime directory.
+        // The aarch64 Linux link needs the cross runtime directory.
         // Probe it here, before any fetch.
-        // A missing cross GCC tool fails at once with its apt package name.
-        let aarch64_gcc_dir = if self.target == Target::Aarch64_Linux {
-            gcc_runtime_dir(&self.target.clang_target())?
+        // A missing runtime object fails at once.
+        let aarch64_runtime_dir = if self.target == Target::Aarch64_Linux {
+            runtime_dir(&clang, &self.target.clang_target())?
         } else {
             None
         };
@@ -158,7 +159,7 @@ impl DriverBuilder {
             clang,
             tools,
             downloader,
-            aarch64_gcc_dir,
+            aarch64_runtime_dir,
         })
     }
 }
@@ -178,7 +179,7 @@ pub struct Driver {
     clang: Clang,
     tools: LlvmTools,
     downloader: Downloader,
-    aarch64_gcc_dir: Option<String>,
+    aarch64_runtime_dir: Option<RuntimeDir>,
 }
 
 impl Driver {
@@ -342,7 +343,7 @@ impl Driver {
             &self.config.link,
             &paths.driver,
             &paths.out,
-            self.aarch64_gcc_dir.as_deref(),
+            self.aarch64_runtime_dir.as_ref(),
         )?;
 
         write_atomic(&stamp_path, lib_stamp.as_bytes())?;

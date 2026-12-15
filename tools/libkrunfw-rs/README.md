@@ -212,9 +212,13 @@ The `.incbin` directive in `abi.c` finds `blob.bin` there.
 The `meta.h` header holds the load and entry defines.
 The link commands per target are:
 
-- `linux_amd64`: `clang --target=x86_64-linux-gnu -O2 -shared` with `-Wl,-soname,libkrunfw.so.6`.
-- `linux_arm64`: `clang --target=aarch64-linux-gnu -fuse-ld=lld -B<gcc-lib-dir> -shared` with the same soname.
-  The gcc-lib-dir comes from `aarch64-linux-gnu-gcc -print-file-name=crtbeginS.o`.
+- `linux_amd64`: `clang -O2 -shared` with `-Wl,-soname,libkrunfw.so.6`. The native target takes no `--target` argument.
+- `linux_arm64`: `clang --target=aarch64-linux-gnu -fuse-ld=lld -B<runtime-lib-dir> -L<runtime-lib-dir> -shared` with the same soname.
+  The runtime lib dir holds `crtbeginS.o` and the libgcc archives.
+  The probe asks clang for `crtbeginS.o` first.
+  The probe then searches the known install locations.
+  No gcc driver runs at any step.
+  A conda cross install also gives a `--sysroot` argument from its sysroot tree.
   An explicit `--sysroot=/usr/aarch64-linux-gnu` breaks the link on Debian.
   The libc linker script under that sysroot names absolute paths.
   Debian clang finds the aarch64 headers and libraries without the sysroot.

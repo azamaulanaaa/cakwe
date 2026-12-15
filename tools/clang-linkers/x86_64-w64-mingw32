@@ -1,4 +1,24 @@
 #!/bin/sh
 # Link and compile for x86_64-pc-windows-gnu with clang and LLD.
-# Debian clang finds the MinGW sysroot at /usr/x86_64-w64-mingw32.
-exec clang --target=x86_64-w64-mingw32 -fuse-ld=lld "$@"
+# The MinGW sysroot lives at /usr/x86_64-w64-mingw32 on Debian.
+# Debian clang finds that directory without an explicit --sysroot.
+# A conda clang does not search that directory by default.
+# Pass the sysroot only when the directory exists.
+# The gcc runtime archives live in the gcc install directory.
+# Pass that directory with -B and -L when an install holds libgcc.a.
+sysroot_arg=""
+if [ -d /usr/x86_64-w64-mingw32/include ]; then
+  sysroot_arg="--sysroot=/usr/x86_64-w64-mingw32"
+fi
+gcc_lib=""
+for candidate in /usr/lib/gcc/x86_64-w64-mingw32/*/libgcc.a; do
+  if [ -f "$candidate" ]; then
+    gcc_lib=$(dirname "$candidate")
+  fi
+done
+# Word splitting on $sysroot_arg is intentional. The value is one
+# argument with no spaces in the path.
+if [ -n "$gcc_lib" ]; then
+  exec clang --target=x86_64-w64-mingw32 $sysroot_arg -B"$gcc_lib" -L"$gcc_lib" -fuse-ld=lld "$@"
+fi
+exec clang --target=x86_64-w64-mingw32 $sysroot_arg -fuse-ld=lld "$@"

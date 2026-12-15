@@ -5,12 +5,38 @@
 # linker script, which names absolute paths under that directory.
 # Clang still needs the GCC runtime objects. The -B argument names the
 # directory that holds crtbeginS.o and libgcc.
-crtbegin=$(aarch64-linux-gnu-gcc -print-file-name=crtbeginS.o 2>/dev/null || true)
+# No gcc driver runs. Clang names the object path first. The known
+# install locations give the directory when clang names no path.
+crtbegin=$(clang --target=aarch64-linux-gnu -print-file-name=crtbeginS.o 2>/dev/null || true)
 case "$crtbegin" in
   */crtbeginS.o) ;;
   *)
-    echo "aarch64-linux-gnu-gcc does not name crtbeginS.o. Install gcc-aarch64-linux-gnu and run the build again." >&2
+    crtbegin=""
+    mise_data=${MISE_DATA_DIR:-$HOME/.local/share/mise}
+    for candidate in \
+      /usr/lib/gcc-cross/aarch64-linux-gnu/*/crtbeginS.o \
+      /usr/lib/gcc/aarch64-linux-gnu/*/crtbeginS.o \
+      "$mise_data"/installs/conda-gcc-linux-aarch64/*/lib/gcc/aarch64-conda-linux-gnu/*/crtbeginS.o
+    do
+      if [ -f "$candidate" ]; then
+        crtbegin="$candidate"
+        break
+      fi
+    done
+    ;;
+esac
+case "$crtbegin" in
+  */crtbeginS.o) ;;
+  *)
+    echo "No crtbeginS.o found for aarch64-linux-gnu. Install gcc-aarch64-linux-gnu or run mise install and run the build again." >&2
     exit 1
     ;;
 esac
-exec clang --target=aarch64-linux-gnu -fuse-ld=lld -B"$(dirname "$crtbegin")" "$@"
+libdir=$(dirname "$crtbegin")
+prefix=$(dirname "$(dirname "$(dirname "$(dirname "$libdir")")")")
+sysroot="$prefix/aarch64-conda-linux-gnu/sysroot"
+if [ -d "$sysroot" ]; then
+  exec clang --target=aarch64-linux-gnu --sysroot="$sysroot" -fuse-ld=lld -B"$libdir" -L"$libdir" "$@"
+else
+  exec clang --target=aarch64-linux-gnu -fuse-ld=lld -B"$libdir" -L"$libdir" "$@"
+fi

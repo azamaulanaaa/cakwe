@@ -20,3 +20,8 @@ page_size = 4096
 target = "x86_64-windows-gnu"
 lib_name = "libkrunfw.dll"
 args = []
+
+[expected]
+kernel_image_sha256 = "576e6159f07a718293c1b01d36c67f4731ce5c477c308e5eb83fbde1910a0261"
+clang_version = "19.1.7"
+lld_version = "19.1.7"

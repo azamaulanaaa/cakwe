@@ -8,7 +8,7 @@ use crate::config::LinkConfig;
 use crate::error::DriverError;
 use crate::target::Target;
 use clang_rs::fsutil::{read_file_limited, write_atomic};
-use clang_rs::{Clang, Os};
+use clang_rs::{Clang, Os, RuntimeDir};
 use clang_rs::{LinkKind, LinkerBuilder};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ pub fn link_libkrunfw(
     config: &LinkConfig,
     driver: &Path,
     out_dir: &Path,
-    gcc_dir: Option<&str>,
+    runtime_dir: Option<&RuntimeDir>,
 ) -> Result<PathBuf, DriverError> {
     let lib_c_src = driver.join("abi.c");
     let lib_c = out_dir.join("abi.c");
@@ -53,8 +53,8 @@ pub fn link_libkrunfw(
     if let Some(soname) = &config.soname {
         builder = builder.soname(soname.clone());
     }
-    if let Some(dir) = gcc_dir {
-        builder = builder.gcc_dir(dir.to_owned());
+    if let Some(runtime) = runtime_dir {
+        builder = builder.runtime_dir(runtime.clone());
     }
     let linker = builder.build()?;
     Ok(linker.link(out_dir)?)
