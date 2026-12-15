@@ -186,10 +186,13 @@ pub fn print_status(target: Target, config: &Config) {
             eprintln!("Warning: {} is experimental.", target.name());
         }
         Status::Blocked => {
-            eprintln!(
-                "Warning: {} is blocked. Windows guest boot does not work.",
-                target.name()
-            );
+            let reason = config
+                .driver
+                .blocked_reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("The target has a known limitation.");
+            eprintln!("Warning: {} is blocked. {}", target.name(), reason);
         }
         Status::Unsupported => {
             eprintln!("Warning: {} is not supported.", target.name());

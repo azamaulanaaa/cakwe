@@ -626,9 +626,10 @@ pub(crate) fn validate_snapshot_set(
 /// explicit payload sends an empty version text.
 fn embedded_to_proto(entry: &crate::version::EmbeddedVersionInfo<'_>) -> pb::EmbeddedPayloadInfo {
     let (version, detail) = match entry.provenance {
-        crate::version::Provenance::Pinned { version, detail } => {
-            (version.to_owned(), detail.to_owned())
-        }
+        crate::version::Provenance::Pinned { version, detail } => (
+            version.to_owned(),
+            detail.map(str::to_owned).unwrap_or_default(),
+        ),
         crate::version::Provenance::Explicit { detail } => (String::new(), detail.to_owned()),
     };
     pb::EmbeddedPayloadInfo {
@@ -638,7 +639,7 @@ fn embedded_to_proto(entry: &crate::version::EmbeddedVersionInfo<'_>) -> pb::Emb
             crate::version::EmbeddedKind::QemuUser => pb::EmbeddedKind::QemuUser as i32,
             crate::version::EmbeddedKind::Gvproxy => pb::EmbeddedKind::Gvproxy as i32,
         },
-        target: entry.target.to_owned(),
+        target: entry.target.map(str::to_owned).unwrap_or_default(),
         version,
         detail,
         license: entry.license.to_owned(),

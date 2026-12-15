@@ -28,68 +28,65 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// The known state of one target platform.
+///
+/// Each variant carries the note text for its row of the platform mapping.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlatformState {
     /// The VM path was exercised successfully.
-    Tested,
+    Tested(&'static str),
     /// A library exists, but runtime support is not validated.
-    Experimental,
+    Experimental(&'static str),
     /// A known runtime limitation. The build warns and proceeds.
-    Blocked,
+    Blocked(&'static str),
     /// No source build or runtime support is defined.
-    Unsupported,
+    Unsupported(&'static str),
 }
 
 impl PlatformState {
     /// Return the stable status name used in build output.
     fn label(self) -> &'static str {
         match self {
-            Self::Tested => "tested",
-            Self::Experimental => "experimental",
-            Self::Blocked => "blocked",
-            Self::Unsupported => "unsupported",
+            Self::Tested(_) => "tested",
+            Self::Experimental(_) => "experimental",
+            Self::Blocked(_) => "blocked",
+            Self::Unsupported(_) => "unsupported",
+        }
+    }
+
+    /// Return the note text for this state.
+    fn note(self) -> &'static str {
+        match self {
+            Self::Tested(note)
+            | Self::Experimental(note)
+            | Self::Blocked(note)
+            | Self::Unsupported(note) => note,
         }
     }
 }
 
 /// Return the known status for `target`.
+///
+/// The function parses the target once. The returned state carries the
+/// note text for the matched row.
 fn platform_state(target: &str) -> PlatformState {
     if target.contains("musl") {
-        PlatformState::Blocked
+        PlatformState::Blocked("static musl cannot load libkrunfw at runtime")
     } else if target.contains("windows") && target.contains("msvc") {
-        PlatformState::Unsupported
+        PlatformState::Unsupported("libkrunfw use on windows-msvc is unproven")
     } else if target.starts_with("x86_64-unknown-linux")
         || target.starts_with("aarch64-unknown-linux")
     {
-        PlatformState::Tested
-    } else if target == "aarch64-apple-darwin" || target.contains("windows") {
-        PlatformState::Experimental
+        PlatformState::Tested("VM boot verified")
+    } else if target == "aarch64-apple-darwin" {
+        PlatformState::Experimental("no successful build or runtime test yet")
+    } else if target == "x86_64-pc-windows-gnu" {
+        PlatformState::Experimental("VM boots under WHP on x86_64 and runs steps (gnu target)")
+    } else if target.contains("windows") {
+        PlatformState::Experimental("runtime untested")
+    } else if target.contains("msvc") {
+        PlatformState::Unsupported("libkrunfw use on windows-msvc is unproven")
     } else {
-        PlatformState::Unsupported
-    }
-}
-
-/// Return one sentence that explains the platform state.
-fn platform_note(state: PlatformState, target: &str) -> &'static str {
-    match state {
-        PlatformState::Tested => "VM boot verified",
-        PlatformState::Experimental => {
-            if target == "aarch64-apple-darwin" {
-                "no successful build or runtime test yet"
-            } else if target == "x86_64-pc-windows-gnu" {
-                "VM boots under WHP on x86_64 and runs steps (gnu target)"
-            } else {
-                "runtime untested"
-            }
-        }
-        PlatformState::Blocked => "static musl cannot load libkrunfw at runtime",
-        PlatformState::Unsupported => {
-            if target.contains("msvc") {
-                "libkrunfw use on windows-msvc is unproven"
-            } else {
-                "no source build or runtime support"
-            }
-        }
+        PlatformState::Unsupported("no source build or runtime support")
     }
 }
 
@@ -105,11 +102,11 @@ fn try_main() -> Result<(), BuildError> {
 
     let target = env::var("TARGET").map_err(|_| BuildError::MissingTarget)?;
     let state = platform_state(&target);
-    if state != PlatformState::Tested {
+    if !matches!(state, PlatformState::Tested(_)) {
         println!(
             "cargo:warning=libkrunfw platform {target}: {} ({})",
             state.label(),
-            platform_note(state, &target)
+            state.note()
         );
     }
 

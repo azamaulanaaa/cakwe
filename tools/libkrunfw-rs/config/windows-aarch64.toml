@@ -3,6 +3,7 @@ schema = 1
 [driver]
 out = "out-windows-aarch64"
 status = "blocked"
+blocked_reason = "Windows guest boot does not work."
 
 [kernel]
 seed_config = "config-libkrunfw_aarch64"

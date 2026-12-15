@@ -135,6 +135,10 @@ pub struct DriverConfig {
     pub out: String,
     /// The build state of the target.
     pub status: Status,
+    /// The reason for a blocked state. `None` holds no reason text. An
+    /// absent key gives `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 
 /// Serialize one snapshot section to canonical JSON bytes.
@@ -606,6 +610,10 @@ mod tests {
         assert_eq!(windows_amd64.driver.out, "out-windows");
         assert_eq!(windows_amd64.driver.status, Status::Blocked);
         assert_eq!(
+            windows_amd64.driver.blocked_reason.as_deref(),
+            Some("Windows guest boot does not work.")
+        );
+        assert_eq!(
             windows_amd64.kernel.seed_config,
             "config-libkrunfw-windows_x86_64"
         );
@@ -621,6 +629,10 @@ mod tests {
         let windows_arm64 = load(Target::Aarch64_Windows)?;
         assert_eq!(windows_arm64.driver.out, "out-windows-aarch64");
         assert_eq!(windows_arm64.driver.status, Status::Blocked);
+        assert_eq!(
+            windows_arm64.driver.blocked_reason.as_deref(),
+            Some("Windows guest boot does not work.")
+        );
         assert_eq!(windows_arm64.bundle.page_size, 4096);
         assert_eq!(windows_arm64.bundle.format, BundleFormat::Raw);
         assert_eq!(windows_arm64.link.target, "aarch64-windows-gnu");
@@ -727,6 +739,22 @@ mod tests {
             assert!(config.kernel.disable.is_empty());
             assert_eq!(config.link.soname, None);
             assert!(config.link.args.is_empty());
+        }
+    }
+
+    #[test]
+    fn parse_config_accepts_blocked_status_with_no_reason() {
+        let text = "\
+            schema = 1\n\
+            [driver]\nout = \"out\"\nstatus = \"blocked\"\n\
+            [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
+            [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
+            [link]\ntarget = \"x86_64-windows-gnu\"\nlib_name = \"libkrunfw.dll\"\n";
+        let result = parse_config(text, Path::new("/tmp/config.toml"));
+        assert!(result.is_ok(), "a blocked config must parse: {result:?}");
+        if let Ok(config) = result {
+            assert_eq!(config.driver.status, Status::Blocked);
+            assert_eq!(config.driver.blocked_reason, None);
         }
     }
 

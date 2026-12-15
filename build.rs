@@ -76,7 +76,8 @@ fn main() {
 }
 
 fn try_main() -> Result<(), BuildError> {
-    let target = env::var("TARGET").map_err(|_| BuildError::MissingTarget)?;
+    let target_text = env::var("TARGET").map_err(|_| BuildError::MissingTarget)?;
+    let target = BuildTarget::parse(&target_text);
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutDir)?);
     let manifest =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
@@ -112,7 +113,7 @@ fn try_main() -> Result<(), BuildError> {
             Source::Explicit(_) => {
                 version_infos.push(VersionInfo {
                     kind: EmbeddedKind::Libkrunfw,
-                    target: String::new(),
+                    target: None,
                     provenance: Provenance::Explicit {
                         detail: format!("sha256 {}", short_sha256(&data)),
                     },
@@ -127,9 +128,12 @@ fn try_main() -> Result<(), BuildError> {
                     .to_owned();
                 version_infos.push(VersionInfo {
                     kind: EmbeddedKind::Libkrunfw,
-                    target: String::new(),
+                    target: None,
                     provenance: Provenance::Pinned {
-                        detail: format!("commit {}", prefix_text(&versions.libkrunfw_commit, 7)),
+                        detail: Some(format!(
+                            "commit {}",
+                            prefix_text(&versions.libkrunfw_commit, 7)
+                        )),
                         version,
                     },
                     license: versions.libkrunfw_license.clone(),
@@ -137,12 +141,12 @@ fn try_main() -> Result<(), BuildError> {
                 let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
                 version_infos.push(VersionInfo {
                     kind: EmbeddedKind::Kernel,
-                    target: String::new(),
+                    target: None,
                     provenance: Provenance::Pinned {
-                        detail: format!(
+                        detail: Some(format!(
                             "guest, sha256 {}",
                             prefix_text(&versions.kernel_sha256, 12)
-                        ),
+                        )),
                         version: kernel_version,
                     },
                     license: versions.kernel_license.clone(),
@@ -168,13 +172,11 @@ fn try_main() -> Result<(), BuildError> {
 }
 
 /// Return the libkrunfw file name for the target.
-fn libkrunfw_file_name(target: &str) -> &'static str {
-    if target.contains("windows") {
-        "libkrunfw.dll"
-    } else if target.contains("apple") {
-        "libkrunfw.6.dylib"
-    } else {
-        "libkrunfw.so.6"
+fn libkrunfw_file_name(target: &BuildTarget) -> &'static str {
+    match target.os {
+        TargetOs::Windows => "libkrunfw.dll",
+        TargetOs::Apple => "libkrunfw.6.dylib",
+        TargetOs::Linux | TargetOs::Other => "libkrunfw.so.6",
     }
 }
 
@@ -197,8 +199,8 @@ enum Provenance {
     Pinned {
         /// The pinned version text.
         version: String,
-        /// The extra pinned detail text.
-        detail: String,
+        /// The extra pinned detail text. `None` holds no detail text.
+        detail: Option<String>,
     },
     /// The build read the payload from an explicit file.
     Explicit {
@@ -211,8 +213,8 @@ enum Provenance {
 struct VersionInfo {
     /// The payload kind.
     kind: EmbeddedKind,
-    /// The emulated architecture for qemu-user. Empty for other kinds.
-    target: String,
+    /// The emulated architecture for qemu-user. `None` for other kinds.
+    target: Option<String>,
     /// The payload source.
     provenance: Provenance,
     /// The license text for the payload kind.
@@ -236,12 +238,21 @@ fn short_sha256(bytes: &[u8]) -> String {
     text
 }
 
+/// The state of the git work tree for one build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitState {
+    /// The work tree holds no change.
+    Clean,
+    /// The work tree holds a change.
+    Dirty,
+}
+
 /// One checked git source for the manifest tree.
 struct GitSource {
     /// The short commit text from git.
     commit: String,
-    /// The git state is dirty.
-    dirty: bool,
+    /// The git state of the work tree.
+    state: GitState,
     /// The git directory for build rerun watches.
     git_dir: PathBuf,
 }
@@ -268,7 +279,7 @@ fn emit_source_version(manifest_dir: &Path) {
     }
     if publish {
         match &git_source {
-            Some(source) if source.dirty => {
+            Some(source) if source.state == GitState::Dirty => {
                 println!(
                     "cargo:warning=`CAKWE_PUBLISH` is set for a dirty tree. \
                      Commit the tree for a clean publish build."
@@ -286,14 +297,13 @@ fn emit_source_version(manifest_dir: &Path) {
     let source = if publish {
         source_version::BuildSource::Published
     } else if let Some(source) = git_source {
-        if source.dirty {
-            source_version::BuildSource::DirtyGit {
+        match source.state {
+            GitState::Dirty => source_version::BuildSource::DirtyGit {
                 commit: source.commit,
-            }
-        } else {
-            source_version::BuildSource::CleanGit {
+            },
+            GitState::Clean => source_version::BuildSource::CleanGit {
                 commit: source.commit,
-            }
+            },
         }
     } else {
         source_version::BuildSource::NoGit
@@ -328,9 +338,14 @@ fn check_git_source(manifest_dir: &Path) -> Option<GitSource> {
     let mut options = git2::StatusOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(true);
     let statuses = repository.statuses(Some(&mut options)).ok()?;
+    let state = if statuses.is_empty() {
+        GitState::Clean
+    } else {
+        GitState::Dirty
+    };
     Some(GitSource {
         commit,
-        dirty: !statuses.is_empty(),
+        state,
         git_dir: repository.path().to_path_buf(),
     })
 }
@@ -386,11 +401,11 @@ fn write_payload_data(
 
 /// Build the qemu payload for the opposite architecture.
 fn qemu_payload(
-    target: &str,
+    target: &BuildTarget,
     manifest: &Path,
     versions: &Versions,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
-    let Some(qemu_target) = foreign_target(target) else {
+    let Some(qemu_target) = target.foreign() else {
         return Ok(None);
     };
     let file_name = format!("qemu-{qemu_target}-static");
@@ -416,14 +431,14 @@ fn qemu_payload(
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: EmbeddedKind::QemuUser,
-        target: qemu_target.to_owned(),
+        target: Some(qemu_target.to_owned()),
         provenance: match &explicit {
             Some(_) => Provenance::Explicit {
                 detail: format!("sha256 {}", short_sha256(&payload.bytes)),
             },
             None => Provenance::Pinned {
                 version: versions.qemu_version.clone(),
-                detail: String::new(),
+                detail: None,
             },
         },
         license: versions.qemu_license.clone(),
@@ -442,9 +457,9 @@ struct GvproxyAsset<'a> {
 }
 
 /// Return the gvproxy release binary for `target`, if one exists.
-fn gvproxy_asset<'a>(target: &str, versions: &'a Versions) -> Option<GvproxyAsset<'a>> {
-    let arch = expected_arch(target)?;
-    if target.contains("windows") {
+fn gvproxy_asset<'a>(target: &BuildTarget, versions: &'a Versions) -> Option<GvproxyAsset<'a>> {
+    let arch = target.arch?;
+    if target.os == TargetOs::Windows {
         return Some(match arch {
             Arch::X86_64 => GvproxyAsset {
                 asset: "gvproxy-windows.exe",
@@ -458,7 +473,7 @@ fn gvproxy_asset<'a>(target: &str, versions: &'a Versions) -> Option<GvproxyAsse
             },
         });
     }
-    if target.contains("apple") {
+    if target.os == TargetOs::Apple {
         return Some(GvproxyAsset {
             asset: "gvproxy-darwin",
             sha256: &versions.gvproxy_darwin_sha256,
@@ -484,7 +499,7 @@ fn gvproxy_asset<'a>(target: &str, versions: &'a Versions) -> Option<GvproxyAsse
 /// The file named by `CAKWE_GVPROXY_BIN` wins. Otherwise the build
 /// downloads the pinned release binary and checks its SHA-256.
 fn gvproxy_payload(
-    target: &str,
+    target: &BuildTarget,
     manifest: &Path,
     versions: &Versions,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
@@ -511,14 +526,14 @@ fn gvproxy_payload(
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: EmbeddedKind::Gvproxy,
-        target: String::new(),
+        target: None,
         provenance: match &explicit {
             Some(_) => Provenance::Explicit {
                 detail: format!("sha256 {}", short_sha256(&payload.bytes)),
             },
             None => Provenance::Pinned {
                 version: versions.gvproxy_version.clone(),
-                detail: asset.asset.to_owned(),
+                detail: Some(asset.asset.to_owned()),
             },
         },
         license: versions.gvproxy_license.clone(),
@@ -535,13 +550,17 @@ fn gvproxy_cache_dir(manifest: &Path) -> PathBuf {
 }
 
 /// Check that one gvproxy binary is not empty and matches the build target.
-fn validate_gvproxy_binary(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
+fn validate_gvproxy_binary(
+    data: &[u8],
+    path: &Path,
+    target: &BuildTarget,
+) -> Result<(), BuildError> {
     if data.is_empty() {
         return Err(BuildError::EmptyGvproxy {
             path: path.to_path_buf(),
         });
     }
-    let Some(expected) = expected_arch(target) else {
+    let Some(expected) = target.arch else {
         return Ok(());
     };
     if gvproxy_arch_matches(data, expected) {
@@ -549,7 +568,7 @@ fn validate_gvproxy_binary(data: &[u8], path: &Path, target: &str) -> Result<(),
     }
     Err(BuildError::GvproxyArtifactMismatch {
         path: path.to_path_buf(),
-        target: target.to_owned(),
+        target: target.raw.to_owned(),
     })
 }
 
@@ -604,7 +623,7 @@ fn explicit_qemu(qemu_target: &str, file_name: &str) -> Option<PathBuf> {
 }
 
 /// Check that one qemu binary is empty-free, static, and for the build target.
-fn validate_qemu_binary(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
+fn validate_qemu_binary(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
     if data.is_empty() {
         return Err(BuildError::EmptyQemu {
             path: path.to_path_buf(),
@@ -628,8 +647,8 @@ struct QemuPackage<'a> {
 }
 
 /// Return the Debian package for the build target.
-fn qemu_package<'a>(target: &str, versions: &'a Versions) -> QemuPackage<'a> {
-    if target.starts_with("x86_64") {
+fn qemu_package<'a>(target: &BuildTarget, versions: &'a Versions) -> QemuPackage<'a> {
+    if target.arch == Some(Arch::X86_64) {
         QemuPackage {
             arch: "amd64",
             sha256: &versions.qemu_amd64_sha256,
@@ -650,23 +669,12 @@ fn qemu_cache_dir(manifest: &Path) -> PathBuf {
     root.join("qemu-cache")
 }
 
-/// Return the qemu target for the opposite architecture.
-fn foreign_target(target: &str) -> Option<&'static str> {
-    if target.starts_with("x86_64") {
-        Some("aarch64")
-    } else if target.starts_with("aarch64") {
-        Some("x86_64")
-    } else {
-        None
-    }
-}
-
 /// Check that the embedded qemu binary has the build architecture.
 ///
 /// The binary runs in the guest kernel, so it must match the build target,
 /// not the emulated architecture in its file name.
-fn check_qemu_arch(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
-    let Some(expected) = expected_arch(target) else {
+fn check_qemu_arch(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
+    let Some(expected) = target.arch else {
         return Ok(());
     };
     if artifact_arch(data) == Some(expected) {
@@ -674,7 +682,7 @@ fn check_qemu_arch(data: &[u8], path: &Path, target: &str) -> Result<(), BuildEr
     }
     Err(BuildError::QemuArtifactMismatch {
         path: path.to_path_buf(),
-        target: target.to_owned(),
+        target: target.raw.to_owned(),
     })
 }
 
@@ -781,14 +789,14 @@ enum Source {
 
 impl Source {
     /// Decide the source from the environment.
-    fn from_env(target: &str) -> Result<Self, BuildError> {
+    fn from_env(target: &BuildTarget) -> Result<Self, BuildError> {
         if let Some(path) = env::var_os("CAKWE_LIBKRUNFW_BIN") {
             return Ok(Self::Explicit(PathBuf::from(path)));
         }
 
-        if !supported_source_target(target) {
+        if !target.driver.supported() {
             return Err(BuildError::UnsupportedTarget {
-                target: target.to_owned(),
+                target: target.raw.to_owned(),
             });
         }
 
@@ -801,7 +809,7 @@ impl Source {
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutDir)?);
         let out = workspace
             .join("target/libkrunfw")
-            .join(libkrunfw_default_out(target));
+            .join(target.driver.out_name());
         let driver_target = out_dir.join("libkrunfw-driver-target");
 
         Ok(Self::Build {
@@ -820,7 +828,7 @@ impl Source {
     }
 
     /// Load the bytes for this source.
-    fn load(&self, target: &str) -> Result<Vec<u8>, BuildError> {
+    fn load(&self, target: &BuildTarget) -> Result<Vec<u8>, BuildError> {
         match self {
             Self::Explicit(path) => {
                 // Rebuild when the artifact itself changes, not only when the
@@ -889,7 +897,7 @@ impl Source {
                 })?;
                 if !status.success() {
                     return Err(BuildError::DriverBuildFailed {
-                        target: target.to_owned(),
+                        target: target.raw.to_owned(),
                         status,
                     });
                 }
@@ -907,7 +915,7 @@ impl Source {
                 };
                 let status = Command::new(&exe)
                     .arg("--target")
-                    .arg(target)
+                    .arg(target.raw)
                     .arg("--driver-dir")
                     .arg(&driver_dir)
                     .arg("--out-dir")
@@ -919,7 +927,7 @@ impl Source {
                     })?;
                 if !status.success() {
                     return Err(BuildError::DriverRunFailed {
-                        target: target.to_owned(),
+                        target: target.raw.to_owned(),
                         status,
                     });
                 }
@@ -933,36 +941,6 @@ impl Source {
             }
         }
     }
-}
-
-/// Return the driver default output directory name for `target`.
-///
-/// The names match the target matrix in the Rust driver.
-/// Unsupported targets map to the host Linux name.
-fn libkrunfw_default_out(target: &str) -> &'static str {
-    match target {
-        "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => "out",
-        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => "out-windows",
-        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => "out-linux-aarch64",
-        "aarch64-pc-windows-gnu" | "aarch64-pc-windows-msvc" => "out-windows-aarch64",
-        "aarch64-apple-darwin" => "out-macos-aarch64",
-        _ => "out",
-    }
-}
-
-fn supported_source_target(target: &str) -> bool {
-    matches!(
-        target,
-        "x86_64-unknown-linux-gnu"
-            | "x86_64-unknown-linux-musl"
-            | "aarch64-unknown-linux-gnu"
-            | "aarch64-unknown-linux-musl"
-            | "aarch64-apple-darwin"
-            | "x86_64-pc-windows-gnu"
-            | "x86_64-pc-windows-msvc"
-            | "aarch64-pc-windows-gnu"
-            | "aarch64-pc-windows-msvc"
-    )
 }
 
 fn find_installed_lib(dir: &Path) -> Result<PathBuf, BuildError> {
@@ -999,13 +977,118 @@ enum Arch {
     Aarch64,
 }
 
-fn expected_arch(target: &str) -> Option<Arch> {
-    if target.starts_with("x86_64") {
-        Some(Arch::X86_64)
-    } else if target.starts_with("aarch64") {
-        Some(Arch::Aarch64)
-    } else {
-        None
+/// The operating system family of one build target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetOs {
+    /// A Windows target.
+    Windows,
+    /// An Apple target.
+    Apple,
+    /// A Linux target.
+    Linux,
+    /// A target outside the known families.
+    Other,
+}
+
+/// The libkrunfw driver target of one build target.
+///
+/// The variants carry the driver default output directory name. The names
+/// match the target matrix in the Rust driver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriverKind {
+    /// An x86_64 Linux target.
+    LinuxX86_64,
+    /// An aarch64 Linux target.
+    LinuxAarch64,
+    /// An x86_64 Windows target.
+    WindowsX86_64,
+    /// An aarch64 Windows target.
+    WindowsAarch64,
+    /// An aarch64 macOS target.
+    MacosAarch64,
+    /// A target with no driver build.
+    Unsupported,
+}
+
+impl DriverKind {
+    /// Return `true` when the driver builds this target.
+    fn supported(self) -> bool {
+        self != Self::Unsupported
+    }
+
+    /// Return the driver default output directory name.
+    ///
+    /// Unsupported targets map to the host Linux name.
+    fn out_name(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 | Self::Unsupported => "out",
+            Self::LinuxAarch64 => "out-linux-aarch64",
+            Self::WindowsX86_64 => "out-windows",
+            Self::WindowsAarch64 => "out-windows-aarch64",
+            Self::MacosAarch64 => "out-macos-aarch64",
+        }
+    }
+}
+
+/// One parsed build target triple.
+///
+/// The parse function reads the raw triple once. Later code matches the
+/// fields of this value. Later code reads `raw` only for the driver
+/// argument and for error text.
+#[derive(Clone, Copy)]
+struct BuildTarget<'a> {
+    /// The raw target triple text.
+    raw: &'a str,
+    /// The target architecture, when the triple names a known one.
+    arch: Option<Arch>,
+    /// The operating system family of the triple.
+    os: TargetOs,
+    /// The libkrunfw driver target of the triple.
+    driver: DriverKind,
+}
+
+impl<'a> BuildTarget<'a> {
+    /// Parse one raw target triple.
+    fn parse(raw: &'a str) -> Self {
+        let arch = if raw.starts_with("x86_64") {
+            Some(Arch::X86_64)
+        } else if raw.starts_with("aarch64") {
+            Some(Arch::Aarch64)
+        } else {
+            None
+        };
+        let os = if raw.contains("windows") {
+            TargetOs::Windows
+        } else if raw.contains("apple") {
+            TargetOs::Apple
+        } else if raw.contains("linux") {
+            TargetOs::Linux
+        } else {
+            TargetOs::Other
+        };
+        let driver = match raw {
+            "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => DriverKind::LinuxX86_64,
+            "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => DriverKind::LinuxAarch64,
+            "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => DriverKind::WindowsX86_64,
+            "aarch64-pc-windows-gnu" | "aarch64-pc-windows-msvc" => DriverKind::WindowsAarch64,
+            "aarch64-apple-darwin" => DriverKind::MacosAarch64,
+            _ => DriverKind::Unsupported,
+        };
+        Self {
+            raw,
+            arch,
+            os,
+            driver,
+        }
+    }
+
+    /// Return the qemu target for the opposite architecture.
+    fn foreign(self) -> Option<&'static str> {
+        match self.arch {
+            Some(Arch::X86_64) => Some("aarch64"),
+            Some(Arch::Aarch64) => Some("x86_64"),
+            None => None,
+        }
     }
 }
 
@@ -1040,8 +1123,8 @@ fn artifact_arch(data: &[u8]) -> Option<Arch> {
     None
 }
 
-fn validate_artifact(data: &[u8], path: &Path, target: &str) -> Result<(), BuildError> {
-    let Some(expected) = expected_arch(target) else {
+fn validate_artifact(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
+    let Some(expected) = target.arch else {
         return Ok(());
     };
     if artifact_arch(data) == Some(expected) {
@@ -1049,7 +1132,7 @@ fn validate_artifact(data: &[u8], path: &Path, target: &str) -> Result<(), Build
     }
     Err(BuildError::ArtifactMismatch {
         path: path.to_path_buf(),
-        target: target.to_owned(),
+        target: target.raw.to_owned(),
     })
 }
 

@@ -271,12 +271,12 @@ fn embedded_from_proto(
     } else {
         crate::version::Provenance::Pinned {
             version: &info.version,
-            detail: &info.detail,
+            detail: (!info.detail.is_empty()).then_some(info.detail.as_str()),
         }
     };
     Some(crate::version::EmbeddedVersionInfo {
         kind,
-        target: &info.target,
+        target: (!info.target.is_empty()).then_some(info.target.as_str()),
         license: &info.license,
         provenance,
     })

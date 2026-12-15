@@ -44,8 +44,8 @@ pub(crate) enum Provenance<'a> {
     Pinned {
         /// The pinned version text.
         version: &'a str,
-        /// The extra pinned detail text.
-        detail: &'a str,
+        /// The extra pinned detail text. `None` holds no detail text.
+        detail: Option<&'a str>,
     },
     /// The build read the payload from an explicit file.
     Explicit {
@@ -59,8 +59,8 @@ pub(crate) enum Provenance<'a> {
 pub(crate) struct EmbeddedVersionInfo<'a> {
     /// The payload kind.
     pub(crate) kind: EmbeddedKind,
-    /// The emulated architecture for qemu-user. Empty for other kinds.
-    pub(crate) target: &'a str,
+    /// The emulated architecture for qemu-user. `None` for other kinds.
+    pub(crate) target: Option<&'a str>,
     /// The license text for the payload kind.
     pub(crate) license: &'a str,
     /// The payload source.
@@ -144,9 +144,9 @@ fn format_block(prefix: &str, first_line: &str, entries: &[EmbeddedVersionInfo<'
             }
             EmbeddedKind::QemuUser => {
                 seen_qemu_user = true;
+                let arch = entry.target.unwrap_or("");
                 lines.push(format!(
-                    "{prefix}qemu-user: {}{}",
-                    entry.target,
+                    "{prefix}qemu-user: {arch}{}",
                     qemu_provenance_suffix(entry)
                 ));
             }
@@ -173,13 +173,12 @@ fn format_block(prefix: &str, first_line: &str, entries: &[EmbeddedVersionInfo<'
 /// The suffix follows the payload name. The suffix ends with the license.
 fn provenance_suffix(entry: &EmbeddedVersionInfo<'_>) -> String {
     match entry.provenance {
-        Provenance::Pinned { version, detail } => {
-            if detail.is_empty() {
-                format!("{version}{}", license_suffix(entry.license))
-            } else {
+        Provenance::Pinned { version, detail } => match detail {
+            None => format!("{version}{}", license_suffix(entry.license)),
+            Some(detail) => {
                 format!("{version} ({detail}){}", license_suffix(entry.license))
             }
-        }
+        },
         Provenance::Explicit { detail } => {
             format!("explicit ({detail}){}", license_suffix(entry.license))
         }
@@ -222,9 +221,9 @@ mod tests {
     /// Return one pinned entry for the tests.
     fn pinned(
         kind: EmbeddedKind,
-        target: &'static str,
+        target: Option<&'static str>,
         version: &'static str,
-        detail: &'static str,
+        detail: Option<&'static str>,
         license: &'static str,
     ) -> EmbeddedVersionInfo<'static> {
         EmbeddedVersionInfo {
@@ -238,7 +237,7 @@ mod tests {
     /// Return one explicit entry for the tests.
     fn explicit(
         kind: EmbeddedKind,
-        target: &'static str,
+        target: Option<&'static str>,
         detail: &'static str,
         license: &'static str,
     ) -> EmbeddedVersionInfo<'static> {
@@ -255,30 +254,30 @@ mod tests {
         let entries = [
             pinned(
                 EmbeddedKind::Libkrunfw,
-                "",
+                None,
                 "6.0.0",
-                "commit 0197bbc",
+                Some("commit 0197bbc"),
                 "LGPL-2.1-only",
             ),
             pinned(
                 EmbeddedKind::Kernel,
-                "",
+                None,
                 "7.3.6",
-                "guest, sha256 3d87857ee9cb",
+                Some("guest, sha256 3d87857ee9cb"),
                 "GPL-2.0-only",
             ),
             pinned(
                 EmbeddedKind::QemuUser,
-                "aarch64",
+                Some("aarch64"),
                 "7.2+dfsg-7+deb12u18+b3",
-                "",
+                None,
                 "GPL-2.0 family",
             ),
             pinned(
                 EmbeddedKind::Gvproxy,
-                "",
+                None,
                 "0.9.1",
-                "gvproxy-linux-amd64",
+                Some("gvproxy-linux-amd64"),
                 "Apache-2.0",
             ),
         ];
@@ -293,22 +292,22 @@ mod tests {
         let entries = [
             explicit(
                 EmbeddedKind::Libkrunfw,
-                "",
+                None,
                 "sha256 0123456789ab",
                 "LGPL-2.1-only",
             ),
             pinned(
                 EmbeddedKind::QemuUser,
-                "aarch64",
+                Some("aarch64"),
                 "7.2+dfsg-7+deb12u18+b3",
-                "",
+                None,
                 "GPL-2.0 family",
             ),
             pinned(
                 EmbeddedKind::Gvproxy,
-                "",
+                None,
                 "0.9.1",
-                "gvproxy-linux-amd64",
+                Some("gvproxy-linux-amd64"),
                 "Apache-2.0",
             ),
         ];
@@ -324,7 +323,7 @@ mod tests {
     fn explicit_qemu_line_still_carries_the_license() {
         let entries = [explicit(
             EmbeddedKind::QemuUser,
-            "x86_64",
+            Some("x86_64"),
             "sha256 abcdef012345",
             "GPL-2.0 family",
         )];
@@ -339,7 +338,7 @@ mod tests {
     fn explicit_gvproxy_line_still_carries_the_license() {
         let entries = [explicit(
             EmbeddedKind::Gvproxy,
-            "",
+            None,
             "sha256 abcdef012345",
             "Apache-2.0",
         )];
@@ -364,16 +363,16 @@ mod tests {
         let entries = [
             pinned(
                 EmbeddedKind::QemuUser,
-                "aarch64",
+                Some("aarch64"),
                 "7.2+dfsg-7+deb12u18+b3",
-                "",
+                None,
                 "GPL-2.0 family",
             ),
             pinned(
                 EmbeddedKind::QemuUser,
-                "x86_64",
+                Some("x86_64"),
                 "7.2+dfsg-7+deb12u18+b3",
-                "",
+                None,
                 "GPL-2.0 family",
             ),
         ];
