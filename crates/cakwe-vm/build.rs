@@ -1,10 +1,9 @@
 //! Validate the host for the VM layer.
 //!
-//! The supported hosts are Unix: KVM on Linux and HVF on macOS. Windows builds
-//! with a warning. Windows support is experimental. The VM boots under WHP on
-//! x86_64 with the `windows-gnu` target and runs steps. The `windows-msvc`
-//! targets are unsupported. They have never been built. Whether libkrunfw
-//! works there is unknown.
+//! The supported hosts are Unix: KVM on Linux and HVF on macOS. The x86_64
+//! Windows GNU target is tested. The VM boots under WHP on x86_64 and runs
+//! steps. The `windows-msvc` targets are unsupported. They have never been
+//! built. Whether libkrunfw works there is unknown.
 //! Musl hosts build with
 //! a warning: the default musl target is static, and static musl cannot load
 //! libkrunfw with `dlopen`. AArch64 Linux is tested. The VM starts and
@@ -80,7 +79,7 @@ fn platform_state(target: &str) -> PlatformState {
     } else if target == "aarch64-apple-darwin" {
         PlatformState::Experimental("no successful build or runtime test yet")
     } else if target == "x86_64-pc-windows-gnu" {
-        PlatformState::Experimental("VM boots under WHP on x86_64 and runs steps (gnu target)")
+        PlatformState::Tested("VM boots under WHP on x86_64 and runs steps (gnu target)")
     } else if target.contains("windows") {
         PlatformState::Experimental("runtime untested")
     } else if target.contains("msvc") {

@@ -608,11 +608,8 @@ mod tests {
     fn windows_and_macos_configs_match_the_matrix() -> TestResult<()> {
         let windows_amd64 = load(Target::X86_64_Windows)?;
         assert_eq!(windows_amd64.driver.out, "out-windows");
-        assert_eq!(windows_amd64.driver.status, Status::Blocked);
-        assert_eq!(
-            windows_amd64.driver.blocked_reason.as_deref(),
-            Some("Windows guest boot does not work.")
-        );
+        assert_eq!(windows_amd64.driver.status, Status::Tested);
+        assert_eq!(windows_amd64.driver.blocked_reason, None);
         assert_eq!(
             windows_amd64.kernel.seed_config,
             "config-libkrunfw-windows_x86_64"
