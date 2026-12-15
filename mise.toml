@@ -1,5 +1,5 @@
 [tools]
-"cargo:cargo-deny" = "latest"
+"github:EmbarkStudios/cargo-deny" = "0.22.3"
 rust = "1.100"
 "conda:bc" = "1.07.1"
 "conda:bison" = "3.8.2"
