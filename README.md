@@ -141,7 +141,8 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 
 **File mode and resources:**
 
-- Do not combine file mode with ad-hoc run options.
+- The `--env`, `--env-file`, `--env-unset`, `--vcpus`, `--memory-mib`, and `--disk-mib` options override the matching file values in file mode.
+- The image name, the command, the `--run` option, and the other run options conflict with file mode.
 - resources.network works in file mode.
 - resources.vcpus, resources.memory_mib, and resources.disk_mib set the VM limits.
 - disk_mib is the minimum writable upper-disk size in MiB:
@@ -352,7 +353,9 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 | version | Print this binary's version and embedded payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance. With `--server`, also print the server block. The `-V` and `--version` flags print only the plain clap version (`cakwe <version>`). The `version` command and the server block print the source-aware version. See **Version suffix** below. |
 | completions SHELL | Print a shell completion script for SHELL to standard output |
 
-**Options for ad-hoc run:**
+**Options for run:**
+
+In file mode, the env and resource options below override the matching file values. The other options apply to ad-hoc run only.
 
 - --run SCRIPT — run a shell script (via /bin/sh -c).
 - -e / --env NAME=value — set an environment variable (repeatable).

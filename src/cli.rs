@@ -234,8 +234,9 @@ impl AdmissionModeArg {
 pub(crate) struct RunArgs {
     /// Read the job from a configuration file. Use `-` to read the standard input.
     ///
-    /// This option is one mode. The mode conflicts with the image name,
-    /// the command, and the ad-hoc options.
+    /// The `--env`, `--env-file`, `--env-unset`, `--vcpus`, `--memory-mib`,
+    /// and `--disk-mib` options override the matching file values.
+    /// The image name and the other run options conflict with this option.
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub(crate) file: Option<PathBuf>,
 
@@ -264,6 +265,7 @@ pub(crate) struct RunArgs {
 
     /// Set an environment variable for the step. Repeat the option for
     /// more variables. Use the form `NAME=value`.
+    /// In file mode, the option sets a job environment variable.
     #[arg(short = 'e', long = "env", value_name = "NAME=value")]
     pub(crate) env: Vec<String>,
 
@@ -272,11 +274,13 @@ pub(crate) struct RunArgs {
     /// Each line has the form `NAME=value`. Blank lines and lines that
     /// start with `#` are ignored. A later file replaces an earlier name.
     /// The `-e` option replaces a file value.
+    /// In file mode, the option sets job environment variables.
     #[arg(long = "env-file", value_name = "FILE")]
     pub(crate) env_file: Vec<PathBuf>,
 
     /// Remove an environment variable for the step. Repeat the option
     /// for more names.
+    /// In file mode, the option removes a job environment variable.
     #[arg(long = "env-unset", value_name = "NAME")]
     pub(crate) env_unset: Vec<String>,
 
@@ -305,6 +309,7 @@ pub(crate) struct RunArgs {
     ///
     /// The default is the `cakwe-core` default. The value must be
     /// from 1 to 255.
+    /// In file mode, the option replaces the file value.
     #[arg(long = "vcpus", value_name = "N")]
     pub(crate) vcpus: Option<u8>,
 
@@ -312,6 +317,7 @@ pub(crate) struct RunArgs {
     ///
     /// The default is the `cakwe-core` default. The value must
     /// be greater than zero.
+    /// In file mode, the option replaces the file value.
     #[arg(long = "memory-mib", value_name = "MIB")]
     pub(crate) memory_mib: Option<u32>,
 
@@ -321,6 +327,7 @@ pub(crate) struct RunArgs {
     /// default, uses the rootfs base size. A nonzero value rounds up
     /// to a whole 128 MiB group. The larger of the base size and this
     /// minimum wins. The value never changes the cached rootfs disk.
+    /// In file mode, the option replaces the file value.
     #[arg(long = "disk-mib", value_name = "MIB")]
     pub(crate) disk_mib: Option<u32>,
 
@@ -342,22 +349,20 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
-    /// Return `true` when the ad-hoc options name a mode that conflicts
-    /// with the configuration file mode.
-    pub(crate) fn has_adhoc_options(&self) -> bool {
+    /// Return `true` when an option conflicts with file mode.
+    ///
+    /// The image name, the command, and the `--run`, `--workdir`,
+    /// `--timeout`, `--volume`, `--data-dir`, `--platform`, and
+    /// `--network` options conflict.
+    /// The environment and resource options do not conflict.
+    pub(crate) fn conflicts_with_file_mode(&self) -> bool {
         self.image.is_some()
             || !self.command.is_empty()
             || self.run.is_some()
-            || !self.env.is_empty()
-            || !self.env_file.is_empty()
-            || !self.env_unset.is_empty()
             || self.workdir.is_some()
             || self.timeout.is_some()
             || !self.volumes.is_empty()
             || !self.data_dir.is_empty()
-            || self.vcpus.is_some()
-            || self.memory_mib.is_some()
-            || self.disk_mib.is_some()
             || self.network
             || self.platform.is_some()
     }
@@ -704,7 +709,10 @@ mod tests {
         assert_eq!(args.memory_mib, Some(4096));
         assert_eq!(args.disk_mib, Some(8192));
         assert!(args.network_enabled());
-        assert!(args.has_adhoc_options());
+        assert!(
+            args.conflicts_with_file_mode(),
+            "--network conflicts with file mode"
+        );
 
         let plain = Cli::try_parse_from(["cakwe", "run", "alpine:3.20", "true"])?;
         let Command::Run(plain) = &plain.command else {
@@ -721,6 +729,51 @@ mod tests {
         assert!(
             Cli::try_parse_from(["cakwe", "run", "--no-network", "alpine:3.20", "true"]).is_err(),
             "the removed no-network flag must not parse for ad-hoc run"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn file_mode_allows_env_and_resource_overrides() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "cakwe",
+            "run",
+            "--file",
+            "cakwe.yaml",
+            "--env",
+            "NAME=value",
+            "--env-file",
+            "job.env",
+            "--env-unset",
+            "OLD_NAME",
+            "--vcpus",
+            "4",
+            "--memory-mib",
+            "4096",
+            "--disk-mib",
+            "8192",
+        ])?;
+        let Command::Run(args) = &cli.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a run command",
+            ));
+        };
+        assert!(
+            !args.conflicts_with_file_mode(),
+            "the env and resource options override file mode"
+        );
+
+        let cli = Cli::try_parse_from(["cakwe", "run", "--file", "cakwe.yaml", "--workdir", "/x"])?;
+        let Command::Run(args) = &cli.command else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::WrongNumberOfValues,
+                "the test expects a run command",
+            ));
+        };
+        assert!(
+            args.conflicts_with_file_mode(),
+            "--workdir conflicts with file mode"
         );
         Ok(())
     }

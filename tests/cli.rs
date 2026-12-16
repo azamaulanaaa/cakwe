@@ -342,19 +342,8 @@ fn version_flags_create_no_store_cache_or_extraction_directory() -> TestResult {
 }
 
 #[test]
-fn run_rejects_a_file_mode_with_adhoc_options() -> TestResult {
-    let output = run_cakwe(
-        &[
-            "run",
-            "--file",
-            "cakwe.yaml",
-            "--env",
-            "FOO=bar",
-            "alpine",
-            "true",
-        ],
-        None,
-    )?;
+fn run_rejects_a_file_mode_with_a_conflicting_option() -> TestResult {
+    let output = run_cakwe(&["run", "--file", "cakwe.yaml", "--workdir", "/x"], None)?;
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);

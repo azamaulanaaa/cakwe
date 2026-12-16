@@ -540,12 +540,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // until the run call returns. The manager builds each snapshot
     // disk from its spool file during the run call.
     let (mut job, _spools) = if let Some(file) = &args.file {
-        if args.has_adhoc_options() {
+        if args.conflicts_with_file_mode() {
             return Err(Error::ConflictingRunMode);
         }
         let base = config_base_dir(file);
         let sink = logging::progress_sink(None);
-        convert::job_from_config(read_config(file).await?, &base, &sink)?
+        convert::job_from_config(read_config(file).await?, &base, args, &sink)?
     } else {
         let sink = logging::progress_sink(None);
         convert::job_from_run_args(args, &current_dir(), &sink)?

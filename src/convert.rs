@@ -21,10 +21,11 @@ use crate::error::{Error, Result};
 /// The function reports snapshot spool progress to `progress`. The
 /// label of each snapshot is the guest path of the snapshot.
 ///
-/// The network setting applies to the manager and to the job. A config
-/// that sets a `vcpus` or `memory_mib` value other than the default
-/// returns an error. `cakwe-core` has no per-job setting for those
-/// fields yet.
+/// The run arguments override the file job environment and resources.
+/// The file job environment applies first. The `--env-file` entries
+/// apply next. The `--env` entries apply next. The `--env-unset`
+/// entries apply last. Each resource argument replaces only its field.
+/// An absent resource argument keeps the file value.
 ///
 /// A relative snapshot `dir` resolves against `config_dir`. For a
 /// configuration from standard input, the caller passes the current
@@ -39,8 +40,15 @@ use crate::error::{Error, Result};
 pub(crate) fn job_from_config(
     config: CakweConfig,
     config_dir: &Path,
+    args: &RunArgs,
     progress: &Progress,
 ) -> Result<(Job, tempfile::TempDir)> {
+    if args.conflicts_with_file_mode() {
+        return Err(Error::ConflictingRunMode);
+    }
+    let override_env = env_overrides_from_run_args(args)?;
+    let override_env_unset = env_unset_overrides_from_run_args(args)?;
+    validate_file_resource_overrides(args)?;
     let CakweConfig::V1 {
         image,
         platform,
@@ -69,6 +77,12 @@ pub(crate) fn job_from_config(
     for name in env_unset {
         job = job.env_unset(name);
     }
+    for (name, value) in override_env {
+        job = job.env(name, value);
+    }
+    for name in override_env_unset {
+        job = job.env_unset(name);
+    }
     for volume in volumes {
         job = job.volume(volume_from_config(volume)?);
     }
@@ -85,9 +99,10 @@ pub(crate) fn job_from_config(
         job = job.step(step_from_config(step, cwd.as_deref(), timeout)?);
     }
 
-    let disk_mib = resources.disk_mib;
-    let mut converted = cakwe_core::Resources::new(resources.vcpus, resources.memory_mib);
-    converted = converted.with_disk_mib(disk_mib);
+    let vcpus = args.vcpus.unwrap_or(resources.vcpus);
+    let memory_mib = args.memory_mib.unwrap_or(resources.memory_mib);
+    let disk_mib = args.disk_mib.unwrap_or(resources.disk_mib);
+    let converted = cakwe_core::Resources::new(vcpus, memory_mib).with_disk_mib(disk_mib);
     job = job.resources(converted);
     job = job.network(network);
     Ok((job, spools))
@@ -200,7 +215,7 @@ pub(crate) fn job_from_run_args(
     current_dir: &Path,
     progress: &Progress,
 ) -> Result<(Job, tempfile::TempDir)> {
-    if args.file.is_some() && args.has_adhoc_options() {
+    if args.file.is_some() && args.conflicts_with_file_mode() {
         return Err(Error::ConflictingRunMode);
     }
     let image = args.image.as_ref().ok_or(Error::MissingImage)?;
@@ -290,6 +305,56 @@ fn resources_from_run_args(args: &RunArgs) -> Result<cakwe_core::Resources> {
     }
     let disk_mib = args.disk_mib.unwrap_or(defaults.disk_mib);
     Ok(cakwe_core::Resources::new(vcpus, memory_mib).with_disk_mib(disk_mib))
+}
+
+/// Read the environment override entries from the run arguments.
+///
+/// The function reads each `--env-file` in order. The function then
+/// parses each `--env` entry in order. A later entry wins for a
+/// repeated name.
+fn env_overrides_from_run_args(args: &RunArgs) -> Result<Vec<(String, String)>> {
+    let mut variables = Vec::new();
+    for path in &args.env_file {
+        variables.extend(read_env_file(path)?);
+    }
+    for spec in &args.env {
+        variables.push(parse_env_spec(spec)?);
+    }
+    Ok(variables)
+}
+
+/// Read the environment removal entries from the run arguments.
+///
+/// The function validates each `--env-unset` name in order.
+fn env_unset_overrides_from_run_args(args: &RunArgs) -> Result<Vec<String>> {
+    let mut names = Vec::with_capacity(args.env_unset.len());
+    for name in &args.env_unset {
+        validate_env_name(name)?;
+        names.push(name.clone());
+    }
+    Ok(names)
+}
+
+/// Validate the resource override arguments.
+///
+/// A zero `vcpus` or `memory_mib` argument is an error.
+/// A zero `disk_mib` argument is valid.
+fn validate_file_resource_overrides(args: &RunArgs) -> Result<()> {
+    if args.vcpus == Some(0) {
+        return Err(Error::InvalidResource {
+            field: "vcpus",
+            value: 0,
+            max: u64::from(u8::MAX),
+        });
+    }
+    if args.memory_mib == Some(0) {
+        return Err(Error::InvalidResource {
+            field: "memory_mib",
+            value: 0,
+            max: u64::from(u32::MAX),
+        });
+    }
+    Ok(())
 }
 
 /// Parse a workload platform with the shared platform parser.
@@ -510,6 +575,16 @@ mod tests {
         Ok(*args)
     }
 
+    fn file_run_args(values: &[&str]) -> Result<RunArgs, clap::Error> {
+        let mut full = vec!["--file", "cakwe.yaml"];
+        full.extend(values);
+        run_args(&full)
+    }
+
+    fn file_args_without_overrides() -> Result<RunArgs, clap::Error> {
+        file_run_args(&[])
+    }
+
     #[test]
     fn config_env_layers_stay_separate() -> TestResult {
         let yaml = r#"
@@ -534,6 +609,7 @@ steps:
         let (job, _spools) = super::job_from_config(
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
+            &file_args_without_overrides()?,
             &Progress::noop(),
         )?;
 
@@ -577,8 +653,12 @@ steps:
             }
         });
 
-        let (_job, _spools) =
-            super::job_from_config(CakweConfig::from_yaml(yaml)?, base.path(), &progress)?;
+        let (_job, _spools) = super::job_from_config(
+            CakweConfig::from_yaml(yaml)?,
+            base.path(),
+            &file_args_without_overrides()?,
+            &progress,
+        )?;
 
         let events = match seen.lock() {
             Ok(events) => events.clone(),
@@ -637,6 +717,7 @@ steps:
         let (job, _spools) = super::job_from_config(
             CakweConfig::from_yaml(yaml)?,
             base.path(),
+            &file_args_without_overrides()?,
             &Progress::noop(),
         )?;
 
@@ -699,6 +780,7 @@ steps:
         let (job, _spools) = super::job_from_config(
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
+            &file_args_without_overrides()?,
             &Progress::noop(),
         )?;
 
@@ -723,6 +805,7 @@ steps:
         let (job, _spools) = super::job_from_config(
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
+            &file_args_without_overrides()?,
             &Progress::noop(),
         )?;
         assert_eq!(job.resources.vcpus, 0);
@@ -984,7 +1067,12 @@ steps:
         let base = tempfile::tempdir()?;
         let config = CakweConfig::from_yaml(yaml)?;
 
-        let result = super::job_from_config(config, base.path(), &Progress::noop());
+        let result = super::job_from_config(
+            config,
+            base.path(),
+            &file_args_without_overrides()?,
+            &Progress::noop(),
+        );
 
         assert!(
             matches!(&result, Err(Error::SnapshotDirNotFound(path)) if path.ends_with("missing-dir")),
@@ -1009,7 +1097,12 @@ steps:
         std::fs::write(base.path().join("not-a-dir"), "a file")?;
         let config = CakweConfig::from_yaml(yaml)?;
 
-        let result = super::job_from_config(config, base.path(), &Progress::noop());
+        let result = super::job_from_config(
+            config,
+            base.path(),
+            &file_args_without_overrides()?,
+            &Progress::noop(),
+        );
 
         assert!(
             matches!(result, Err(Error::SnapshotDirNotDirectory(_))),
@@ -1037,7 +1130,12 @@ steps:
         std::fs::write(base.path().join("fixtures/hello.txt"), "hello")?;
         let config = CakweConfig::from_yaml(yaml)?;
 
-        let (job, spools) = super::job_from_config(config, base.path(), &Progress::noop())?;
+        let (job, spools) = super::job_from_config(
+            config,
+            base.path(),
+            &file_args_without_overrides()?,
+            &Progress::noop(),
+        )?;
 
         assert_eq!(job.snapshots.len(), 2);
         assert_eq!(job.snapshots[0].spool, job.snapshots[1].spool);
@@ -1100,19 +1198,291 @@ steps:
             super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
             Err(Error::ConflictingRunMode)
         ));
-        for values in [
-            &["--file", "cakwe.yaml", "--vcpus", "4"][..],
-            &["--file", "cakwe.yaml", "--memory-mib", "4096"][..],
-            &["--file", "cakwe.yaml", "--disk-mib", "8192"][..],
-            &["--file", "cakwe.yaml", "--network"][..],
+        let args = run_args(&["--file", "cakwe.yaml", "--network"])?;
+        assert!(
+            matches!(
+                super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
+                Err(Error::ConflictingRunMode)
+            ),
+            "--network with --file must fail"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn file_env_flags_override_the_file_job_env() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+env:
+  NAME: file
+  KEEP: file-keep
+env_unset:
+  - FILE_UNSET
+steps:
+  - name: one
+    run: "true"
+    env:
+      NAME: step
+  - name: two
+    cmd: ["true"]
+"#;
+        let args = file_run_args(&[
+            "-e",
+            "NAME=flag",
+            "-e",
+            "FILE_UNSET=flag-value",
+            "-e",
+            "NEW=flag-new",
+        ])?;
+        let (job, _spools) = super::job_from_config(
+            CakweConfig::from_yaml(yaml)?,
+            std::path::Path::new("."),
+            &args,
+            &Progress::noop(),
+        )?;
+        let env: std::collections::BTreeMap<_, _> = job.env.iter().cloned().collect();
+
+        assert_eq!(
+            env.get("NAME").map(String::as_str),
+            Some("flag"),
+            "the --env value replaces the file value"
+        );
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("file-keep"));
+        assert_eq!(env.get("NEW").map(String::as_str), Some("flag-new"));
+        assert_eq!(
+            env.get("FILE_UNSET").map(String::as_str),
+            Some("flag-value"),
+            "the --env value clears the file removal"
+        );
+        assert!(
+            !job.env_unset.iter().any(|name| name == "FILE_UNSET"),
+            "the --env value clears the file removal list"
+        );
+        assert_eq!(
+            job.steps[0].env,
+            [("NAME".to_owned(), "step".to_owned())],
+            "the step value stays in the step layer"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn file_env_file_and_env_unset_apply_after_the_file_env() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+env:
+  NAME: file
+  REMOVE_ME: file
+  KEEP: file-keep
+steps:
+  - name: one
+    cmd: ["true"]
+"#;
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.env");
+        std::fs::write(
+            &first,
+            "# comment\n\nNAME=first-file\nFILE_ONLY=one\nREMOVE_ME=first-file\nSECOND_ONLY=first\n",
+        )?;
+        let second = directory.path().join("second.env");
+        std::fs::write(
+            &second,
+            "NAME=second-file\nREMOVE_ME=second-file\nSECOND_ONLY=second\n",
+        )?;
+        let first = first.to_str().ok_or("the first path must be UTF-8")?;
+        let second = second.to_str().ok_or("the second path must be UTF-8")?;
+        let args = file_run_args(&[
+            "--env-file",
+            first,
+            "--env-file",
+            second,
+            "-e",
+            "NAME=flag",
+            "--env-unset",
+            "REMOVE_ME",
+            "--env-unset",
+            "FILE_ONLY",
+        ])?;
+        let (job, _spools) = super::job_from_config(
+            CakweConfig::from_yaml(yaml)?,
+            std::path::Path::new("."),
+            &args,
+            &Progress::noop(),
+        )?;
+        let env: std::collections::BTreeMap<_, _> = job.env.iter().cloned().collect();
+
+        assert_eq!(
+            env.get("NAME").map(String::as_str),
+            Some("flag"),
+            "the --env value wins over the env files"
+        );
+        assert_eq!(
+            env.get("SECOND_ONLY").map(String::as_str),
+            Some("second"),
+            "the later env file wins"
+        );
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("file-keep"));
+        assert!(
+            !env.contains_key("REMOVE_ME"),
+            "--env-unset removes the file and env-file values"
+        );
+        assert!(
+            !env.contains_key("FILE_ONLY"),
+            "--env-unset removes the env-file value"
+        );
+        assert!(
+            job.env_unset.iter().any(|name| name == "REMOVE_ME"),
+            "the removal stays in the job removal list"
+        );
+        assert!(
+            job.env_unset.iter().any(|name| name == "FILE_ONLY"),
+            "the removal stays in the job removal list"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn file_resource_flags_replace_only_the_matching_field() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+resources:
+  vcpus: 4
+  memory_mib: 4096
+  disk_mib: 8192
+  network: false
+steps:
+  - name: test
+    cmd: ["true"]
+"#;
+        for (values, vcpus, memory_mib, disk_mib) in [
+            (&["--vcpus", "8"][..], 8, 4096, 8192),
+            (&["--memory-mib", "2048"][..], 4, 2048, 8192),
+            (&["--disk-mib", "16384"][..], 4, 4096, 16384),
+            (&["--disk-mib", "0"][..], 4, 4096, 0),
         ] {
-            let args = run_args(values)?;
+            let args = file_run_args(values)?;
+            let (job, _spools) = super::job_from_config(
+                CakweConfig::from_yaml(yaml)?,
+                std::path::Path::new("."),
+                &args,
+                &Progress::noop(),
+            )?;
+            let expected = cakwe_core::Resources::new(vcpus, memory_mib).with_disk_mib(disk_mib);
+            assert_eq!(
+                job.resources, expected,
+                "the override must replace only its field: {values:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_zero_resource_flags_fail() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+resources:
+  vcpus: 4
+  memory_mib: 4096
+steps:
+  - name: test
+    cmd: ["true"]
+"#;
+        for (values, field) in [
+            (&["--vcpus", "0"][..], "vcpus"),
+            (&["--memory-mib", "0"][..], "memory_mib"),
+        ] {
+            let args = file_run_args(values)?;
+            let result = super::job_from_config(
+                CakweConfig::from_yaml(yaml)?,
+                std::path::Path::new("."),
+                &args,
+                &Progress::noop(),
+            );
             assert!(
                 matches!(
-                    super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
-                    Err(Error::ConflictingRunMode)
+                    &result,
+                    Err(Error::InvalidResource {
+                        field: resource_field,
+                        value: 0,
+                        ..
+                    }) if *resource_field == field
                 ),
-                "a resource flag with --file must fail: {values:?}"
+                "a zero {field} flag must fail: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_conflicting_options_fail() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+steps:
+  - name: test
+    cmd: ["true"]
+"#;
+        for values in [
+            &["alpine", "true"][..],
+            &["--run", "true"][..],
+            &["--workdir", "/x"][..],
+            &["--timeout", "5m"][..],
+            &["--volume", "cache:/cache"][..],
+            &["--data-dir", "fixtures:/data"][..],
+            &["--platform", "linux/arm64"][..],
+            &["--network"][..],
+        ] {
+            let args = file_run_args(values)?;
+            let result = super::job_from_config(
+                CakweConfig::from_yaml(yaml)?,
+                std::path::Path::new("."),
+                &args,
+                &Progress::noop(),
+            );
+            assert!(
+                matches!(result, Err(Error::ConflictingRunMode)),
+                "the option must conflict with file mode: {values:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_invalid_env_overrides_fail() -> TestResult {
+        let yaml = r#"
+version: "1"
+image: alpine
+steps:
+  - name: test
+    cmd: ["true"]
+"#;
+        for (values, expected_code) in [
+            (&["-e", "FOO"][..], "cli.invalid_environment_assignment"),
+            (
+                &["-e", "1FOO=x"][..],
+                "cli.invalid_environment_variable_name",
+            ),
+            (
+                &["--env-unset", "1FOO"][..],
+                "cli.invalid_environment_variable_name",
+            ),
+        ] {
+            let args = file_run_args(values)?;
+            let result = super::job_from_config(
+                CakweConfig::from_yaml(yaml)?,
+                std::path::Path::new("."),
+                &args,
+                &Progress::noop(),
+            );
+            let error = result.err().ok_or("an invalid env override must fail")?;
+            assert_eq!(
+                error.code(),
+                expected_code,
+                "the override must fail with the matching code: {values:?}"
             );
         }
         Ok(())

@@ -337,14 +337,14 @@ fn remote_missing(what: &str) -> Error {
 /// stays alive until the run call returns.
 async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
     let (job, names, spools) = if let Some(file) = &args.file {
-        if args.has_adhoc_options() {
+        if args.conflicts_with_file_mode() {
             return Err(Error::ConflictingRunMode);
         }
         let config = crate::read_config(file).await?;
         let names = wire::config_step_names(&config);
         let base = crate::config_base_dir(file);
         let sink = logging::progress_sink(None);
-        let (job, spools) = convert::job_from_config(config, &base, &sink)?;
+        let (job, spools) = convert::job_from_config(config, &base, args, &sink)?;
         (job, names, spools)
     } else {
         let sink = logging::progress_sink(None);
