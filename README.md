@@ -425,13 +425,9 @@ Everything below is only for building cakwe from source or embedding a libkrunfw
 
 ### Reference system
 
-| Item | Value |
-|---|---|
-| Base image | debian:13-slim (= debian:trixie-slim): Debian 13 "trixie", slim variant |
-| Not this | debian:stable-slim: a rolling alias whose apt suite is stable, not trixie. Use the pinned 13-slim image above. |
-| libkrunfw source-build host | Exercised on the x86_64-unknown-linux-gnu reference host; Linux and Windows library builds have no host gate and are native or cross depending on whether HOST matches --target; a macOS library build needs a macOS host |
+We use `debian:13-slim` on x86_64, also named `debian:trixie-slim`. That is the reference system for the instructions below. Do not use `debian:stable-slim`: it is a rolling alias, not Debian 13.
 
-The apt package names below are Debian 13 names. Debian 13 is the reference system for the instructions below.
+The apt package names below are Debian 13 names.
 
 **Clang in the build:**
 
