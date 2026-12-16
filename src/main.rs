@@ -36,6 +36,12 @@ use tracing::Instrument as _;
 fn main() -> ExitCode {
     if cakwe_vm::is_worker() {
         logging::init(logging::LoggingBuilder::new().mode(logging::LogMode::Client));
+        // The worker must not load a libkrunfw file with the wrong
+        // content. The parent checked the same file before the spawn.
+        if let Err(error) = payload::check_embedded_libkrunfw() {
+            logging::emit_error("cakwe-vm", error.code(), &error.to_string());
+            return ExitCode::FAILURE;
+        }
         if let Err(error) = cakwe_vm::worker_main() {
             logging::emit_error("cakwe-vm", error.code(), &error.to_string());
             return exit_code(error.exit_code());
@@ -44,7 +50,7 @@ fn main() -> ExitCode {
     }
 
     // Clap handles `-V` and `--version` here and exits before
-    // logging, payload preparation, or dispatch. Those flags print
+    // logging or dispatch. Those flags print
     // the plain clap version. The `version` subcommand prints the
     // source-aware version and the detailed payload block in `dispatch`.
     let cli = <Cli as clap::Parser>::parse();
@@ -58,10 +64,6 @@ fn main() -> ExitCode {
             .mode(mode)
             .verbose(cli.verbose.into()),
     );
-    if let Err(error) = payload::prepare_all() {
-        logging::emit_error("cakwe", error.code(), &error.to_string());
-        return ExitCode::FAILURE;
-    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -356,7 +358,7 @@ fn build_cakwe_with_progress(
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
-    if let Some(directory) = payload::directory("cakwe-libkrunfw") {
+    if let Some(directory) = payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
         builder = builder.library_dir(directory);
     }
     Ok(builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?)
@@ -479,6 +481,47 @@ fn write_config_file(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Return `true` when `job` runs a foreign workload.
+///
+/// A foreign workload needs the embedded qemu-user binary.
+fn job_needs_qemu(job: &cakwe_core::Job) -> bool {
+    job.platform
+        .as_ref()
+        .is_some_and(|platform| platform.execution() != cakwe_core::Execution::Native)
+}
+
+/// Return `true` when `job` can enable guest network access.
+///
+/// The manager gate must allow network access. The job enables network
+/// access, or one step enables it. The job needs the embedded network
+/// proxy then.
+fn job_needs_network(job: &cakwe_core::Job, manager_network: bool) -> bool {
+    manager_network && (job.network || job.steps.iter().any(|step| step.network == Some(true)))
+}
+
+/// Extract and verify the embedded payloads one job needs.
+///
+/// The function extracts the libkrunfw payload for every job. The
+/// function extracts the qemu payload only for a foreign workload.
+/// The function extracts the network proxy only for a network job.
+/// # Errors
+///
+/// Returns [`Error::Payload`] when an extraction or a hash check fails.
+pub(crate) fn ensure_job_payloads(
+    job: &cakwe_core::Job,
+    cache_dir: &Path,
+    manager_network: bool,
+) -> Result<()> {
+    payload::ensure("cakwe-libkrunfw", cache_dir)?;
+    if job_needs_qemu(job) {
+        payload::ensure("cakwe-qemu", cache_dir)?;
+    }
+    if job_needs_network(job, manager_network) {
+        payload::ensure("cakwe-gvproxy", cache_dir)?;
+    }
+    Ok(())
+}
+
 /// Run one job. Print guest output chunks during each step.
 ///
 /// Guest standard output and guest standard error go to standard
@@ -523,11 +566,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
-    if let Some(directory) = payload::directory("cakwe-libkrunfw") {
+    if let Some(directory) = payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
         builder = builder.library_dir(directory);
     }
     let manager = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     job.resources.vcpus = convert::resolve_vcpus(job.resources.vcpus, manager.budget_vcpus())?;
+    ensure_job_payloads(&job, &cli.cache_dir(), manager.network_enabled())?;
     let queued_renderer = renderer.clone();
     let printer = std::sync::Arc::new(std::sync::Mutex::new(
         output::StepPrinter::new(renderer).parent_span(span.clone()),
@@ -879,9 +923,9 @@ mod tests {
     use std::process::ExitCode;
 
     use super::{
-        ObjectSweep, bulk_summary, exit_code, format_exported_volume_line,
-        skipped_base_disk_in_use_line, skipped_base_disk_missing_line, skipped_image_line,
-        skipped_volume_held_line, skipped_volume_missing_line, sweep_line,
+        ObjectSweep, bulk_summary, exit_code, format_exported_volume_line, job_needs_network,
+        job_needs_qemu, skipped_base_disk_in_use_line, skipped_base_disk_missing_line,
+        skipped_image_line, skipped_volume_held_line, skipped_volume_missing_line, sweep_line,
     };
 
     #[test]
@@ -956,6 +1000,46 @@ mod tests {
         assert_eq!(
             skipped_base_disk_missing_line("key"),
             "skipped base disk key: not in the cache"
+        );
+    }
+
+    #[test]
+    fn job_payload_needs_follow_the_workload_and_network() {
+        let mut job = cakwe_core::Job::new("alpine:3.20");
+        assert!(
+            !job_needs_qemu(&job),
+            "no platform means the guest platform"
+        );
+        assert!(
+            job_needs_network(&job, true),
+            "the job default enables network"
+        );
+        assert!(
+            !job_needs_network(&job, false),
+            "the manager gate wins over the job"
+        );
+
+        let foreign = if cakwe_core::Platform::guest() == cakwe_core::Platform::linux_amd64() {
+            cakwe_core::Platform::linux_arm64()
+        } else {
+            cakwe_core::Platform::linux_amd64()
+        };
+        job.platform = Some(foreign);
+        assert!(job_needs_qemu(&job), "a foreign workload needs qemu");
+
+        job.network = false;
+        assert!(
+            !job_needs_network(&job, true),
+            "no network source stays offline"
+        );
+
+        let mut step = cakwe_core::Step::sh("true");
+        step.network = Some(true);
+        job = job.step(step);
+        assert!(job_needs_network(&job, true), "one step can enable network");
+        assert!(
+            !job_needs_network(&job, false),
+            "the manager gate wins over the step"
         );
     }
 

@@ -2,7 +2,9 @@
 //!
 //! The build side resolves bytes from an explicit file, a direct download, or
 //! a file inside a Debian package. The runtime side extracts embedded bytes to
-//! a content-addressed directory. The build side uses a builder.
+//! a predefined directory under the cache directory. The runtime side hashes
+//! each extracted file against the embedded SHA-256 before use. The build
+//! side uses a builder.
 #![allow(unexpected_cfgs)]
 
 /// Build-time payload support.
@@ -25,6 +27,8 @@ pub(crate) mod build {
         pub(crate) file_name: String,
         /// The payload bytes.
         pub(crate) bytes: Vec<u8>,
+        /// The SHA-256 of the payload bytes, as lowercase hex.
+        pub(crate) sha256: String,
     }
 
     /// A source for one build payload.
@@ -122,10 +126,12 @@ pub(crate) mod build {
             if bytes.is_empty() {
                 return Err(BuildError::EmptyPayload { cache });
             }
+            let sha256 = sha256_hex(&bytes);
             Ok(BuildPayload {
                 cache,
                 file_name: file_name.into(),
                 bytes,
+                sha256,
             })
         }
     }
@@ -518,39 +524,71 @@ pub(crate) mod build {
 /// Runtime payload support.
 #[cfg(cakwe_runtime)]
 mod runtime {
-    use std::collections::BTreeMap;
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
 
-    /// Extract `bytes` and return the payload handle.
+    /// The plain Cargo package version. The payload path holds no build suffix.
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    /// The grace period before an old version directory is deleted.
+    const VERSION_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+    /// The hash prefix length in the mismatch warning.
+    const HASH_PREFIX_LEN: usize = 12;
+
+    /// Return the payload root under `cache_dir`.
+    fn payload_root(cache_dir: &Path) -> PathBuf {
+        cache_dir.join("cakwe")
+    }
+
+    /// Return the payload directory for `version` under `cache_dir`.
+    fn version_payload_dir(cache_dir: &Path, version: &str) -> PathBuf {
+        payload_root(cache_dir).join(version).join("payload")
+    }
+
+    /// Return the embedded record for `cache`, if the build embedded it.
+    fn record(cache: &str) -> Option<&'static crate::embedded::EmbeddedPayload> {
+        crate::embedded::list()
+            .iter()
+            .find(|embedded| embedded.cache == cache)
+    }
+
+    /// Return the payload directory for `cache` under `cache_dir`.
     ///
-    /// The function extracts the bytes as a real file on the host at a stable path.
+    /// The function writes nothing. The caller extracts the payload with
+    /// [`ensure`] when a command needs it. The function returns `None`
+    /// when the build embedded no payload with that cache name.
+    pub(crate) fn directory(cache: &str, cache_dir: &Path) -> Option<PathBuf> {
+        record(cache)?;
+        Some(version_payload_dir(cache_dir, VERSION))
+    }
+
+    /// Extract the payload for `cache` under `cache_dir` and verify it.
+    ///
+    /// The function returns the payload directory. A file with the wrong
+    /// content warns on standard error and moves to a `.bk` file beside
+    /// it. The function writes the embedded bytes in its place. A build
+    /// with no such payload returns the directory without a write.
     ///
     /// # Errors
     ///
-    /// The function returns [`Error::Io`] when the extraction write fails.
-    pub(crate) fn extract_payload(
-        bytes: &'static [u8],
-        cache: &'static str,
-        file_name: &'static str,
-    ) -> Result<Payload, Error> {
-        let directory = ensure_extracted(cache, file_name, bytes)
-            .map_err(|source| Error::Io { cache, source })?;
-        Ok(Payload { directory })
-    }
-
-    /// One extracted payload.
-    #[derive(Debug)]
-    pub(crate) struct Payload {
-        /// The extracted directory.
-        directory: PathBuf,
-    }
-
-    impl Payload {
-        /// Return the extracted directory.
-        pub(crate) fn directory(&self) -> &Path {
-            &self.directory
-        }
+    /// Returns [`Error::Io`] when a directory or file operation fails.
+    /// Returns [`Error::HashMismatch`] when repeated extraction still
+    /// leaves the wrong content.
+    pub(crate) fn ensure(cache: &'static str, cache_dir: &Path) -> Result<PathBuf, Error> {
+        let Some(record) = record(cache) else {
+            return Ok(version_payload_dir(cache_dir, VERSION));
+        };
+        ensure_record(
+            cache_dir,
+            VERSION,
+            record.cache,
+            record.file_name,
+            record.bytes,
+            record.sha256,
+        )
     }
 
     /// An error from preparing an embedded payload.
@@ -558,7 +596,7 @@ mod runtime {
     pub(crate) enum Error {
         /// The cache directory cannot be created or written.
         #[error(
-            "the {cache} payload cache could not be used: {source}. Check the temp directory permissions."
+            "the {cache} payload cache could not be used: {source}. Check the cache directory permissions."
         )]
         Io {
             /// The cache directory name.
@@ -567,6 +605,18 @@ mod runtime {
             #[source]
             source: std::io::Error,
         },
+        /// The file on disk has the wrong SHA-256.
+        #[error(
+            "the {cache} payload file has the wrong SHA-256. Expected `{expected}`, found `{actual}`. Remove the payload file, or reinstall cakwe."
+        )]
+        HashMismatch {
+            /// The cache directory name.
+            cache: &'static str,
+            /// The expected SHA-256, as lowercase hex.
+            expected: String,
+            /// The actual SHA-256, as lowercase hex.
+            actual: String,
+        },
     }
 
     impl Error {
@@ -574,46 +624,342 @@ mod runtime {
         pub(crate) fn code(&self) -> &str {
             match self {
                 Self::Io { .. } => "cli.io",
+                Self::HashMismatch { .. } => "cli.payload_hash_mismatch",
             }
         }
     }
 
-    /// Extract `bytes` as `file_name` under the temporary `root` directory.
+    /// Extract `bytes` as `file_name` under the version payload directory.
     ///
-    /// The directory is keyed by length and an FNV-1a hash of the bytes, so a
-    /// rebuilt binary with a newer payload extracts beside the old one instead of
-    /// racing it. An existing file of the right length is reused without a
-    /// rewrite: the name is content-addressed, and the consumers only read it.
-    fn ensure_extracted(
-        root: &str,
+    /// The function verifies an existing file against `sha256` on every
+    /// call. A long-lived server therefore pays one streaming hash per
+    /// payload per job. The stronger check replaces the once-per-process
+    /// minimum. A mismatch warns on the logging pipeline, moves the bad
+    /// file to `{file_name}.bk`, and extracts again. The function touches
+    /// the version marker at most once per process and prunes old version
+    /// directories.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when a directory or file operation fails.
+    /// Returns [`Error::HashMismatch`] when repeated extraction still
+    /// leaves the wrong content.
+    pub(super) fn ensure_record(
+        cache_dir: &Path,
+        version: &str,
+        cache: &'static str,
         file_name: &str,
         bytes: &[u8],
-    ) -> Result<PathBuf, std::io::Error> {
-        let dir =
-            std::env::temp_dir()
-                .join(root)
-                .join(format!("{:016x}-{}", fnv1a(bytes), bytes.len()));
-        let target = dir.join(file_name);
-        if std::fs::metadata(&target).is_ok_and(|meta| meta.len() == bytes.len() as u64) {
-            make_executable_best_effort(&target);
-            return Ok(dir);
+        sha256: &str,
+    ) -> Result<PathBuf, Error> {
+        let root = payload_root(cache_dir);
+        let version_dir = root.join(version);
+        let directory = version_dir.join("payload");
+        let target = directory.join(file_name);
+        let map_io = |source: std::io::Error| Error::Io { cache, source };
+        create_private_dir(&root).map_err(map_io)?;
+        create_private_dir(&version_dir).map_err(map_io)?;
+        create_private_dir(&directory).map_err(map_io)?;
+
+        for _attempt in 0..3 {
+            match hash_file(&target) {
+                Ok(Some(actual)) if actual == sha256 => {
+                    return finish_verified(
+                        cache,
+                        &root,
+                        version,
+                        &version_dir,
+                        &directory,
+                        &target,
+                    );
+                }
+                Ok(Some(actual)) => {
+                    warn_mismatch(cache, sha256, &actual, file_name);
+                    quarantine(&target).map_err(map_io)?;
+                }
+                Ok(None) => {}
+                Err(source) => return Err(map_io(source)),
+            }
+            extract_fresh(&directory, &target, bytes).map_err(map_io)?;
         }
 
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!(".tmp-{}-{file_name}", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        match std::fs::rename(&tmp, &target) {
-            Ok(()) => {}
-            Err(_) => {
-                // Another worker extracted the same content first.
-                let _ = std::fs::remove_file(&tmp);
-                if !target.is_file() {
-                    std::fs::write(&target, bytes)?;
+        match hash_file(&target) {
+            Ok(Some(actual)) if actual == sha256 => {
+                finish_verified(cache, &root, version, &version_dir, &directory, &target)
+            }
+            Ok(Some(actual)) => Err(Error::HashMismatch {
+                cache,
+                expected: sha256.to_owned(),
+                actual,
+            }),
+            Ok(None) => Err(Error::Io {
+                cache,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the payload file is missing after extraction",
+                ),
+            }),
+            Err(source) => Err(map_io(source)),
+        }
+    }
+
+    /// Mark one verified payload file ready and return its directory.
+    fn finish_verified(
+        cache: &'static str,
+        root: &Path,
+        version: &str,
+        version_dir: &Path,
+        directory: &Path,
+        target: &Path,
+    ) -> Result<PathBuf, Error> {
+        make_executable_best_effort(target);
+        touch_marker(version_dir).map_err(|source| Error::Io { cache, source })?;
+        prune_versions(root, version, SystemTime::now());
+        Ok(directory.to_path_buf())
+    }
+
+    /// Return the SHA-256 of the file at `path`, as lowercase hex.
+    ///
+    /// The function returns `None` when no file sits at `path`.
+    fn hash_file(path: &Path) -> std::io::Result<Option<String>> {
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let digest =
+                    cakwe_core::Digest::hash_reader(file).map_err(std::io::Error::other)?;
+                Ok(Some(digest.hex().to_owned()))
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(source),
+        }
+    }
+
+    /// Write `bytes` to `target` through a unique temporary file in `directory`.
+    ///
+    /// A concurrent process can publish the same file first. The function
+    /// then drops the temporary file. The caller re-checks the target.
+    fn extract_fresh(directory: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = directory.join(format!(
+            ".tmp-{}-{serial}-{}",
+            std::process::id(),
+            target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("payload")
+        ));
+        std::fs::write(&temporary, bytes)?;
+        match std::fs::rename(&temporary, target) {
+            Ok(()) => Ok(()),
+            Err(source) => {
+                let _ = std::fs::remove_file(&temporary);
+                if target.is_file() {
+                    Ok(())
+                } else {
+                    Err(source)
                 }
             }
         }
-        make_executable_best_effort(&target);
-        Ok(dir)
+    }
+
+    /// Move the bad file at `target` to `{file_name}.bk` in the same directory.
+    fn quarantine(target: &Path) -> std::io::Result<()> {
+        let backup_name = format!(
+            "{}.bk",
+            target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("payload")
+        );
+        let backup = target.with_file_name(backup_name);
+        // Windows rename does not replace an existing file.
+        let _ = std::fs::remove_file(&backup);
+        match std::fs::rename(target, &backup) {
+            Ok(()) => Ok(()),
+            Err(source) if !target.exists() => {
+                let _ = source;
+                Ok(())
+            }
+            Err(source) => Err(source),
+        }
+    }
+
+    /// Emit the warning that the file for `cache` failed its hash check.
+    ///
+    /// The UI layer renders the warning on standard error in client
+    /// mode. The format layer writes the structured event in server
+    /// mode.
+    fn warn_mismatch(cache: &str, expected: &str, actual: &str, file_name: &str) {
+        crate::logging::emit_payload_hash_warning(
+            cache,
+            hash_prefix(expected),
+            hash_prefix(actual),
+            file_name,
+        );
+    }
+
+    /// Return the first `HASH_PREFIX_LEN` characters of `hash`.
+    fn hash_prefix(hash: &str) -> &str {
+        hash.get(..HASH_PREFIX_LEN).unwrap_or(hash)
+    }
+
+    /// Create `path` and each parent. Mark `path` owner-only on Unix.
+    ///
+    /// The caller creates each level in turn. Each call marks its own
+    /// directory.
+    fn create_private_dir(path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+
+    /// Version directories already touched in this process.
+    static TOUCHED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+    /// Create or refresh the `.last-used` marker in `version_dir`.
+    ///
+    /// The function touches each version directory at most once per process.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned touched set must not skip the marker update silently"
+    )]
+    fn touch_marker(version_dir: &Path) -> std::io::Result<()> {
+        let already = TOUCHED.get_or_init(|| Mutex::new(HashSet::new()));
+        {
+            let mut guard = already.lock().expect("payload marker lock poisoned");
+            if !guard.insert(version_dir.to_path_buf()) {
+                return Ok(());
+            }
+        }
+        let marker = version_dir.join(".last-used");
+        let result = (|| -> std::io::Result<()> {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(marker)?;
+            file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()))
+        })();
+        if result.is_err() {
+            // A failed touch must not suppress later touches.
+            let mut guard = already.lock().expect("payload marker lock poisoned");
+            guard.remove(version_dir);
+        }
+        result
+    }
+
+    /// Delete stale sibling version directories under `root`.
+    ///
+    /// The function keeps `current_version` and the sibling with the newest
+    /// marker. The function deletes each other sibling whose marker is older
+    /// than the grace period. Deletion is best-effort. A sibling with no
+    /// marker stays.
+    pub(super) fn prune_versions(root: &Path, current_version: &str, now: SystemTime) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        let mut siblings: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let marker = std::fs::metadata(path.join(".last-used"))
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            siblings.push((path, marker));
+        }
+        let previous = siblings
+            .iter()
+            .filter(|(path, _)| {
+                path.file_name().and_then(|name| name.to_str()) != Some(current_version)
+            })
+            .max_by_key(|(_, marker)| *marker)
+            .map(|(path, _)| path.clone());
+        for (path, marker) in &siblings {
+            if path.file_name().and_then(|name| name.to_str()) == Some(current_version) {
+                continue;
+            }
+            if Some(path) == previous.as_ref() {
+                continue;
+            }
+            let Some(marker) = marker else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(*marker) else {
+                continue;
+            };
+            if age >= VERSION_GRACE {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    /// Check the extracted libkrunfw file before the worker loads it.
+    ///
+    /// The parent puts the payload directory first on the loader search
+    /// path. The function hashes the libkrunfw file in that directory and
+    /// compares it with the embedded constant. A build with no embedded
+    /// libkrunfw, or a start with no loader directory, skips the check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::HashMismatch`] when the file has the wrong content.
+    /// Returns [`Error::Io`] when the file cannot be read.
+    pub(crate) fn check_embedded_libkrunfw() -> Result<(), Error> {
+        let Some(record) = record("cakwe-libkrunfw") else {
+            return Ok(());
+        };
+        let Some(directory) = first_loader_directory() else {
+            return Ok(());
+        };
+        let path = directory.join(record.file_name);
+        let actual = hash_file(&path).map_err(|source| Error::Io {
+            cache: record.cache,
+            source,
+        })?;
+        let Some(actual) = actual else {
+            return Err(Error::Io {
+                cache: record.cache,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the libkrunfw payload file is missing",
+                ),
+            });
+        };
+        if actual == record.sha256 {
+            Ok(())
+        } else {
+            Err(Error::HashMismatch {
+                cache: record.cache,
+                expected: record.sha256.to_owned(),
+                actual,
+            })
+        }
+    }
+
+    /// Return the first directory on the loader search path.
+    ///
+    /// The parent prepends the payload directory on the platform loader
+    /// key: `LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH` on macOS, and
+    /// `PATH` on Windows.
+    fn first_loader_directory() -> Option<PathBuf> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let (key, separator) = ("LD_LIBRARY_PATH", ':');
+        #[cfg(target_os = "macos")]
+        let (key, separator) = ("DYLD_LIBRARY_PATH", ':');
+        #[cfg(windows)]
+        let (key, separator) = ("PATH", ';');
+
+        let value = std::env::var_os(key)?;
+        let text = value.to_str()?;
+        let first = text.split(separator).next()?;
+        (!first.is_empty()).then(|| PathBuf::from(first))
     }
 
     /// Try to mark one extracted payload file executable on Unix hosts.
@@ -639,85 +985,236 @@ mod runtime {
     /// The operating system runs the file by its name.
     #[cfg(not(unix))]
     fn make_executable_best_effort(_path: &Path) {}
-
-    /// FNV-1a offset basis: the hash state before the first byte.
-    const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    /// FNV-1a prime: the multiplier applied after each byte.
-    const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    /// FNV-1a 64-bit hash, enough to key the extraction directory.
-    pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
-        let mut hash = FNV1A_OFFSET_BASIS;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(FNV1A_PRIME);
-        }
-        hash
-    }
-
-    /// The extracted directory for each payload in this CLI process.
-    static DIRECTORIES: OnceLock<BTreeMap<&'static str, PathBuf>> = OnceLock::new();
-
-    /// Extract every embedded payload and record its directory.
-    pub(crate) fn prepare_all() -> Result<(), Error> {
-        let mut directories = BTreeMap::new();
-        for embedded in crate::embedded::list() {
-            let payload = extract_payload(embedded.bytes, embedded.cache, embedded.file_name)?;
-            directories.insert(embedded.cache, payload.directory().to_path_buf());
-        }
-        let _ = DIRECTORIES.set(directories);
-        Ok(())
-    }
-
-    /// Return the extracted directory for `cache`, if the build embedded it.
-    pub(crate) fn directory(cache: &str) -> Option<PathBuf> {
-        DIRECTORIES.get()?.get(cache).cloned()
-    }
 }
 
 #[cfg(cakwe_runtime)]
-pub(crate) use runtime::{directory, prepare_all};
+pub(crate) use runtime::{Error, check_embedded_libkrunfw, directory, ensure};
 
 #[cfg(test)]
 mod tests {
-    use super::runtime::{Error, extract_payload, fnv1a};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
 
-    #[test]
-    fn fnv1a_is_stable() {
-        // FNV-1a of "cakwe" under the standard parameters.
-        assert_eq!(fnv1a(b"cakwe"), 0xd728_893a_8ee3_0692);
+    use super::runtime::{Error, ensure_record, prune_versions};
+
+    /// Return the SHA-256 of `bytes`, as lowercase hex.
+    fn sha256(bytes: &[u8]) -> String {
+        cakwe_core::Digest::hash_bytes(bytes).hex().to_owned()
+    }
+
+    /// Extract `bytes` for `version` under `cache_dir`. Return the payload directory.
+    fn ensure_fake(
+        cache_dir: &Path,
+        version: &str,
+        bytes: &[u8],
+    ) -> Result<std::path::PathBuf, Error> {
+        ensure_record(
+            cache_dir,
+            version,
+            "cakwe-payload-test",
+            "payload.bin",
+            bytes,
+            &sha256(bytes),
+        )
     }
 
     #[test]
-    fn extract_payload_writes_the_named_file() -> Result<(), Box<dyn std::error::Error>> {
-        let payload = extract_payload(b"fake payload", "cakwe-payload-test", "payload.bin")?;
+    fn ensure_extracts_under_the_version_payload_dir() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
 
-        let extracted = std::fs::read(payload.directory().join("payload.bin"))?;
+        let directory = ensure_fake(&cache_dir, "1.2.3", b"fake payload")?;
+
+        assert_eq!(
+            directory,
+            cache_dir.join("cakwe").join("1.2.3").join("payload")
+        );
+        let extracted = std::fs::read(directory.join("payload.bin"))?;
         assert_eq!(
             extracted, b"fake payload",
             "extracted file must hold the embedded bytes"
         );
+        assert!(
+            cache_dir.join("cakwe/1.2.3/.last-used").is_file(),
+            "extraction must create the version marker"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_replaces_a_corrupt_same_length_file() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let directory = ensure_fake(&cache_dir, "1.2.3", b"fake payload")?;
+        let target = directory.join("payload.bin");
+        std::fs::write(&target, b"Fake payload")?;
+
+        let again = ensure_fake(&cache_dir, "1.2.3", b"fake payload")?;
+
+        assert_eq!(again, directory);
+        assert_eq!(std::fs::read(&target)?, b"fake payload");
+        assert_eq!(
+            std::fs::read(directory.join("payload.bin.bk"))?,
+            b"Fake payload",
+            "the bad file must stay as the .bk copy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_keeps_version_directories_side_by_side() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+
+        let first = ensure_fake(&cache_dir, "1.0.0", b"first bytes")?;
+        let second = ensure_fake(&cache_dir, "2.0.0", b"second bytes!")?;
+        // A downgrade reuses its intact old directory.
+        let downgraded = ensure_fake(&cache_dir, "1.0.0", b"first bytes")?;
+
+        assert_eq!(downgraded, first);
+        assert_eq!(std::fs::read(first.join("payload.bin"))?, b"first bytes");
+        assert_eq!(std::fs::read(second.join("payload.bin"))?, b"second bytes!");
+        assert!(
+            !first.join("payload.bin.bk").exists(),
+            "a version change must not warn or quarantine"
+        );
+        Ok(())
+    }
+
+    /// Create one version directory with a marker at `modified`.
+    fn version_dir(root: &Path, version: &str, modified: SystemTime) -> Result<(), std::io::Error> {
+        let directory = root.join(version);
+        std::fs::create_dir_all(&directory)?;
+        let marker = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(directory.join(".last-used"))?;
+        marker.set_times(std::fs::FileTimes::new().set_modified(modified))
+    }
+
+    #[test]
+    fn prune_keeps_current_previous_and_recent_versions() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let versions = root.path().join("cakwe");
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        version_dir(&versions, "2.0.0", now)?;
+        version_dir(&versions, "1.9.0", now - Duration::from_secs(3600))?;
+        version_dir(&versions, "1.8.0", now - 8 * day)?;
+        version_dir(&versions, "1.7.0", now - day)?;
+        // A directory with no marker is not a version directory. It stays.
+        std::fs::create_dir_all(versions.join("other"))?;
+
+        prune_versions(&versions, "2.0.0", now);
+
+        assert!(versions.join("2.0.0").is_dir(), "the current version stays");
+        assert!(
+            versions.join("1.9.0").is_dir(),
+            "the previous version stays"
+        );
+        assert!(!versions.join("1.8.0").exists(), "the stale version goes");
+        assert!(
+            versions.join("1.7.0").is_dir(),
+            "a recent version stays inside the grace period"
+        );
+        assert!(
+            versions.join("other").is_dir(),
+            "an unmarked directory stays"
+        );
+        Ok(())
+    }
+
+    // Two threads share the process statics. Two processes differ only
+    // in the pid term of the temporary file name. The rename plus the
+    // re-hash loop covers the process race by construction.
+    #[test]
+    fn ensure_concurrent_extracts_of_one_payload_both_succeed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let bytes: &[u8] = b"shared payload bytes";
+        let digest = sha256(bytes);
+
+        let results: Vec<Result<std::path::PathBuf, Error>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _index in 0..2 {
+                let cache_dir = &cache_dir;
+                let digest = &digest;
+                handles.push(scope.spawn(move || {
+                    ensure_record(
+                        cache_dir,
+                        "1.2.3",
+                        "cakwe-payload-test",
+                        "payload.bin",
+                        bytes,
+                        digest,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+
+        assert_eq!(results.len(), 2, "both extract threads must finish");
+        for result in &results {
+            let directory = result.as_ref().map_err(|error| error.to_string())?;
+            assert_eq!(
+                std::fs::read(directory.join("payload.bin"))?,
+                bytes,
+                "each extract must leave the embedded bytes"
+            );
+        }
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn extract_payload_marks_the_file_executable() -> Result<(), Box<dyn std::error::Error>> {
+    fn ensure_marks_the_payload_directories_owner_only() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
-        let payload = extract_payload(b"fake payload", "cakwe-payload-test-exec", "payload.bin")?;
-        let mode = std::fs::metadata(payload.directory().join("payload.bin"))?
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let directory = ensure_fake(&cache_dir, "1.2.3", b"fake payload")?;
+        let file_mode = std::fs::metadata(directory.join("payload.bin"))?
             .permissions()
             .mode();
-        assert_ne!(mode & 0o111, 0, "the extracted payload must be executable");
+
+        for path in [
+            cache_dir.join("cakwe"),
+            cache_dir.join("cakwe/1.2.3"),
+            directory,
+        ] {
+            let mode = std::fs::metadata(&path)?.permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "the directory must be owner-only: {path:?}"
+            );
+        }
+        assert_ne!(
+            file_mode & 0o111,
+            0,
+            "the extracted payload must be executable"
+        );
         Ok(())
     }
 
     fn all_runtime_errors() -> Vec<Error> {
-        vec![Error::Io {
-            cache: "cakwe-test",
-            source: std::io::Error::other("test failure"),
-        }]
+        vec![
+            Error::Io {
+                cache: "cakwe-test",
+                source: std::io::Error::other("test failure"),
+            },
+            Error::HashMismatch {
+                cache: "cakwe-test",
+                expected: "0".repeat(64),
+                actual: "1".repeat(64),
+            },
+        ]
     }
 
     #[test]
@@ -731,6 +1228,20 @@ mod tests {
         let errors = all_runtime_errors();
         let codes: std::collections::BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn hash_mismatch_message_states_the_expected_and_actual_hash() {
+        let error = Error::HashMismatch {
+            cache: "cakwe-libkrunfw",
+            expected: "aaaa".to_owned(),
+            actual: "bbbb".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the cakwe-libkrunfw payload file has the wrong SHA-256. Expected `aaaa`, found `bbbb`. Remove the payload file, or reinstall cakwe."
+        );
+        assert_eq!(error.code(), "cli.payload_hash_mismatch");
     }
 
     #[test]

@@ -514,7 +514,7 @@ impl Cli {
     pub(crate) fn qemu_dir(&self) -> Option<PathBuf> {
         self.qemu_dir
             .clone()
-            .or_else(|| crate::payload::directory("cakwe-qemu"))
+            .or_else(|| crate::payload::directory("cakwe-qemu", &self.cache_dir()))
             .or_else(default_qemu_dir)
     }
 
@@ -528,7 +528,7 @@ impl Cli {
         if let Some(path) = std::env::var_os("CAKWE_GVPROXY_BIN") {
             return Some(PathBuf::from(path));
         }
-        if let Some(directory) = crate::payload::directory("cakwe-gvproxy") {
+        if let Some(directory) = crate::payload::directory("cakwe-gvproxy", &self.cache_dir()) {
             return Some(directory.join(gvproxy_file_name()));
         }
         let executable = std::env::current_exe().ok()?;

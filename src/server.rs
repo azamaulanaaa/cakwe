@@ -100,7 +100,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
-    if let Some(directory) = crate::payload::directory("cakwe-libkrunfw") {
+    if let Some(directory) = crate::payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
         builder = builder.library_dir(directory);
     }
     let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
@@ -1017,6 +1017,20 @@ impl CakweService for Service {
                     return Err(fail(error));
                 }
             };
+        if let Err(error) =
+            crate::ensure_job_payloads(&job, self.cakwe.cache_dir(), self.cakwe.network_enabled())
+        {
+            logging::emit_rpc_finished(
+                "run_job",
+                Some(&job_image),
+                Some(&span),
+                started,
+                "error",
+                &error.code(),
+                "",
+            );
+            return Err(fail(error));
+        }
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::RunJobEvent, Status>>(64);
         let cakwe = self.cakwe.clone();

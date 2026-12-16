@@ -363,8 +363,8 @@ fn write_payload_data(
             .map_err(|source| BuildError::CopyToOutDir { source })?;
         let _ = writeln!(
             body,
-            "    EmbeddedPayload {{ cache: \"{}\", file_name: \"{}\", bytes: include_bytes!(\"{}\") }},",
-            payload.cache, payload.file_name, file
+            "    EmbeddedPayload {{ cache: \"{}\", file_name: \"{}\", sha256: \"{}\", bytes: include_bytes!(\"{}\") }},",
+            payload.cache, payload.file_name, payload.sha256, file
         );
     }
     body.push_str("];\n");

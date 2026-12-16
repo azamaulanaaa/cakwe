@@ -75,6 +75,9 @@
 //!   `disk_total_bytes`, `host_disk_count`, `host_total_bytes`,
 //!   `host_delta_present`, and `host_delta_bytes`.
 //! - `export_skipped_warning`: `skipped`.
+//! - `payload_hash_warning`: `payload`, `expected`, `actual`, and
+//!   `file_name`. The client renders the warning line to standard
+//!   error. The caller replaces the bad file with the embedded copy.
 //! - `empty_notice`: `subject` and `text`. The client renders the
 //!   text `[cakwe] subject: text` to standard error. A list command
 //!   emits the event for an empty list. The stats command emits
@@ -674,6 +677,27 @@ pub(crate) fn emit_export_skipped_warning(parent: Option<&Span>, skipped: u64) {
         parent: parent,
         skipped = skipped,
         "export_skipped_warning"
+    );
+}
+
+/// Emit the warning for a payload file with the wrong hash.
+///
+/// The caller replaces the file with the embedded copy. The bad file
+/// stays as a `.bk` copy beside it.
+pub(crate) fn emit_payload_hash_warning(
+    payload: &str,
+    expected: &str,
+    actual: &str,
+    file_name: &str,
+) {
+    tracing::warn!(
+        name: "payload_hash_warning",
+        target: UI_TARGET,
+        payload = %sanitize(payload),
+        expected = %sanitize(expected),
+        actual = %sanitize(actual),
+        file_name = %sanitize(file_name),
+        "payload_hash_warning"
     );
 }
 
@@ -1950,6 +1974,15 @@ where
                      The directory export does not recreate special files."
                 ));
             }
+            "payload_hash_warning" => {
+                self.renderer.print_line(&format!(
+                    "[cakwe] warning: the {} payload file failed its hash check (expected {}, found {}). The embedded copy replaces it. The bad file stays as {}.bk.",
+                    fields.text("payload"),
+                    fields.text("expected"),
+                    fields.text("actual"),
+                    fields.text("file_name")
+                ));
+            }
             _ => self.render_fallback(metadata, &fields),
         }
     }
@@ -1966,10 +1999,11 @@ mod tests {
 
     use super::{
         LogMode, LoggingBuilder, ServerFormat, UiLayer, Verbose, emit_empty_notice, emit_error,
-        emit_export_skipped_warning, emit_job_queued, emit_job_report, emit_progress,
-        emit_rpc_finished, emit_server_shutdown, emit_server_started, emit_step_finished,
-        emit_step_report, emit_step_started, emit_step_stderr_header, emit_step_truncated,
-        resolve_directive, resolve_server_format, server_fmt_layer, server_json_layer,
+        emit_export_skipped_warning, emit_job_queued, emit_job_report, emit_payload_hash_warning,
+        emit_progress, emit_rpc_finished, emit_server_shutdown, emit_server_started,
+        emit_step_finished, emit_step_report, emit_step_started, emit_step_stderr_header,
+        emit_step_truncated, resolve_directive, resolve_server_format, server_fmt_layer,
+        server_json_layer,
     };
     use crate::progress::{Mode, TerminalProgress};
 
@@ -2360,6 +2394,12 @@ mod tests {
             emit_error("cakwe", "cli.missing_image", "the run command has no image");
             emit_error("cakwe-vm", "vm.krun", "the worker stopped");
             emit_export_skipped_warning(None, 3);
+            emit_payload_hash_warning(
+                "cakwe-libkrunfw",
+                "aaaa00000000",
+                "bbbb11111111",
+                "payload.bin",
+            );
         });
         assert_eq!(
             captured_renderer.captured_lines(),
@@ -2367,6 +2407,7 @@ mod tests {
                 "[cakwe] error: cli.missing_image: the run command has no image",
                 "[cakwe] error: vm.krun: the worker stopped",
                 "[cakwe] warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
+                "[cakwe] warning: the cakwe-libkrunfw payload file failed its hash check (expected aaaa00000000, found bbbb11111111). The embedded copy replaces it. The bad file stays as payload.bin.bk.",
             ]
         );
     }

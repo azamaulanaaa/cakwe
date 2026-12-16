@@ -1,7 +1,8 @@
 //! The payloads embedded by the build.
 //!
 //! The build writes `payload_data.rs` as a list of payload names, file names,
-//! and bytes. The list is agnostic: any payload can appear in it.
+//! SHA-256 values, and bytes. The list is agnostic: any payload can appear
+//! in it.
 
 /// One payload embedded in the CLI binary.
 #[derive(Clone, Copy, Debug)]
@@ -10,6 +11,8 @@ pub(crate) struct EmbeddedPayload {
     pub(crate) cache: &'static str,
     /// The file name on disk.
     pub(crate) file_name: &'static str,
+    /// The SHA-256 of the payload bytes, as lowercase hex.
+    pub(crate) sha256: &'static str,
     /// The payload bytes.
     pub(crate) bytes: &'static [u8],
 }

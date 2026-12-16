@@ -27,6 +27,9 @@ pub(crate) enum Error {
     /// The job orchestration returned an error.
     #[error(transparent)]
     Core(#[from] cakwe_core::Error),
+    /// An embedded payload could not be extracted or verified.
+    #[error(transparent)]
+    Payload(#[from] crate::payload::Error),
     /// The run command has no image and no configuration file.
     #[error("the run command has no image. Add an image name after `run`.")]
     MissingImage,
@@ -194,6 +197,7 @@ impl Error {
             Self::Export(error) => error.code(),
             Self::Snapshot(error) => error.code(),
             Self::Core(error) => error.code(),
+            Self::Payload(error) => error.code(),
             Self::MissingImage => "cli.missing_image",
             Self::MissingRunCommand => "cli.missing_run_command",
             Self::ConflictingRunMode => "cli.conflicting_run_mode",
@@ -247,6 +251,11 @@ mod tests {
             ))),
             Error::Format(cakwe_config::FormatError::InvalidPrintWidth(0)),
             Error::Core(cakwe_core::Error::Cancelled),
+            Error::Payload(crate::payload::Error::HashMismatch {
+                cache: "cakwe-test",
+                expected: "0".repeat(64),
+                actual: "1".repeat(64),
+            }),
             Error::Snapshot(cakwe_disk::SnapshotError::InvalidSnapshotDir(
                 std::path::PathBuf::from("missing"),
             )),
@@ -320,9 +329,9 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         let errors = all_errors();
-        // 37 enum variants. `Platform` is sampled twice, once for each
+        // 38 enum variants. `Platform` is sampled twice, once for each
         // platform error shape. The wrap variants carry one sample each.
-        assert_eq!(errors.len(), 38);
+        assert_eq!(errors.len(), 39);
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
