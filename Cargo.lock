@@ -333,6 +333,8 @@ dependencies = [
 name = "cakwe-image"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "cakwe-platform",
  "cakwe-progress",
  "cakwe-store",
@@ -371,6 +373,7 @@ dependencies = [
 name = "cakwe-store"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "futures-util",
  "hex",

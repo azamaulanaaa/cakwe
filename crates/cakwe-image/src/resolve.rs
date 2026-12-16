@@ -190,6 +190,33 @@ impl RegistryClient for Client {
     }
 }
 
+/// Registry client delegation for a shared client handle.
+///
+/// A layer task owns one clone of the handle. The pull seam stays generic
+/// over the client type.
+impl<C: RegistryClient + ?Sized> RegistryClient for std::sync::Arc<C> {
+    fn pull_manifest_raw<'a>(
+        &'a self,
+        reference: &'a Reference,
+        auth: &'a RegistryAuth,
+        accepted_media_types: &'a [&'a str],
+    ) -> ManifestFuture<'a> {
+        (**self).pull_manifest_raw(reference, auth, accepted_media_types)
+    }
+
+    fn pull_blob<'a, W>(
+        &'a self,
+        reference: &'a Reference,
+        layer: &'a OciDescriptor,
+        out: &'a mut W,
+    ) -> BlobFuture<'a>
+    where
+        W: AsyncWrite + Unpin + Send + 'a,
+    {
+        (**self).pull_blob(reference, layer, out)
+    }
+}
+
 /// A resolved image with the raw manifest and config bytes.
 ///
 /// The metadata is the parsed view. The raw bytes are the source of truth for
@@ -210,6 +237,7 @@ pub struct ResolvedImage {
 ///
 /// The resolver owns the HTTP client and the connection pool. Use one resolver
 /// for all images on a cakwe.
+#[derive(Clone)]
 pub struct Resolver {
     client: Client,
 }
@@ -537,6 +565,9 @@ pub(crate) struct FakeRegistryClient {
     manifest_requests: std::sync::RwLock<Vec<String>>,
     blob_requests: std::sync::RwLock<Vec<(String, String)>>,
     fail_manifests: std::sync::atomic::AtomicBool,
+    blob_delay_millis: std::sync::atomic::AtomicU64,
+    blobs_in_flight: std::sync::atomic::AtomicUsize,
+    max_blobs_in_flight: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -553,6 +584,9 @@ impl FakeRegistryClient {
             manifest_requests: std::sync::RwLock::new(Vec::new()),
             blob_requests: std::sync::RwLock::new(Vec::new()),
             fail_manifests: std::sync::atomic::AtomicBool::new(false),
+            blob_delay_millis: std::sync::atomic::AtomicU64::new(0),
+            blobs_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            max_blobs_in_flight: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -589,6 +623,20 @@ impl FakeRegistryClient {
             .read()
             .expect("fake registry blob request lock poisoned")
             .clone()
+    }
+
+    /// Set a delay inside each blob pull. The delay paces overlap.
+    pub(crate) fn set_blob_delay(&self, delay: std::time::Duration) {
+        self.blob_delay_millis.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    /// Return the largest number of blob pulls in flight at one time.
+    pub(crate) fn max_blobs_in_flight(&self) -> usize {
+        self.max_blobs_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Toggle injected manifest failures.
@@ -682,6 +730,18 @@ impl RegistryClient for FakeRegistryClient {
                 .write()
                 .expect("fake registry blob request lock poisoned")
                 .push((reference.to_string(), layer.digest.clone()));
+            let now = self
+                .blobs_in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.max_blobs_in_flight
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            let delay = self
+                .blob_delay_millis
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
             let bytes = {
                 self.blobs
                     .read()
@@ -689,7 +749,7 @@ impl RegistryClient for FakeRegistryClient {
                     .get(&layer.digest)
                     .cloned()
             };
-            match bytes {
+            let outcome = match bytes {
                 None => Err(OciDistributionError::GenericError(Some(format!(
                     "no canned blob for {}",
                     layer.digest
@@ -706,7 +766,10 @@ impl RegistryClient for FakeRegistryClient {
                         }
                     }
                 },
-            }
+            };
+            self.blobs_in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            outcome
         })
     }
 }

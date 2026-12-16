@@ -14,19 +14,50 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::digest::{BUFFER_SIZE, Digest};
 
+/// The default number of parts one writer uploads at one time.
+///
+/// The value matches the `object_store` buffered writer default.
+const DEFAULT_PART_CONCURRENCY: usize = 8;
+
+/// The number of chunks queued for the hash task at one time.
+///
+/// One chunk holds [`BUFFER_SIZE`] bytes. The queue bounds the memory
+/// that waits for a hash.
+const HASH_QUEUE_CAPACITY: usize = 4;
+
 /// A buffered writer for one object.
 ///
 /// The caller writes the object and calls `shutdown` to publish it. The writer
-/// does not verify the digest.
+/// does not verify the digest. A writer dropped without a shutdown or an
+/// abort aborts its upload in the background.
 pub struct Writer {
-    inner: object_store::buffered::BufWriter,
+    inner: Option<object_store::buffered::BufWriter>,
+    shutdown_started: bool,
 }
 
 impl Writer {
     /// Create a buffered writer for one object path.
+    ///
+    /// The writer uploads at most eight parts at one time.
     pub(crate) fn new(objects: Arc<dyn ObjectStore>, path: ObjectPath) -> Self {
+        Self::with_concurrency(objects, path, DEFAULT_PART_CONCURRENCY)
+    }
+
+    /// Create a buffered writer with a part upload bound.
+    ///
+    /// The writer uploads at most `max_concurrency` parts at one time.
+    /// A value of zero clamps to one.
+    pub(crate) fn with_concurrency(
+        objects: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        max_concurrency: usize,
+    ) -> Self {
         Self {
-            inner: object_store::buffered::BufWriter::new(objects, path),
+            inner: Some(
+                object_store::buffered::BufWriter::new(objects, path)
+                    .with_max_concurrency(max_concurrency.max(1)),
+            ),
+            shutdown_started: false,
         }
     }
 
@@ -36,7 +67,10 @@ impl Writer {
     ///
     /// Returns an I/O error when the backend fails to publish the object.
     pub async fn shutdown(mut self) -> std::io::Result<()> {
-        tokio::io::AsyncWriteExt::shutdown(&mut self).await
+        match self.inner.take() {
+            Some(mut inner) => tokio::io::AsyncWriteExt::shutdown(&mut inner).await,
+            None => Ok(()),
+        }
     }
 
     /// Abort the object and consume the writer.
@@ -45,7 +79,32 @@ impl Writer {
     ///
     /// Returns an I/O error when the backend fails to abort the upload.
     pub async fn abort(mut self) -> std::io::Result<()> {
-        self.inner.abort().await.map_err(std::io::Error::other)
+        // An abort after shutdown began would abort a flushed writer.
+        // The flag keeps that call a no-op.
+        if self.shutdown_started {
+            return Ok(());
+        }
+        match self.inner.take() {
+            Some(mut inner) => inner.abort().await.map_err(std::io::Error::other),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // A dropped writer must not leave an active multipart upload.
+        // The abort runs on a spawned task. Without a runtime the
+        // backend lifecycle cleanup owns the upload. A writer whose
+        // shutdown began already flushed. Drop spawns no abort then.
+        if !self.shutdown_started
+            && let Some(mut inner) = self.inner.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = inner.abort().await;
+            });
+        }
     }
 }
 
@@ -55,16 +114,31 @@ impl AsyncWrite for Writer {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        match self.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll_write(cx, buf),
+            None => Poll::Ready(Err(closed_writer_error())),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        match self.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.shutdown_started = true;
+        match self.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
+}
+
+/// Return the error for a write to a consumed writer.
+fn closed_writer_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the writer is closed")
 }
 
 impl std::fmt::Debug for Writer {
@@ -87,6 +161,8 @@ pub enum StreamOperation {
     Close,
     /// A copy through the stream.
     Copy,
+    /// A hash computation on the blocking pool.
+    Hash,
 }
 
 impl std::fmt::Display for StreamOperation {
@@ -97,6 +173,7 @@ impl std::fmt::Display for StreamOperation {
             Self::Flush => "flush",
             Self::Close => "close",
             Self::Copy => "copy",
+            Self::Hash => "hash",
         })
     }
 }
@@ -260,9 +337,10 @@ impl Store {
 
     /// Copy an object into the store.
     ///
-    /// The function verifies the digest while it uploads the object. The
-    /// function publishes the object only when the digest matches. The writer
-    /// uses one PUT for a small object and a multipart upload for a large one.
+    /// The function verifies the digest while it uploads the object. Hashing
+    /// runs on a blocking thread. The function publishes the object only
+    /// when the digest matches. The writer uses one PUT for a small object
+    /// and a multipart upload for a large one.
     /// # Errors
     ///
     /// Returns [`StoreError::DigestMismatch`] when the bytes do not match `digest`.
@@ -274,34 +352,58 @@ impl Store {
         mut reader: impl AsyncRead + Unpin,
     ) -> std::result::Result<(), StoreError> {
         let mut writer = self.writer(digest);
-        let mut hasher = sha2::Sha256::new();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(HASH_QUEUE_CAPACITY);
+        // Hashing runs on a blocking thread. The caller task only copies
+        // bytes. Several pulls therefore hash on several workers.
+        let hashing = tokio::task::spawn_blocking(move || {
+            let mut hasher = sha2::Sha256::new();
+            while let Some(chunk) = receiver.blocking_recv() {
+                hasher.update(&chunk);
+            }
+            Digest::from_sha256(&hasher.finalize().into())
+        });
         let mut buffer = vec![0u8; BUFFER_SIZE];
+        let mut outcome: std::result::Result<(), StoreError> = Ok(());
 
         loop {
             let read = match reader.read(&mut buffer).await {
                 Ok(read) => read,
                 Err(source) => {
-                    let _ = writer.abort().await;
-                    return Err(StoreError::Stream {
+                    outcome = Err(StoreError::Stream {
                         operation: StreamOperation::Read,
                         source,
                     });
+                    break;
                 }
             };
             if read == 0 {
                 break;
             }
-            hasher.update(&buffer[..read]);
+            if sender.send(buffer[..read].to_vec()).await.is_err() {
+                outcome = Err(StoreError::Stream {
+                    operation: StreamOperation::Hash,
+                    source: std::io::Error::other("the hash task stopped"),
+                });
+                break;
+            }
             if let Err(source) = writer.write_all(&buffer[..read]).await {
-                let _ = writer.abort().await;
-                return Err(StoreError::Stream {
+                outcome = Err(StoreError::Stream {
                     operation: StreamOperation::Write,
                     source,
                 });
+                break;
             }
         }
+        drop(sender);
 
-        let actual = Digest::from_sha256(&hasher.finalize().into());
+        let actual = hashing.await.map_err(|error| StoreError::Stream {
+            operation: StreamOperation::Hash,
+            source: std::io::Error::other(error),
+        })?;
+        if let Err(error) = outcome {
+            let _ = writer.abort().await;
+            return Err(error);
+        }
         if actual != *digest {
             let _ = writer.abort().await;
             return Err(StoreError::DigestMismatch {
@@ -348,9 +450,10 @@ impl Store {
 
     /// Copy an object to a writer.
     ///
-    /// The function verifies the digest while it copies. The function writes
-    /// the bytes before it checks the digest, so the caller must discard the
-    /// output when the function returns an error.
+    /// The function verifies the digest while it copies. Hashing runs on a
+    /// blocking thread. The function writes the bytes before it checks the
+    /// digest, so the caller must discard the output when the function
+    /// returns an error.
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] when the object is absent.
@@ -360,38 +463,87 @@ impl Store {
     pub async fn get(
         &self,
         digest: &Digest,
+        writer: impl AsyncWrite + Unpin,
+    ) -> std::result::Result<(), StoreError> {
+        self.get_inner(digest, writer, true).await
+    }
+
+    /// Copy an object to a writer and verify the digest.
+    ///
+    /// Set `offload` to run hashing on a blocking thread. Small-object
+    /// readers keep the hash inline.
+    async fn get_inner(
+        &self,
+        digest: &Digest,
         mut writer: impl AsyncWrite + Unpin,
+        offload: bool,
     ) -> std::result::Result<(), StoreError> {
         let mut reader = self.reader(digest).await?;
-        let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0u8; BUFFER_SIZE];
+        let mut inline = sha2::Sha256::new();
+        let (sender, hashing) = if offload {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(HASH_QUEUE_CAPACITY);
+            let hashing = tokio::task::spawn_blocking(move || {
+                let mut hasher = sha2::Sha256::new();
+                while let Some(chunk) = receiver.blocking_recv() {
+                    hasher.update(&chunk);
+                }
+                Digest::from_sha256(&hasher.finalize().into())
+            });
+            (Some(sender), Some(hashing))
+        } else {
+            (None, None)
+        };
+        let mut outcome: std::result::Result<(), StoreError> = Ok(());
 
         loop {
-            let read = reader
-                .read(&mut buffer)
-                .await
-                .map_err(|source| StoreError::Stream {
-                    operation: StreamOperation::Read,
-                    source,
-                })?;
+            let read = match reader.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(source) => {
+                    outcome = Err(StoreError::Stream {
+                        operation: StreamOperation::Read,
+                        source,
+                    });
+                    break;
+                }
+            };
             if read == 0 {
                 break;
             }
-            hasher.update(&buffer[..read]);
-            writer
-                .write_all(&buffer[..read])
-                .await
-                .map_err(|source| StoreError::Stream {
+            if let Some(sender) = &sender {
+                if sender.send(buffer[..read].to_vec()).await.is_err() {
+                    outcome = Err(StoreError::Stream {
+                        operation: StreamOperation::Hash,
+                        source: std::io::Error::other("the hash task stopped"),
+                    });
+                    break;
+                }
+            } else {
+                inline.update(&buffer[..read]);
+            }
+            if let Err(source) = writer.write_all(&buffer[..read]).await {
+                outcome = Err(StoreError::Stream {
                     operation: StreamOperation::Write,
                     source,
-                })?;
+                });
+                break;
+            }
         }
+        drop(sender);
+
+        let actual = match hashing {
+            Some(hashing) => hashing.await.map_err(|error| StoreError::Stream {
+                operation: StreamOperation::Hash,
+                source: std::io::Error::other(error),
+            })?,
+            None => Digest::from_sha256(&inline.finalize().into()),
+        };
+        outcome?;
         writer.flush().await.map_err(|source| StoreError::Stream {
             operation: StreamOperation::Flush,
             source,
         })?;
 
-        let actual = Digest::from_sha256(&hasher.finalize().into());
         if actual != *digest {
             return Err(StoreError::DigestMismatch {
                 expected: digest.clone(),
@@ -414,7 +566,7 @@ impl Store {
         digest: &Digest,
     ) -> std::result::Result<Option<Vec<u8>>, StoreError> {
         let mut bytes = Vec::new();
-        match self.get(digest, &mut bytes).await {
+        match self.get_inner(digest, &mut bytes, false).await {
             Ok(()) => Ok(Some(bytes)),
             Err(StoreError::NotFound { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -454,6 +606,14 @@ impl Store {
     /// writer does not verify the digest.
     pub fn writer(&self, digest: &Digest) -> Writer {
         Writer::new(self.objects.clone(), content_path(digest))
+    }
+
+    /// Create a buffered writer with a part upload bound.
+    ///
+    /// The writer uploads at most `max_concurrency` parts at one time.
+    /// A value of zero clamps to one.
+    pub fn writer_with_concurrency(&self, digest: &Digest, max_concurrency: usize) -> Writer {
+        Writer::with_concurrency(self.objects.clone(), content_path(digest), max_concurrency)
     }
 
     /// Create a reader for an object.
@@ -649,6 +809,9 @@ impl Store {
     ///
     /// Objects whose names are not valid digests, or whose names are
     /// outside the `blobs/sha256/` prefix, are skipped.
+    ///
+    /// The result holds every content object in memory. Callers keep the
+    /// content set at image scale.
     /// # Errors
     ///
     /// Returns [`StoreError::ObjectStore`] when the backend fails.

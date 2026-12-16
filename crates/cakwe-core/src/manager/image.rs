@@ -1,7 +1,9 @@
 //! Image stage: resolve and pull an image, and keep the local image index.
 
-use cakwe_image::{ImageBuilder, Platform, PulledImage};
-use cakwe_progress::Progress;
+use std::sync::Arc;
+
+use cakwe_image::{ImageBuilder, LayerDedup, Platform, PulledImage};
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +12,16 @@ use crate::resource::{Image, ImageId};
 
 /// The index key prefix for image records.
 const PREFIX: &str = "images.";
+
+/// The shared pull budgets and dedup map for one manager.
+pub(crate) struct PullBudget {
+    /// One permit gates one layer transfer across every pull.
+    pub(crate) downloads: Arc<tokio::sync::Semaphore>,
+    /// One layer transfer holds the builder part count in permits.
+    pub(crate) parts: Arc<tokio::sync::Semaphore>,
+    /// Concurrent pulls download each digest once.
+    pub(crate) dedup: Arc<LayerDedup>,
+}
 
 /// Pull `reference` for `platform`, write its index record, and return the record.
 ///
@@ -22,8 +34,10 @@ pub(crate) async fn pull(
     reference: &str,
     platform: &Platform,
     progress: &Progress,
+    layer_bound: usize,
+    budget: &PullBudget,
 ) -> Result<ImageRecord> {
-    let pulled = resolve(store, reference, platform, progress).await?;
+    let pulled = resolve(store, reference, platform, progress, layer_bound, budget).await?;
     let mut record = ImageRecord::from_pulled(&pulled);
     let existing = read(store, &record.key()).await?;
     carry_base_key(&mut record, existing.as_ref());
@@ -32,17 +46,53 @@ pub(crate) async fn pull(
 }
 
 /// Pull `reference` for `platform` into `store` and return the resolved image.
+///
+/// Progress events queue in a bounded channel. A full queue drops the
+/// event. One forwarder task reports each queued event in order. The
+/// function awaits the forwarder after the pull, so no queued event
+/// outlives the pull result.
 pub(crate) async fn resolve(
     store: &Store,
     reference: &str,
     platform: &Platform,
     progress: &Progress,
+    layer_bound: usize,
+    budget: &PullBudget,
 ) -> Result<PulledImage> {
-    Ok(ImageBuilder::new()
+    let (progress, drained) = bounded_progress(progress);
+    let pulled = ImageBuilder::new()
         .platform(platform.clone())
-        .progress(progress.clone())
+        .progress(progress)
+        .layer_bound(layer_bound)
+        .download_budget(budget.downloads.clone())
+        .part_budget(budget.parts.clone())
+        .parts_per_layer(cakwe_image::DEFAULT_PARTS_PER_LAYER)
+        .layer_dedup(budget.dedup.clone())
         .pull(reference, store.clone())
-        .await?)
+        .await;
+    let _ = drained.await;
+    Ok(pulled?)
+}
+
+/// The number of progress events queued for one pull.
+const PULL_PROGRESS_QUEUE: usize = 64;
+
+/// Wrap `inner` in a bounded delivery queue with a drop policy.
+///
+/// The sink contract stays at the manager sink. Layer tasks never wait
+/// on the sink. A full queue drops the event.
+fn bounded_progress(inner: &Progress) -> (Progress, tokio::task::JoinHandle<()>) {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<ProgressEvent>(PULL_PROGRESS_QUEUE);
+    let inner = inner.clone();
+    let handle = tokio::spawn(async move {
+        while let Some(event) = receiver.recv().await {
+            inner.report(&event);
+        }
+    });
+    let progress = Progress::from_closure(move |event| {
+        let _ = sender.try_send(event.clone());
+    });
+    (progress, handle)
 }
 
 /// Keep the base key when the new pull has the same manifest.
@@ -295,6 +345,37 @@ mod tests {
             size: 42,
             env: vec!["PATH=/usr/bin".to_owned(), "GREETING=hi=there".to_owned()],
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_progress_delivers_queued_events_in_order() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let inner = Progress::from_closure(move |event| {
+            let mut list = captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            list.push(format!("{event:?}"));
+        });
+        let (progress, drained) = bounded_progress(&inner);
+        progress.report(&ProgressEvent::PullStarted {
+            reference: "test".to_owned(),
+        });
+        progress.report(&ProgressEvent::PullStarted {
+            reference: "second".to_owned(),
+        });
+        drop(progress);
+        let _ = drained.await;
+
+        let list = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(list.len(), 2, "both queued events must arrive: {list:?}");
+        assert!(
+            list[0].contains("\"test\""),
+            "events must arrive in order: {list:?}"
+        );
+        Ok(())
     }
 
     #[test]

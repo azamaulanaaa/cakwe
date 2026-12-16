@@ -263,6 +263,7 @@ impl CakweBuilder {
             &host_info,
             Some(Arc::new(pressure_blocks)),
         ));
+        let pull_layer_bound = super::pull_layer_bound(host_info.budget_vcpus);
 
         Ok(Cakwe {
             store,
@@ -278,6 +279,12 @@ impl CakweBuilder {
             host_info,
             admission,
             volume_registry: super::volume_sync::VolumeRegistry::new(),
+            pull_layer_bound,
+            pull_downloads: Arc::new(tokio::sync::Semaphore::new(pull_layer_bound)),
+            pull_parts: Arc::new(tokio::sync::Semaphore::new(
+                pull_layer_bound * cakwe_image::DEFAULT_PARTS_PER_LAYER,
+            )),
+            layer_dedup: Arc::new(cakwe_image::LayerDedup::new()),
         })
     }
 }

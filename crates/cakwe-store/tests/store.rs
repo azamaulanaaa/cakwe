@@ -110,6 +110,63 @@ async fn writes_an_object_with_a_buffered_writer() -> Result<(), Box<dyn std::er
 }
 
 #[tokio::test]
+async fn writes_an_object_with_a_concurrency_bounded_writer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(InMemory::new());
+    // More than the 10 MiB writer capacity, so the writer streams parts.
+    let bytes = vec![b'x'; 11 * 1024 * 1024];
+    let digest = Digest::hash_bytes(&bytes);
+
+    let mut writer = store.writer_with_concurrency(&digest, 2);
+    writer.write_all(&bytes).await?;
+    writer.shutdown().await?;
+
+    let mut output = Vec::new();
+    store.get(&digest, &mut output).await?;
+    assert_eq!(output, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trait_shutdown_then_drop_does_not_abort() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The drop guard must not abort a writer whose trait shutdown
+    // already flushed it. An abort spawn would panic in a detached
+    // task. Count that panic through the panic hook.
+    let panics = Arc::new(AtomicUsize::new(0));
+    let counted = panics.clone();
+    let previous = Arc::new(std::panic::take_hook());
+    let chained = previous.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.to_string().contains("Already shut down") {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        chained(info);
+    }));
+
+    let store = Store::new(InMemory::new());
+    let bytes = b"trait shutdown bytes";
+    let digest = Digest::hash_bytes(bytes);
+    {
+        let mut writer = store.writer(&digest);
+        writer.write_all(bytes).await?;
+        tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let restored = previous.clone();
+    std::panic::set_hook(Box::new(move |info| restored(info)));
+
+    assert_eq!(
+        panics.load(Ordering::SeqCst),
+        0,
+        "drop after trait shutdown must not spawn an abort"
+    );
+    assert_eq!(store.get_bytes(&digest).await?, Some(bytes.to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn reads_an_object_with_a_reader() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::new(InMemory::new());
     let bytes = b"layer bytes";
@@ -275,5 +332,201 @@ async fn concurrent_puts_of_the_same_digest_both_succeed() -> Result<(), Box<dyn
         store.get_bytes(&digest).await?,
         Some(b"same bytes".to_vec())
     );
+    Ok(())
+}
+
+/// Multipart upload counters for one counting store.
+#[derive(Debug, Default)]
+struct CountingStats {
+    uploads_started: std::sync::atomic::AtomicUsize,
+    uploads_completed: std::sync::atomic::AtomicUsize,
+    uploads_aborted: std::sync::atomic::AtomicUsize,
+    active_uploads: std::sync::atomic::AtomicUsize,
+}
+
+/// An in-memory store wrapper that counts multipart uploads.
+#[derive(Debug)]
+struct CountingStore {
+    inner: InMemory,
+    stats: Arc<CountingStats>,
+}
+
+impl std::fmt::Display for CountingStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.inner, formatter)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        use std::sync::atomic::Ordering;
+
+        self.stats.uploads_started.fetch_add(1, Ordering::SeqCst);
+        self.stats.active_uploads.fetch_add(1, Ordering::SeqCst);
+        let upload = self.inner.put_multipart_opts(location, opts).await?;
+        Ok(Box::new(CountingUpload {
+            inner: upload,
+            stats: self.stats.clone(),
+            settled: false,
+        }))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// One multipart upload that settles its counters exactly once.
+struct CountingUpload {
+    inner: Box<dyn object_store::MultipartUpload>,
+    stats: Arc<CountingStats>,
+    settled: bool,
+}
+
+impl CountingUpload {
+    /// Settle the active count on the first terminal call.
+    fn settle(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        if !self.settled {
+            self.settled = true;
+            self.stats.active_uploads.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl std::fmt::Debug for CountingUpload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CountingUpload")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CountingUpload {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::MultipartUpload for CountingUpload {
+    fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
+        self.inner.put_part(data)
+    }
+
+    async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+        use std::sync::atomic::Ordering;
+
+        let result = self.inner.complete().await;
+        self.settle();
+        self.stats.uploads_completed.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let result = self.inner.abort().await;
+        self.settle();
+        self.stats.uploads_aborted.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_started_writer_aborts_its_upload() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering;
+
+    let stats = Arc::new(CountingStats::default());
+    let store = Store::new(CountingStore {
+        inner: InMemory::new(),
+        stats: stats.clone(),
+    });
+    // More than the 10 MiB writer capacity, so the writer streams parts.
+    let bytes = vec![b'x'; 11 * 1024 * 1024];
+    let digest = Digest::hash_bytes(&bytes);
+    {
+        let mut writer = store.writer(&digest);
+        writer.write_all(&bytes).await?;
+        // Drop without a shutdown. The drop guard aborts the upload.
+    }
+
+    // The abort runs on a spawned task. Wait for it to land.
+    for _ in 0..200 {
+        if stats.uploads_aborted.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(stats.uploads_started.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stats.uploads_aborted.load(Ordering::SeqCst),
+        1,
+        "the drop guard must abort the started upload"
+    );
+    assert_eq!(stats.active_uploads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.get_bytes(&digest).await?, None);
     Ok(())
 }

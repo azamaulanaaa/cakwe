@@ -109,6 +109,10 @@ pub struct Cakwe {
     host_info: crate::host::HostInfo,
     admission: Arc<AdmissionScheduler>,
     volume_registry: VolumeRegistry,
+    pull_layer_bound: usize,
+    pull_downloads: Arc<tokio::sync::Semaphore>,
+    pull_parts: Arc<tokio::sync::Semaphore>,
+    layer_dedup: Arc<cakwe_image::LayerDedup>,
 }
 
 impl std::fmt::Debug for Cakwe {
@@ -125,6 +129,7 @@ impl std::fmt::Debug for Cakwe {
             .field("host_info", &self.host_info)
             .field("admission_policy", &self.admission.policy())
             .field("volume_registry", &self.volume_registry)
+            .field("pull_layer_bound", &self.pull_layer_bound)
             .finish_non_exhaustive()
     }
 }
@@ -236,12 +241,27 @@ impl Cakwe {
     /// Returns [`crate::Error`] when a store operation fails.
     pub async fn pull_with(&self, reference: &str, options: PullOptions) -> Result<Image> {
         let platform = options.platform.unwrap_or_else(Platform::guest);
+        let bound = options.layer_bound.unwrap_or(self.pull_layer_bound);
         let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
-        Ok(
-            image::pull(&self.store, reference, &platform, &self.progress)
-                .await?
-                .image(),
+        Ok(image::pull(
+            &self.store,
+            reference,
+            &platform,
+            &self.progress,
+            bound,
+            &self.pull_budget(),
         )
+        .await?
+        .image())
+    }
+
+    /// Return the shared pull budgets and dedup map for one pull.
+    fn pull_budget(&self) -> image::PullBudget {
+        image::PullBudget {
+            downloads: self.pull_downloads.clone(),
+            parts: self.pull_parts.clone(),
+            dedup: self.layer_dedup.clone(),
+        }
     }
 
     /// Return one image from the local index.
@@ -1194,7 +1214,15 @@ impl Cakwe {
                 }
                 let _lock = store_lock::StoreLock::shared(&self.cache_dir).await?;
                 let platform = job.platform.clone().unwrap_or_else(Platform::guest);
-                image::pull(&self.store, &job.image, &platform, &progress).await?
+                image::pull(
+                    &self.store,
+                    &job.image,
+                    &platform,
+                    &progress,
+                    self.pull_layer_bound,
+                    &self.pull_budget(),
+                )
+                .await?
             }
         };
         let prepared = self.prepare_record(&record, &progress).await?;
@@ -1430,6 +1458,24 @@ impl Cakwe {
             Some(error) => Err(error),
             None => Ok((results, job_report)),
         }
+    }
+}
+
+/// The largest host-derived layer bound for one pull.
+const MAX_PULL_LAYERS: usize = 16;
+
+/// Derive the layer bound for one pull from the host CPU budget.
+///
+/// The bound is the budget clamped to one through [`MAX_PULL_LAYERS`].
+/// A missing budget gives the image builder default. The budget comes
+/// from the host probe (effective CPUs minus one). Raw parallelism
+/// alone ignores a cgroup CPU limit.
+fn pull_layer_bound(budget_vcpus: Option<u32>) -> usize {
+    match budget_vcpus {
+        Some(budget) => usize::try_from(budget)
+            .unwrap_or(usize::MAX)
+            .clamp(1, MAX_PULL_LAYERS),
+        None => cakwe_image::DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT,
     }
 }
 
@@ -1687,6 +1733,28 @@ mod tests {
         assert_bounds::<crate::monitoring::VmMonitorSample>();
         assert_send::<VmSession>();
         assert_bounds::<AsyncVmSession>();
+    }
+
+    #[test]
+    fn pull_layer_bound_follows_the_host_budget() {
+        assert_eq!(
+            pull_layer_bound(None),
+            cakwe_image::DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT,
+            "a missing budget gives the builder default"
+        );
+        assert_eq!(pull_layer_bound(Some(0)), 1, "a zero budget clamps to one");
+        assert_eq!(
+            pull_layer_bound(Some(1)),
+            1,
+            "a one-CPU host gets one layer"
+        );
+        assert_eq!(pull_layer_bound(Some(2)), 2);
+        assert_eq!(pull_layer_bound(Some(11)), 11);
+        assert_eq!(
+            pull_layer_bound(Some(99)),
+            MAX_PULL_LAYERS,
+            "a large host stops at the cap"
+        );
     }
 
     /// Build one step report with the given step name.

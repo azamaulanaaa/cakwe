@@ -23,5 +23,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]
+async-trait = "0.1"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }

@@ -15,6 +15,7 @@ use crate::resource::ImageId;
 #[derive(Clone, Debug, Default)]
 pub struct PullOptions {
     pub(crate) platform: Option<Platform>,
+    pub(crate) layer_bound: Option<usize>,
 }
 
 impl PullOptions {
@@ -28,6 +29,16 @@ impl PullOptions {
     /// The last call wins.
     pub fn platform(mut self, platform: Platform) -> Self {
         self.platform = Some(platform);
+        self
+    }
+
+    /// Set the layer download bound for the pull.
+    ///
+    /// The bound caps the layer downloads in flight in this pull. The
+    /// default derives from the host CPU budget. A value of zero clamps
+    /// to one at use. The last call wins.
+    pub fn layer_bound(mut self, bound: usize) -> Self {
+        self.layer_bound = Some(bound);
         self
     }
 }

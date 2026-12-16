@@ -46,7 +46,10 @@ pub(crate) mod metadata;
 pub(crate) mod platform;
 pub(crate) mod resolve;
 
-pub use builder::{ImageBuilder, PullError, PulledImage};
+pub use builder::{
+    DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT, DEFAULT_PARTS_PER_LAYER, ImageBuilder, LayerDedup,
+    PullError, PulledImage,
+};
 pub use cakwe_progress::{Progress, ProgressEvent};
 pub use cakwe_store::{Digest, DigestError, Store, StoreError};
 pub use metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
