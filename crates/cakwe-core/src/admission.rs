@@ -500,6 +500,7 @@ impl AdmissionScheduler {
     ///
     /// The first scan grants a job that fits at once.
     /// Later scans apply the live pressure check.
+    /// The check does not block a grant when no job runs.
     /// The loop polls with a timeout and wakes on a release.
     async fn acquire_wait(
         self: &Arc<Self>,
@@ -573,7 +574,12 @@ impl AdmissionScheduler {
                 }
 
                 if !matches!(step, WaitStep::QueueFull(_)) {
-                    let granted_any = if low_pressure {
+                    // Pressure defers grants only while a job runs.
+                    // An empty scheduler always scans. A waiter that
+                    // arrived during teardown otherwise never grants
+                    // when idle host pressure persists.
+                    let pressure_blocks = low_pressure && state.running_jobs > 0;
+                    let granted_any = if pressure_blocks {
                         false
                     } else {
                         scan(
@@ -961,7 +967,6 @@ pub(crate) fn pressure_blocks(request: &AdmissionRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use super::{
@@ -1510,18 +1515,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn low_pressure_blocks_a_queued_grant_only() -> Result<(), Box<dyn std::error::Error>> {
-        let low = Arc::new(AtomicBool::new(true));
-        let pressure_blocked = Arc::clone(&low);
+    async fn pressure_does_not_block_a_grant_on_an_empty_scheduler()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut policy = AdmissionPolicy::new();
         policy = policy.max_concurrent_jobs(1);
         let scheduler = Arc::new(AdmissionScheduler::from_budgets(
             policy,
             Some(4),
             Some(8192),
-            Some(Arc::new(move |_request| {
-                pressure_blocked.load(Ordering::Relaxed)
-            })),
+            Some(Arc::new(move |_request| true)),
         ));
         let holder = scheduler.acquire(request(1, 1024, &[]), None).await?;
 
@@ -1531,13 +1533,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(scheduler.counts(), (1, 1));
 
+        // The holder ends. Pressure stays high. The waiter still
+        // grants because no job runs.
         drop(holder);
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(scheduler.counts(), (0, 1));
-
-        low.store(false, Ordering::Relaxed);
         let permit = tokio::time::timeout(Duration::from_secs(5), waiter).await???;
         drop(permit);
+        assert_eq!(scheduler.counts(), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pressure_blocks_a_queued_grant_while_a_job_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut policy = AdmissionPolicy::new();
+        policy = policy.max_concurrent_jobs(2);
+        let scheduler = Arc::new(AdmissionScheduler::from_budgets(
+            policy,
+            Some(4),
+            Some(8192),
+            Some(Arc::new(move |_request| true)),
+        ));
+        let first = scheduler.acquire(request(1, 1024, &[]), None).await?;
+        let second = scheduler.acquire(request(1, 1024, &[]), None).await?;
+
+        let waiting = Arc::clone(&scheduler);
+        let waiter =
+            tokio::spawn(async move { waiting.acquire(request(1, 1024, &[]), None).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(scheduler.counts(), (2, 1));
+
+        // One holder ends. Pressure still blocks the queued grant.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(scheduler.counts(), (1, 1));
+
+        // The last holder ends. The grant proceeds despite pressure.
+        drop(second);
+        let permit = tokio::time::timeout(Duration::from_secs(5), waiter).await???;
+        drop(permit);
+        assert_eq!(scheduler.counts(), (0, 0));
         Ok(())
     }
 }
