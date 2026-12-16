@@ -15,7 +15,7 @@ use crate::directory::{
     DX_COUNTLIMIT_BLOCK_OFFSET, DX_COUNTLIMIT_COUNT_OFFSET, DX_ENTRY_BLOCK_OFFSET,
     DX_ENTRY_HASH_OFFSET, DX_ENTRY_SIZE, DX_FAKE_ENTRY_INODE_OFFSET, DX_FAKE_ENTRY_RECLEN_OFFSET,
     DX_HASH_VERSION_OFFSET, DX_INDIRECT_LEVELS_OFFSET, DX_INFO_LENGTH, DX_INFO_LENGTH_OFFSET,
-    DX_NODE_COUNTLIMIT_OFFSET, DX_ROOT_COUNTLIMIT_OFFSET, DirEntry, parse_block,
+    DX_NODE_COUNTLIMIT_OFFSET, DX_ROOT_COUNTLIMIT_OFFSET, DirEntry, DirFileType, parse_block,
 };
 use crate::extent::{
     ExtentField, ExtentHeader, ExtentIndex, ExtentLeaf, HEADER_SIZE, INDEX_SIZE, LEAF_SIZE,
@@ -304,7 +304,10 @@ impl<S: BlockStorage> Reader<S> {
     /// outside this subset, a [`GeometryError`] variant when a group
     /// is outside the image, or [`StorageError::Io`] when a storage
     /// operation fails.
-    /// Indexed directories are validated before the linear scan.
+    /// Indexed directories are validated before the linear scan. An
+    /// inline directory starts with the parent inode number and a
+    /// deleted placeholder entry. The function synthesizes the dot
+    /// entries from the parent number and the inode number.
     /// Returns [`ParseError::UnsupportedHashVersion`] or
     /// [`ParseError::UnsupportedIndirectLevels`] when the indexed
     /// root declares a hash version or level count outside this
@@ -312,6 +315,9 @@ impl<S: BlockStorage> Reader<S> {
     pub fn read_dir(&mut self, number: u32) -> std::result::Result<Vec<DirEntry>, ReadError> {
         let inode = self.read_inode(number)?;
         self.validate_directory(&inode, number)?;
+        if inode.flags() & INODE_FLAG_INLINE_DATA != 0 {
+            return self.read_inline_dir(&inode, number);
+        }
         let block_bytes = u64::from(self.geometry.block_size().bytes());
         let size = inode.size();
         let mut entries = Vec::new();
@@ -326,6 +332,34 @@ impl<S: BlockStorage> Reader<S> {
         Ok(entries)
     }
 
+    /// Read the entries of one inline directory inode.
+    ///
+    /// The inline area starts with the parent inode number. One
+    /// deleted placeholder entry of 24 bytes follows it. The real
+    /// entries follow the placeholder. The function prepends the
+    /// dot entries the format omits.
+    fn read_inline_dir(
+        &self,
+        inode: &Inode,
+        number: u32,
+    ) -> std::result::Result<Vec<DirEntry>, ReadError> {
+        let bytes = self.inline_data_bytes(inode)?;
+        let Some(stored) = bytes.get(4..) else {
+            return Err(ParseError::InvalidLength {
+                expected: 4,
+                actual: bytes.len(),
+            }
+            .into());
+        };
+        let parent = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut entries = vec![
+            DirEntry::new_unchecked(number, DirFileType::Directory, b".".to_vec()),
+            DirEntry::new_unchecked(parent, DirFileType::Directory, b"..".to_vec()),
+        ];
+        entries.extend(parse_block(stored)?);
+        Ok(entries)
+    }
+
     /// Validate one directory inode for reading.
     fn validate_directory(
         &mut self,
@@ -336,7 +370,8 @@ impl<S: BlockStorage> Reader<S> {
             return Err(ReadError::NotDirectory(number));
         }
         let block_bytes = u64::from(self.geometry.block_size().bytes());
-        if !inode.size().is_multiple_of(block_bytes) {
+        if inode.flags() & INODE_FLAG_INLINE_DATA == 0 && !inode.size().is_multiple_of(block_bytes)
+        {
             return Err(ReadError::UnsupportedDirectory(number));
         }
         if inode.flags() & INODE_FLAG_INDEX != 0 {
@@ -552,7 +587,8 @@ impl<S: BlockStorage> Reader<S> {
     ///
     /// Returns the same errors as [`Reader::read_dir`]. Each
     /// directory block is scanned in turn. The scan stops at the
-    /// first matching entry and does not collect every entry.
+    /// first matching entry. An inline directory is parsed as one
+    /// block before the scan.
     pub fn lookup(
         &mut self,
         directory: u32,
@@ -560,6 +596,14 @@ impl<S: BlockStorage> Reader<S> {
     ) -> std::result::Result<Option<u32>, ReadError> {
         let inode = self.read_inode(directory)?;
         self.validate_directory(&inode, directory)?;
+        if inode.flags() & INODE_FLAG_INLINE_DATA != 0 {
+            for entry in self.read_inline_dir(&inode, directory)? {
+                if entry.name() == name {
+                    return Ok(Some(entry.inode()));
+                }
+            }
+            return Ok(None);
+        }
         let block_bytes = u64::from(self.geometry.block_size().bytes());
         let mut block = vec![0_u8; self.geometry.block_size().bytes() as usize];
         for logical in 0..inode.size() / block_bytes {
@@ -1088,6 +1132,131 @@ mod tests {
         assert_eq!(reader.read_file(12, 55, &mut cross)?, 10);
         assert!(cross[..5].iter().all(|byte| *byte == b'a'));
         assert!(cross[5..].iter().all(|byte| *byte == b'b'));
+        Ok(())
+    }
+
+    /// Build one inline directory inode with parent 2 and a `bin`
+    /// entry.
+    ///
+    /// The inline area starts with the parent number and a deleted
+    /// placeholder entry of 24 bytes. The `bin` entry follows at
+    /// byte 28.
+    fn inline_dir_inode(geometry: &Geometry) -> TestResult<Inode> {
+        let mut inode = Inode::new(geometry.inode_size());
+        inode.set_mode(0x4000 | 0o755);
+        inode.set_links_count(2);
+        inode.set_flags(INODE_FLAG_INLINE_DATA);
+        inode.set_size(40);
+        let block = inode.block_mut();
+        block[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        block[8..10].copy_from_slice(&24_u16.to_le_bytes());
+        block[28..32].copy_from_slice(&13_u32.to_le_bytes());
+        block[32..34].copy_from_slice(&12_u16.to_le_bytes());
+        block[34] = 3;
+        block[35] = 1;
+        block[36] = b'b';
+        block[37] = b'i';
+        block[38] = b'n';
+        Ok(inode)
+    }
+
+    #[test]
+    fn an_inline_directory_lists_its_entries() -> TestResult<()> {
+        let (mut storage, geometry) = formatted_storage(128 * 1024 * 1024)?;
+        let inode = inline_dir_inode(&geometry)?;
+        patch_inode(&mut storage, &geometry, 12, &inode)?;
+
+        let mut reader = Reader::open(storage)?;
+        let entries = reader.read_dir(12)?;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name(), b".");
+        assert_eq!(entries[0].inode(), 12);
+        assert_eq!(entries[1].name(), b"..");
+        assert_eq!(entries[1].inode(), 2);
+        assert_eq!(entries[2].name(), b"bin");
+        assert_eq!(entries[2].inode(), 13);
+        assert_eq!(reader.lookup(12, b".")?, Some(12));
+        assert_eq!(reader.lookup(12, b"..")?, Some(2));
+        assert_eq!(reader.lookup(12, b"bin")?, Some(13));
+        assert_eq!(reader.lookup(12, b"missing")?, None);
+        Ok(())
+    }
+
+    /// Build one inline directory inode past the block field.
+    ///
+    /// The inline area takes 76 bytes: the parent number, the
+    /// deleted placeholder, and three entries. The block field
+    /// holds the first 60 bytes. The `system.data` value holds the
+    /// rest. One entry name straddles the boundary.
+    fn inline_wide_dir_inode(geometry: &Geometry) -> TestResult<Inode> {
+        let mut entries = [0_u8; 76];
+        // Parent inode 2, then a deleted placeholder entry of 24
+        // bytes (inode zero, record length 24, empty name).
+        entries[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        entries[8..10].copy_from_slice(&24_u16.to_le_bytes());
+        // "bin" inode 13, type 1 (regular file), record 12.
+        entries[28..32].copy_from_slice(&13_u32.to_le_bytes());
+        entries[32..34].copy_from_slice(&12_u16.to_le_bytes());
+        entries[34] = 3;
+        entries[35] = 1;
+        entries[36] = b'b';
+        entries[37] = b'i';
+        entries[38] = b'n';
+        // "longer-name-here" inode 15, type 1, record 24. The name
+        // starts at byte 48 and straddles the block field boundary
+        // at byte 60.
+        entries[40..44].copy_from_slice(&15_u32.to_le_bytes());
+        entries[44..46].copy_from_slice(&24_u16.to_le_bytes());
+        entries[46] = 16;
+        entries[47] = 1;
+        entries[48..64].copy_from_slice(b"longer-name-here");
+        // "docs" inode 14, type 2 (directory), record 12.
+        entries[64..68].copy_from_slice(&14_u32.to_le_bytes());
+        entries[68..70].copy_from_slice(&12_u16.to_le_bytes());
+        entries[70] = 4;
+        entries[71] = 2;
+        entries[72] = b'd';
+        entries[73] = b'o';
+        entries[74] = b'c';
+        entries[75] = b's';
+
+        let mut inode = Inode::new(geometry.inode_size());
+        inode.set_mode(0x4000 | 0o755);
+        inode.set_links_count(3);
+        inode.set_flags(INODE_FLAG_INLINE_DATA);
+        inode.set_size(76);
+        inode.block_mut().copy_from_slice(&entries[..60]);
+        let mut bytes = inode.as_bytes().to_vec();
+        bytes[160..164].copy_from_slice(&0xEA02_0000_u32.to_le_bytes());
+        bytes[164] = 4;
+        bytes[165] = 7;
+        bytes[166..168].copy_from_slice(&52_u16.to_le_bytes());
+        bytes[172..176].copy_from_slice(&16_u32.to_le_bytes());
+        bytes[180..184].copy_from_slice(b"data");
+        bytes[216..232].copy_from_slice(&entries[60..76]);
+        Ok(Inode::from_bytes(&bytes)?)
+    }
+
+    #[test]
+    fn an_inline_directory_past_one_block_lists_its_entries() -> TestResult<()> {
+        let (mut storage, geometry) = formatted_storage(128 * 1024 * 1024)?;
+        let inode = inline_wide_dir_inode(&geometry)?;
+        patch_inode(&mut storage, &geometry, 12, &inode)?;
+
+        let mut reader = Reader::open(storage)?;
+        let entries = reader.read_dir(12)?;
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].name(), b".");
+        assert_eq!(entries[0].inode(), 12);
+        assert_eq!(entries[1].name(), b"..");
+        assert_eq!(entries[1].inode(), 2);
+        assert_eq!(entries[3].name(), b"longer-name-here");
+        assert_eq!(entries[3].inode(), 15);
+        assert_eq!(reader.lookup(12, b".")?, Some(12));
+        assert_eq!(reader.lookup(12, b"..")?, Some(2));
+        assert_eq!(reader.lookup(12, b"longer-name-here")?, Some(15));
+        assert_eq!(reader.lookup(12, b"docs")?, Some(14));
+        assert_eq!(reader.lookup(12, b"missing")?, None);
         Ok(())
     }
 
