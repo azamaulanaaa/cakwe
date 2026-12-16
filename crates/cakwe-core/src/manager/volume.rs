@@ -189,7 +189,7 @@ pub(crate) async fn attach(
         let mut cache = DiskCache::new(store.clone(), name.as_str()).progress(progress.clone());
         cache = cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
-        let size = ensure_local_copy(&cache, &stable, &resume).await?;
+        let (size, _) = ensure_local_copy(&cache, &stable, name, &resume, true).await?;
         if let Some(wanted) = request.size
             && size != wanted
         {
@@ -232,27 +232,40 @@ pub(crate) fn stable_path(cache_dir: &Path, name: &VolumeName) -> PathBuf {
 ///
 /// A cold snapshot with a matching hash keeps the copy. A dirty
 /// snapshot with a present copy keeps the copy. Any other state
-/// loads or creates the copy from the store. The function returns
-/// the virtual size of the copy.
+/// loads the copy from the store.
+///
+/// With `create_missing`, the function also creates a new volume
+/// when the store has no copy. Without it, the function errors when
+/// the store has no copy either. The function returns the virtual
+/// size of the copy and `true` when the copy loaded or created
+/// during the call.
+///
 /// # Errors
 ///
+/// Returns [`crate::Error`] with a missing volume when the store
+/// has no copy and `create_missing` is `false`.
 /// Returns [`crate::Error`] when a disk operation fails.
 /// Returns [`crate::Error`] when a file operation fails.
-async fn ensure_local_copy(
+pub(crate) async fn ensure_local_copy(
     cache: &DiskCache,
     stable: &Path,
+    name: &VolumeName,
     resume: &Option<VolumeSnapshot>,
-) -> Result<u64> {
+    create_missing: bool,
+) -> Result<(u64, bool)> {
     if let Some(VolumeSnapshot::Cold { digest }) = resume
         && cold_copy_matches(stable, digest).await
     {
-        return Ok(cakwe_disk::qcow2_size(stable)?);
+        return Ok((cakwe_disk::qcow2_size(stable)?, false));
     }
     if matches!(resume, Some(VolumeSnapshot::Dirty)) && stable.is_file() {
-        return Ok(cakwe_disk::qcow2_size(stable)?);
+        return Ok((cakwe_disk::qcow2_size(stable)?, false));
+    }
+    if !create_missing && !cache.exists().await? {
+        return Err(Error::Resource(ResourceError::VolumeNotFound(name.clone())));
     }
     let disk = cache.materialize(stable).await?;
-    Ok(disk.size())
+    Ok((disk.size(), true))
 }
 
 /// Return `true` when the stable copy hashes to `digest`.

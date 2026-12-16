@@ -4,8 +4,8 @@
 //! finished job hands the copy and the volume lock to a background
 //! sync task. The task compresses the copy and uploads it to the
 //! store. The registry tracks each volume as hot, syncing, cold, or
-//! dirty. A new attach cancels a running sync and uses the local
-//! copy. A cold attach verifies the local copy by digest before use.
+//! dirty. Attach, export, and remove each cancel a running sync
+//! first. A cold attach verifies the local copy by digest before use.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -125,6 +125,15 @@ impl VolumeRegistry {
     /// Mark `name` as attached to a running session.
     pub(crate) fn mark_hot(&self, name: &VolumeName) {
         self.lock_states().insert(name.clone(), VolumeState::Hot);
+    }
+
+    /// Mark `name` dirty. The local copy is the newest truth.
+    ///
+    /// Export calls the function after it loads the copy from the
+    /// store into the stable path. The function replaces any
+    /// existing state of `name`.
+    pub(crate) fn mark_dirty(&self, name: &VolumeName) {
+        self.lock_states().insert(name.clone(), VolumeState::Dirty);
     }
 
     /// Restore the state of `name` after a session that does not save.
