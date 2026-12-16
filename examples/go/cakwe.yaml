@@ -1,0 +1,73 @@
+# Build and run the Go example inside a guest.
+#
+# The job copies this directory to /work in the guest. It installs Go
+# with apk. It checks formatting and vet, runs the tests, builds the
+# program, writes the docs, and runs it. Steps mount two named volumes.
+# `go-cache` holds the Go build, module, and path caches. `go-out` holds
+# the build output, ready to export after the job. The build step mounts
+# both volumes with `fresh: true`.
+#
+# Run from the repository root:
+#
+#   cakwe run --file examples/go/cakwe.yaml
+version: "1"
+image: alpine:3.22
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  GOCACHE: "/go-cache/build"
+  GOMODCACHE: "/go-cache/mod"
+  GOPATH: "/go-cache/gopath"
+# One CPU is plenty for this example.
+resources:
+  vcpus: 1
+data:
+  - dir: .
+    path: /work
+steps:
+  - name: install-go
+    cmd: ["apk", "add", "--no-cache", "go"]
+  - name: version
+    cmd: ["go", "version"]
+  - name: fmt
+    run: files=$(gofmt -l .) || exit 1; test -z "$files" || { echo "gofmt needed for:" >&2; echo "$files" >&2; exit 1; }
+  - name: vet
+    cmd: ["go", "vet", "./..."]
+    volumes:
+      - name: go-cache
+        path: /go-cache
+        size: 1GiB
+  - name: test
+    cmd: ["go", "test", "./..."]
+    timeout: "300s"
+    volumes:
+      - name: go-cache
+        path: /go-cache
+        size: 1GiB
+  - name: build
+    cmd: ["go", "build", "-trimpath", "-o", "/work/go-out/bin/cakwe-go-example", "."]
+    volumes:
+      - name: go-cache
+        path: /go-cache
+        size: 1GiB
+        fresh: true
+      - name: go-out
+        path: /work/go-out
+        size: 128MiB
+        fresh: true
+  - name: docs
+    run: mkdir -p /work/go-out/docs && go doc -all . > /work/go-out/docs/main.txt && go doc -all ./greeting > /work/go-out/docs/greeting.txt && ls /work/go-out/docs
+    volumes:
+      - name: go-cache
+        path: /go-cache
+        size: 1GiB
+      - name: go-out
+        path: /work/go-out
+        size: 128MiB
+  - name: run
+    cmd: ["/work/go-out/bin/cakwe-go-example"]
+    volumes:
+      - name: go-out
+        path: /work/go-out
+        size: 128MiB
