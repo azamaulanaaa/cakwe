@@ -3,7 +3,7 @@
 //! [`Cakwe`] owns the host resources: the object store, the base-disk
 //! cache, the durable volumes, and the booted VMs. It
 //! exposes the resource lifecycle (`pull`, `image`, `images`, `stats`,
-//! `remove_image`, `prune`, `volumes`, `volume`, `create_volume`,
+//! `remove_image`, `remove_all_images`, `volumes`, `volume`, `create_volume`,
 //! `remove_volume`, `export_volume`, `boot`) and two recipes,
 //! [`Cakwe::run`] and [`Cakwe::run_image`], that compose them.
 //!
@@ -11,7 +11,7 @@
 //! module. The cache layout, the base key, and the VM wiring are therefore not
 //! part of the API.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,8 @@ use crate::job::{
 };
 use crate::monitoring::StepReport;
 use crate::resource::{
-    BaseDisk, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, Volume, VolumeName,
+    BaseDisk, ExportedVolume, Image, ImageId, ObjectSweep, RemovedImages, Stats, VmId, Volume,
+    VolumeName,
 };
 
 mod agent;
@@ -296,12 +297,16 @@ impl Cakwe {
         })
     }
 
-    /// Remove an image and its base disk.
+    /// Remove an image, its base disk, and the store objects it leaves behind.
     ///
-    /// The function removes the index records and, when no other reference uses
-    /// the same manifest digest, the prepared base disk. Layers and manifests
-    /// stay in the store because another image may share them. Call
-    /// [`Cakwe::prune`] to remove orphaned base disks.
+    /// The function removes the index records for `id` and, when no other
+    /// record uses the same manifest digest, the prepared base disk. The
+    /// function then sweeps the store. The sweep removes every content
+    /// object that no remaining indexed image reaches. An object that
+    /// another indexed image reaches stays in the store.
+    ///
+    /// The sweep does not run while a pull holds the store lock. The
+    /// function returns [`ObjectSweep::Skipped`] in that case.
     ///
     /// Do not remove an image while a session booted from it is running: the
     /// running overlay may still read the base disk.
@@ -310,8 +315,62 @@ impl Cakwe {
     /// Returns [`crate::Error`] when the id is not indexed.
     /// Returns [`crate::Error`] when a store operation fails.
     /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a stored manifest is not valid.
     /// Returns [`crate::Error`] when a file operation fails.
-    pub async fn remove_image(&self, id: &ImageId) -> Result<()> {
+    pub async fn remove_image(&self, id: &ImageId) -> Result<ObjectSweep> {
+        let records = self.remove_image_record(id).await?;
+        self.sweep_objects(&records).await
+    }
+
+    /// Remove every indexed image and sweep the store once.
+    ///
+    /// The function removes each distinct image id in index order. An id
+    /// that is not indexed at removal time is skipped and reported. One
+    /// sweep runs after all removals. The sweep does not run while a pull
+    /// holds the store lock.
+    ///
+    /// Do not remove images while a session from one of them is running.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] when a store operation fails.
+    /// Returns [`crate::Error`] when an image record is not valid.
+    /// Returns [`crate::Error`] when a stored manifest is not valid.
+    /// Returns [`crate::Error`] when a file operation fails.
+    pub async fn remove_all_images(&self) -> Result<RemovedImages> {
+        let records = image::list(&self.store).await?;
+        let mut ids: Vec<ImageId> = Vec::new();
+        for record in &records {
+            let id = record.id();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        for id in &ids {
+            match self.remove_image_record(id).await {
+                Ok(_) => removed.push(id.clone()),
+                Err(Error::Resource(ResourceError::ImageNotFound(_))) => {
+                    skipped.push(id.clone());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let records = image::list(&self.store).await?;
+        let sweep = self.sweep_objects(&records).await?;
+        Ok(RemovedImages {
+            removed,
+            skipped,
+            sweep,
+        })
+    }
+
+    /// Remove the records and the base disk for `id`, without a sweep.
+    ///
+    /// The function returns the records that stay indexed.
+    async fn remove_image_record(&self, id: &ImageId) -> Result<Vec<ImageRecord>> {
         let record = image::load(&self.store, id).await?;
         let key = self.record_base_key(&record);
         if !image::remove(&self.store, id).await? {
@@ -319,44 +378,29 @@ impl Cakwe {
         }
 
         // Another reference may still point at the same digest.
-        let shared = image::list(&self.store)
-            .await?
-            .iter()
-            .any(|record| record.id() == *id);
+        let records = image::list(&self.store).await?;
+        let shared = records.iter().any(|record| record.id() == *id);
         if !shared && let Some(key) = key {
             cache::remove_base(&self.cache_dir.join("bases"), &key).await?;
         }
-
-        Ok(())
+        Ok(records)
     }
 
-    /// Remove the base disks and content objects that no indexed image needs.
+    /// Sweep the content objects that no record in `records` reaches.
     ///
-    /// The function removes only finished base disks in the cache directory
-    /// whose manifest digest is not in the index, so an in-flight build, a
-    /// crashed build, and unrelated files stay. It then removes every content
-    /// object that no indexed image reaches. It keeps the named objects: the
-    /// image records and the volumes.
-    ///
-    /// Do not remove an image and then prune while a session from that image is
-    /// running: a running overlay may still read its backing file. The function
-    /// skips the store sweep when a pull holds the store lock.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error`] when a store operation fails.
-    /// Returns [`crate::Error`] when an image record is not valid.
-    /// Returns [`crate::Error`] when a stored manifest is not valid.
-    /// Returns [`crate::Error`] when a file operation fails.
-    pub async fn prune(&self) -> Result<Pruned> {
-        let records = image::list(&self.store).await?;
-        let mut pruned = self.prune_bases(&records).await?;
-        let (objects, object_bytes) = match store_lock::StoreLock::try_exclusive(&self.cache_dir)? {
-            Some(_lock) => store_objects::remove_unreachable(&self.store, &records).await?,
-            None => (0, 0),
-        };
-        pruned.objects = objects;
-        pruned.object_bytes = object_bytes;
-        Ok(pruned)
+    /// The sweep does not run while a pull holds the store lock.
+    async fn sweep_objects(&self, records: &[ImageRecord]) -> Result<ObjectSweep> {
+        match store_lock::StoreLock::try_exclusive(&self.cache_dir)? {
+            Some(_lock) => {
+                let (objects, object_bytes) =
+                    store_objects::remove_unreachable(&self.store, records).await?;
+                Ok(ObjectSweep::Completed {
+                    objects,
+                    object_bytes,
+                })
+            }
+            None => Ok(ObjectSweep::Skipped),
+        }
     }
 
     /// Return every prepared base disk, ordered by key.
@@ -415,33 +459,6 @@ impl Cakwe {
             return Err(Error::Resource(ResourceError::BaseDiskNotFound(key)));
         }
         cache::remove_base(&bases, &key).await
-    }
-
-    /// Remove the prepared base disks that no indexed image needs.
-    ///
-    /// The function keeps an in-flight build and a crashed build, because
-    /// only a finished `.qcow2` file counts.
-    ///
-    /// Do not remove an image and then prune while a session from that image
-    /// is running: a running overlay may still read its backing file.
-    /// # Errors
-    ///
-    /// Returns [`crate::Error`] when a store operation fails.
-    /// Returns [`crate::Error`] when an image record is not valid.
-    /// Returns [`crate::Error`] when a file operation fails.
-    pub async fn prune_base_disks(&self) -> Result<Pruned> {
-        let records = image::list(&self.store).await?;
-        self.prune_bases(&records).await
-    }
-
-    /// Remove the base disks that no record in `records` needs.
-    async fn prune_bases(&self, records: &[ImageRecord]) -> Result<Pruned> {
-        let bases = self.cache_dir.join("bases");
-        let keep = records
-            .iter()
-            .filter_map(|record| self.record_base_key(record))
-            .collect::<HashSet<_>>();
-        cache::prune(&bases, &keep).await
     }
 
     /// Return every volume, ordered by name.
@@ -2542,44 +2559,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prune_removes_a_base_without_an_index_record() -> Result<()> {
+    async fn remove_image_sweeps_objects_no_image_reaches() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = CakweBuilder::new().build(
             StoreSource::Directory(root.path().join("objects")),
             root.path().join("cache"),
         )?;
-        let bases = manager.cache_dir().join("bases");
-        std::fs::create_dir_all(&bases)?;
-        let base = bases.join(format!("{}.qcow2", "a".repeat(64)));
-        std::fs::write(&base, b"disk")?;
-        let orphan = cakwe_store::Digest::hash_bytes(b"orphan");
+        let shared = cakwe_store::Digest::hash_bytes(b"shared");
+        let only_a = cakwe_store::Digest::hash_bytes(b"only-a");
+        let manifest_a_bytes =
+            format!(r#"{{"layers":[{{"digest":"{shared}"}},{{"digest":"{only_a}"}}]}}"#)
+                .into_bytes();
+        let manifest_b_bytes = format!(r#"{{"layers":[{{"digest":"{shared}"}}]}}"#).into_bytes();
+        let manifest_a = cakwe_store::Digest::hash_bytes(&manifest_a_bytes);
+        let manifest_b = cakwe_store::Digest::hash_bytes(&manifest_b_bytes);
         manager
             .store()
-            .put_bytes(&orphan, b"orphan")
+            .put_bytes(&manifest_a, &manifest_a_bytes)
+            .await
+            .map_err(Error::from)?;
+        manager
+            .store()
+            .put_bytes(&manifest_b, &manifest_b_bytes)
+            .await
+            .map_err(Error::from)?;
+        manager
+            .store()
+            .put_bytes(&shared, b"shared")
+            .await
+            .map_err(Error::from)?;
+        manager
+            .store()
+            .put_bytes(&only_a, b"only-a")
             .await
             .map_err(Error::from)?;
 
-        assert_eq!(manager.stats().await?.base_disks, 1);
-        let disks = manager.base_disks().await?;
-        assert_eq!(disks.len(), 1);
-        assert_eq!(disks[0].key, "a".repeat(64));
-        assert_eq!(disks[0].reference, None);
-        assert_eq!(disks[0].stored_bytes, 4);
+        let record_a = image::ImageRecord {
+            reference: "test:a".to_owned(),
+            platform: Platform::linux_amd64(),
+            base_key: None,
+            manifest: manifest_a.clone(),
+            layers: vec![shared.clone(), only_a.clone()],
+            size: 0,
+            env: Vec::new(),
+        };
+        let record_b = image::ImageRecord {
+            reference: "test:b".to_owned(),
+            platform: Platform::linux_amd64(),
+            base_key: None,
+            manifest: manifest_b.clone(),
+            layers: vec![shared.clone()],
+            size: 0,
+            env: Vec::new(),
+        };
+        image::save(manager.store(), &record_a).await?;
+        image::save(manager.store(), &record_b).await?;
 
-        let pruned = manager.prune().await?;
-        assert_eq!(pruned.base_disks, 1);
-        assert_eq!(pruned.base_bytes, 4);
-        assert_eq!(pruned.objects, 1);
-        assert_eq!(pruned.object_bytes, 6);
-        assert!(!base.exists());
-        assert!(!manager.store().has(&orphan).await?);
-        assert_eq!(manager.stats().await?.base_disks, 0);
-        assert!(manager.base_disks().await?.is_empty());
+        let sweep = manager.remove_image(&record_a.id()).await?;
+
+        let manifest_a_bytes = u64::try_from(manifest_a_bytes.len()).unwrap_or(u64::MAX);
+        assert_eq!(
+            sweep,
+            ObjectSweep::Completed {
+                objects: 2,
+                object_bytes: manifest_a_bytes + 6,
+            }
+        );
+        assert!(
+            manager.store().has(&shared).await?,
+            "the shared layer stays"
+        );
+        assert!(manager.store().has(&manifest_b).await?);
+        assert!(!manager.store().has(&only_a).await?);
+        assert!(!manager.store().has(&manifest_a).await?);
+        assert_eq!(manager.images().await?.len(), 1);
         Ok(())
     }
 
     #[tokio::test]
-    async fn prune_skips_the_store_sweep_while_a_pull_runs() -> Result<()> {
+    async fn remove_image_skips_the_sweep_while_a_pull_runs() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = CakweBuilder::new().build(
             StoreSource::Directory(root.path().join("objects")),
@@ -2591,17 +2649,68 @@ mod tests {
             .put_bytes(&orphan, b"orphan")
             .await
             .map_err(Error::from)?;
+        let record = image::ImageRecord {
+            reference: "test:image".to_owned(),
+            platform: Platform::linux_amd64(),
+            base_key: None,
+            manifest: cakwe_store::Digest::hash_bytes(b"manifest"),
+            layers: Vec::new(),
+            size: 0,
+            env: Vec::new(),
+        };
+        image::save(manager.store(), &record).await?;
 
         let pull = store_lock::StoreLock::shared(manager.cache_dir()).await?;
-        let held = manager.prune().await?;
-        assert_eq!(held.objects, 0, "the sweep must wait for the pull");
+        let sweep = manager.remove_image(&record.id()).await?;
+        assert_eq!(
+            sweep,
+            ObjectSweep::Skipped,
+            "the sweep must wait for the pull"
+        );
         assert!(manager.store().has(&orphan).await?);
+        assert!(manager.images().await?.is_empty());
 
         drop(pull);
-        let pruned = manager.prune().await?;
-        assert_eq!(pruned.objects, 1);
-        assert_eq!(pruned.object_bytes, 6);
+        let removed = manager.remove_all_images().await?;
+        assert!(removed.removed.is_empty());
+        assert!(removed.skipped.is_empty());
+        assert_eq!(
+            removed.sweep,
+            ObjectSweep::Completed {
+                objects: 1,
+                object_bytes: 6,
+            }
+        );
         assert!(!manager.store().has(&orphan).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_all_images_removes_every_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        for reference in ["test:a", "test:b"] {
+            let record = image::ImageRecord {
+                reference: reference.to_owned(),
+                platform: Platform::linux_amd64(),
+                base_key: None,
+                manifest: cakwe_store::Digest::hash_bytes(reference.as_bytes()),
+                layers: Vec::new(),
+                size: 0,
+                env: Vec::new(),
+            };
+            image::save(manager.store(), &record).await?;
+        }
+
+        let removed = manager.remove_all_images().await?;
+
+        assert_eq!(removed.removed.len(), 2);
+        assert!(removed.skipped.is_empty());
+        assert!(matches!(removed.sweep, ObjectSweep::Completed { .. }));
+        assert!(manager.images().await?.is_empty());
         Ok(())
     }
 

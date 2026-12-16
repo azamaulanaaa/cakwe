@@ -107,7 +107,6 @@ async fn run() -> anyhow::Result<()> {
     }
 
     manager.remove_image(&image.id).await?;
-    manager.prune().await?;
     println!("done");
     Ok(())
 }

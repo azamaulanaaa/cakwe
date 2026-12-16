@@ -1740,6 +1740,7 @@ impl CakweService for Service {
         let (started, span) = begin_rpc("remove_image", Some(&raw_id));
         let result: std::result::Result<Response<pb::RemoveImageReply>, Status> = async {
             let id: ImageId = raw_id.parse().map_err(|error| fail(Error::Core(error)))?;
+            // The reply carries no sweep counts. The server keeps them.
             self.cakwe
                 .remove_image(&id)
                 .await
@@ -1766,20 +1767,12 @@ impl CakweService for Service {
         _request: Request<pb::PruneRequest>,
     ) -> std::result::Result<Response<pb::PruneReply>, Status> {
         let (started, span) = begin_rpc("prune", None);
-        let result: std::result::Result<Response<pb::PruneReply>, Status> = async {
-            let pruned = self
-                .cakwe
-                .prune()
-                .await
-                .map_err(|error| fail(Error::Core(error)))?;
-            Ok(Response::new(pb::PruneReply {
-                base_disks: pruned.base_disks as u64,
-                base_bytes: pruned.base_bytes,
-                objects: pruned.objects as u64,
-                object_bytes: pruned.object_bytes,
-            }))
-        }
-        .await;
+        // The prune command is removed. The protocol keeps the method.
+        // The handler reports the removal and the replacement commands.
+        let result: std::result::Result<Response<pb::PruneReply>, Status> =
+            Err(Status::unimplemented(
+                "the prune command is removed. Use `image rm --all` and `cache rm --all`.",
+            ));
         match &result {
             Ok(_) => finish_rpc("prune", None, &span, started, "ok", ""),
             Err(status) => finish_rpc(
@@ -2023,18 +2016,11 @@ impl CakweService for Service {
         _request: Request<pb::PruneBaseDisksRequest>,
     ) -> std::result::Result<Response<pb::PruneBaseDisksReply>, Status> {
         let (started, span) = begin_rpc("prune_base_disks", None);
-        let result: std::result::Result<Response<pb::PruneBaseDisksReply>, Status> = async {
-            let pruned = self
-                .cakwe
-                .prune_base_disks()
-                .await
-                .map_err(|error| fail(Error::Core(error)))?;
-            Ok(Response::new(pb::PruneBaseDisksReply {
-                base_disks: pruned.base_disks as u64,
-                base_bytes: pruned.base_bytes,
-            }))
-        }
-        .await;
+        // The cache prune command is removed. The protocol keeps the
+        // method. The handler reports the replacement command.
+        let result: std::result::Result<Response<pb::PruneBaseDisksReply>, Status> = Err(
+            Status::unimplemented("the cache prune command is removed. Use `cache rm --all`."),
+        );
         match &result {
             Ok(_) => finish_rpc("prune_base_disks", None, &span, started, "ok", ""),
             Err(status) => finish_rpc(

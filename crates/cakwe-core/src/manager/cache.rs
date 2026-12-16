@@ -1,6 +1,6 @@
 //! Cache stage: one base qcow2 per image manifest.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use cakwe_disk::DiskBuilder;
@@ -10,7 +10,7 @@ use cakwe_store::{Digest, Store};
 use super::agent::Agent;
 use super::image::ImageRecord;
 use crate::error::{Error, Result};
-use crate::resource::{BaseDisk, ImageId, Pruned};
+use crate::resource::{BaseDisk, ImageId};
 
 /// The suffix of a finished base disk.
 const SUFFIX: &str = ".qcow2";
@@ -98,8 +98,8 @@ pub(crate) async fn base_disk(
     })
     .await?;
 
-    // The temporary suffix is not `.qcow2`, so `base_stats` and `prune` never
-    // mistake an in-flight build (or a crashed one) for a finished base.
+    // The temporary suffix is not `.qcow2`, so `base_stats` and `base_disks`
+    // never mistake an in-flight build (or a crashed one) for a finished base.
     let temporary = tempfile::Builder::new()
         .prefix(&key)
         .suffix(".partial")
@@ -152,7 +152,7 @@ pub(crate) async fn base_stats(bases: &Path) -> Result<(usize, u64)> {
 /// Return every finished base disk, ordered by key.
 ///
 /// `references` maps a base key to the reference of an indexed image.
-/// A disk with no entry is not in the index and can be pruned.
+/// A disk with no entry is not in the index and can be removed.
 pub(crate) async fn base_disks(
     bases: &Path,
     references: &HashMap<String, String>,
@@ -178,38 +178,6 @@ pub(crate) async fn base_disks(
 
     disks.sort_by(|left, right| left.key.cmp(&right.key));
     Ok(disks)
-}
-
-/// Remove the base disks whose manifest digest is not in `keep`.
-///
-/// The function ignores anything that is not a finished base, so an in-flight
-/// build, a crashed build, and unrelated files stay. A base disk that a running
-/// overlay uses is kept only when its image is still in the index; do not
-/// remove an image while a session from it is running.
-pub(crate) async fn prune(bases: &Path, keep: &HashSet<String>) -> Result<Pruned> {
-    let mut pruned = Pruned::default();
-    let mut entries = match tokio::fs::read_dir(bases).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(pruned),
-        Err(error) => return Err(error.into()),
-    };
-
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let Some(stem) = base_stem(&path) else {
-            continue;
-        };
-        if keep.contains(stem) {
-            continue;
-        }
-
-        let size = entry.metadata().await?.len();
-        tokio::fs::remove_file(&path).await?;
-        pruned.base_disks += 1;
-        pruned.base_bytes = pruned.base_bytes.saturating_add(size);
-    }
-
-    Ok(pruned)
 }
 
 /// Return the manifest hex of a finished base disk, if `path` is one.

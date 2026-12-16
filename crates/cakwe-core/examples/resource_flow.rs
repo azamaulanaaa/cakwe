@@ -173,12 +173,15 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
-    manager.remove_image(&info.id).await?;
-    let pruned = manager.prune().await?;
+    let sweep = manager.remove_image(&info.id).await?;
+    let swept_objects = match sweep {
+        cakwe_core::ObjectSweep::Completed { objects, .. } => objects,
+        _ => 0,
+    };
     let after = manager.stats().await?;
     println!(
-        "remove_image + prune: images={} pruned_disks={} pruned_bytes={} remaining_base_disks={}",
-        after.images, pruned.base_disks, pruned.base_bytes, after.base_disks
+        "remove_image: images={} swept_objects={} remaining_base_disks={}",
+        after.images, swept_objects, after.base_disks
     );
 
     manager.remove_volume(&volume_name).await?;

@@ -90,30 +90,23 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<i32> {
                 print_image(reply.image)?;
                 Ok(0)
             }
-            ImageCommand::Rm { id } => {
-                let reply = call(
-                    client
-                        .remove_image(Request::new(pb::RemoveImageRequest { id: id.clone() }))
-                        .await,
-                )?;
-                crate::line(format!("removed image {}", reply.id))?;
-                Ok(0)
+            ImageCommand::Rm { id, all } => {
+                if *all {
+                    remove_all_images(&mut client).await
+                } else {
+                    let id = crate::rm_positional(id);
+                    let reply = call(
+                        client
+                            .remove_image(Request::new(pb::RemoveImageRequest {
+                                id: id.to_owned(),
+                            }))
+                            .await,
+                    )?;
+                    crate::line(format!("removed image {}", reply.id))?;
+                    Ok(0)
+                }
             }
         },
-        Command::Prune => {
-            let reply = call(client.prune(Request::new(pb::PruneRequest {})).await)?;
-            crate::line(format!(
-                "removed {} base disks ({})",
-                reply.base_disks,
-                crate::table::human_bytes(reply.base_bytes)
-            ))?;
-            crate::line(format!(
-                "removed {} store objects ({})",
-                reply.objects,
-                crate::table::human_bytes(reply.object_bytes)
-            ))?;
-            Ok(0)
-        }
         Command::Stats => stats(&mut client).await,
         Command::Volume { command } => volume(&mut client, command, cli).await,
         Command::Cache { command } => cache(&mut client, command).await,
@@ -317,6 +310,14 @@ fn remote_info(info: pb::ErrorInfo) -> Error {
         code: info.code,
         message: info.message,
     }
+}
+
+/// Return `true` when `error` carries one of the skip codes.
+///
+/// A bulk removal skips a held or referenced item and continues. Every
+/// other error stops the bulk run.
+fn is_skip_error(error: &Error, codes: &[&str]) -> bool {
+    matches!(error, Error::Remote { code, .. } if codes.contains(&code.as_str()))
 }
 
 /// Return an error for a missing value in a server reply.
@@ -723,14 +724,21 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
             ))?;
             Ok(0)
         }
-        VolumeCommand::Rm { name } => {
-            let reply = call(
-                client
-                    .remove_volume(Request::new(pb::RemoveVolumeRequest { name: name.clone() }))
-                    .await,
-            )?;
-            crate::line(format!("removed volume {}", reply.name))?;
-            Ok(0)
+        VolumeCommand::Rm { name, all } => {
+            if *all {
+                remove_all_volumes(client).await
+            } else {
+                let name = crate::rm_positional(name);
+                let reply = call(
+                    client
+                        .remove_volume(Request::new(pb::RemoveVolumeRequest {
+                            name: name.to_owned(),
+                        }))
+                        .await,
+                )?;
+                crate::line(format!("removed volume {}", reply.name))?;
+                Ok(0)
+            }
         }
         VolumeCommand::Export { name, dir } => {
             // The server sends internal tar transport chunks. The
@@ -817,27 +825,21 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
 async fn cache(client: &mut Client, command: &CacheCommand) -> Result<i32> {
     match command {
         CacheCommand::Ls => list_base_disks(client).await,
-        CacheCommand::Rm { key } => {
-            let reply = call(
-                client
-                    .remove_base_disk(Request::new(pb::RemoveBaseDiskRequest { key: key.clone() }))
-                    .await,
-            )?;
-            crate::line(format!("removed base disk {}", reply.key))?;
-            Ok(0)
-        }
-        CacheCommand::Prune => {
-            let reply = call(
-                client
-                    .prune_base_disks(Request::new(pb::PruneBaseDisksRequest {}))
-                    .await,
-            )?;
-            crate::line(format!(
-                "removed {} base disks ({})",
-                reply.base_disks,
-                crate::table::human_bytes(reply.base_bytes)
-            ))?;
-            Ok(0)
+        CacheCommand::Rm { key, all } => {
+            if *all {
+                remove_all_base_disks(client).await
+            } else {
+                let key = crate::rm_positional(key);
+                let reply = call(
+                    client
+                        .remove_base_disk(Request::new(pb::RemoveBaseDiskRequest {
+                            key: key.to_owned(),
+                        }))
+                        .await,
+                )?;
+                crate::line(format!("removed base disk {}", reply.key))?;
+                Ok(0)
+            }
         }
     }
 }
@@ -895,6 +897,126 @@ async fn list_volumes(client: &mut Client) -> Result<i32> {
     Ok(0)
 }
 
+/// Remove every image on the server.
+///
+/// The client lists the images and removes them one by one. The server
+/// sweeps the store after each removal. The reply carries no sweep
+/// counts. The client reports no sweep line.
+async fn remove_all_images(client: &mut Client) -> Result<i32> {
+    let reply = call(
+        client
+            .list_images(Request::new(pb::ListImagesRequest {}))
+            .await,
+    )?;
+    let mut removed = 0_usize;
+    let mut skipped = 0_usize;
+    for image in &reply.images {
+        match call(
+            client
+                .remove_image(Request::new(pb::RemoveImageRequest {
+                    id: image.id.clone(),
+                }))
+                .await,
+        ) {
+            Ok(_) => {
+                removed += 1;
+                crate::line(format!("removed image {}", image.id))?;
+            }
+            Err(error) if is_skip_error(&error, &["core.image_not_found"]) => {
+                skipped += 1;
+                crate::line(crate::skipped_image_line(&image.id))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    crate::line(crate::bulk_summary(removed, skipped, "image", "images"))?;
+    Ok(0)
+}
+
+/// Remove every volume on the server that no session holds.
+///
+/// The client lists the volumes and removes them one by one. A held
+/// volume is skipped and reported by name.
+async fn remove_all_volumes(client: &mut Client) -> Result<i32> {
+    let reply = call(
+        client
+            .list_volumes(Request::new(pb::ListVolumesRequest {}))
+            .await,
+    )?;
+    let mut removed = 0_usize;
+    let mut skipped = 0_usize;
+    for volume in &reply.volumes {
+        match call(
+            client
+                .remove_volume(Request::new(pb::RemoveVolumeRequest {
+                    name: volume.name.clone(),
+                }))
+                .await,
+        ) {
+            Ok(_) => {
+                removed += 1;
+                crate::line(format!("removed volume {}", volume.name))?;
+            }
+            Err(error) if is_skip_error(&error, &["core.volume_busy"]) => {
+                skipped += 1;
+                crate::line(crate::skipped_volume_held_line(&volume.name))?;
+            }
+            Err(error) if is_skip_error(&error, &["core.volume_not_found"]) => {
+                skipped += 1;
+                crate::line(crate::skipped_volume_missing_line(&volume.name))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    crate::line(crate::bulk_summary(removed, skipped, "volume", "volumes"))?;
+    Ok(0)
+}
+
+/// Remove every prepared base disk on the server that no indexed image needs.
+///
+/// The client lists the base disks and removes them one by one. A
+/// referenced disk is skipped and reported by key.
+async fn remove_all_base_disks(client: &mut Client) -> Result<i32> {
+    let reply = call(
+        client
+            .list_base_disks(Request::new(pb::ListBaseDisksRequest {}))
+            .await,
+    )?;
+    let mut removed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut bytes = 0_u64;
+    for disk in &reply.disks {
+        match call(
+            client
+                .remove_base_disk(Request::new(pb::RemoveBaseDiskRequest {
+                    key: disk.key.clone(),
+                }))
+                .await,
+        ) {
+            Ok(_) => {
+                removed += 1;
+                bytes = bytes.saturating_add(disk.stored_bytes);
+                crate::line(format!("removed base disk {}", disk.key))?;
+            }
+            Err(error) if is_skip_error(&error, &["core.base_disk_in_use"]) => {
+                skipped += 1;
+                crate::line(crate::skipped_base_disk_in_use_line(&disk.key))?;
+            }
+            Err(error) if is_skip_error(&error, &["core.base_disk_not_found"]) => {
+                skipped += 1;
+                crate::line(crate::skipped_base_disk_missing_line(&disk.key))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    crate::line(format!(
+        "{} ({})",
+        crate::bulk_summary(removed, skipped, "base disk", "base disks"),
+        crate::table::human_bytes(bytes)
+    ))?;
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -903,9 +1025,10 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        embedded_from_proto, endpoint_text, job_request_stream, server_platform_line,
-        snapshot_label,
+        embedded_from_proto, endpoint_text, is_skip_error, job_request_stream,
+        server_platform_line, snapshot_label,
     };
+    use crate::error::Error;
     use crate::logging::UiLayer;
     use crate::progress::{Mode, TerminalProgress};
 
@@ -928,6 +1051,25 @@ mod tests {
             license: "GPL-2.0-only".to_owned(),
         };
         assert!(embedded_from_proto(&unknown).is_none());
+    }
+
+    #[test]
+    fn skip_errors_match_the_server_codes() {
+        let busy = Error::Remote {
+            code: "core.volume_busy".to_owned(),
+            message: "a session holds the volume".to_owned(),
+        };
+        assert!(is_skip_error(&busy, &["core.volume_busy"]));
+        assert!(!is_skip_error(&busy, &["core.volume_not_found"]));
+
+        let other = Error::Remote {
+            code: "core.store_error".to_owned(),
+            message: "the store failed".to_owned(),
+        };
+        assert!(!is_skip_error(
+            &other,
+            &["core.volume_busy", "core.volume_not_found"]
+        ));
     }
 
     #[test]

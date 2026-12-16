@@ -24,7 +24,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
-use cakwe_core::{Cakwe, CakweBuilder, ImageId, PullOptions, RunOptions, StoreSource, VolumeName};
+use cakwe_core::{
+    Cakwe, CakweBuilder, ImageId, ObjectSweep, PullOptions, ResourceError, RunOptions, StoreSource,
+    VolumeName,
+};
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
@@ -103,6 +106,82 @@ pub(crate) fn format_exported_volume_line(
         dir.display(),
         table::human_bytes(bytes)
     )
+}
+
+/// The sweep line for a sweep with no reported result.
+const SWEEP_SKIPPED_LINE: &str = "store object sweep skipped: a pull holds the store lock";
+
+/// Format the sweep line for one image removal.
+///
+/// The line reports the removed object count. A skipped sweep replaces
+/// the count with the skip notice.
+pub(crate) fn sweep_line(sweep: &ObjectSweep) -> String {
+    match sweep {
+        ObjectSweep::Completed {
+            objects,
+            object_bytes,
+        } => {
+            let noun = crate::progress::count_noun(
+                u64::try_from(*objects).unwrap_or(u64::MAX),
+                "store object",
+                "store objects",
+            );
+            format!(
+                "removed {objects} {noun} ({})",
+                table::human_bytes(*object_bytes)
+            )
+        }
+        ObjectSweep::Skipped => SWEEP_SKIPPED_LINE.to_owned(),
+        _ => SWEEP_SKIPPED_LINE.to_owned(),
+    }
+}
+
+/// Format the removed and skipped counts for one bulk removal.
+pub(crate) fn bulk_summary(removed: usize, skipped: usize, singular: &str, plural: &str) -> String {
+    let removed_noun =
+        crate::progress::count_noun(u64::try_from(removed).unwrap_or(u64::MAX), singular, plural);
+    let skipped_noun =
+        crate::progress::count_noun(u64::try_from(skipped).unwrap_or(u64::MAX), singular, plural);
+    format!("removed {removed} {removed_noun}, skipped {skipped} {skipped_noun}")
+}
+
+/// Format the skipped line for one image in a bulk removal.
+pub(crate) fn skipped_image_line(id: &str) -> String {
+    format!("skipped image {id}: not in the index")
+}
+
+/// Format the skipped line for a held volume in a bulk removal.
+pub(crate) fn skipped_volume_held_line(name: &str) -> String {
+    format!("skipped volume {name}: a session holds the volume")
+}
+
+/// Format the skipped line for a missing volume in a bulk removal.
+pub(crate) fn skipped_volume_missing_line(name: &str) -> String {
+    format!("skipped volume {name}: not stored")
+}
+
+/// Format the skipped line for a referenced base disk in a bulk removal.
+pub(crate) fn skipped_base_disk_in_use_line(key: &str) -> String {
+    format!("skipped base disk {key}: used by an indexed image")
+}
+
+/// Format the skipped line for a missing base disk in a bulk removal.
+pub(crate) fn skipped_base_disk_missing_line(key: &str) -> String {
+    format!("skipped base disk {key}: not in the cache")
+}
+
+/// Return the positional value of one single-remove command.
+///
+/// Clap requires the value unless `--all` is set. The caller reaches
+/// the function only for the single-remove form.
+#[expect(
+    clippy::expect_used,
+    reason = "clap requires the positional value unless --all is set"
+)]
+pub(crate) fn rm_positional(value: &Option<String>) -> &str {
+    value
+        .as_deref()
+        .expect("clap requires the value unless --all is set")
 }
 
 /// Write one line to standard output.
@@ -193,29 +272,32 @@ async fn dispatch(cli: &Cli) -> Result<i32> {
                 ))?;
                 Ok(0)
             }
-            ImageCommand::Rm { id } => {
-                let cakwe = cakwe(cli)?;
-                let id = parse_image_id(id)?;
-                cakwe.remove_image(&id).await?;
-                line(format!("removed image {id}"))?;
+            ImageCommand::Rm { id, all } => {
+                let manager = cakwe(cli)?;
+                if *all {
+                    let removed = manager.remove_all_images().await?;
+                    for image in &removed.removed {
+                        line(format!("removed image {image}"))?;
+                    }
+                    for image in &removed.skipped {
+                        line(skipped_image_line(image.as_str()))?;
+                    }
+                    line(bulk_summary(
+                        removed.removed.len(),
+                        removed.skipped.len(),
+                        "image",
+                        "images",
+                    ))?;
+                    line(sweep_line(&removed.sweep))?;
+                } else {
+                    let id = parse_image_id(rm_positional(id))?;
+                    let sweep = manager.remove_image(&id).await?;
+                    line(format!("removed image {id}"))?;
+                    line(sweep_line(&sweep))?;
+                }
                 Ok(0)
             }
         },
-        Command::Prune => {
-            let cakwe = cakwe(cli)?;
-            let pruned = cakwe.prune().await?;
-            line(format!(
-                "removed {} base disks ({})",
-                pruned.base_disks,
-                table::human_bytes(pruned.base_bytes)
-            ))?;
-            line(format!(
-                "removed {} store objects ({})",
-                pruned.objects,
-                table::human_bytes(pruned.object_bytes)
-            ))?;
-            Ok(0)
-        }
         Command::Stats => Err(Error::StatsNeedsServer),
         Command::Volume { command } => volume(cli, command).await,
         Command::Cache { command } => cache(cli, command).await,
@@ -639,11 +721,16 @@ async fn volume(cli: &Cli, command: &VolumeCommand) -> Result<i32> {
             ))?;
             Ok(0)
         }
-        VolumeCommand::Rm { name } => {
-            let name: VolumeName = name.parse()?;
-            cakwe(cli)?.remove_volume(&name).await?;
-            line(format!("removed volume {name}"))?;
-            Ok(0)
+        VolumeCommand::Rm { name, all } => {
+            let manager = cakwe(cli)?;
+            if *all {
+                remove_all_volumes(&manager).await
+            } else {
+                let name: VolumeName = rm_positional(name).parse()?;
+                manager.remove_volume(&name).await?;
+                line(format!("removed volume {name}"))?;
+                Ok(0)
+            }
         }
         VolumeCommand::Export { name, dir } => {
             let name: VolumeName = name.parse()?;
@@ -688,20 +775,81 @@ async fn cache(cli: &Cli, command: &CacheCommand) -> Result<i32> {
                 logging::emit_empty_notice("base disks", "none found");
             }
         }
-        CacheCommand::Rm { key } => {
-            cakwe.remove_base_disk(key).await?;
-            line(format!("removed base disk {key}"))?;
-        }
-        CacheCommand::Prune => {
-            let pruned = cakwe.prune_base_disks().await?;
-            line(format!(
-                "removed {} base disks ({})",
-                pruned.base_disks,
-                table::human_bytes(pruned.base_bytes)
-            ))?;
+        CacheCommand::Rm { key, all } => {
+            if *all {
+                remove_all_base_disks(&cakwe).await?;
+            } else {
+                let key = rm_positional(key);
+                cakwe.remove_base_disk(key).await?;
+                line(format!("removed base disk {key}"))?;
+            }
         }
     }
     Ok(0)
+}
+
+/// Remove every volume that no session holds.
+///
+/// A held volume is skipped and reported by name. The function
+/// continues after a skip.
+async fn remove_all_volumes(manager: &Cakwe) -> Result<i32> {
+    let volumes = manager.volumes().await?;
+    let mut removed = 0_usize;
+    let mut skipped = 0_usize;
+    for volume in &volumes {
+        match manager.remove_volume(&volume.name).await {
+            Ok(()) => {
+                removed += 1;
+                line(format!("removed volume {}", volume.name))?;
+            }
+            Err(cakwe_core::Error::Resource(ResourceError::VolumeBusy(_))) => {
+                skipped += 1;
+                line(skipped_volume_held_line(volume.name.as_str()))?;
+            }
+            Err(cakwe_core::Error::Resource(ResourceError::VolumeNotFound(_))) => {
+                skipped += 1;
+                line(skipped_volume_missing_line(volume.name.as_str()))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    line(bulk_summary(removed, skipped, "volume", "volumes"))?;
+    Ok(0)
+}
+
+/// Remove every prepared base disk that no indexed image needs.
+///
+/// A referenced disk is skipped and reported by key. The function
+/// continues after a skip.
+async fn remove_all_base_disks(manager: &Cakwe) -> Result<()> {
+    let disks = manager.base_disks().await?;
+    let mut removed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut bytes = 0_u64;
+    for disk in &disks {
+        match manager.remove_base_disk(&disk.key).await {
+            Ok(()) => {
+                removed += 1;
+                bytes = bytes.saturating_add(disk.stored_bytes);
+                line(format!("removed base disk {}", disk.key))?;
+            }
+            Err(cakwe_core::Error::Resource(ResourceError::BaseDiskInUse { .. })) => {
+                skipped += 1;
+                line(skipped_base_disk_in_use_line(&disk.key))?;
+            }
+            Err(cakwe_core::Error::Resource(ResourceError::BaseDiskNotFound(_))) => {
+                skipped += 1;
+                line(skipped_base_disk_missing_line(&disk.key))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    line(format!(
+        "{} ({})",
+        bulk_summary(removed, skipped, "base disk", "base disks"),
+        table::human_bytes(bytes)
+    ))?;
+    Ok(())
 }
 
 /// List volumes.
@@ -730,7 +878,11 @@ mod tests {
     use std::path::Path;
     use std::process::ExitCode;
 
-    use super::{exit_code, format_exported_volume_line};
+    use super::{
+        ObjectSweep, bulk_summary, exit_code, format_exported_volume_line,
+        skipped_base_disk_in_use_line, skipped_base_disk_missing_line, skipped_image_line,
+        skipped_volume_held_line, skipped_volume_missing_line, sweep_line,
+    };
 
     #[test]
     fn exported_volume_line_uses_the_entry_noun_for_one_entry() {
@@ -746,6 +898,64 @@ mod tests {
         assert_eq!(
             format_exported_volume_line("data", dir, 2, 2048),
             "exported volume data to /tmp/out (2 entries, 2.00KiB)"
+        );
+    }
+
+    #[test]
+    fn sweep_line_reports_the_count_or_the_skip() {
+        assert_eq!(
+            sweep_line(&ObjectSweep::Completed {
+                objects: 1,
+                object_bytes: 6
+            }),
+            "removed 1 store object (6B)"
+        );
+        assert_eq!(
+            sweep_line(&ObjectSweep::Completed {
+                objects: 0,
+                object_bytes: 0
+            }),
+            "removed 0 store objects (0B)"
+        );
+        assert_eq!(
+            sweep_line(&ObjectSweep::Skipped),
+            "store object sweep skipped: a pull holds the store lock"
+        );
+    }
+
+    #[test]
+    fn bulk_summary_uses_the_count_noun() {
+        assert_eq!(
+            bulk_summary(1, 0, "volume", "volumes"),
+            "removed 1 volume, skipped 0 volumes"
+        );
+        assert_eq!(
+            bulk_summary(0, 2, "base disk", "base disks"),
+            "removed 0 base disks, skipped 2 base disks"
+        );
+    }
+
+    #[test]
+    fn skipped_lines_name_the_item_and_the_reason() {
+        assert_eq!(
+            skipped_image_line("abc"),
+            "skipped image abc: not in the index"
+        );
+        assert_eq!(
+            skipped_volume_held_line("cache"),
+            "skipped volume cache: a session holds the volume"
+        );
+        assert_eq!(
+            skipped_volume_missing_line("cache"),
+            "skipped volume cache: not stored"
+        );
+        assert_eq!(
+            skipped_base_disk_in_use_line("key"),
+            "skipped base disk key: used by an indexed image"
+        );
+        assert_eq!(
+            skipped_base_disk_missing_line("key"),
+            "skipped base disk key: not in the cache"
         );
     }
 

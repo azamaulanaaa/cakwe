@@ -114,7 +114,7 @@ pub struct BaseDisk {
     /// The reference of an indexed image that uses the disk.
     ///
     /// The value is `None` when no indexed image uses the disk and
-    /// [`crate::Cakwe::prune_base_disks`] can remove it.
+    /// [`crate::Cakwe::remove_base_disk`] can remove it.
     pub reference: Option<String>,
 }
 
@@ -215,18 +215,34 @@ pub struct Stats {
     pub volume_bytes: u64,
 }
 
-/// What [`crate::Cakwe::prune`] removed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The result of the store object sweep after an image removal.
+///
+/// The sweep removes every content object that no indexed image reaches.
+/// The sweep does not run while a pull holds the store lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Pruned {
-    /// The number of base disks that were removed.
-    pub base_disks: usize,
-    /// The size of the removed base disks, in bytes.
-    pub base_bytes: u64,
-    /// The number of content objects that were removed.
-    pub objects: usize,
-    /// The size of the removed content objects, in bytes.
-    pub object_bytes: u64,
+pub enum ObjectSweep {
+    /// The sweep ran.
+    Completed {
+        /// The number of content objects that were removed.
+        objects: usize,
+        /// The size of the removed content objects, in bytes.
+        object_bytes: u64,
+    },
+    /// A pull held the store lock. The sweep removed nothing.
+    Skipped,
+}
+
+/// What [`crate::Cakwe::remove_all_images`] removed and skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemovedImages {
+    /// The ids of the removed images, in index order.
+    pub removed: Vec<ImageId>,
+    /// The ids that were not indexed at removal time, in index order.
+    pub skipped: Vec<ImageId>,
+    /// The result of the one sweep after all removals.
+    pub sweep: ObjectSweep,
 }
 
 #[cfg(test)]

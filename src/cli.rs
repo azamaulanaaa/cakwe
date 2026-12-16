@@ -93,9 +93,6 @@ pub(crate) enum Command {
         command: ImageCommand,
     },
 
-    /// Remove base disks and store objects that no image needs.
-    Prune,
-
     /// Stream realtime stats from the active server job.
     ///
     /// The command needs a server. It prints the table header and one row
@@ -387,11 +384,17 @@ pub(crate) enum ImageCommand {
         id: String,
     },
 
-    /// Remove an image from the local index.
+    /// Remove one image from the local index, or every image with `--all`.
     #[command(alias = "remove")]
     Rm {
         /// The image id. The id is the manifest digest.
-        id: String,
+        /// The value is required unless `--all` is set.
+        #[arg(value_name = "ID", required_unless_present = "all")]
+        id: Option<String>,
+
+        /// Remove every indexed image.
+        #[arg(short = 'a', long = "all", conflicts_with = "id")]
+        all: bool,
     },
 }
 
@@ -420,11 +423,17 @@ pub(crate) enum VolumeCommand {
         name: String,
     },
 
-    /// Remove a volume and the data in the volume.
+    /// Remove a volume and the data in the volume, or every volume with `--all`.
     #[command(alias = "remove")]
     Rm {
         /// The volume name.
-        name: String,
+        /// The value is required unless `--all` is set.
+        #[arg(value_name = "NAME", required_unless_present = "all")]
+        name: Option<String>,
+
+        /// Remove every volume that no session holds.
+        #[arg(short = 'a', long = "all", conflicts_with = "name")]
+        all: bool,
     },
 
     /// Write a volume to a directory on this host.
@@ -446,15 +455,18 @@ pub(crate) enum CacheCommand {
     #[command(alias = "list")]
     Ls,
 
-    /// Remove one prepared base disk.
+    /// Remove one prepared base disk, or every unreferenced disk with `--all`.
     #[command(alias = "remove")]
     Rm {
         /// The base disk key from `cakwe cache ls`.
-        key: String,
-    },
+        /// The value is required unless `--all` is set.
+        #[arg(value_name = "KEY", required_unless_present = "all")]
+        key: Option<String>,
 
-    /// Remove the prepared base disks that no indexed image needs.
-    Prune,
+        /// Remove every prepared base disk that no indexed image needs.
+        #[arg(short = 'a', long = "all", conflicts_with = "key")]
+        all: bool,
+    },
 }
 
 /// One configuration command.
@@ -599,7 +611,10 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, parse_timeout, xdg_dir};
+    use super::{
+        CacheCommand, Cli, Command, ConfigCommand, ImageCommand, VolumeCommand, parse_timeout,
+        xdg_dir,
+    };
 
     #[test]
     fn parses_global_directories() -> Result<(), clap::Error> {
@@ -789,10 +804,64 @@ mod tests {
             remove.command,
             Command::Cache {
                 command: CacheCommand::Rm {
-                    key: "abc".to_owned()
+                    key: Some("abc".to_owned()),
+                    all: false
                 }
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_rm_all_forms_and_rejects_prune_and_conflicts() -> Result<(), clap::Error> {
+        let image = Cli::try_parse_from(["cakwe", "image", "rm", "--all"])?;
+        assert_eq!(
+            image.command,
+            Command::Image {
+                command: ImageCommand::Rm {
+                    id: None,
+                    all: true
+                }
+            }
+        );
+
+        let volume = Cli::try_parse_from(["cakwe", "volume", "rm", "-a"])?;
+        assert_eq!(
+            volume.command,
+            Command::Volume {
+                command: VolumeCommand::Rm {
+                    name: None,
+                    all: true
+                }
+            }
+        );
+
+        let cache = Cli::try_parse_from(["cakwe", "cache", "rm", "--all"])?;
+        assert_eq!(
+            cache.command,
+            Command::Cache {
+                command: CacheCommand::Rm {
+                    key: None,
+                    all: true
+                }
+            }
+        );
+
+        for values in [
+            &["cakwe", "prune"][..],
+            &["cakwe", "cache", "prune"][..],
+            &["cakwe", "image", "rm"][..],
+            &["cakwe", "volume", "rm"][..],
+            &["cakwe", "cache", "rm"][..],
+            &["cakwe", "image", "rm", "abc", "--all"][..],
+            &["cakwe", "volume", "rm", "data", "-a"][..],
+            &["cakwe", "cache", "rm", "abc", "--all"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(values).is_err(),
+                "the command line must fail: {values:?}"
+            );
+        }
         Ok(())
     }
 

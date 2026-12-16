@@ -215,13 +215,12 @@ Cakwe prepares each image once and reuses the prepared disk for later jobs, so r
 ```sh
 cakwe cache ls        # KEY REFERENCE STORED_SIZE
 cakwe cache rm KEY    # remove one disk
-cakwe cache prune     # remove disks that no indexed image needs
+cakwe cache rm --all  # remove every disk that no indexed image needs
 ```
 
 - cache rm refuses a disk that an indexed image uses — remove the image first.
-- cakwe prune is the full sweep:
-  - Orphaned base disks.
-  - Store objects (skipped while a pull runs).
+- cache rm --all removes every unreferenced disk and reports each referenced key as skipped.
+- image rm removes the image record, its base disk, and every store object that no image needs. The object sweep is skipped while a pull runs.
 - Do not remove a base disk while a job from that image runs: the VM has it attached read-only as its lower root disk.
 
 For how the prepared disk, the per-job writable disk, and volumes fit together, see [How it works](#how-it-works-behind-the-curtain).
@@ -343,11 +342,10 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 |---|---|
 | run [-f FILE \| IMAGE [COMMAND...]] | Run a config file, a --run script, or one command in an image |
 | pull [--platform OS/ARCH] IMAGE | Pull an OCI image into the store |
-| image ls\|inspect\|rm | List, inspect (by manifest-digest ID), or remove images |
-| prune | Remove base disks and store objects that no image needs |
+| image ls\|inspect\|rm | List, inspect (by manifest-digest ID), or remove images. rm --all removes every image |
 | stats | Stream realtime stats from the active server jobs (needs a server) |
-| volume create\|ls\|inspect\|rm\|export | Manage durable volumes |
-| cache ls\|rm\|prune | List, remove, or prune the prepared base disk cache |
+| volume create\|ls\|inspect\|rm\|export | Manage durable volumes. rm --all removes every volume that no session holds |
+| cache ls\|rm | List prepared base disks, or remove disks. rm --all removes every unreferenced disk |
 | config check FILE | Check a configuration file and run no job (- reads stdin) |
 | config fmt [--check] FILE... | Format configuration files in place (- without --check writes formatted text to standard output; - with --check writes nothing) |
 | serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE] | Start the job server (default 127.0.0.1:50051) |

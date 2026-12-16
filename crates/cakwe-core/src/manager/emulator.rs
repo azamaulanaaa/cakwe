@@ -64,8 +64,8 @@ impl Emulator {
 /// The function uses `CAKWE_QEMU_BIN` when it is set. Otherwise it looks for
 /// `qemu-<target>-static` on the host path. It validates that the binary is a
 /// static ELF of the guest architecture. On the first use it stores the bytes
-/// under a named object, so later cache-key and prune calls still work when the
-/// host binary is no longer installed.
+/// under a named object, so later cache-key and removal calls still work when
+/// the host binary is no longer installed.
 pub(crate) async fn resolve(
     store: &Store,
     platform: &Platform,

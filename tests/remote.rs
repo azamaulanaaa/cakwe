@@ -193,8 +193,32 @@ fn remote_images_volume_and_stats() -> TestResult {
     assert!(removed.status.success(), "stderr: {removed:?}");
     assert!(!bases.join(format!("{key}.qcow2")).exists());
 
-    let pruned = run_cakwe(&["--server", &url, "cache", "prune"], None)?;
-    assert!(pruned.status.success(), "stderr: {pruned:?}");
+    let swept = run_cakwe(&["--server", &url, "cache", "rm", "--all"], None)?;
+    assert!(swept.status.success(), "stderr: {swept:?}");
+    assert!(
+        String::from_utf8_lossy(&swept.stdout).contains("removed 0 base disks"),
+        "stdout: {swept:?}"
+    );
+
+    let removed_images = run_cakwe(&["--server", &url, "image", "rm", "--all"], None)?;
+    assert!(
+        removed_images.status.success(),
+        "stderr: {removed_images:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&removed_images.stdout).contains("removed 0 images"),
+        "stdout: {removed_images:?}"
+    );
+
+    let removed_volumes = run_cakwe(&["--server", &url, "volume", "rm", "--all"], None)?;
+    assert!(
+        removed_volumes.status.success(),
+        "stderr: {removed_volumes:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&removed_volumes.stdout).contains("removed volume build-cache"),
+        "stdout: {removed_volumes:?}"
+    );
 
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())

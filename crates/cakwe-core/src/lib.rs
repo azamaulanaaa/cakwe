@@ -26,7 +26,7 @@
 //!
 //! * images: [`Cakwe::pull`], [`Cakwe::pull_with`], [`Cakwe::image`],
 //!   [`Cakwe::images`], [`Cakwe::remove_image`],
-//!   [`Cakwe::prune`], [`Cakwe::stats`]
+//!   [`Cakwe::remove_all_images`], [`Cakwe::stats`]
 //! * volumes: [`Cakwe::volumes`], [`Cakwe::volume`],
 //!   [`Cakwe::create_volume`], [`Cakwe::remove_volume`]
 //! * VMs: [`Cakwe::boot`], the only way to create a [`VmSession`];
@@ -227,8 +227,8 @@ pub use monitoring::{
 };
 pub use object_store::Error as ObjectStoreError;
 pub use resource::{
-    BaseDisk, DEFAULT_VOLUME_SIZE, ExportedVolume, Image, ImageId, Pruned, Stats, VmId, VmStatus,
-    Volume, VolumeName,
+    BaseDisk, DEFAULT_VOLUME_SIZE, ExportedVolume, Image, ImageId, ObjectSweep, RemovedImages,
+    Stats, VmId, VmStatus, Volume, VolumeName,
 };
 pub use serde_json::Error as JsonError;
 pub use tokio::task::JoinError;
