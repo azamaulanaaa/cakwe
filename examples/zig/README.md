@@ -1,15 +1,14 @@
 # Cakwe Zig example
 
-This example builds a small Zig program. It then runs the program
-inside a cakwe guest.
+A tiny Zig program that prints a greeting and counts its words.
+Build and run it three ways: on your machine, as a static binary in
+a guest (a small VM), or built entirely inside a guest.
 
-## Requirements
+Run the first two sections from this directory.
 
-- Zig 0.14.1 on the host, for the host and static-binary sections.
-  The in-guest job installs Zig with `apk` instead.
-- Cakwe
+## On your machine
 
-## Build and test on the host
+You need Zig 0.14.1 for this section.
 
 ```sh
 zig build test
@@ -17,12 +16,18 @@ zig build
 ./zig-out/bin/cakwe_zig_example
 ```
 
-The program prints a greeting. It also prints the word count.
+You get:
 
-## Run the static binary in a guest
+```text
+Hello, cakwe from Zig!
+words in greeting: 4
+```
 
-Build a static binary for the guest architecture. The build below
-targets x86_64 Linux with musl. Match the target to the host machine.
+## Static binary in a guest
+
+Build a static binary for x86_64 Linux, then run it in an Alpine
+guest. On an ARM machine, use `-Dtarget=aarch64-linux-musl` instead.
+A static binary needs no loader or libraries in the guest.
 
 ```sh
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
@@ -31,66 +36,46 @@ cp zig-out/bin/cakwe_zig_example zigbin/
 cakwe run --data-dir ./zigbin:/data alpine:3.22 /data/cakwe_zig_example
 ```
 
-The binary runs as the guest command. It needs no loader and no
-shared library in the guest. The `--data-dir` option snapshots the
-host directory for the job. There is no read-only suffix. The guest
-mount is writable, but cakwe discards guest writes. The host
-directory never changes. The run output shows the greeting from
-the guest.
+`--data-dir` copies `zigbin/` into the guest at `/data`. The guest
+can write there, but cakwe throws guest writes away, so your host
+directory never changes.
 
-## Build inside the guest with cakwe.yaml
+## Built inside a guest
 
-`cakwe.yaml` builds the example inside the guest. The `data`
-entry snapshots this directory to `/work` for the whole job. The
-guest writes to a private per-job copy. Cakwe discards those writes
-at the end of the job. Build output therefore stays in the guest.
-The `.cakweignore` file in this directory excludes `zig-out/`,
-`.zig-cache/`, and `zigbin/` from the snapshot.
-It never enters the guest.
-
-Setup creates no volume. Cakwe creates the `zig-cache` volume when the job
-first mounts it. Run this command from the repository root:
+`cakwe.yaml` runs the whole flow in the guest: install Zig with apk,
+check formatting, run the tests, build the program, emit docs, and
+run it. From the repository root:
 
 ```sh
 cakwe run --file examples/zig/cakwe.yaml
 ```
 
-The job installs Zig with `apk`. It then runs format, test, build,
-docs, and the program.
+The job copies this directory to `/work` in the guest. Steps mount
+two volumes (named disks cakwe mounts in the guest). `zig-cache`
+holds Zig's global cache at `/zig-cache`. `zig-out` holds build
+output at `/work/zig-out`, ready to export after the job. The build
+step starts both fresh each run.
 
-The docs step passes `-Ddocs`. The executable emits documentation only
-when the option is set. Zig 0.14.1 can fail a build that emits docs:
-
-```text
-error: unable to open directory '/zig-cache/b/<hash>': FileNotFound
-```
-
-The docs copy runs in parallel with the `builtin.zig` write and can open
-the global cache directory before the write creates it. Without `-Ddocs`,
-no docs copy runs. This is a Zig race, not a cakwe error. The failure
-depends on timing, so a retry can pass. See
+A small Zig quirk: the docs step builds docs twice. Zig 0.14.1 can
+open the cache directory before it exists; the first build creates
+it, so the second one passes. See
 <https://github.com/ziglang/zig/issues/21881>.
 
-To bring build output back to the host, write it to a volume in a
-step. Export the volume after the job. The export writes a
-directory. It does not write a tar archive:
+## Get files out of the guest
+
+The `zig-out` volume is the way back. Export it to a directory on
+your machine after a run:
 
 ```sh
-cakwe volume export zig-cache ./zig-cache-out
+cakwe volume export zig-out ./zig-out-export
 ```
 
-The guest agent writes `/etc/resolv.conf` at boot. It uses fixed
-public resolvers (1.1.1.1, then 1.0.0.1), identical on every host:
-guest DNS is isolated from the host resolver by design. The default per-job upper disk is
-sized from the planned rootfs base disk, which adds at least 512MiB
-of slack. Guest package installs such as Zig plus LLVM therefore fit
-on the upper disk.
+You get the build output as it landed in the guest: `bin/` with the
+program and `docs/` with the documentation.
 
 ## Layout
 
-- `src/root.zig` holds the greeting helpers. Unit tests live there.
-- `src/main.zig` holds the executable entry point.
-- `build.zig` builds the executable, the tests, the format check,
-  and the documentation (with `-Ddocs`).
-- `cakwe.yaml` holds the in-guest build job.
-- `.cakweignore` excludes local build output from the snapshot.
+- `src/main.zig` — the program entry point.
+- `src/root.zig` — greeting helpers and their tests.
+- `build.zig` — build, test, format, and docs steps.
+- `cakwe.yaml` — the guest job above.

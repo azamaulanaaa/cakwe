@@ -1,13 +1,15 @@
-# Zig example job. Setup (cache volume only) is in README.md next to
-# this file. The guest needs network on the first run to pull the image
-# and install Zig with apk (Alpine 3.22 ships Zig 0.14.1).
+# Build and run the Zig example inside a guest.
 #
-# data snapshots a host directory for the whole job. `dir`
-# resolves against the directory that contains this file, so `.` is
-# this example directory. Cakwe spools it to /work before the job
-# starts. The guest mount is writable, but cakwe discards guest
-# writes. The host directory never changes. `.cakweignore` in this
-# directory keeps local build output out of the snapshot.
+# The job copies this directory to /work in the guest. It installs
+# Zig with apk, then checks formatting, runs the tests, builds the
+# program, emits docs, and runs it. Steps mount two volumes.
+# `zig-cache` holds Zig's global cache. `zig-out` holds build
+# output, ready to export after the job. The build step starts both
+# fresh each run.
+#
+# Run from the repository root:
+#
+#   cakwe run --file examples/zig/cakwe.yaml
 version: "1"
 image: alpine:3.22
 cwd: /work
@@ -15,6 +17,9 @@ timeout: "600s"
 env:
   CI: "true"
   ZIG_GLOBAL_CACHE_DIR: "/zig-cache"
+# One CPU is plenty for this example.
+resources:
+  vcpus: 1
 data:
   - dir: .
     path: /work
@@ -25,28 +30,41 @@ steps:
     cmd: ["zig", "version"]
   - name: fmt
     cmd: ["zig", "build", "fmt"]
-  # Keep this step's local cache separate. Zig 0.14.1 can leave the
-  # shared local cache in a state that the next `zig build` step fails
-  # to open.
+  # Tests keep their own local cache. A shared local cache can fail
+  # the next plain build.
   - name: test
     cmd: ["zig", "build", "--cache-dir", "/tmp/zig-test-cache", "test"]
     timeout: "300s"
     volumes:
       - name: zig-cache
         path: /zig-cache
+        size: 512MiB
   - name: build
     cmd: ["zig", "build", "-Doptimize=ReleaseSafe"]
     volumes:
       - name: zig-cache
         path: /zig-cache
+        size: 512MiB
         fresh: true
-  # Emit docs only in this step. Zig 0.14.1 can fail a build that
-  # emits docs with a FileNotFound on the global cache `b/<hash>`
-  # directory: the docs copy races the builtin.zig write. See README.md.
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
+        fresh: true
+  # Docs build twice. Zig 0.14.1 can race itself opening the cache
+  # directory. The first build creates it, so the second passes.
+  # See README.md.
   - name: docs
-    run: zig build -Ddocs docs && test -f zig-out/docs/index.html && ls zig-out/docs
+    run: zig build -Ddocs docs || zig build -Ddocs docs; test -f zig-out/docs/index.html && ls zig-out/docs
     volumes:
       - name: zig-cache
         path: /zig-cache
+        size: 512MiB
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
   - name: run
     cmd: ["/work/zig-out/bin/cakwe_zig_example"]
+    volumes:
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
