@@ -30,25 +30,26 @@
 //! - `auth_rejected`: `reason`, `suppressed`. The event is a warning.
 //!   The `suppressed` value counts the hidden rejections since the
 //!   previous warning. The warning prints at most once per minute.
-//! - `rpc_started`: `rpc`, `target`.
-//! - `rpc_finished`: `rpc`, `target`, `duration_ms`, `outcome`,
+//! - `rpc_started`: `rpc`, `subject`.
+//! - `rpc_finished`: `rpc`, `subject`, `duration_ms`, `outcome`,
 //!   `error_code`, `detail`.
-//! - `snapshot_receive_started`: `snapshot_id`, `target`.
-//! - `snapshot_receive_progress`: `snapshot_id`, `target`,
+//! - `snapshot_receive_started`: `snapshot_id`, `path`.
+//! - `snapshot_receive_progress`: `snapshot_id`, `path`,
 //!   `received_bytes`. The level is debug.
-//! - `snapshot_receive_finished`: `snapshot_id`, `target`,
-//!   `received_bytes`.
-//! - `run` span and `run_job` span: `job_id`, `target`, `steps`.
+//! - `snapshot_receive_finished`: `snapshot_id`, `path`,
+//!   `received_bytes`. The `path` value falls back to the snapshot
+//!   id when no mount path is known.
+//! - `run` span and `run_job` span: `job_id`, `image`, `steps`.
 //!   The client `run` span uses job identifier `0`. The client
 //!   mints no job identifiers. The server `run_job` span uses a
 //!   counter value. The server counter starts at `1`.
 //! - `progress`: `progress_kind` plus the fields of one core event.
 //!   Field names are `reference`, `digest`, `index`, `total`,
-//!   `size_bytes`, `done_bytes`, `total_bytes`, `elapsed_ms`,
+//!   `done_bytes`, `total_bytes`, `elapsed_ms`,
 //!   `layers`, `total_layer_bytes`, `manifest_digest`, `platform`,
-//!   `downloaded`, `cached`, `image_existed`, `label`,
+//!   `downloaded_layers`, `cached_layers`, `image_existed`, `label`,
 //!   `virtual_bytes`, and `stored_bytes`.
-//! - `progress_finish`: `cleared`. The event clears active bars.
+//! - `progress_finish`: no fields. The event clears active bars.
 //! - `step_started`: `index`, `label`.
 //! - `step_stderr_header`: `index`, `label`.
 //! - `step_finished`: `index`, `label`, `timed_out`, `exit_code`,
@@ -62,9 +63,11 @@
 //!   `mount_deltas`. The `mount_deltas` text holds `path=delta`
 //!   entries. A comma joins the entries.
 //! - `job_finished`: `exit_code`, `steps`, and `duration_ms`.
-//! - `job_queued`: `reason`, `position`, and `waited_millis`.
+//! - `job_queued`: `reason`, `position`, and `waited_ms`.
 //!   An empty reason names the resources. A position of zero names
 //!   an unknown position.
+//! - `job_cleanup_finished`: no fields.
+//! - `job_cleanup_timeout`: `image` and `grace_secs`.
 //! - `job_report`: `time_taken_ms`, `cpu_seconds_ms`,
 //!   `cpu_percent_avg`, `cpu_peak_percent`, `ram_peak_bytes`,
 //!   `ram_peak_step`, `net_rx_bytes`, `net_tx_bytes`,
@@ -76,9 +79,9 @@
 //!   text `[cakwe] subject: text` to standard error. A list command
 //!   emits the event for an empty list. The stats command emits
 //!   the event with no active job.
-//! - `error`: `error_code`, `message`, and `source`. The client
+//! - `error`: `error_code`, `message`, and `component`. The client
 //!   renders the text `[cakwe] error: error_code: message` to
-//!   standard error. The source stays in the event fields.
+//!   standard error. The component stays in the event fields.
 //!
 //! UI events use the target `cakwe::ui`. Server events use the target
 //! `cakwe::server`. Progress boundaries log at info level. Periodic
@@ -418,31 +421,31 @@ fn duration_ms_since(started: Instant) -> u64 {
 }
 
 /// Create the span for one local or remote client run.
-pub(crate) fn run_span(job_id: u64, target: &str, steps: u64) -> Span {
+pub(crate) fn run_span(job_id: u64, image: &str, steps: u64) -> Span {
     tracing::info_span!(
         "run",
         job_id = job_id,
-        target = %sanitize(target),
+        image = %sanitize(image),
         steps = steps
     )
 }
 
 /// Create the span for one server `run_job` call.
-pub(crate) fn run_job_span(job_id: u64, target: &str, steps: u64) -> Span {
+pub(crate) fn run_job_span(job_id: u64, image: &str, steps: u64) -> Span {
     tracing::info_span!(
         "run_job",
         job_id = job_id,
-        target = %sanitize(target),
+        image = %sanitize(image),
         steps = steps
     )
 }
 
 /// Create the span for one RPC call.
-pub(crate) fn rpc_span(method: &str, target: &str) -> Span {
+pub(crate) fn rpc_span(method: &str, subject: &str) -> Span {
     tracing::info_span!(
         "rpc",
         rpc = %sanitize(method),
-        target = %sanitize(target)
+        subject = %sanitize(subject)
     )
 }
 
@@ -557,7 +560,7 @@ pub(crate) fn emit_auth_rejected(suppressed: u64) {
 }
 
 /// Emit the start of one RPC call at debug level.
-pub(crate) fn emit_rpc_started(method: &str, target: Option<&str>, parent: Option<&Span>) {
+pub(crate) fn emit_rpc_started(method: &str, subject: Option<&str>, parent: Option<&Span>) {
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     tracing::debug!(
@@ -565,7 +568,7 @@ pub(crate) fn emit_rpc_started(method: &str, target: Option<&str>, parent: Optio
         target: SERVER_TARGET,
         parent: parent,
         rpc = %sanitize(method),
-        target = %sanitize(target.unwrap_or_default()),
+        subject = %sanitize(subject.unwrap_or_default()),
         "rpc_started"
     );
 }
@@ -580,7 +583,7 @@ pub(crate) fn emit_rpc_started(method: &str, target: Option<&str>, parent: Optio
 /// text holds a sanitized panic detail or empty text.
 pub(crate) fn emit_rpc_finished(
     method: &str,
-    target: Option<&str>,
+    subject: Option<&str>,
     parent: Option<&Span>,
     started: Instant,
     outcome: &str,
@@ -590,7 +593,7 @@ pub(crate) fn emit_rpc_finished(
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     let duration_ms = duration_ms_since(started);
-    let target = sanitize(target.unwrap_or_default());
+    let subject = sanitize(subject.unwrap_or_default());
     let method = sanitize(method);
     let outcome_text = sanitize(outcome);
     let error_code = sanitize(error_code);
@@ -601,7 +604,7 @@ pub(crate) fn emit_rpc_finished(
             target: SERVER_TARGET,
             parent: parent,
             rpc = %method,
-            target = %target,
+            subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
             error_code = %error_code,
@@ -613,7 +616,7 @@ pub(crate) fn emit_rpc_finished(
             target: SERVER_TARGET,
             parent: parent,
             rpc = %method,
-            target = %target,
+            subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
             error_code = %error_code,
@@ -625,7 +628,7 @@ pub(crate) fn emit_rpc_finished(
             target: SERVER_TARGET,
             parent: parent,
             rpc = %method,
-            target = %target,
+            subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
             error_code = %error_code,
@@ -637,7 +640,7 @@ pub(crate) fn emit_rpc_finished(
             target: SERVER_TARGET,
             parent: parent,
             rpc = %method,
-            target = %target,
+            subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
             error_code = %error_code,
@@ -651,13 +654,13 @@ pub(crate) fn emit_rpc_finished(
 ///
 /// The UI layer renders `[cakwe] error: error_code: message` to
 /// standard error. The server format layer logs the fields on one line.
-pub(crate) fn emit_error(source: &str, error_code: &str, message: &str) {
+pub(crate) fn emit_error(component: &str, error_code: &str, message: &str) {
     tracing::error!(
         name: "error",
         target: UI_TARGET,
         error_code = %sanitize(error_code),
         message = %sanitize(message),
-        source = %sanitize(source)
+        component = %sanitize(component)
     );
 }
 
@@ -697,7 +700,6 @@ pub(crate) fn emit_progress_finish(parent: Option<&Span>) {
         name: "progress_finish",
         target: UI_TARGET,
         parent: parent,
-        cleared = true,
         "progress_finish"
     );
 }
@@ -889,12 +891,7 @@ pub(crate) fn emit_job_finished(
 /// The server emits the event from the queued callback. The UI layer
 /// renders one wait line. An empty reason names the resources.
 /// A position of zero names an unknown position.
-pub(crate) fn emit_job_queued(
-    parent: Option<&Span>,
-    reason: &str,
-    position: u32,
-    waited_millis: u64,
-) {
+pub(crate) fn emit_job_queued(parent: Option<&Span>, reason: &str, position: u32, waited_ms: u64) {
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     tracing::info!(
@@ -903,7 +900,7 @@ pub(crate) fn emit_job_queued(
         parent: parent,
         reason = %sanitize(reason),
         position = u64::from(position),
-        waited_millis = waited_millis,
+        waited_ms = waited_ms,
         "job_queued"
     );
 }
@@ -945,11 +942,7 @@ pub(crate) fn emit_job_cleanup_timeout(parent: Option<&Span>, image: &str, grace
 }
 
 /// Emit the start of one snapshot receive on the server.
-pub(crate) fn emit_snapshot_receive_started(
-    parent: Option<&Span>,
-    snapshot_id: &str,
-    target: &str,
-) {
+pub(crate) fn emit_snapshot_receive_started(parent: Option<&Span>, snapshot_id: &str, path: &str) {
     let none = Span::none();
     let parent = parent.unwrap_or(&none);
     tracing::info!(
@@ -957,7 +950,7 @@ pub(crate) fn emit_snapshot_receive_started(
         target: SERVER_TARGET,
         parent: parent,
         snapshot_id = %sanitize(snapshot_id),
-        target = %sanitize(target),
+        path = %sanitize(path),
         "snapshot_receive_started"
     );
 }
@@ -966,7 +959,7 @@ pub(crate) fn emit_snapshot_receive_started(
 pub(crate) fn emit_snapshot_receive_progress(
     parent: Option<&Span>,
     snapshot_id: &str,
-    target: &str,
+    path: &str,
     received_bytes: u64,
 ) {
     let none = Span::none();
@@ -976,7 +969,7 @@ pub(crate) fn emit_snapshot_receive_progress(
         target: SERVER_TARGET,
         parent: parent,
         snapshot_id = %sanitize(snapshot_id),
-        target = %sanitize(target),
+        path = %sanitize(path),
         received_bytes = received_bytes,
         "snapshot_receive_progress"
     );
@@ -986,7 +979,7 @@ pub(crate) fn emit_snapshot_receive_progress(
 pub(crate) fn emit_snapshot_receive_finished(
     parent: Option<&Span>,
     snapshot_id: &str,
-    target: &str,
+    path: &str,
     received_bytes: u64,
 ) {
     let none = Span::none();
@@ -996,7 +989,7 @@ pub(crate) fn emit_snapshot_receive_finished(
         target: SERVER_TARGET,
         parent: parent,
         snapshot_id = %sanitize(snapshot_id),
-        target = %sanitize(target),
+        path = %sanitize(path),
         received_bytes = received_bytes,
         "snapshot_receive_finished"
     );
@@ -1042,7 +1035,7 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             index = u64::try_from(*index).unwrap_or(u64::MAX),
             total = u64::try_from(*total).unwrap_or(u64::MAX),
             digest = %sanitize(digest),
-            size_bytes = total_bytes,
+            total_bytes = total_bytes,
             "progress"
         ),
         ProgressEvent::LayerDownloadProgress {
@@ -1073,7 +1066,7 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             index = u64::try_from(*index).unwrap_or(u64::MAX),
             total = u64::try_from(*total).unwrap_or(u64::MAX),
             digest = %sanitize(digest),
-            size_bytes = total_bytes,
+            total_bytes = total_bytes,
             elapsed_ms = duration_ms(*elapsed),
             "progress"
         ),
@@ -1088,7 +1081,7 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             index = u64::try_from(*index).unwrap_or(u64::MAX),
             total = u64::try_from(*total).unwrap_or(u64::MAX),
             digest = %sanitize(digest),
-            size_bytes = total_bytes,
+            total_bytes = total_bytes,
             "progress"
         ),
         ProgressEvent::PullFinished {
@@ -1102,8 +1095,8 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             progress_kind = "pull_finished",
             reference = %sanitize(reference),
             manifest_digest = %sanitize(manifest_digest),
-            downloaded = u64::try_from(*downloaded_layers).unwrap_or(u64::MAX),
-            cached = u64::try_from(*cached_layers).unwrap_or(u64::MAX),
+            downloaded_layers = u64::try_from(*downloaded_layers).unwrap_or(u64::MAX),
+            cached_layers = u64::try_from(*cached_layers).unwrap_or(u64::MAX),
             image_existed = image_existed,
             "progress"
         ),
@@ -1596,7 +1589,7 @@ fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
             index: index(),
             total: total(),
             digest: digest(),
-            size_bytes: fields.unsigned("size_bytes"),
+            size_bytes: fields.unsigned("total_bytes"),
         },
         "layer_download_progress" => UiProgress::LayerDownloadProgress {
             index: index(),
@@ -1609,20 +1602,20 @@ fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
             index: index(),
             total: total(),
             digest: digest(),
-            size_bytes: fields.unsigned("size_bytes"),
+            size_bytes: fields.unsigned("total_bytes"),
             elapsed_ms: fields.unsigned("elapsed_ms"),
         },
         "layer_cached" => UiProgress::LayerCached {
             index: index(),
             total: total(),
             digest: digest(),
-            size_bytes: fields.unsigned("size_bytes"),
+            size_bytes: fields.unsigned("total_bytes"),
         },
         "pull_finished" => UiProgress::PullFinished {
             reference: fields.text("reference"),
             manifest_digest: fields.text("manifest_digest"),
-            downloaded: field_usize(fields, "downloaded"),
-            cached: field_usize(fields, "cached"),
+            downloaded: field_usize(fields, "downloaded_layers"),
+            cached: field_usize(fields, "cached_layers"),
             image_existed: fields.truth("image_existed"),
         },
         "base_disk_build_started" => UiProgress::BaseDiskBuildStarted {
@@ -1872,7 +1865,7 @@ where
             self.render_fallback(metadata, &fields);
             return;
         }
-        if fields.has("error_code") && fields.has("source") {
+        if fields.has("error_code") && fields.has("component") {
             self.renderer.print_line(&format!(
                 "[cakwe] error: {}: {}",
                 fields.text("error_code"),
@@ -1937,7 +1930,7 @@ where
                 } else {
                     None
                 };
-                let waited = Duration::from_millis(fields.unsigned("waited_millis"));
+                let waited = Duration::from_millis(fields.unsigned("waited_ms"));
                 let line = format_queued_line(&fields.text("reason"), waited, position);
                 self.renderer.print_line(&line);
             }

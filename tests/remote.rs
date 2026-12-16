@@ -386,7 +386,7 @@ fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
     assert_eq!(
         count_occurrences(
             &log,
-            "snapshot_receive_started snapshot_id=snapshot-0 target=/data"
+            "snapshot_receive_started snapshot_id=snapshot-0 path=/data"
         ),
         1,
         "the server log must show the snapshot receive start: {log}"
@@ -396,9 +396,7 @@ fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
         "the server log must hide snapshot receive progress at the default level: {log}"
     );
     assert!(
-        log.contains(
-            "snapshot_receive_finished snapshot_id=snapshot-0 target=/data received_bytes="
-        ),
+        log.contains("snapshot_receive_finished snapshot_id=snapshot-0 path=/data received_bytes="),
         "the server log must show the snapshot receive finish: {log}"
     );
     assert!(
