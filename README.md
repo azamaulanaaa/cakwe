@@ -47,6 +47,9 @@ timeout: "600s"
 env:
   CI: "true"
   ZIG_GLOBAL_CACHE_DIR: "/zig-cache"
+# One CPU is plenty for this example.
+resources:
+  vcpus: 1
 data:
   - dir: .
     path: /work
@@ -57,31 +60,44 @@ steps:
     cmd: ["zig", "version"]
   - name: fmt
     cmd: ["zig", "build", "fmt"]
-  # Keep this step's local cache separate. Zig 0.14.1 can leave the
-  # shared local cache in a state that the next `zig build` step fails
-  # to open.
+  # Tests keep their own local cache. A shared local cache can fail
+  # the next plain build.
   - name: test
     cmd: ["zig", "build", "--cache-dir", "/tmp/zig-test-cache", "test"]
     timeout: "300s"
     volumes:
       - name: zig-cache
         path: /zig-cache
+        size: 512MiB
   - name: build
     cmd: ["zig", "build", "-Doptimize=ReleaseSafe"]
     volumes:
       - name: zig-cache
         path: /zig-cache
+        size: 512MiB
         fresh: true
-  # Emit docs only in this step. Zig 0.14.1 can fail a build that
-  # emits docs with a FileNotFound on the global cache `b/<hash>`
-  # directory: the docs copy races the builtin.zig write. See README.md.
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
+        fresh: true
+  # Docs build twice. Zig 0.14.1 can race itself opening the cache
+  # directory. The first build creates it, so the second passes.
+  # See README.md.
   - name: docs
-    run: zig build -Ddocs docs && test -f zig-out/docs/index.html && ls zig-out/docs
+    run: zig build -Ddocs docs || zig build -Ddocs docs; test -f zig-out/docs/index.html && ls zig-out/docs
     volumes:
       - name: zig-cache
         path: /zig-cache
+        size: 512MiB
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
   - name: run
     cmd: ["/work/zig-out/bin/cakwe_zig_example"]
+    volumes:
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
 ```
 
 ```sh
