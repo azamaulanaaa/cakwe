@@ -37,7 +37,7 @@ async fn creates_loads_and_deletes() -> Result<()> {
     assert_qcow2(disk.path())?;
     assert!(store.has_named("volumes.target:test").await?);
 
-    let stored = cache.save(disk.path()).await?;
+    let (stored, _) = cache.save(disk.path()).await?;
     assert!(stored > 0);
 
     let again = cache.materialize(&path).await?;

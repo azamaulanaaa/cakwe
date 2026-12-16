@@ -301,7 +301,7 @@ impl Store {
             }
         }
 
-        let actual = Digest::from_sha256(&hasher.finalize());
+        let actual = Digest::from_sha256(&hasher.finalize().into());
         if actual != *digest {
             let _ = writer.abort().await;
             return Err(StoreError::DigestMismatch {
@@ -391,7 +391,7 @@ impl Store {
             source,
         })?;
 
-        let actual = Digest::from_sha256(&hasher.finalize());
+        let actual = Digest::from_sha256(&hasher.finalize().into());
         if actual != *digest {
             return Err(StoreError::DigestMismatch {
                 expected: digest.clone(),

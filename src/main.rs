@@ -556,7 +556,15 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .await;
     queued_ticker.abort();
     queued_renderer.finish_queued();
-    let outcome = outcome_result?;
+    // Join the background volume syncs before the process exits. A
+    // failed job keeps its syncs. The run error keeps priority over
+    // a sync error.
+    let shutdown_result = manager.shutdown().await;
+    let outcome = match (outcome_result, shutdown_result) {
+        (Ok(outcome), Ok(())) => outcome,
+        (Err(error), _) => return Err(error.into()),
+        (Ok(_), Err(error)) => return Err(error.into()),
+    };
     if let Some(error) = print_error
         .lock()
         .expect("step print error lock poisoned")

@@ -18,6 +18,7 @@ use super::agent;
 use super::emulator::BinfmtRegistration;
 use super::snapshot::{self, AttachedSnapshot};
 use super::volume::{self, AttachedVolume};
+use super::volume_sync::VolumeRegistry;
 use crate::admission::CancelToken;
 use crate::error::{Error, GuestError, HostError, InputError, Result};
 use crate::job::{OutputStream, Step, StepResult, VolumeMount};
@@ -96,9 +97,12 @@ pub(crate) struct SessionEnv {
 /// manager never saves a snapshot disk, so a session cannot change the
 /// host directory.
 ///
-/// A manual session does not save volume changes: `stop` and `delete` discard
-/// them. The recipe [`crate::Cakwe::run`] saves the volumes after the VM
-/// stops, whatever the outcome.
+/// A manual session does not sync volume changes to the store.
+/// `stop` and `delete` restore the pre-attach registry state. A
+/// cold volume then discards its manual changes at the next attach.
+/// A dirty volume keeps its manual changes in the local copy. The
+/// recipe [`crate::Cakwe::run`] starts a background sync of each
+/// volume after the VM stops, whatever the outcome.
 pub struct VmSession {
     id: VmId,
     image: ImageId,
@@ -766,32 +770,42 @@ impl VmSession {
         self.stop()
     }
 
-    /// Save the attached volumes to the store.
+    /// Hand the attached volumes to background syncs.
     ///
-    /// The function serves the manager's recipe. The recipe calls it after
-    /// the VM stops, whatever the job outcome. It requires a stopped or
-    /// paused VM so that every volume is quiescent.
-    pub(crate) fn save_volumes(&self) -> Result<()> {
-        if self.volumes.is_empty() {
-            return Ok(());
+    /// The function serves the manager recipe. The recipe calls it
+    /// after a successful stop, whatever the job outcome. It
+    /// requires a stopped or paused VM so that every volume is
+    /// quiescent. Each volume lock and cache moves to one sync
+    /// task. The registry tracks the sync state of each volume.
+    pub(crate) fn begin_volume_syncs(
+        &mut self,
+        registry: &VolumeRegistry,
+        handle: &tokio::runtime::Handle,
+    ) {
+        for volume in &mut self.volumes {
+            let (Some(cache), Some(lock)) = (volume.take_cache(), volume.take_lock()) else {
+                continue;
+            };
+            registry.begin_sync(
+                handle,
+                volume.name.clone(),
+                cache,
+                volume.stable_path.clone(),
+                lock,
+            );
         }
+    }
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| Error::Host(HostError::Runtime(error)))?;
-
-        runtime.block_on(async {
-            for volume in &self.volumes {
-                volume.cache.save(&volume.path).await.map_err(|source| {
-                    Error::Guest(GuestError::VolumeSave {
-                        volume: volume.name.clone(),
-                        source,
-                    })
-                })?;
-            }
-            Ok::<(), Error>(())
-        })
+    /// Discard the attached volumes after a failed stop.
+    ///
+    /// The function forgets the registry state of each volume. The
+    /// next attach loads the volume from the store. The local copy
+    /// may hold torn guest writes. No sync uploads it.
+    pub(crate) fn discard_volumes(&mut self, registry: &VolumeRegistry) {
+        for volume in &mut self.volumes {
+            let _lock = volume.take_lock();
+            registry.forget(&volume.name);
+        }
     }
 }
 

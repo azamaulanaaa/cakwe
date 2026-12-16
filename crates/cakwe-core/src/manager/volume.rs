@@ -1,14 +1,16 @@
 //! Volume attachment: one local qcow2 per mounted volume.
 //!
-//! The manager materializes a volume under a per-session directory, attaches it
-//! as a virtio block device, and lets the guest mount it. The store keeps one
-//! compressed image per volume name.
+//! The manager keeps one stable local copy per volume. The attach
+//! hardlinks the copy into the per-session directory. The directory
+//! holds the virtio device path for the guest. The store keeps one
+//! compressed image per volume name. A background sync uploads the
+//! local copy after the job stops.
 //!
 //! This module also holds the shared attached-disk mechanics: the slot
 //! allocation, the device id rule, and the agent mount steps. Snapshot
 //! attachment in [`super::snapshot`] uses the same mechanics. The manager
 //! stores a volume by name. The manager locks the volume for the job. The
-//! manager saves the volume after the job stops.
+//! manager syncs the volume after the job stops.
 //!
 //! A snapshot has no name.
 //! The manager builds a snapshot from a spool file. The manager discards
@@ -19,9 +21,10 @@ use std::time::Duration;
 
 use cakwe_disk::DiskCache;
 use cakwe_progress::Progress;
-use cakwe_store::Store;
+use cakwe_store::{Digest, Store};
 use cakwe_vm::DiskAttachment;
 
+use super::volume_sync::{VolumeRegistry, VolumeSnapshot};
 use crate::error::{Error, InputError, ResourceError, Result};
 use crate::job::{Step, VolumeMount};
 use crate::resource::{DEFAULT_VOLUME_SIZE, VolumeName};
@@ -32,24 +35,65 @@ const FIRST_DEVICE: u8 = b'b';
 /// The last device id that the driver can attach.
 const LAST_DEVICE: u8 = b'z';
 
-/// A volume materialized for one session.
+/// A volume attached for one session.
 pub(crate) struct AttachedVolume {
     /// The volume name.
     pub(crate) name: VolumeName,
     /// The virtio device id, for example `vdb`.
     pub(crate) id: String,
     /// The cache that can save the volume back to the store.
-    pub(crate) cache: DiskCache,
+    ///
+    /// A job end takes the cache for the background sync.
+    pub(crate) cache: Option<DiskCache>,
     /// The local qcow2 that the VM attaches.
+    ///
+    /// The path hardlinks the stable local copy.
     pub(crate) path: PathBuf,
+    /// The stable local copy of the volume.
+    pub(crate) stable_path: PathBuf,
     /// The lock that keeps one writer.
-    _lock: VolumeLock,
+    ///
+    /// A job end takes the lock for the background sync.
+    lock: Option<VolumeLock>,
+    /// The sync registry of the manager.
+    registry: VolumeRegistry,
+    /// The registry state before the attach.
+    ///
+    /// The drop path restores the state for a session that does not
+    /// save the volume.
+    resume: Option<VolumeSnapshot>,
 }
 
 impl AttachedVolume {
     /// Return the guest device path, for example `/dev/vdb`.
     pub(crate) fn device(&self) -> String {
         format!("/dev/{}", self.id)
+    }
+
+    /// Take the volume lock for a background sync or a discard.
+    ///
+    /// The call returns `None` after the first take. A taken lock
+    /// also turns off the drop restore of the registry state.
+    pub(crate) fn take_lock(&mut self) -> Option<VolumeLock> {
+        self.lock.take()
+    }
+
+    /// Take the disk cache for a background sync.
+    ///
+    /// The call returns `None` after the first take.
+    pub(crate) fn take_cache(&mut self) -> Option<DiskCache> {
+        self.cache.take()
+    }
+}
+
+impl Drop for AttachedVolume {
+    fn drop(&mut self) {
+        // A sync or a discard takes the lock first. The taken lock
+        // skips the restore. A session that does not save restores
+        // the pre-attach state here.
+        if self.lock.is_some() {
+            self.registry.restore(&self.name, self.resume.take());
+        }
     }
 }
 
@@ -103,18 +147,26 @@ pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Ve
 /// Device ids start at `first_index`. The index counts the disks
 /// before the volumes, for example the lower root disks.
 ///
-/// A volume that is not in the store is created there. A request with no size
-/// creates a new volume with [`DEFAULT_VOLUME_SIZE`]. A request with a size
-/// creates a new volume with that size. A request with a size that differs
-/// from the stored volume is an error.
+/// The attach uses the stable local copy of each volume. A
+/// running sync of the volume stops first. A cold copy attaches
+/// after a hash match. Any other copy loads from the store.
 ///
-/// The `progress` sink receives the save events of each attached volume.
+/// A volume that is not in the store is created there. A request
+/// with no size creates a new volume with [`DEFAULT_VOLUME_SIZE`].
+/// A request with a size creates a new volume with that size. A
+/// request with a size that differs from the stored volume is an
+/// error.
+///
+/// The `progress` sink receives the save events of each attached
+/// volume. The `registry` tracks the pre-attach state of each
+/// volume for a later restore.
 pub(crate) async fn attach(
     store: &Store,
     cache_dir: &Path,
     directory: &Path,
     requests: &[VolumeRequest],
     progress: &Progress,
+    registry: &VolumeRegistry,
     first_index: usize,
 ) -> Result<Vec<AttachedVolume>> {
     if requests.len().saturating_add(first_index) > MAX_VOLUMES {
@@ -122,36 +174,102 @@ pub(crate) async fn attach(
     }
 
     let locks = cache_dir.join("locks");
+    std::fs::create_dir_all(cache_dir.join("volumes"))?;
     let mut attached = Vec::with_capacity(requests.len());
 
     for (index, request) in requests.iter().enumerate() {
         let name = &request.name;
+        // A running sync in this process stops before the attach.
+        // The sync task holds the lock and owns the newest local
+        // copy. The attach then uses the local copy directly.
+        registry.cancel_sync(name).await;
         let lock = VolumeLock::acquire(&locks, name)?;
+        let resume = registry.snapshot(name);
+        let stable = stable_path(cache_dir, name);
         let mut cache = DiskCache::new(store.clone(), name.as_str()).progress(progress.clone());
         cache = cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
-        let (id, path) = slot(directory, "volume", first_index + index)?;
-        let disk = cache.materialize(&path).await?;
+        let size = ensure_local_copy(&cache, &stable, &resume).await?;
         if let Some(wanted) = request.size
-            && disk.size() != wanted
+            && size != wanted
         {
             return Err(Error::Resource(ResourceError::VolumeSizeMismatch {
                 volume: name.clone(),
                 wanted,
-                actual: disk.size(),
+                actual: size,
             }));
         }
 
+        let (id, path) = slot(directory, "volume", first_index + index)?;
+        std::fs::hard_link(&stable, &path)?;
+        registry.mark_hot(name);
         attached.push(AttachedVolume {
             name: name.clone(),
             id,
-            cache,
+            cache: Some(cache),
             path,
-            _lock: lock,
+            stable_path: stable,
+            lock: Some(lock),
+            registry: registry.clone(),
+            resume,
         });
     }
 
     Ok(attached)
+}
+
+/// Return the stable local path of one volume under the cache dir.
+///
+/// The volumes directory holds one raw copy per named volume. A
+/// hard link joins the copy to the session slot at attach time.
+pub(crate) fn stable_path(cache_dir: &Path, name: &VolumeName) -> PathBuf {
+    cache_dir
+        .join("volumes")
+        .join(format!("{}.qcow2", name.as_str()))
+}
+
+/// Ensure the stable local copy of one volume exists and is current.
+///
+/// A cold snapshot with a matching hash keeps the copy. A dirty
+/// snapshot with a present copy keeps the copy. Any other state
+/// loads or creates the copy from the store. The function returns
+/// the virtual size of the copy.
+/// # Errors
+///
+/// Returns [`crate::Error`] when a disk operation fails.
+/// Returns [`crate::Error`] when a file operation fails.
+async fn ensure_local_copy(
+    cache: &DiskCache,
+    stable: &Path,
+    resume: &Option<VolumeSnapshot>,
+) -> Result<u64> {
+    if let Some(VolumeSnapshot::Cold { digest }) = resume
+        && cold_copy_matches(stable, digest).await
+    {
+        return Ok(cakwe_disk::qcow2_size(stable)?);
+    }
+    if matches!(resume, Some(VolumeSnapshot::Dirty)) && stable.is_file() {
+        return Ok(cakwe_disk::qcow2_size(stable)?);
+    }
+    let disk = cache.materialize(stable).await?;
+    Ok(disk.size())
+}
+
+/// Return `true` when the stable copy hashes to `digest`.
+///
+/// Any read failure reads as a mismatch. The caller then loads the
+/// copy from the store.
+async fn cold_copy_matches(stable: &Path, digest: &Digest) -> bool {
+    let path = stable.to_owned();
+    let expected = digest.clone();
+    let hashed = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).ok()?;
+        Digest::hash_reader(std::io::BufReader::new(file)).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    hashed == Some(expected)
 }
 
 /// Build the block devices for `volumes`.

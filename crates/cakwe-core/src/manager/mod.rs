@@ -52,6 +52,7 @@ mod store_lock;
 mod store_objects;
 mod vm;
 mod volume;
+mod volume_sync;
 
 use agent::Agent;
 pub use async_session::AsyncVmSession;
@@ -62,6 +63,7 @@ pub use options::{PullOptions, RunOptions};
 use options::{StartSink, StepSink};
 pub use session::VmSession;
 use session::{SessionDisks, SessionEnv};
+use volume_sync::{SyncOutcome, VolumeRegistry};
 
 /// Runs jobs against one store and one cache directory.
 ///
@@ -105,6 +107,7 @@ pub struct Cakwe {
     progress: Progress,
     host_info: crate::host::HostInfo,
     admission: Arc<AdmissionScheduler>,
+    volume_registry: VolumeRegistry,
 }
 
 impl std::fmt::Debug for Cakwe {
@@ -120,6 +123,7 @@ impl std::fmt::Debug for Cakwe {
             .field("agent", &self.agent.digest())
             .field("host_info", &self.host_info)
             .field("admission_policy", &self.admission.policy())
+            .field("volume_registry", &self.volume_registry)
             .finish_non_exhaustive()
     }
 }
@@ -539,18 +543,55 @@ impl Cakwe {
 
     /// Remove a volume and its data.
     ///
-    /// Fails with [`crate::Error`] when the name is not stored. Do not
-    /// remove a volume while a session has it mounted.
+    /// The function cancels a running background sync of the
+    /// volume. It then holds the volume lock while it deletes the
+    /// store copy, the stable local copy, and the registry entry.
+    ///
+    /// Fails with [`crate::Error`] when the name is not stored.
+    /// Fails with [`crate::Error`] when a session has the volume
+    /// attached.
     /// # Errors
     ///
     /// Returns [`crate::Error`] when the name is not stored.
+    /// Returns [`crate::Error`] when the volume lock is held.
     /// Returns [`crate::Error`] when a disk operation fails.
     pub async fn remove_volume(&self, name: &VolumeName) -> Result<()> {
         let cache = DiskCache::new(self.store.clone(), name.as_str());
         if !cache.exists().await? {
             return Err(Error::Resource(ResourceError::VolumeNotFound(name.clone())));
         }
+        self.volume_registry.cancel_sync(name).await;
+        let _lock = volume::VolumeLock::acquire(&self.cache_dir.join("locks"), name)?;
         cache.delete().await?;
+        let stable = volume::stable_path(&self.cache_dir, name);
+        match std::fs::remove_file(&stable) {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(source.into()),
+        }
+        self.volume_registry.forget(name);
+        Ok(())
+    }
+
+    /// Wait for the background volume syncs running at the call.
+    ///
+    /// A standalone run calls the function before process exit. The
+    /// syncs started by finished jobs then complete before the exit.
+    /// The function returns an error for one failed sync, when a
+    /// sync fails. A cancelled sync is not a failure.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] with one failed sync, when a sync
+    /// fails.
+    pub async fn shutdown(&self) -> Result<()> {
+        for (name, outcome) in self.volume_registry.join_syncs().await {
+            if let SyncOutcome::Failed(source) = outcome {
+                return Err(Error::Guest(GuestError::VolumeSave {
+                    volume: name,
+                    source,
+                }));
+            }
+        }
         Ok(())
     }
 
@@ -878,6 +919,7 @@ impl Cakwe {
             directory.path(),
             requests,
             &self.progress,
+            &self.volume_registry,
             first_index,
         )
         .await?;
@@ -1170,7 +1212,7 @@ impl Cakwe {
     }
 
     /// Attach the volumes and snapshots, run the steps on a blocking
-    /// thread, and save.
+    /// thread, and start the volume syncs.
     async fn execute(
         &self,
         request: ExecuteRequest,
@@ -1214,6 +1256,7 @@ impl Cakwe {
         .await?;
         check_cancelled(cancel.as_ref())?;
         let manager = self.clone();
+        let handle = tokio::runtime::Handle::current();
 
         tokio::task::spawn_blocking(move || {
             manager.run_session(
@@ -1232,6 +1275,7 @@ impl Cakwe {
                 },
                 &steps,
                 sinks,
+                &handle,
             )
         })
         .await
@@ -1240,11 +1284,12 @@ impl Cakwe {
 
     /// Boot a prepared image and run the steps until one fails.
     ///
-    /// The job stops the VM and then saves the attached volumes. The save
-    /// runs after every outcome: success, a failed or timed-out step, a
-    /// cancel, and an exec error. A failed stop skips the save. The code
-    /// logs a stop or save error on a failed job. The error does not hide
-    /// the step results or the original error. A mount with `fresh: true`
+    /// The job stops the VM and then starts a background sync of
+    /// each attached volume. The syncs start after every outcome:
+    /// success, a failed or timed-out step, a cancel, and an exec
+    /// error. A failed stop discards the volumes. The code logs a
+    /// stop error on a failed job. The error does not hide the step
+    /// results or the original error. A mount with `fresh: true`
     /// starts from an empty volume instead.
     #[expect(
         clippy::expect_used,
@@ -1255,6 +1300,7 @@ impl Cakwe {
         start: SessionStart<'_>,
         steps: &[Step],
         mut sinks: JobSinks,
+        handle: &tokio::runtime::Handle,
     ) -> Result<(Vec<FinishedStep>, crate::monitoring::JobReport)> {
         let mut session = self.start_session(start)?;
         session.set_sample_sink(sinks.on_sample);
@@ -1323,27 +1369,26 @@ impl Cakwe {
         let job_report = session.job_report();
         let failed_or_errored = failed || pending_error.is_some();
 
-        // Always stop first. The save runs only after a successful stop.
-        // Capture a teardown error. A cancel can land during the stop or
-        // the save. The recheck after teardown catches it.
-        enum TeardownFailure {
-            Stop(Error),
-            Save(Error),
-        }
+        // Always stop first. The syncs start only after a successful
+        // stop. A failed stop discards the volumes. Capture a stop
+        // error. A cancel can land during the stop. The recheck
+        // after teardown catches it.
         let failure = match session.stop() {
-            Ok(()) => session.save_volumes().err().map(TeardownFailure::Save),
-            Err(error) => Some(TeardownFailure::Stop(error)),
+            Ok(()) => {
+                session.begin_volume_syncs(&self.volume_registry, handle);
+                None
+            }
+            Err(error) => {
+                session.discard_volumes(&self.volume_registry);
+                Some(error)
+            }
         };
         if pending_error.is_none() && session.is_cancelled() {
             pending_error = Some(Error::Cancelled);
         }
-        if let Some(failure) = failure {
-            let (error, message) = match failure {
-                TeardownFailure::Stop(error) => (error, "the session stop failed"),
-                TeardownFailure::Save(error) => (error, "the volume save failed"),
-            };
+        if let Some(error) = failure {
             if failed_or_errored || pending_error.is_some() {
-                tracing::warn!(error = %error, "{message}");
+                tracing::warn!(error = %error, "the session stop failed");
             } else {
                 return Err(error);
             }
@@ -2133,6 +2178,7 @@ mod tests {
             directory.path(),
             std::slice::from_ref(&request),
             &Progress::noop(),
+            &manager.volume_registry,
             0,
         )
         .await?;
@@ -2154,6 +2200,7 @@ mod tests {
                 directory.path(),
                 &[larger],
                 &Progress::noop(),
+                &manager.volume_registry,
                 0
             )
             .await,
@@ -2182,6 +2229,7 @@ mod tests {
             directory.path(),
             &[request],
             &Progress::noop(),
+            &manager.volume_registry,
             0,
         )
         .await?;

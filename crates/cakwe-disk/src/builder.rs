@@ -71,6 +71,10 @@ pub enum DiskError {
     /// The size stage returned an error.
     #[error(transparent)]
     Size(#[from] SizeError),
+
+    /// The caller cancelled the operation.
+    #[error("the disk operation was cancelled")]
+    Cancelled,
 }
 
 impl DiskError {
@@ -89,6 +93,7 @@ impl DiskError {
             Self::Export(error) => error.code(),
             Self::Root(error) => error.code(),
             Self::Size(error) => error.code(),
+            Self::Cancelled => "disk.cancelled",
         }
     }
 }
@@ -381,13 +386,14 @@ mod error_tests {
             DiskError::Export(ExportError::InvalidExportEntry("../evil".to_owned())),
             DiskError::Root(RootError::RootDiskMissing(PathBuf::from("missing.qcow2"))),
             DiskError::Size(SizeError::InvalidSize(1)),
+            DiskError::Cancelled,
         ])
     }
 
     #[test]
     fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let errors = all_errors()?;
-        assert_eq!(errors.len(), 11);
+        assert_eq!(errors.len(), 12);
         let codes: BTreeSet<_> = errors.iter().map(DiskError::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())

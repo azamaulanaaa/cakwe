@@ -77,7 +77,7 @@ impl Digest {
     /// Hash `bytes` and return the digest.
     #[must_use]
     pub fn hash_bytes(bytes: impl AsRef<[u8]>) -> Self {
-        Self::from_sha256(&sha2::Sha256::digest(bytes.as_ref()))
+        Self::from_sha256(&sha2::Sha256::digest(bytes.as_ref()).into())
     }
 
     /// Hash a reader and return the digest.
@@ -98,7 +98,7 @@ impl Digest {
             hasher.update(&buffer[..read]);
         }
 
-        Ok(Self::from_sha256(&hasher.finalize()))
+        Ok(Self::from_sha256(&hasher.finalize().into()))
     }
 
     /// Return the algorithm name.
@@ -117,8 +117,8 @@ impl Digest {
         &self.hex
     }
 
-    /// Wrap a SHA-256 output.
-    pub(crate) fn from_sha256(bytes: &[u8]) -> Self {
+    /// Wrap the 32 bytes of one SHA-256 output.
+    pub fn from_sha256(bytes: &[u8; 32]) -> Self {
         Self {
             hex: hex::encode(bytes),
         }

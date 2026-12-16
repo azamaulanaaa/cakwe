@@ -277,6 +277,7 @@ impl CakweBuilder {
             progress,
             host_info,
             admission,
+            volume_registry: super::volume_sync::VolumeRegistry::new(),
         })
     }
 }

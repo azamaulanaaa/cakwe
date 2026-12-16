@@ -7,9 +7,11 @@
 //! image per name.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use cakwe_progress::Progress;
-use cakwe_store::Store;
+use cakwe_store::{Digest, Store};
 
 use crate::builder::Result;
 use crate::ext4::Ext4Disk;
@@ -186,17 +188,44 @@ impl DiskCache {
 
     /// Compress the qcow2 image at `path` and store it under the name.
     ///
-    /// The function replaces the previous image. It returns the stored size in
-    /// bytes. Call it after the guest has unmounted the disk and the VM no
+    /// The function replaces the previous image. It returns the stored
+    /// size in bytes and the digest of the raw image at `path`. Call it
+    /// after the guest has unmounted the disk and the VM no longer uses
+    /// it, so the image is consistent.
+    /// # Errors
+    ///
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    pub async fn save(&self, path: &Path) -> Result<(u64, Digest)> {
+        let progress = self.progress.clone().unwrap_or_else(Progress::noop);
+        self.disk
+            .save_with_progress(path, &progress, &self.name)
+            .await
+    }
+
+    /// Compress the qcow2 image at `path` and store it under the name.
+    ///
+    /// The function stops the compression with
+    /// [`crate::DiskError::Cancelled`] when the caller sets
+    /// `cancelled`. A stop before the upload publishes nothing. It
+    /// returns the stored size in bytes and the digest of the raw
+    /// image at `path`.
+    /// Call it after the guest has unmounted the disk and the VM no
     /// longer uses it, so the image is consistent.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
-    pub async fn save(&self, path: &Path) -> Result<u64> {
+    /// Returns [`crate::DiskError::Cancelled`] when the caller sets the
+    /// cancel flag.
+    pub async fn save_cancellable(
+        &self,
+        path: &Path,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(u64, Digest)> {
         let progress = self.progress.clone().unwrap_or_else(Progress::noop);
         self.disk
-            .save_with_progress(path, &progress, &self.name)
+            .save_cancellable(path, &progress, &self.name, cancelled)
             .await
     }
 

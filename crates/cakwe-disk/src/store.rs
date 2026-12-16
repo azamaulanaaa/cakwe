@@ -3,12 +3,14 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use sha2::Digest as _;
 
 use crate::builder::{DiskError, Result};
 use crate::qcow2::QcowImage;
@@ -53,7 +55,7 @@ impl StoredDisk {
         progress: &Progress,
     ) -> Result<Self> {
         let archive = workdir.join("base.qcow2.gz");
-        let stored_size = compress(image.path(), &archive, &mut |_done| {})?;
+        let (stored_size, _) = compress(image.path(), &archive, &mut |_done| {}, None)?;
 
         let digest = Digest::hash_reader(BufReader::new(File::open(&archive)?))?;
         let file = tokio::fs::File::open(&archive).await?;
@@ -122,30 +124,47 @@ const REPORT_STEP_BYTES: u64 = 16 * 1024 * 1024;
 /// The copy buffer size for compression, in bytes.
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// Compress a file with gzip and return the compressed size.
+/// Compress a file with gzip.
 ///
-/// The function calls `report` with the cumulative input byte count.
-/// Reports stay at most one per [`REPORT_STEP_BYTES`] of input. One
-/// final report carries the full input size. The reported values
+/// The function returns the compressed size and the digest of the raw
+/// input. The function calls `report` with the cumulative input byte
+/// count. Reports stay at most one per [`REPORT_STEP_BYTES`] of input.
+/// One final report carries the full input size. The reported values
 /// increase monotonically.
+///
+/// The function checks `cancelled` once per read chunk and stops
+/// with [`crate::DiskError::Cancelled`] when the caller sets the
+/// flag. A `None` flag never cancels.
 ///
 /// # Errors
 ///
 /// Returns [`crate::DiskError::Io`] when a file operation fails.
-pub(crate) fn compress(source: &Path, target: &Path, report: &mut impl FnMut(u64)) -> Result<u64> {
+/// Returns [`crate::DiskError::Cancelled`] when the caller sets the
+/// cancel flag.
+pub(crate) fn compress(
+    source: &Path,
+    target: &Path,
+    report: &mut impl FnMut(u64),
+    cancelled: Option<&AtomicBool>,
+) -> Result<(u64, Digest)> {
     let mut input = BufReader::new(File::open(source)?);
     let output = File::create(target)?;
     let mut encoder = GzEncoder::new(output, Compression::default());
+    let mut hasher = sha2::Sha256::new();
 
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     let mut done: u64 = 0;
     let mut reported: u64 = 0;
     loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(DiskError::Cancelled);
+        }
         let read = input.read(&mut buffer)?;
         if read == 0 {
             break;
         }
         encoder.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
         // `read` is at most COPY_BUFFER_BYTES, so the cast cannot overflow.
         done += read as u64;
         if done - reported >= REPORT_STEP_BYTES {
@@ -158,7 +177,10 @@ pub(crate) fn compress(source: &Path, target: &Path, report: &mut impl FnMut(u64
         report(done);
     }
 
-    Ok(std::fs::metadata(target)?.len())
+    Ok((
+        std::fs::metadata(target)?.len(),
+        Digest::from_sha256(&hasher.finalize().into()),
+    ))
 }
 
 /// Decompress a gzip file and return the written size.
@@ -233,7 +255,7 @@ mod tests {
 
         let target = directory.path().join("big.gz");
         let mut reports: Vec<u64> = Vec::new();
-        let stored = super::compress(&source, &target, &mut |done| reports.push(done))?;
+        let (stored, _) = super::compress(&source, &target, &mut |done| reports.push(done), None)?;
 
         assert!(stored > 0, "the archive must hold bytes");
         assert!(!reports.is_empty(), "at least the final report must fire");
@@ -259,7 +281,7 @@ mod tests {
         file.set_len(32 * 1024 * 1024)?;
         let target = directory.path().join("exact.gz");
         let mut reports: Vec<u64> = Vec::new();
-        super::compress(&source, &target, &mut |done| reports.push(done))?;
+        super::compress(&source, &target, &mut |done| reports.push(done), None)?;
         assert_eq!(
             reports,
             [16 * 1024 * 1024, 32 * 1024 * 1024],
@@ -270,10 +292,54 @@ mod tests {
         std::fs::write(&empty, b"")?;
         let empty_target = directory.path().join("empty.gz");
         let mut empty_reports: Vec<u64> = Vec::new();
-        super::compress(&empty, &empty_target, &mut |done| {
-            empty_reports.push(done);
-        })?;
+        super::compress(
+            &empty,
+            &empty_target,
+            &mut |done| {
+                empty_reports.push(done);
+            },
+            None,
+        )?;
         assert_eq!(empty_reports, [0], "an empty input reports one zero");
+        Ok(())
+    }
+
+    #[test]
+    fn compress_returns_the_raw_input_digest() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input.bin");
+        let content = b"raw disk bytes";
+        std::fs::write(&source, content)?;
+        let target = directory.path().join("input.gz");
+
+        let (_, digest) = super::compress(&source, &target, &mut |_done| {}, None)?;
+
+        assert_eq!(
+            digest,
+            cakwe_store::Digest::hash_bytes(content),
+            "the digest covers the raw input bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compress_stops_when_the_caller_cancels()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::AtomicBool;
+
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input.bin");
+        std::fs::write(&source, b"raw disk bytes")?;
+        let target = directory.path().join("input.gz");
+        let cancelled = AtomicBool::new(true);
+
+        let result = super::compress(&source, &target, &mut |_done| {}, Some(&cancelled));
+
+        assert!(
+            matches!(result, Err(crate::DiskError::Cancelled)),
+            "a set cancel flag must stop the compression: {result:?}"
+        );
         Ok(())
     }
 
