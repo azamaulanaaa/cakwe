@@ -8,8 +8,8 @@ Every run starts clean, isolated from your host and from the previous run. The j
 
 ## Quickstart
 
-- Tested platform: x86_64 Linux (GNU) with KVM. Your user needs access to `/dev/kvm`.
-- Experimental hosts: arm64 Linux and arm64 macOS — see [Supported platforms](#supported-platforms).
+- Tested platforms: x86_64 Linux (GNU) and aarch64 Linux (GNU) with KVM, plus x86_64 Windows (GNU) under WHP. On Linux your user needs access to `/dev/kvm`.
+- Experimental host: arm64 macOS — see [Supported platforms](#supported-platforms).
 - The guest OS is always Linux; only the host varies.
 
 Build first (see [Development](#development) for prerequisites, including installing the versioned tools with mise), then run one command or a shell script in an image:
@@ -32,7 +32,7 @@ Global options go before the subcommand — for example, set a store and cache d
 - **Build caches between jobs.** Named volumes carry caches (Cargo, npm, build directories, …) between jobs. A job saves its cache when it ends. A failed job saves its partial writes too. Set `fresh: true` on the mount for a guaranteed clean cache.
 - **Bring your code, keep your host clean.** A directory snapshot is taken as the job starts and mounted writable inside the job — builds and code generators can write freely, but nothing ever writes back to your host directory.
 - **Works with minimal images.** The injected agent runs as the guest PID 1, so distroless and shell-less images work out of the box; only a shell-script step needs a shell in the image.
-- **Test on the other architecture.** Run an arm64 image on an x86_64 host to smoke-test multi-arch builds without separate hardware (arm64 hosts are experimental; see [Supported platforms](#supported-platforms)). See [Foreign-architecture workloads](#foreign-architecture-workloads).
+- **Test on the other architecture.** Run an arm64 image on an x86_64 host to smoke-test multi-arch builds without separate hardware. See [Foreign-architecture workloads](#foreign-architecture-workloads).
 - **Hermetic when you want it.** Layered environments (image → job → step) plus per-job or per-server network-off switches for offline, reproducible runs.
 
 ## Jobs and configuration
@@ -512,7 +512,7 @@ That is the whole model; the rest is implementation. Disk layout, boot sequence,
 
 ## Supported platforms
 
-> **Tested today:** x86_64-unknown-linux-gnu with KVM. Windows x86_64 (gnu target) also boots and completes the examples/zig job. Everything else below is experimental, blocked, or unsupported — a successful build is not a tested runtime. **The guest is always Linux**, whichever host you run on: macOS, Windows, and Linux in the table below are host targets, never guests.
+> **Tested today:** x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu with KVM. x86_64-pc-windows-gnu also boots under WHP and completes the examples/zig job. Everything else below is experimental, blocked, or unsupported — a successful build is not a tested runtime. **The guest is always Linux**, whichever host you run on: macOS, Windows, and Linux in the table below are host targets, never guests.
 
 **Cross-builds:**
 
@@ -550,7 +550,7 @@ CC_x86_64_pc_windows_gnu=$PWD/tools/clang-linkers/x86_64-w64-mingw32 \
 - Statuses are tracked by Rust target triple.
 - Build follows the cakwe-vm build script, which warns for every non-tested target; the warning does not stop that build.
 - Runtime records exercised results.
-- The libkrunfw driver keeps a separate per-variant tracker — its Windows variants are the “blocked” ones there.
+- The libkrunfw driver keeps a separate per-variant tracker. Its Windows ARM variant is the “blocked” one there.
 - The CLI libkrunfw source build accepts the triples in the rows below, and rejects any other Rust target unless CAKWE_LIBKRUNFW_BIN is set.
 
 | Rust target | Build | Runtime |

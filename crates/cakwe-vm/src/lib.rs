@@ -105,11 +105,12 @@
 //!
 //! # Requirements
 //!
-//! The host needs KVM and `libkrunfw` on Linux, or HVF on macOS. Windows builds
-//! with a warning. Windows support is experimental. The VM boots under WHP on
-//! x86_64 with the `windows-gnu` target and runs steps. The `windows-msvc`
-//! targets are unsupported. They have never been built. Whether libkrunfw
-//! works there is unknown.
+//! The host needs KVM and `libkrunfw` on Linux. The macOS host path uses
+//! HVF. No successful macOS runtime test exists yet. The x86_64 Windows
+//! GNU target is tested. The VM boots under WHP on x86_64 and runs steps.
+//!
+//! The `windows-msvc` targets are unsupported. They have never been
+//! built. Whether libkrunfw works there is unknown.
 //! The guest image must contain
 //! the idle command, by default `/bin/sh` and `sleep`.
 //!
