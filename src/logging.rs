@@ -1259,6 +1259,39 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             total_bytes = total_bytes,
             "progress"
         ),
+        ProgressEvent::VolumeSaveStarted { label, total_bytes } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_save_started",
+            label = %sanitize(label),
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::VolumeSaveProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_save_progress",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::VolumeSaveFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            stored_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_save_finished",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            stored_bytes = stored_bytes,
+            "progress"
+        ),
         ProgressEvent::DiskStored {
             virtual_bytes,
             stored_bytes,
@@ -1328,6 +1361,7 @@ fn progress_is_boundary(event: &ProgressEvent) -> bool {
             | ProgressEvent::ExportProgress { .. }
             | ProgressEvent::SnapshotSpoolProgress { .. }
             | ProgressEvent::SnapshotUploadProgress { .. }
+            | ProgressEvent::VolumeSaveProgress { .. }
     )
 }
 
@@ -1340,6 +1374,7 @@ fn progress_stage_key(event: &ProgressEvent) -> String {
         ProgressEvent::ExportProgress { .. } => "export".to_owned(),
         ProgressEvent::SnapshotSpoolProgress { label, .. } => format!("spool:{label}"),
         ProgressEvent::SnapshotUploadProgress { label, .. } => format!("upload:{label}"),
+        ProgressEvent::VolumeSaveProgress { label, .. } => format!("volume-save:{label}"),
         _ => String::new(),
     }
 }
@@ -1655,6 +1690,21 @@ fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
             label: label(),
             done_bytes: done(),
             total_bytes: total_bytes(),
+        },
+        "volume_save_started" => UiProgress::VolumeSaveStarted {
+            label: label(),
+            total_bytes: total_bytes(),
+        },
+        "volume_save_progress" => UiProgress::VolumeSaveProgress {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "volume_save_finished" => UiProgress::VolumeSaveFinished {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+            stored_bytes: fields.unsigned("stored_bytes"),
         },
         "disk_stored" => UiProgress::DiskStored {
             virtual_bytes: fields.unsigned("virtual_bytes"),

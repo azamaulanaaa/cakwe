@@ -727,6 +727,33 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
             wire.done_bytes = *done_bytes;
             wire.total_bytes = *total_bytes;
         }
+        ProgressEvent::VolumeSaveStarted { label, total_bytes } => {
+            wire.kind = ProgressKind::VolumeSaveStarted as i32;
+            wire.label = label.clone();
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::VolumeSaveProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::VolumeSaveProgress as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::VolumeSaveFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            stored_bytes,
+        } => {
+            wire.kind = ProgressKind::VolumeSaveFinished as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+            wire.stored_bytes = *stored_bytes;
+        }
         ProgressEvent::DiskStored {
             virtual_bytes,
             stored_bytes,
@@ -861,6 +888,21 @@ pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Optio
         x if x == ProgressKind::ExportFinished as i32 => ProgressEvent::ExportFinished {
             done_bytes: wire.done_bytes,
             total_bytes: wire.total_bytes,
+        },
+        x if x == ProgressKind::VolumeSaveStarted as i32 => ProgressEvent::VolumeSaveStarted {
+            label: wire.label,
+            total_bytes: wire.total_bytes,
+        },
+        x if x == ProgressKind::VolumeSaveProgress as i32 => ProgressEvent::VolumeSaveProgress {
+            label: wire.label,
+            done_bytes: wire.done_bytes,
+            total_bytes: wire.total_bytes,
+        },
+        x if x == ProgressKind::VolumeSaveFinished as i32 => ProgressEvent::VolumeSaveFinished {
+            label: wire.label,
+            done_bytes: wire.done_bytes,
+            total_bytes: wire.total_bytes,
+            stored_bytes: wire.stored_bytes,
         },
         x if x == ProgressKind::DiskStored as i32 => ProgressEvent::DiskStored {
             virtual_bytes: wire.virtual_bytes,
@@ -1358,6 +1400,21 @@ mod tests {
             ProgressEvent::ExportFinished {
                 done_bytes: 1024,
                 total_bytes: 1024,
+            },
+            ProgressEvent::VolumeSaveStarted {
+                label: "build-cache".to_owned(),
+                total_bytes: 4096,
+            },
+            ProgressEvent::VolumeSaveProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: 2048,
+                total_bytes: 4096,
+            },
+            ProgressEvent::VolumeSaveFinished {
+                label: "build-cache".to_owned(),
+                done_bytes: 4096,
+                total_bytes: 4096,
+                stored_bytes: 512,
             },
         ];
 

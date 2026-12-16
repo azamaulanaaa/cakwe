@@ -66,6 +66,8 @@ enum BarKey {
     SnapshotSpool(String),
     /// The bar for one snapshot upload. The value is the snapshot label.
     SnapshotUpload(String),
+    /// The bar for one volume save. The value is the plain volume name.
+    VolumeSave(String),
     /// The bar for one queued admission wait.
     Queued,
 }
@@ -411,6 +413,33 @@ pub(crate) enum UiProgress {
         /// The spool size in bytes.
         total_bytes: u64,
     },
+    /// The save of one volume to the store starts.
+    VolumeSaveStarted {
+        /// The plain volume name.
+        label: String,
+        /// The source qcow2 file size in bytes.
+        total_bytes: u64,
+    },
+    /// The save of one volume made progress.
+    VolumeSaveProgress {
+        /// The plain volume name.
+        label: String,
+        /// The source bytes consumed so far.
+        done_bytes: u64,
+        /// The source qcow2 file size in bytes.
+        total_bytes: u64,
+    },
+    /// The save of one volume finished.
+    VolumeSaveFinished {
+        /// The plain volume name.
+        label: String,
+        /// The source bytes consumed.
+        done_bytes: u64,
+        /// The source qcow2 file size in bytes.
+        total_bytes: u64,
+        /// The stored artifact size in bytes.
+        stored_bytes: u64,
+    },
     /// The compressed disk artifact is in the store.
     DiskStored {
         /// The virtual disk size in bytes.
@@ -464,6 +493,11 @@ impl UiProgress {
                 ..
             }
             | Self::SnapshotUploadProgress {
+                done_bytes,
+                total_bytes,
+                ..
+            }
+            | Self::VolumeSaveProgress {
                 done_bytes,
                 total_bytes,
                 ..
@@ -670,6 +704,30 @@ impl UiProgress {
                 label: label.clone(),
                 done_bytes: *done_bytes,
                 total_bytes: *total_bytes,
+            },
+            ProgressEvent::VolumeSaveStarted { label, total_bytes } => Self::VolumeSaveStarted {
+                label: label.clone(),
+                total_bytes: *total_bytes,
+            },
+            ProgressEvent::VolumeSaveProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => Self::VolumeSaveProgress {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+            },
+            ProgressEvent::VolumeSaveFinished {
+                label,
+                done_bytes,
+                total_bytes,
+                stored_bytes,
+            } => Self::VolumeSaveFinished {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+                stored_bytes: *stored_bytes,
             },
             ProgressEvent::DiskStored {
                 virtual_bytes,
@@ -1130,6 +1188,17 @@ impl TerminalProgress {
                 );
                 return;
             }
+            if let UiProgress::VolumeSaveStarted { label, total_bytes } = progress {
+                let key = BarKey::VolumeSave(label.clone());
+                self.upsert_bar(
+                    state,
+                    key,
+                    format!("[cakwe] volume {label}: saving"),
+                    0,
+                    *total_bytes,
+                );
+                return;
+            }
         }
         let lines = pinned_lines(progress, state, self.verbose);
         if lines.is_empty() {
@@ -1277,6 +1346,7 @@ fn finished_bar_key(progress: &UiProgress) -> Option<BarKey> {
         UiProgress::SnapshotUploadFinished { label, .. } => {
             Some(BarKey::SnapshotUpload(label.clone()))
         }
+        UiProgress::VolumeSaveFinished { label, .. } => Some(BarKey::VolumeSave(label.clone())),
         _ => None,
     }
 }
@@ -1341,6 +1411,16 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
         } => Some((
             BarKey::SnapshotUpload(label.clone()),
             snapshot_prefix(label, "uploading"),
+            *done_bytes,
+            *total_bytes,
+        )),
+        UiProgress::VolumeSaveProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => Some((
+            BarKey::VolumeSave(label.clone()),
+            format!("[cakwe] volume {label}: saving"),
             *done_bytes,
             *total_bytes,
         )),
@@ -1842,6 +1922,30 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             "[cakwe] snapshot {label}: uploaded {}",
             crate::table::human_bytes(*done_bytes)
         )],
+        UiProgress::VolumeSaveStarted { label, total_bytes } => vec![format!(
+            "[cakwe] volume {label}: saving {}",
+            crate::table::human_bytes(*total_bytes)
+        )],
+        UiProgress::VolumeSaveProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            if *total_bytes > 0 && *done_bytes >= *total_bytes {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "[cakwe] volume {label}: saving {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            }
+        }
+        UiProgress::VolumeSaveFinished {
+            label, done_bytes, ..
+        } => vec![format!(
+            "[cakwe] volume {label}: saved {}",
+            crate::table::human_bytes(*done_bytes)
+        )],
     }
 }
 
@@ -2273,6 +2377,38 @@ mod tests {
         assert!(
             !lines.iter().any(|line| line.contains("cached")),
             "a fresh build must not claim a cache hit: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn volume_save_events_pin_plain_lines() {
+        let mut state = State::default();
+        let started = UiProgress::VolumeSaveStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            ["[cakwe] volume build-cache: saving 32.00MiB"]
+        );
+        let progress = UiProgress::VolumeSaveProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&progress, &mut state, false),
+            ["[cakwe] volume build-cache: saving 50% 16.00MiB/32.00MiB"]
+        );
+        let finished = UiProgress::VolumeSaveFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            stored_bytes: 1024,
+        };
+        assert_eq!(
+            event_lines(&finished, &mut state, false),
+            ["[cakwe] volume build-cache: saved 32.00MiB"]
         );
     }
 
@@ -3056,6 +3192,44 @@ mod tests {
             ["[cakwe] export: exported 2.00KiB"],
             "the finish must print the complete line"
         );
+    }
+
+    #[test]
+    fn a_volume_save_start_creates_the_bar_in_animated_mode() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::VolumeSaveStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        });
+        let key = BarKey::VolumeSave("build-cache".to_owned());
+        let started_bar = bar(&renderer, &key);
+        assert!(started_bar.is_some(), "the volume save bar must exist");
+        if let Some(bar) = started_bar {
+            assert_eq!(bar.position(), 0, "the bar must start at zero");
+            assert_eq!(bar.length(), Some(32 * 1024 * 1024));
+            assert_eq!(
+                bar.prefix().as_str(),
+                "[cakwe] volume build-cache: saving",
+                "the bar must name the volume"
+            );
+        }
+        renderer.report_progress(&UiProgress::VolumeSaveProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        });
+        let moved_bar = bar(&renderer, &key);
+        assert!(
+            matches!(moved_bar, Some(ref moved) if moved.position() == 16 * 1024 * 1024),
+            "the progress event must move the bar: {moved_bar:?}"
+        );
+        renderer.report_progress(&UiProgress::VolumeSaveFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            stored_bytes: 1024,
+        });
+        assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
     }
 
     #[test]

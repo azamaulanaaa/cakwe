@@ -296,6 +296,9 @@ enum ProgressKind {
   PROGRESS_KIND_EXPORT_PROGRESS = 16;
   PROGRESS_KIND_EXPORT_STARTED = 17;
   PROGRESS_KIND_EXPORT_FINISHED = 18;
+  PROGRESS_KIND_VOLUME_SAVE_STARTED = 19;
+  PROGRESS_KIND_VOLUME_SAVE_PROGRESS = 20;
+  PROGRESS_KIND_VOLUME_SAVE_FINISHED = 21;
 }
 
 // One progress step for a pull or a base disk build. Fields that the
@@ -337,6 +340,8 @@ message ProgressEvent {
   uint64 virtual_bytes = 16;
   // The stored artifact size in bytes.
   uint64 stored_bytes = 17;
+  // The plain volume name. Volume save events use it.
+  string label = 18;
 }
 
 // One started step. The index is the 1-based step position.

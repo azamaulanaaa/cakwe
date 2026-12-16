@@ -1,7 +1,7 @@
 //! Store a disk artifact in the object store.
 
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
 use cakwe_progress::{Progress, ProgressEvent};
@@ -53,7 +53,7 @@ impl StoredDisk {
         progress: &Progress,
     ) -> Result<Self> {
         let archive = workdir.join("base.qcow2.gz");
-        let stored_size = compress(image.path(), &archive)?;
+        let stored_size = compress(image.path(), &archive, &mut |_done| {})?;
 
         let digest = Digest::hash_reader(BufReader::new(File::open(&archive)?))?;
         let file = tokio::fs::File::open(&archive).await?;
@@ -116,14 +116,47 @@ impl StoredDisk {
     }
 }
 
+/// The input byte step between two compress progress reports.
+const REPORT_STEP_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The copy buffer size for compression, in bytes.
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+
 /// Compress a file with gzip and return the compressed size.
-pub(crate) fn compress(source: &Path, target: &Path) -> Result<u64> {
+///
+/// The function calls `report` with the cumulative input byte count.
+/// Reports stay at most one per [`REPORT_STEP_BYTES`] of input. One
+/// final report carries the full input size. The reported values
+/// increase monotonically.
+///
+/// # Errors
+///
+/// Returns [`crate::DiskError::Io`] when a file operation fails.
+pub(crate) fn compress(source: &Path, target: &Path, report: &mut impl FnMut(u64)) -> Result<u64> {
     let mut input = BufReader::new(File::open(source)?);
     let output = File::create(target)?;
     let mut encoder = GzEncoder::new(output, Compression::default());
 
-    std::io::copy(&mut input, &mut encoder)?;
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    let mut done: u64 = 0;
+    let mut reported: u64 = 0;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        encoder.write_all(&buffer[..read])?;
+        // `read` is at most COPY_BUFFER_BYTES, so the cast cannot overflow.
+        done += read as u64;
+        if done - reported >= REPORT_STEP_BYTES {
+            report(done);
+            reported = done;
+        }
+    }
     encoder.finish()?;
+    if done != reported || done == 0 {
+        report(done);
+    }
 
     Ok(std::fs::metadata(target)?.len())
 }
@@ -186,6 +219,61 @@ mod tests {
         let result = decompress(&source, &target);
         assert!(result.is_err(), "the corrupt archive must fail: {result:?}");
         assert_eq!(std::fs::read(&target)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn compress_reports_monotonic_bounded_input_bytes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("big.bin");
+        let size = 40 * 1024 * 1024_u64;
+        let file = std::fs::File::create(&source)?;
+        file.set_len(size)?;
+
+        let target = directory.path().join("big.gz");
+        let mut reports: Vec<u64> = Vec::new();
+        let stored = super::compress(&source, &target, &mut |done| reports.push(done))?;
+
+        assert!(stored > 0, "the archive must hold bytes");
+        assert!(!reports.is_empty(), "at least the final report must fire");
+        assert_eq!(reports.last(), Some(&size));
+        assert!(
+            reports.windows(2).all(|pair| pair[1] > pair[0]),
+            "reports must increase strictly: {reports:?}"
+        );
+        assert!(
+            reports.len() <= 3,
+            "the 16 MiB step bounds reports on 40 MiB: {reports:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compress_at_an_exact_step_multiple_reports_no_duplicate()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+
+        let source = directory.path().join("exact.bin");
+        let file = std::fs::File::create(&source)?;
+        file.set_len(32 * 1024 * 1024)?;
+        let target = directory.path().join("exact.gz");
+        let mut reports: Vec<u64> = Vec::new();
+        super::compress(&source, &target, &mut |done| reports.push(done))?;
+        assert_eq!(
+            reports,
+            [16 * 1024 * 1024, 32 * 1024 * 1024],
+            "an exact multiple must not repeat the final value"
+        );
+
+        let empty = directory.path().join("empty.bin");
+        std::fs::write(&empty, b"")?;
+        let empty_target = directory.path().join("empty.gz");
+        let mut empty_reports: Vec<u64> = Vec::new();
+        super::compress(&empty, &empty_target, &mut |done| {
+            empty_reports.push(done);
+        })?;
+        assert_eq!(empty_reports, [0], "an empty input reports one zero");
         Ok(())
     }
 

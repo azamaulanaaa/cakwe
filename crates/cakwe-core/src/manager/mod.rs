@@ -877,6 +877,7 @@ impl Cakwe {
             &self.cache_dir,
             directory.path(),
             requests,
+            &self.progress,
             first_index,
         )
         .await?;
@@ -2131,6 +2132,7 @@ mod tests {
             manager.cache_dir(),
             directory.path(),
             std::slice::from_ref(&request),
+            &Progress::noop(),
             0,
         )
         .await?;
@@ -2151,6 +2153,7 @@ mod tests {
                 manager.cache_dir(),
                 directory.path(),
                 &[larger],
+                &Progress::noop(),
                 0
             )
             .await,
@@ -2178,6 +2181,7 @@ mod tests {
             manager.cache_dir(),
             directory.path(),
             &[request],
+            &Progress::noop(),
             0,
         )
         .await?;

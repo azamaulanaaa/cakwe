@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::Store;
 
 use crate::builder::Result;
@@ -64,14 +65,70 @@ impl NamedArchive {
 
     /// Compress `path` and store it under the key.
     ///
-    /// Returns the stored, compressed size in bytes.
+    /// The function returns the stored, compressed size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub(crate) async fn save(&self, path: &Path) -> Result<u64> {
+        self.save_inner(path, None).await
+    }
+
+    /// Compress `path`, store it under the key, and report the save.
+    ///
+    /// The function reports started, progress, and finished events with
+    /// the plain volume name `label` to `progress`. The function returns
+    /// the stored, compressed size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    pub(crate) async fn save_with_progress(
+        &self,
+        path: &Path,
+        progress: &Progress,
+        label: &str,
+    ) -> Result<u64> {
+        self.save_inner(path, Some((progress, label))).await
+    }
+
+    /// Compress `path` and store it under the key. Report only when
+    /// `progress` holds a sink and a label.
+    async fn save_inner(&self, path: &Path, progress: Option<(&Progress, &str)>) -> Result<u64> {
+        let total_bytes = std::fs::metadata(path)?.len();
+        if let Some((progress, label)) = progress {
+            progress.report(&ProgressEvent::VolumeSaveStarted {
+                label: label.to_owned(),
+                total_bytes,
+            });
+        }
+
         let temporary = tempfile::tempdir()?;
         let archive = temporary.path().join("disk.qcow2.gz");
-        let stored = compress(path, &archive)?;
+        let mut report = |done_bytes: u64| {
+            if let Some((progress, label)) = progress {
+                progress.report(&ProgressEvent::VolumeSaveProgress {
+                    label: label.to_owned(),
+                    done_bytes,
+                    total_bytes,
+                });
+            }
+        };
+        let stored = compress(path, &archive, &mut report)?;
 
         let file = tokio::fs::File::open(&archive).await?;
         self.store.put_named(&self.key, file).await?;
+
+        if let Some((progress, label)) = progress {
+            progress.report(&ProgressEvent::VolumeSaveFinished {
+                label: label.to_owned(),
+                done_bytes: total_bytes,
+                total_bytes,
+                stored_bytes: stored,
+            });
+        }
         Ok(stored)
     }
 

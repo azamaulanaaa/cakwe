@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cakwe_disk::DiskCache;
+use cakwe_progress::Progress;
 use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
 
@@ -106,11 +107,14 @@ pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Ve
 /// creates a new volume with [`DEFAULT_VOLUME_SIZE`]. A request with a size
 /// creates a new volume with that size. A request with a size that differs
 /// from the stored volume is an error.
+///
+/// The `progress` sink receives the save events of each attached volume.
 pub(crate) async fn attach(
     store: &Store,
     cache_dir: &Path,
     directory: &Path,
     requests: &[VolumeRequest],
+    progress: &Progress,
     first_index: usize,
 ) -> Result<Vec<AttachedVolume>> {
     if requests.len().saturating_add(first_index) > MAX_VOLUMES {
@@ -123,7 +127,7 @@ pub(crate) async fn attach(
     for (index, request) in requests.iter().enumerate() {
         let name = &request.name;
         let lock = VolumeLock::acquire(&locks, name)?;
-        let mut cache = DiskCache::new(store.clone(), name.as_str());
+        let mut cache = DiskCache::new(store.clone(), name.as_str()).progress(progress.clone());
         cache = cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
         let (id, path) = slot(directory, "volume", first_index + index)?;

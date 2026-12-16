@@ -466,6 +466,39 @@ pub enum ProgressEvent {
         stored_bytes: u64,
     },
 
+    /// The save of one volume to the store starts.
+    ///
+    /// `label` is the plain volume name. `total_bytes` is the source
+    /// qcow2 file size in bytes.
+    VolumeSaveStarted {
+        /// The plain volume name.
+        label: String,
+        /// The source qcow2 file size in bytes.
+        total_bytes: u64,
+    },
+
+    /// The save of one volume made progress.
+    VolumeSaveProgress {
+        /// The plain volume name.
+        label: String,
+        /// The source bytes consumed so far.
+        done_bytes: u64,
+        /// The source qcow2 file size in bytes.
+        total_bytes: u64,
+    },
+
+    /// The save of one volume finished.
+    VolumeSaveFinished {
+        /// The plain volume name.
+        label: String,
+        /// The source bytes consumed.
+        done_bytes: u64,
+        /// The source qcow2 file size in bytes.
+        total_bytes: u64,
+        /// The stored artifact size in bytes.
+        stored_bytes: u64,
+    },
+
     /// The base disk is in the cache directory.
     BaseDiskReady {
         /// The platform manifest digest in OCI text form.

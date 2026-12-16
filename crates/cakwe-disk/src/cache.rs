@@ -114,10 +114,12 @@ impl DiskCache {
         self
     }
 
-    /// Set the progress sink for a new disk build.
+    /// Set the progress sink for disk builds and saves.
     ///
-    /// The sink reports the disk conversion only when the cache builds a new
-    /// image. A restore from the store reports nothing. The last call wins.
+    /// The sink reports the disk conversion when the cache builds a new
+    /// image. The sink reports volume save progress in [`Self::save`]. A
+    /// restore from the store reports nothing. The default sink reports
+    /// nothing. The last call wins.
     pub fn progress(mut self, progress: Progress) -> Self {
         self.progress = Some(progress);
         self
@@ -192,7 +194,10 @@ impl DiskCache {
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
     pub async fn save(&self, path: &Path) -> Result<u64> {
-        self.disk.save(path).await
+        let progress = self.progress.clone().unwrap_or_else(Progress::noop);
+        self.disk
+            .save_with_progress(path, &progress, &self.name)
+            .await
     }
 
     /// Delete the cache image from the store.
