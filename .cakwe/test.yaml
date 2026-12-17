@@ -1,0 +1,150 @@
+# Run the workspace checks inside a guest on the cakwe server.
+#
+# Run from the repository root:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/test.yaml
+#
+# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# and ca-certificates with apt, then installs mise. mise install
+# provides the toolchain. Each check runs in its own step with the
+# mise shims on PATH. The libkrunfw driver crate lives outside the root
+# workspace, so its tests run as a separate step that names its manifest
+# directly.
+#
+# Volumes hold the large consumers. The apt cache volume persists the
+# downloaded Debian packages between runs. The mise volume mounts at
+# the default mise location and is shared by every job in this
+# directory. The payload volume holds the verified libkrunfw, qemu,
+# and gvproxy payloads between runs. The cargo cache volume holds
+# cargo build artifacts between runs.
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/root/.local/share/mise/tmp"
+  CARGO_HOME: "/root/.local/share/mise/cargo-home"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
+  CAKWE_QEMU_CACHE_DIR: "/payload/qemu-cache"
+  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy-cache"
+resources:
+  vcpus: 0
+  memory_mib: 12288
+  disk_mib: 4096
+  network: true
+data:
+  - dir: ..
+    path: /work
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise/tmp"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates", "e2fsprogs"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.7"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: install-tools
+    cmd: ["mise", "install"]
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: fmt
+    run: cargo fmt --check
+    timeout: "300s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: clippy
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      # The libkrunfw output of libkrunfw.yaml. The driver out
+      # path holds the library and its stage stamps. A stamp
+      # match reuses the library. No kernel build runs then.
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
+  - name: test
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: cargo test --workspace --all-features
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
+  - name: driver-test
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: cargo test --manifest-path tools/libkrunfw-rs/Cargo.toml --all-features
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+  - name: deny
+    run: cargo deny check
+    timeout: "900s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB

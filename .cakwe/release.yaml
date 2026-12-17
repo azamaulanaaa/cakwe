@@ -1,0 +1,181 @@
+# Build the cakwe release binary for one target platform inside a guest on the cakwe server.
+#
+# Run from the repository root. TARGET_PLATFORM is optional. The default
+# is the host platform. Supported values are x86_64-unknown-linux-gnu,
+# aarch64-unknown-linux-gnu, and x86_64-pc-windows-gnu:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/release.yaml
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/release.yaml --env TARGET_PLATFORM=aarch64-unknown-linux-gnu
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/release.yaml --env TARGET_PLATFORM=x86_64-pc-windows-gnu
+#
+# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# and ca-certificates with apt, then installs mise. A Windows target also
+# installs the MinGW packages for the Windows sysroot. mise install
+# provides the toolchain. The build step compiles TARGET_PLATFORM through
+# the mise shims on PATH.
+#
+# Volumes hold the large consumers. The apt cache volume persists the
+# downloaded Debian packages between runs. The mise volume mounts at
+# the default mise location and is shared by every job in this
+# directory. The payload volume holds the verified libkrunfw, qemu,
+# and gvproxy payloads and is reused between runs. The cargo cache
+# volume mounts fresh, so each release rebuilds cargo artifacts from
+# clean state. The output volume mounts fresh at the build step and
+# holds the binary after a pass. Export it with:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out ./cakwe-out
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/root/.local/share/mise/tmp"
+  CARGO_HOME: "/root/.local/share/mise/cargo-home"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
+  CAKWE_QEMU_CACHE_DIR: "/payload/qemu-cache"
+  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy-cache"
+resources:
+  vcpus: 0
+  memory_mib: 12288
+  disk_mib: 16384
+  network: true
+data:
+  - dir: ..
+    path: /work
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise/tmp"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+  - name: apt-install
+    run: |
+      packages="curl git ca-certificates"
+      case "${TARGET_PLATFORM:-}" in
+        *-pc-windows-gnu)
+          packages="$packages mingw-w64-x86-64-dev binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64"
+          ;;
+      esac
+      apt-get install -y --no-install-recommends $packages
+    timeout: "900s"
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.7"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: install-tools
+    cmd: ["mise", "install"]
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: add-target
+    run: |
+      target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
+      case "$target" in
+        x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-pc-windows-gnu) ;;
+        *) echo "TARGET_PLATFORM must be x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, or x86_64-pc-windows-gnu." >&2; exit 1 ;;
+      esac
+      rustup target add "$target"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: build
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: |
+      target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
+      cargo build --release -p cakwe --target "$target"
+    timeout: "7200s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+        fresh: true
+      - name: cakwe-out
+        path: /out
+        size: 2GiB
+        fresh: true
+      # The libkrunfw output of libkrunfw.yaml. The driver out
+      # path holds the library and its stage stamps. A stamp
+      # match reuses the library. No kernel build runs then.
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
+  - name: copy
+    run: |
+      target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
+      case "$target" in
+        *-pc-windows-gnu)
+          cp "/cargo-cache/$target/release/cakwe.exe" "/out/cakwe-$target.exe"
+          ;;
+        *)
+          cp "/cargo-cache/$target/release/cakwe" "/out/cakwe-$target"
+          ;;
+      esac
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out
+        path: /out
+        size: 2GiB
+  - name: report
+    cmd: ["ls", "-lh", "/out"]
+    volumes:
+      - name: cakwe-out
+        path: /out
+        size: 2GiB
+  - name: report-hash
+    run: |
+      target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
+      case "$target" in
+        *-pc-windows-gnu) artifact="/out/cakwe-$target.exe" ;;
+        *) artifact="/out/cakwe-$target" ;;
+      esac
+      sha256sum "$artifact"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-out
+        path: /out
+        size: 2GiB

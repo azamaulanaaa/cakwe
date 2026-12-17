@@ -1,0 +1,128 @@
+# Build libkrunfw for one Linux architecture inside a guest on the cakwe server.
+#
+# Run from the repository root. TARGET_PLATFORM is optional. The default
+# is the host platform. Supported values are x86_64-unknown-linux-gnu
+# and aarch64-unknown-linux-gnu:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/libkrunfw.yaml
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/libkrunfw.yaml --env TARGET_PLATFORM=aarch64-unknown-linux-gnu
+#
+# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# and ca-certificates with apt, then installs mise. mise install
+# provides the toolchain. The build step runs the libkrunfw driver
+# through the mise shims on PATH. The driver cross-builds the aarch64
+# kernel from the x86_64 guest.
+#
+# Volumes hold the large consumers. The apt cache volume persists the
+# downloaded Debian packages between runs. The mise volume mounts at
+# the default mise location and is shared by every job in this
+# directory. The payload volume holds the verified libkrunfw and
+# kernel sources and the built kernel between runs. The cargo cache
+# volume holds cargo build artifacts between runs. The output volume
+# mounts fresh at the build step, so each run holds only the library
+# for TARGET_PLATFORM: libkrunfw.so.6.0.0 for x86_64 and
+# libkrunfw-aarch64-linux.so.6.0.0 for aarch64. Export it with:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-libkrunfw ./cakwe-out-libkrunfw
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/root/.local/share/mise/tmp"
+  CARGO_HOME: "/root/.local/share/mise/cargo-home"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
+  CAKWE_QEMU_CACHE_DIR: "/payload/qemu-cache"
+  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy-cache"
+resources:
+  vcpus: 0
+  memory_mib: 12288
+  disk_mib: 16384
+  network: true
+data:
+  - dir: ..
+    path: /work
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise/tmp"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.7"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: install-tools
+    cmd: ["mise", "install"]
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: build-libkrunfw
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: |
+      target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
+      case "$target" in
+        x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+        *) echo "TARGET_PLATFORM must be x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu." >&2; exit 1 ;;
+      esac
+      cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target "$target" --out-dir /out
+    timeout: "7200s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /out
+        size: 1GiB
+        fresh: true
+  - name: report
+    cmd: ["ls", "-lh", "/out"]
+    volumes:
+      - name: cakwe-out-libkrunfw
+        path: /out
+        size: 1GiB
+  - name: report-hash
+    run: sha256sum /out/libkrunfw*.so.6.0.0
+    volumes:
+      - name: cakwe-out-libkrunfw
+        path: /out
+        size: 1GiB
