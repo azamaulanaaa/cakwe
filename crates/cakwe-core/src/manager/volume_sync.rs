@@ -48,13 +48,13 @@ enum VolumeState {
 /// One running background sync.
 ///
 /// The task handle is `None` while the sync starts. The handle is
-/// also `None` while `cancel_sync` or `join_syncs` owns the task.
+/// also `None` while `cancel_sync` or the grace join owns the task.
 /// The cancel flag stops the compression phase of the sync. The
 /// outcome is `Some` after the task records its end. The task
 /// records the outcome before the task returns.
 #[derive(Debug)]
 struct SyncingVolume {
-    /// The running task, when neither `cancel_sync` nor `join_syncs`
+    /// The running task, when neither `cancel_sync` nor the grace join
     /// owns it.
     task: Option<JoinHandle<()>>,
     /// The flag that stops the compression phase.
@@ -70,7 +70,7 @@ pub(crate) enum SyncOutcome {
     /// The task deleted the local copy and the dirty marker.
     Synced,
     /// The task stopped before it published anything.
-    /// An explicit cancel before publish is the only source.
+    /// An explicit cancel or a shutdown grace timeout is the source.
     /// The local copy and the marker stay for a later retry.
     Cancelled,
     /// The task failed. The local copy stays the newest truth.
@@ -304,14 +304,50 @@ impl VolumeRegistry {
         }
     }
 
-    /// Wait for the syncs running at the call and return the outcomes.
+    /// Return the names of the volumes with a sync still in progress.
+    ///
+    /// A sync is in progress while the task has recorded no outcome.
+    /// The result holds each name once, in name order.
+    pub(crate) fn running_sync_names(&self) -> Vec<VolumeName> {
+        let states = self.lock_states();
+        let mut names: Vec<VolumeName> = states
+            .iter()
+            .filter(|(_, state)| {
+                matches!(state, VolumeState::Syncing(syncing) if syncing.outcome.is_none())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        names
+    }
+
+    /// Wait for the running syncs, at most `grace` for all of them.
     ///
     /// The function drains the outcomes that the tasks already
-    /// recorded. The function then takes each live task handle.
-    /// A sync that starts later is absent from the result. A sync
-    /// that `cancel_sync` already owns is absent too. A task that
-    /// stops without a recorded outcome reads as failed.
-    pub(crate) async fn join_syncs(&self) -> Vec<(VolumeName, SyncOutcome)> {
+    /// recorded. The function then waits for each live task against
+    /// one deadline at the end of `grace`. A task that outruns the
+    /// deadline reads as cancelled. The function sets the cancel flag
+    /// of each outrunning task and aborts the task. A recorded
+    /// outcome wins over the cancel reading. A sync that starts later
+    /// is absent from the result. A sync that `cancel_sync` already
+    /// owns is absent too. A task that stops without a recorded
+    /// outcome reads as failed.
+    pub(crate) async fn join_syncs_with_grace(
+        &self,
+        grace: Duration,
+    ) -> Vec<(VolumeName, SyncOutcome)> {
+        let deadline = tokio::time::Instant::now() + grace;
+        self.join_syncs_inner(deadline).await
+    }
+
+    /// Wait for the running syncs against `deadline` and return the
+    /// outcomes.
+    ///
+    /// The function cancels each task that outruns the deadline.
+    async fn join_syncs_inner(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Vec<(VolumeName, SyncOutcome)> {
         let mut outcomes = Vec::new();
         let recorded: Vec<VolumeName> = {
             let states = self.lock_states();
@@ -329,19 +365,26 @@ impl VolumeRegistry {
             }
         }
 
-        let mut tasks: Vec<(VolumeName, JoinHandle<()>)> = Vec::new();
+        let mut tasks: Vec<(VolumeName, Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
         {
             let mut states = self.lock_states();
             for (name, state) in states.iter_mut() {
                 if let VolumeState::Syncing(syncing) = state
                     && let Some(task) = syncing.task.take()
                 {
-                    tasks.push((name.clone(), task));
+                    tasks.push((name.clone(), syncing.cancelled.clone(), task));
                 }
             }
         }
-        for (name, task) in tasks {
-            let joined = task.await;
+        let mut unfinished: Vec<(VolumeName, Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
+        for (name, cancelled, mut task) in tasks {
+            let joined = match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    unfinished.push((name, cancelled, task));
+                    continue;
+                }
+            };
             if let Some(outcome) = self.take_recorded_outcome(&name) {
                 outcomes.push((name, outcome));
                 continue;
@@ -361,6 +404,22 @@ impl VolumeRegistry {
                 }
             }
             outcomes.push((name, outcome));
+        }
+        for (name, cancelled, task) in unfinished {
+            cancelled.store(true, Ordering::SeqCst);
+            task.abort();
+            let _ = task.await;
+            if let Some(outcome) = self.take_recorded_outcome(&name) {
+                outcomes.push((name, outcome));
+                continue;
+            }
+            {
+                let mut states = self.lock_states();
+                if matches!(states.get(&name), Some(VolumeState::Syncing(_))) {
+                    states.insert(name.clone(), VolumeState::Dirty);
+                }
+            }
+            outcomes.push((name, SyncOutcome::Cancelled));
         }
         outcomes
     }
@@ -488,7 +547,9 @@ mod tests {
             path.clone(),
             lock,
         );
-        let outcomes = registry.join_syncs().await;
+        let outcomes = registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
 
         assert_eq!(outcomes.len(), 1, "one sync must run");
         assert!(
@@ -556,7 +617,9 @@ mod tests {
             recorded,
             "the task must record the outcome before the join runs"
         );
-        let outcomes = registry.join_syncs().await;
+        let outcomes = registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
 
         assert_eq!(outcomes.len(), 1, "one sync must run");
         assert!(
@@ -585,7 +648,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_stopped_sync_task_reads_as_failed_in_join_syncs() -> Result<()> {
+    async fn a_stopped_sync_task_reads_as_failed_in_the_grace_join() -> Result<()> {
         let registry = VolumeRegistry::new();
         let name: VolumeName = "fixture".parse()?;
         // An aborted task joins with an error. A panicked task
@@ -601,7 +664,9 @@ mod tests {
             }),
         );
 
-        let outcomes = registry.join_syncs().await;
+        let outcomes = registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
 
         assert_eq!(outcomes.len(), 1, "one sync must run");
         assert!(
@@ -664,6 +729,93 @@ mod tests {
                 .await
                 .is_ok_and(|present| !present),
             "a cancelled sync must publish nothing"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_grace_cancels_a_sync_that_outruns_the_grace() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+        assert_eq!(
+            registry.running_sync_names(),
+            std::slice::from_ref(&name),
+            "a sync with no recorded outcome must read as running"
+        );
+
+        let outcomes = registry
+            .join_syncs_with_grace(Duration::from_millis(50))
+            .await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "a sync that outruns the grace must read as cancelled: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "the grace join must set the cancel flag"
+        );
+        assert_eq!(
+            registry.snapshot(&name),
+            Some(VolumeSnapshot::Dirty),
+            "a cancelled sync must leave the volume dirty"
+        );
+        assert!(
+            registry.running_sync_names().is_empty(),
+            "no sync may run after the grace join"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_grace_waits_for_a_sync_inside_the_grace() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = stable_file(directory.path(), 4096)?;
+        let store = Store::new(InMemory::new());
+        let name: VolumeName = "fixture".parse()?;
+        let locks = directory.path().join("locks");
+        let lock = VolumeLock::acquire(&locks, &name)?;
+        let registry = VolumeRegistry::new();
+        let cache = DiskCache::new(store.clone(), name.as_str());
+
+        registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            path.clone(),
+            lock,
+        );
+
+        let outcomes = registry.join_syncs_with_grace(Duration::from_secs(5)).await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Synced),
+            "a sync inside the grace must publish the copy: {:?}",
+            outcomes[0].1
+        );
+        assert_eq!(
+            registry.snapshot(&name),
+            None,
+            "a finished sync must clear the registry entry"
+        );
+        assert!(
+            !marker_path(&path).exists(),
+            "a synced volume has no dirty marker after the sync"
         );
 
         Ok(())

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cakwe_disk::{
     CACHE_PREFIX, DiskCache, GROUP_ALIGN, RootBuilder, RootDisks, create_blank_upper,
@@ -133,6 +134,13 @@ impl std::fmt::Debug for Cakwe {
             .finish_non_exhaustive()
     }
 }
+
+/// The grace the shutdown gives a running volume save.
+///
+/// The shutdown waits at most this long for the running saves in
+/// total. The shutdown then cancels each save that still runs. The
+/// shutdown then continues.
+const SHUTDOWN_SYNC_GRACE: Duration = Duration::from_secs(5);
 
 impl Cakwe {
     /// Return the store.
@@ -614,27 +622,65 @@ impl Cakwe {
     /// Wait for the background volume syncs running at the call.
     ///
     /// A standalone run calls the function before process exit. The
-    /// syncs started by finished jobs then complete before the exit.
-    /// The function logs each failed sync at error level. Each log
-    /// line holds the stable code, the volume name, and the full
-    /// message. The function returns an error for the first failed
-    /// sync. A cancelled sync is not a failure.
+    /// server calls the function after the transport stops. The
+    /// function gives the running syncs at most 5 seconds in total
+    /// to finish. The function then cancels each sync that still
+    /// runs. A cancelled sync keeps the local copy and the dirty
+    /// marker for a later retry.
+    ///
+    /// The function logs one warning with the volume names when a
+    /// sync still runs at the call. The function logs each failed
+    /// sync at error level. Each error log line holds the stable
+    /// code, the volume name, and the full message. The function
+    /// logs each cancelled sync at warning level. The function
+    /// returns an error for the first failed sync. A cancelled sync
+    /// is not a failure.
     /// # Errors
     ///
     /// Returns [`crate::Error`] with the first failed sync, when a
     /// sync fails.
     pub async fn shutdown(&self) -> Result<()> {
+        self.shutdown_with_grace(SHUTDOWN_SYNC_GRACE).await
+    }
+
+    /// Wait for the pending volume syncs, at most `grace` for the
+    /// running ones.
+    ///
+    /// The function warns when a sync still runs at the call. The
+    /// function cancels each sync that outruns `grace`. See
+    /// [`Cakwe::shutdown`] for the full contract.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] with the first failed sync, when a
+    /// sync fails.
+    async fn shutdown_with_grace(&self, grace: Duration) -> Result<()> {
+        let running = self.volume_registry.running_sync_names();
+        if !running.is_empty() {
+            let names = running
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let grace_seconds = grace.as_secs();
+            tracing::warn!(volumes = %names, grace_seconds, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish. A save that runs longer than the grace period is cancelled.");
+        }
         let mut failure = None;
-        for (name, outcome) in self.volume_registry.join_syncs().await {
-            if let SyncOutcome::Failed(source) = outcome {
-                let error = Error::Guest(GuestError::VolumeSave {
-                    volume: name.clone(),
-                    source,
-                });
-                tracing::error!(volume = %name, error_code = error.code(), error = %error, "the volume save failed");
-                if failure.is_none() {
-                    failure = Some(error);
+        for (name, outcome) in self.volume_registry.join_syncs_with_grace(grace).await {
+            match outcome {
+                SyncOutcome::Failed(source) => {
+                    let error = Error::Guest(GuestError::VolumeSave {
+                        volume: name.clone(),
+                        source,
+                    });
+                    tracing::error!(volume = %name, error_code = error.code(), error = %error, "the volume save failed");
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
                 }
+                SyncOutcome::Cancelled => {
+                    tracing::warn!(volume = %name, "the volume save was cancelled at shutdown. The local copy stays dirty for a later retry.");
+                }
+                SyncOutcome::Synced => {}
             }
         }
         match failure {
@@ -3010,6 +3056,91 @@ mod tests {
         assert!(
             volume::marker_path(&stable).exists(),
             "a failed sync must keep the dirty marker"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_cancels_a_sync_that_outruns_the_grace() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "slow-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        let file = std::fs::File::create(&stable)?;
+        file.set_len(512 * 1024 * 1024)?;
+        drop(file);
+        let lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
+        let cache = DiskCache::new(manager.store.clone(), name.as_str());
+        let stored_before = cache.stored_size().await?;
+        manager.volume_registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            stable.clone(),
+            lock,
+        );
+        // Wait for the marker. The task writes it at its start.
+        for _ in 0..200 {
+            if volume::marker_path(&stable).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            volume::marker_path(&stable).exists(),
+            "the sync task must write the dirty marker at its start"
+        );
+
+        let shutdown = manager
+            .shutdown_with_grace(std::time::Duration::from_millis(10))
+            .await;
+
+        assert!(
+            matches!(shutdown, Ok(())),
+            "a cancelled sync is not a shutdown failure: {shutdown:?}"
+        );
+        assert!(
+            stable.exists(),
+            "a cancelled sync must keep the local copy for a later retry"
+        );
+        assert!(
+            volume::marker_path(&stable).exists(),
+            "a cancelled sync must keep the dirty marker for a later retry"
+        );
+        assert!(
+            manager.volume_registry.running_sync_names().is_empty(),
+            "no sync may run after the shutdown"
+        );
+        let stored_after = DiskCache::new(manager.store.clone(), name.as_str())
+            .stored_size()
+            .await?;
+        assert_eq!(
+            stored_after, stored_before,
+            "a cancelled sync must publish nothing to the store"
         );
         Ok(())
     }

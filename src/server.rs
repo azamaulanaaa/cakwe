@@ -134,9 +134,11 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
             shutdown_signal(),
         )
         .await;
-    // Wait for the pending volume syncs before the exit. Each
-    // failure logs at error level in `shutdown`. A cold sync
-    // failure alone does not change the server exit code.
+    // Join the pending volume syncs before the exit. `shutdown`
+    // warns about each running save. `shutdown` waits one grace
+    // period. `shutdown` cancels each save that still runs. Each
+    // failure logs at error level there. A sync failure alone does
+    // not change the server exit code.
     let _sync_failure = sync_manager.shutdown().await;
     match result {
         Ok(()) => {
