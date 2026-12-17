@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 
-use crate::builder::{DiskError, Result};
+use crate::builder::{DiskError, Result, parent_or_current, write_error};
 use crate::qcow2;
 use crate::store::{compress, decompress};
 
@@ -48,20 +48,52 @@ impl NamedArchive {
 
     /// Fetch and decompress the disk into `path`.
     ///
+    /// The archive tempdir sits in the parent directory of `path`.
+    /// The tempdir shares the filesystem of the target copy.
+    ///
     /// Returns the virtual disk size, or `None` when the object is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub(crate) async fn load(&self, path: &Path) -> Result<Option<u64>> {
         if !self.store.has_named(&self.key).await? {
             return Ok(None);
         }
 
-        let temporary = tempfile::tempdir()?;
+        let temporary = tempfile::tempdir_in(parent_or_current(path)).map_err(|error| {
+            write_error(
+                error,
+                parent_or_current(path),
+                "creating the archive tempdir",
+            )
+        })?;
         let archive = temporary.path().join("disk.qcow2.gz");
-        let file = tokio::fs::File::create(&archive).await?;
-        if !self.store.get_named(&self.key, file).await? {
-            return Ok(None);
+        let file = tokio::fs::File::create(&archive)
+            .await
+            .map_err(|error| write_error(error, &archive, "creating the volume archive"))?;
+        match self.store.get_named(&self.key, file).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(cakwe_store::StoreError::Stream { source, .. })
+                if source.kind() == std::io::ErrorKind::StorageFull =>
+            {
+                return Err(write_error(
+                    source,
+                    &archive,
+                    "downloading the volume archive",
+                ));
+            }
+            Err(error) => return Err(error.into()),
         }
 
-        decompress(&archive, path)?;
+        decompress(&archive, path).map_err(|error| match error {
+            DiskError::Io(source) => write_error(source, path, "decompressing the volume archive"),
+            other => other,
+        })?;
         Ok(Some(qcow2::size(path)?))
     }
 
@@ -72,6 +104,8 @@ impl NamedArchive {
     ///
     /// # Errors
     ///
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub(crate) async fn save(&self, path: &Path) -> Result<(u64, Digest)> {
@@ -87,6 +121,8 @@ impl NamedArchive {
     ///
     /// # Errors
     ///
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub(crate) async fn save_with_progress(
@@ -107,6 +143,8 @@ impl NamedArchive {
     ///
     /// # Errors
     ///
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
     /// Returns [`crate::DiskError::Cancelled`] when the caller sets the
@@ -139,7 +177,13 @@ impl NamedArchive {
             });
         }
 
-        let temporary = tempfile::tempdir()?;
+        let temporary = tempfile::tempdir_in(parent_or_current(path)).map_err(|error| {
+            write_error(
+                error,
+                parent_or_current(path),
+                "creating the archive tempdir",
+            )
+        })?;
         let archive = temporary.path().join("disk.qcow2.gz");
         let source = path.to_owned();
         let target = archive.clone();
@@ -160,8 +204,14 @@ impl NamedArchive {
             compress(&source, &target, &mut report, thread_cancelled.as_deref())
         })
         .await;
-        let (stored, digest) =
-            compressed.map_err(|source| DiskError::Io(std::io::Error::other(source)))??;
+        let compressed =
+            compressed.map_err(|source| DiskError::Io(std::io::Error::other(source)))?;
+        let (stored, digest) = compressed.map_err(|error| match error {
+            DiskError::Io(source) => {
+                write_error(source, &archive, "compressing the volume archive")
+            }
+            other => other,
+        })?;
 
         if cancelled
             .as_ref()
@@ -170,6 +220,9 @@ impl NamedArchive {
             return Err(DiskError::Cancelled);
         }
         let file = tokio::fs::File::open(&archive).await?;
+        // A store backend write failure keeps the store error. The
+        // backend owns the object path. This layer cannot name the
+        // filesystem that filled.
         self.store.put_named(&self.key, file).await?;
 
         if let Some((progress, label)) = progress {

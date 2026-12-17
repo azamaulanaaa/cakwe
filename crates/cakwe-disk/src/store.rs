@@ -191,10 +191,7 @@ pub(crate) fn compress(
 pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
     let input = BufReader::new(File::open(source)?);
     let mut decoder = GzDecoder::new(input);
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = crate::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
         .prefix(".cakwe-decompress-")
         .tempfile_in(parent)?;

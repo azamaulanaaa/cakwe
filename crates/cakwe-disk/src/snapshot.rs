@@ -98,6 +98,24 @@ pub enum SnapshotError {
     #[error("the object store returned an error: {0}")]
     Digest(#[from] cakwe_store::DigestError),
 
+    /// The filesystem has no space for a snapshot write. The text
+    /// matches `DiskError::OutOfSpace`. A pin test in each module
+    /// holds the shared text.
+    #[error(
+        "the disk write to `{path}` failed while {operation}: {source}. Free space at `{path}`."
+    )]
+    OutOfSpace {
+        /// The full path the write needed. The value is the parent
+        /// directory when the write failed while creating the
+        /// temporary directory.
+        path: PathBuf,
+        /// The operation that the write served.
+        operation: &'static str,
+        /// The io error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// The snapshot content does not fit the planned image size.
     #[error(
         "the snapshot at `{guest_path}` exceeds the planned image size (files: `{files}`, directories: `{directories}`). Exclude files with `.cakweignore`, or split the directory."
@@ -125,6 +143,7 @@ impl SnapshotError {
             Self::Oci(error) => error.code(),
             Self::Digest(error) => error.code(),
             Self::SnapshotTooLarge { .. } => "disk.snapshot_too_large",
+            Self::OutOfSpace { .. } => "disk.out_of_space",
         }
     }
 }
@@ -279,6 +298,8 @@ pub fn spool_dir_with_progress(
 /// Returns [`SnapshotError::SnapshotTooLarge`] when the content does
 /// not fit the planned image. The error names `guest_path`, the file
 /// count, and the directory count.
+/// Returns [`SnapshotError::OutOfSpace`] when a write on the
+/// session filesystem finds no space.
 /// Returns [`SnapshotError::Io`] when a file operation fails.
 /// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
 /// Returns [`crate::OciError::Zstd`] when a zstd stream is not valid. A plain tar
@@ -297,17 +318,48 @@ pub fn build_snapshot_qcow2(
     seed.push(0);
     seed.extend_from_slice(qcow_path.to_string_lossy().as_bytes());
 
-    let directory = tempfile::tempdir()?;
+    let directory =
+        tempfile::tempdir_in(crate::builder::parent_or_current(qcow_path)).map_err(|error| {
+            match crate::builder::write_error(
+                error,
+                crate::builder::parent_or_current(qcow_path),
+                "creating the raw snapshot tempdir",
+            ) {
+                crate::DiskError::OutOfSpace {
+                    path,
+                    operation,
+                    source,
+                } => SnapshotError::OutOfSpace {
+                    path,
+                    operation,
+                    source,
+                },
+                crate::DiskError::Io(source) => SnapshotError::Io(source),
+                other => SnapshotError::Io(std::io::Error::other(other.to_string())),
+            }
+        })?;
     let raw = directory.path().join("snapshot.ext4");
     let mut disk = Ext4Disk::create(&raw, size, &seed)
-        .map_err(|error| snapshot_overflow(error, &measured, guest_path))?;
+        .map_err(|error| snapshot_overflow(error, &measured, guest_path, &raw))?;
     disk.add_tar(File::open(tar_path)?)
-        .map_err(|error| snapshot_overflow(error, &measured, guest_path))?;
+        .map_err(|error| snapshot_overflow(error, &measured, guest_path, &raw))?;
     let image = disk
         .finish()
-        .map_err(|error| snapshot_overflow(error, &measured, guest_path))?;
+        .map_err(|error| snapshot_overflow(error, &measured, guest_path, &raw))?;
 
-    let converted = crate::qcow2::convert_with_progress(image.path(), qcow_path, progress)?;
+    let converted = crate::qcow2::convert_with_progress(image.path(), qcow_path, progress)
+        .map_err(|error| match error {
+            crate::qcow2::Qcow2Error::Io(source)
+                if source.kind() == std::io::ErrorKind::StorageFull =>
+            {
+                SnapshotError::OutOfSpace {
+                    path: qcow_path.to_path_buf(),
+                    operation: "converting the raw snapshot image",
+                    source,
+                }
+            }
+            other => other.into(),
+        })?;
     Ok(converted.size())
 }
 
@@ -340,13 +392,43 @@ fn plan_snapshot_size(measured: &TarMeasure) -> u64 {
     planned.max(minimum).max(inode_size)
 }
 
-/// Map one ext4 build failure to a snapshot overflow error.
+/// Map one ext4 build failure to a snapshot size error.
 ///
-/// A size failure at image creation or in the writer reads as
+/// A host filesystem out-of-space failure reads as
+/// [`SnapshotError::OutOfSpace`] with the write `path`. A size
+/// failure at image creation or in the writer reads as
 /// [`SnapshotError::SnapshotTooLarge`] with the measured counts.
 /// Each other failure keeps the ext4 error.
-fn snapshot_overflow(error: Ext4Error, measured: &TarMeasure, guest_path: &str) -> SnapshotError {
+fn snapshot_overflow(
+    error: Ext4Error,
+    measured: &TarMeasure,
+    guest_path: &str,
+    path: &Path,
+) -> SnapshotError {
     match error {
+        Ext4Error::Io(source) if source.kind() == std::io::ErrorKind::StorageFull => {
+            SnapshotError::OutOfSpace {
+                path: path.to_path_buf(),
+                operation: "writing the raw snapshot image",
+                source,
+            }
+        }
+        Ext4Error::Storage(cakwe_ext4::StorageError::Io(source))
+            if source.kind() == std::io::ErrorKind::StorageFull =>
+        {
+            SnapshotError::OutOfSpace {
+                path: path.to_path_buf(),
+                operation: "writing the raw snapshot image",
+                source,
+            }
+        }
+        Ext4Error::Format(cakwe_ext4::WriteError::Storage(cakwe_ext4::StorageError::Io(
+            source,
+        ))) if source.kind() == std::io::ErrorKind::StorageFull => SnapshotError::OutOfSpace {
+            path: path.to_path_buf(),
+            operation: "writing the raw snapshot image",
+            source,
+        },
         Ext4Error::Format(
             cakwe_ext4::WriteError::OutOfSpace | cakwe_ext4::WriteError::OutOfInodes,
         )
@@ -1587,6 +1669,7 @@ mod tests {
             crate::ext4::Ext4Error::Format(cakwe_ext4::WriteError::OutOfInodes),
             &measure,
             "/data",
+            Path::new("/session/snapshot.qcow2"),
         );
 
         assert_eq!(mapped.code(), "disk.snapshot_too_large");
@@ -1605,6 +1688,88 @@ mod tests {
             !message.contains(';'),
             "the message must contain no semicolon: {message}"
         );
+
+        let host_full = snapshot_overflow(
+            crate::ext4::Ext4Error::Storage(cakwe_ext4::StorageError::Io(std::io::Error::from(
+                std::io::ErrorKind::StorageFull,
+            ))),
+            &measure,
+            "/data",
+            Path::new("/session/snapshot.ext4"),
+        );
+        assert_eq!(host_full.code(), "disk.out_of_space");
+        assert!(
+            host_full.to_string().contains("`/session/snapshot.ext4`"),
+            "the host-full message names the write path: {host_full}"
+        );
+
+        let direct_full = snapshot_overflow(
+            crate::ext4::Ext4Error::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            &measure,
+            "/data",
+            Path::new("/session/snapshot.ext4"),
+        );
+        assert_eq!(direct_full.code(), "disk.out_of_space");
+
+        let writer_full = snapshot_overflow(
+            crate::ext4::Ext4Error::Format(cakwe_ext4::WriteError::Storage(
+                cakwe_ext4::StorageError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            )),
+            &measure,
+            "/data",
+            Path::new("/session/snapshot.ext4"),
+        );
+        assert_eq!(writer_full.code(), "disk.out_of_space");
+    }
+
+    #[test]
+    fn snapshot_build_keeps_scratch_in_the_qcow2_parent()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        std::fs::create_dir(&source)?;
+        let mut bytes = vec![0_u8; 32 * 1024 * 1024];
+        let mut state = 0x9abc_def0_u32;
+        for byte in &mut bytes {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        std::fs::write(source.join("data.bin"), &bytes)?;
+        let out = tempfile::tempdir()?;
+        let tar_path = spool(&source, out.path())?;
+        let qcow2 = out.path().join("snapshot.qcow2");
+        let thread_tar = tar_path.clone();
+        let thread_qcow2 = qcow2.clone();
+        let building = std::thread::spawn(move || {
+            build_snapshot_qcow2(&thread_tar, &thread_qcow2, "/data", &Progress::noop())
+        });
+        let mut scratch_seen = false;
+        for _ in 0..2000 {
+            let visible = std::fs::read_dir(out.path())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
+                })
+                .unwrap_or(false);
+            if visible {
+                scratch_seen = true;
+                break;
+            }
+            if building.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let size = building
+            .join()
+            .map_err(|_| "the build thread must finish")??;
+        assert!(size > 0, "the build must produce the qcow2 file");
+        assert!(
+            scratch_seen,
+            "the raw image tempdir must sit in the qcow2 parent"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1751,13 +1916,18 @@ mod error_tests {
                 files: 80_000,
                 directories: 2,
             },
+            SnapshotError::OutOfSpace {
+                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                operation: "compressing the volume archive",
+                source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+            },
         ])
     }
 
     #[test]
     fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let errors = all_errors()?;
-        assert_eq!(errors.len(), 8);
+        assert_eq!(errors.len(), 9);
         let codes: BTreeSet<_> = errors.iter().map(SnapshotError::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())
@@ -1801,6 +1971,28 @@ mod error_tests {
             "the snapshot at `/data` exceeds the planned image size \
              (files: `80000`, directories: `2`). Exclude files with `.cakweignore`, \
              or split the directory."
+        );
+        // The shared out-of-space text matches DiskError. The pin
+        // test in the builder module holds the same literal.
+        assert_eq!(
+            SnapshotError::OutOfSpace {
+                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                operation: "compressing the volume archive",
+                source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+            }
+            .to_string(),
+            "the disk write to `/cache/volumes/disk.qcow2.gz` failed while \
+             compressing the volume archive: no storage space. \
+             Free space at `/cache/volumes/disk.qcow2.gz`."
+        );
+        assert_eq!(
+            SnapshotError::OutOfSpace {
+                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                operation: "compressing the volume archive",
+                source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+            }
+            .code(),
+            "disk.out_of_space"
         );
     }
 

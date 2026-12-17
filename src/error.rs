@@ -99,6 +99,15 @@ pub(crate) enum Error {
     /// The snapshot directory is not readable.
     #[error("the snapshot directory `{0}` is not readable. Check the directory permissions.")]
     SnapshotDirUnreadable(std::path::PathBuf),
+    /// A snapshot spool file write failed.
+    #[error("cakwe could not write the snapshot spool file `{path}`: {source}")]
+    SnapshotSpoolWrite {
+        /// The spool file path.
+        path: std::path::PathBuf,
+        /// The io error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The mount path is not valid.
     #[error(
         "`{0}` is not a valid mount path. Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
@@ -213,6 +222,7 @@ impl Error {
             Self::SnapshotDirNotFound(_) => "cli.snapshot_dir_not_found",
             Self::SnapshotDirNotDirectory(_) => "cli.snapshot_dir_not_directory",
             Self::SnapshotDirUnreadable(_) => "cli.snapshot_dir_unreadable",
+            Self::SnapshotSpoolWrite { .. } => "cli.snapshot_spool_write",
             Self::InvalidMountPath(_) => "cli.invalid_mount_path",
             Self::DuplicateMountPath(_) => "cli.duplicate_mount_path",
             Self::UnknownSnapshotId(_) => "cli.unknown_snapshot_id",
@@ -293,6 +303,10 @@ mod tests {
             Error::SnapshotDirNotFound(std::path::PathBuf::from("missing")),
             Error::SnapshotDirNotDirectory(std::path::PathBuf::from("file")),
             Error::SnapshotDirUnreadable(std::path::PathBuf::from("locked")),
+            Error::SnapshotSpoolWrite {
+                path: std::path::PathBuf::from("/cache/snapshot-0.tar"),
+                source: std::io::Error::other("test failure"),
+            },
             Error::InvalidMountPath("relative".to_owned()),
             Error::DuplicateMountPath("/data".to_owned()),
             Error::UnknownSnapshotId("snapshot-9".to_owned()),
@@ -329,9 +343,9 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         let errors = all_errors();
-        // 38 enum variants. `Platform` is sampled twice, once for each
+        // 39 enum variants. `Platform` is sampled twice, once for each
         // platform error shape. The wrap variants carry one sample each.
-        assert_eq!(errors.len(), 39);
+        assert_eq!(errors.len(), 40);
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
@@ -417,6 +431,15 @@ mod tests {
              Set `vcpus` to an explicit value."
         );
         assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");
+        assert_eq!(
+            Error::SnapshotSpoolWrite {
+                path: std::path::PathBuf::from("/cache/snapshot-0.tar"),
+                source: std::io::Error::other("no space left on device"),
+            }
+            .to_string(),
+            "cakwe could not write the snapshot spool file \
+             `/cache/snapshot-0.tar`: no space left on device"
+        );
         let remote = Error::Remote {
             code: "core.missing_image".to_owned(),
             message: "the job image reference is empty".to_owned(),

@@ -40,6 +40,22 @@ pub enum DiskError {
     #[error("the disk builder could not read or write a file: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The filesystem has no space for a disk write.
+    #[error(
+        "the disk write to `{path}` failed while {operation}: {source}. Free space at `{path}`."
+    )]
+    OutOfSpace {
+        /// The full path the write needed. The value is the parent
+        /// directory when the write failed while creating the
+        /// temporary directory.
+        path: PathBuf,
+        /// The operation that the write served.
+        operation: &'static str,
+        /// The io error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// The stored disk is not in the store.
     #[error("the stored disk `{0}` is not in the object store")]
     DiskNotFound(Digest),
@@ -85,6 +101,7 @@ impl DiskError {
             Self::Store(_) => "disk.store",
             Self::Digest(_) => "disk.digest",
             Self::Io(_) => "disk.io",
+            Self::OutOfSpace { .. } => "disk.out_of_space",
             Self::DiskNotFound(_) => "disk.not_found",
             Self::InvalidPath(_) => "disk.invalid_path",
             Self::Ext4(error) => error.code(),
@@ -96,6 +113,37 @@ impl DiskError {
             Self::Cancelled => "disk.cancelled",
         }
     }
+}
+
+/// Map one io failure to a disk error with path context.
+///
+/// An out-of-space failure reads as [`DiskError::OutOfSpace`] with
+/// the full `path` and the `operation` text. Each other failure
+/// keeps [`DiskError::Io`].
+pub(crate) fn write_error(
+    error: std::io::Error,
+    path: &Path,
+    operation: &'static str,
+) -> DiskError {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        DiskError::OutOfSpace {
+            path: path.to_path_buf(),
+            operation,
+            source: error,
+        }
+    } else {
+        DiskError::Io(error)
+    }
+}
+
+/// Return the parent directory of `path`, or the current directory.
+///
+/// A path with no parent component has the current directory as the
+/// parent. The return value is never empty.
+pub(crate) fn parent_or_current(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 impl From<Qcow2Error> for DiskError {
@@ -378,6 +426,11 @@ mod error_tests {
             }),
             DiskError::Digest(store),
             DiskError::Io(std::io::Error::other("test failure")),
+            DiskError::OutOfSpace {
+                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                operation: "compressing the volume archive",
+                source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+            },
             DiskError::DiskNotFound(Digest::hash_bytes(b"disk")),
             DiskError::InvalidPath(PathBuf::from("path")),
             DiskError::Ext4(Ext4Error::SymlinkWithoutTarget("link".to_owned())),
@@ -393,7 +446,7 @@ mod error_tests {
     #[test]
     fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let errors = all_errors()?;
-        assert_eq!(errors.len(), 12);
+        assert_eq!(errors.len(), 13);
         let codes: BTreeSet<_> = errors.iter().map(DiskError::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())
@@ -409,6 +462,30 @@ mod error_tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_full_filesystem_reads_as_out_of_space_with_the_path() {
+        let mapped = super::write_error(
+            std::io::Error::other("no space left on device"),
+            std::path::Path::new("/cache/volumes/disk.qcow2.gz"),
+            "compressing the volume archive",
+        );
+        // `other` has no StorageFull kind. Build the kind case too.
+        let full = super::write_error(
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+            std::path::Path::new("/cache/volumes/disk.qcow2.gz"),
+            "compressing the volume archive",
+        );
+
+        assert_eq!(mapped.code(), "disk.io", "each other failure keeps disk.io");
+        assert_eq!(full.code(), "disk.out_of_space");
+        assert_eq!(
+            full.to_string(),
+            "the disk write to `/cache/volumes/disk.qcow2.gz` failed while \
+             compressing the volume archive: no storage space. \
+             Free space at `/cache/volumes/disk.qcow2.gz`."
+        );
     }
 
     #[test]

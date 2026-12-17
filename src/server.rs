@@ -807,7 +807,10 @@ impl CakweService for Service {
         {
             Ok(directory) => directory,
             Err(source) => {
-                let error = Error::Io(source);
+                let error = Error::SnapshotSpoolWrite {
+                    path: self.cakwe.cache_dir().to_path_buf(),
+                    source,
+                };
                 logging::emit_rpc_finished(
                     "run_job",
                     Some(&job_image),
@@ -815,7 +818,7 @@ impl CakweService for Service {
                     started,
                     "error",
                     &error.code(),
-                    "",
+                    &error.to_string(),
                 );
                 return Err(fail(error));
             }
@@ -890,7 +893,10 @@ impl CakweService for Service {
                         let file = match tokio::fs::File::create(&path).await {
                             Ok(file) => file,
                             Err(source) => {
-                                let error = Error::Io(source);
+                                let error = Error::SnapshotSpoolWrite {
+                                    path: path.clone(),
+                                    source,
+                                };
                                 logging::emit_rpc_finished(
                                     "run_job",
                                     Some(&job_image),
@@ -898,7 +904,7 @@ impl CakweService for Service {
                                     started,
                                     "error",
                                     &error.code(),
-                                    "",
+                                    &error.to_string(),
                                 );
                                 return Err(fail(error));
                             }
@@ -929,8 +935,12 @@ impl CakweService for Service {
                             return Err(fail(error));
                         }
                     };
+                    let spool_path = spools.get(&chunk.snapshot_id).cloned();
                     if let Err(source) = file.write_all(&chunk.data).await {
-                        let error = Error::Io(source);
+                        let error = match spool_path {
+                            Some(path) => Error::SnapshotSpoolWrite { path, source },
+                            None => Error::Io(source),
+                        };
                         logging::emit_rpc_finished(
                             "run_job",
                             Some(&job_image),
@@ -938,7 +948,7 @@ impl CakweService for Service {
                             started,
                             "error",
                             &error.code(),
-                            "",
+                            &error.to_string(),
                         );
                         return Err(fail(error));
                     }

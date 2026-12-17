@@ -130,10 +130,7 @@ pub fn convert_with_progress(
     let source = Raw::<ImagoFile>::builder(source_storage).open(DenyImplicitOpenGate::default())?;
     let source = FormatAccess::new(source);
 
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = crate::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
         .prefix(".cakwe-convert-")
         .suffix(".qcow2")

@@ -344,11 +344,12 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
         let names = wire::config_step_names(&config);
         let base = crate::config_base_dir(file);
         let sink = logging::progress_sink(None);
-        let (job, spools) = convert::job_from_config(config, &base, args, &sink)?;
+        let (job, spools) = convert::job_from_config(config, &base, args, &cli.cache_dir(), &sink)?;
         (job, names, spools)
     } else {
         let sink = logging::progress_sink(None);
-        let (job, spools) = convert::job_from_run_args(args, &crate::current_dir(), &sink)?;
+        let (job, spools) =
+            convert::job_from_run_args(args, &crate::current_dir(), &cli.cache_dir(), &sink)?;
         (job, Vec::new(), spools)
     };
     let _spools = &spools;

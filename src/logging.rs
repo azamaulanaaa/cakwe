@@ -583,7 +583,8 @@ pub(crate) fn emit_rpc_started(method: &str, subject: Option<&str>, parent: Opti
 /// quiet at the default level. The outcome `panicked` logs at
 /// error level. Each other outcome logs at warning level. The
 /// `error_code` text is empty for a successful call. The `detail`
-/// text holds a sanitized panic detail or empty text.
+/// text holds a sanitized panic detail, a spool write error text,
+/// or empty text.
 pub(crate) fn emit_rpc_finished(
     method: &str,
     subject: Option<&str>,

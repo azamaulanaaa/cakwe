@@ -159,6 +159,8 @@ impl DiskCache {
     /// Returns [`crate::SizeError::InvalidSize`] when the size is not a multiple of one block group.
     /// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
         if let Some(size) = self.disk.load(path).await? {
@@ -195,6 +197,8 @@ impl DiskCache {
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
     pub async fn save(&self, path: &Path) -> Result<(u64, Digest)> {
         let progress = self.progress.clone().unwrap_or_else(Progress::noop);
@@ -215,6 +219,8 @@ impl DiskCache {
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
     /// Returns [`crate::DiskError::Cancelled`] when the caller sets the
     /// cancel flag.
@@ -302,6 +308,92 @@ mod tests {
             )
         });
         assert!(reached_total, "the build must reach the total size");
+        Ok(())
+    }
+
+    /// Return `true` when a `.tmp` scratch entry sits in `directory`.
+    fn scratch_entry_visible(directory: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_and_load_keep_scratch_in_the_target_parent() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("volume.qcow2");
+        // Incompressible bytes keep the compression window open
+        // long enough for the poll loop to see the scratch tempdir.
+        let mut bytes = vec![0_u8; 32 * 1024 * 1024];
+        let mut state = 0x1234_5678_u32;
+        for byte in &mut bytes {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        let raw = directory.path().join("volume.ext4");
+        std::fs::write(&raw, &bytes)?;
+        crate::qcow2::convert(&raw, &source)?;
+        let bytes = std::fs::read(&source)?;
+
+        let cache = DiskCache::new(store.clone(), "fixture");
+        let save_cache = cache;
+        let save_source = source.clone();
+        let save_directory = directory.path().to_path_buf();
+        let saving = tokio::spawn(async move { save_cache.save(&save_source).await });
+        let mut scratch_seen = false;
+        for _ in 0..2000 {
+            if scratch_entry_visible(&save_directory) {
+                scratch_seen = true;
+                break;
+            }
+            if saving.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let saved = saving
+            .await
+            .map_err(|error| DiskError::Io(std::io::Error::other(error.to_string())))??;
+        assert!(saved.0 > 0, "the save must store the archive");
+        assert!(
+            scratch_seen,
+            "the save scratch tempdir must sit in the target parent"
+        );
+
+        let load_directory = tempfile::tempdir()?;
+        let load_cache = DiskCache::new(store, "fixture");
+        let load_target = load_directory.path().join("volume.qcow2");
+        let load_poll_directory = load_directory.path().to_path_buf();
+        let loading = tokio::spawn(async move { load_cache.materialize(&load_target).await });
+        let mut load_scratch_seen = false;
+        for _ in 0..2000 {
+            if scratch_entry_visible(&load_poll_directory) {
+                load_scratch_seen = true;
+                break;
+            }
+            if loading.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let loaded = loading
+            .await
+            .map_err(|error| DiskError::Io(std::io::Error::other(error.to_string())))??;
+        assert!(loaded.loaded(), "the load must come from the store");
+        assert!(
+            load_scratch_seen,
+            "the load scratch tempdir must sit in the target parent"
+        );
+        let source = loaded.path().to_path_buf();
+        assert_eq!(
+            std::fs::read(&source)?,
+            bytes,
+            "the round trip must keep every byte"
+        );
         Ok(())
     }
 }

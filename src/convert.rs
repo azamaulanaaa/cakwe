@@ -34,13 +34,14 @@ use crate::error::{Error, Result};
 /// an unreadable directory are errors.
 ///
 /// The function spools each snapshot directory to one tar file in the
-/// returned tempdir. The same resolved directory at two guest paths
-/// shares one spool file. The caller must keep the tempdir until the
-/// job run returns.
+/// returned tempdir. The tempdir sits in `cache_dir`. The same
+/// resolved directory at two guest paths shares one spool file. The
+/// caller must keep the tempdir until the job run returns.
 pub(crate) fn job_from_config(
     config: CakweConfig,
     config_dir: &Path,
     args: &RunArgs,
+    cache_dir: &Path,
     progress: &Progress,
 ) -> Result<(Job, tempfile::TempDir)> {
     if args.conflicts_with_file_mode() {
@@ -91,7 +92,7 @@ pub(crate) fn job_from_config(
         let resolved = resolve_snapshot_dir(&disk.dir, config_dir)?;
         spool_requests.push((resolved, disk.path));
     }
-    let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
+    let (snapshots, spools) = spool_snapshots(spool_requests, cache_dir, progress)?;
     for mount in snapshots {
         job = job.snapshot(mount);
     }
@@ -207,12 +208,13 @@ fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> 
 /// A snapshot host directory resolves against `current_dir`. The
 /// function checks each resolved directory before the job starts. The
 /// function spools each directory to one tar file in the returned
-/// tempdir. The same resolved directory at two guest paths shares one
-/// spool file. The caller must keep the tempdir until the job run
-/// returns.
+/// tempdir. The tempdir sits in `cache_dir`. The same resolved
+/// directory at two guest paths shares one spool file. The caller
+/// must keep the tempdir until the job run returns.
 pub(crate) fn job_from_run_args(
     args: &RunArgs,
     current_dir: &Path,
+    cache_dir: &Path,
     progress: &Progress,
 ) -> Result<(Job, tempfile::TempDir)> {
     if args.file.is_some() && args.conflicts_with_file_mode() {
@@ -269,7 +271,7 @@ pub(crate) fn job_from_run_args(
         let resolved = resolve_snapshot_path(&host_dir, current_dir)?;
         spool_requests.push((resolved, path));
     }
-    let (snapshots, spools) = spool_snapshots(spool_requests, progress)?;
+    let (snapshots, spools) = spool_snapshots(spool_requests, cache_dir, progress)?;
     for mount in snapshots {
         job = job.snapshot(mount);
     }
@@ -485,7 +487,24 @@ fn resolve_snapshot_path(dir: &Path, base: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(&resolved).map_err(|_| Error::SnapshotDirUnreadable(resolved.clone()))
 }
 
-/// Spool each snapshot request to one tar file in one new tempdir.
+/// Map one spool write failure to a cli error with path context.
+///
+/// An out-of-space failure reads as the disk out-of-space error with
+/// the spool `path`. Each other failure keeps the io error.
+fn spool_write_error(source: std::io::Error, path: &Path) -> Error {
+    if source.kind() == std::io::ErrorKind::StorageFull {
+        Error::Snapshot(cakwe_disk::SnapshotError::OutOfSpace {
+            path: path.to_path_buf(),
+            operation: "writing the snapshot spool file",
+            source,
+        })
+    } else {
+        Error::Io(source)
+    }
+}
+
+/// Spool each snapshot request to one tar file in one new tempdir
+/// in the cache directory. The tempdir shares the cache filesystem.
 ///
 /// The same canonical directory at two guest paths shares one spool
 /// file. A guest path must not repeat in the list. Return the mounts
@@ -495,9 +514,12 @@ fn resolve_snapshot_path(dir: &Path, base: &Path) -> Result<PathBuf> {
 /// for the spool is the label of the snapshot.
 fn spool_snapshots(
     requests: Vec<(PathBuf, String)>,
+    cache_dir: &Path,
     progress: &Progress,
 ) -> Result<(Vec<SnapshotMount>, tempfile::TempDir)> {
-    let spools = tempfile::tempdir()?;
+    std::fs::create_dir_all(cache_dir).map_err(|source| spool_write_error(source, cache_dir))?;
+    let spools =
+        tempfile::tempdir_in(cache_dir).map_err(|source| spool_write_error(source, cache_dir))?;
     let mut by_dir: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut guest_paths = BTreeSet::new();
     let mut mounts = Vec::with_capacity(requests.len());
@@ -510,7 +532,16 @@ fn spool_snapshots(
             Some(spool) => spool.clone(),
             None => {
                 let spool = spools.path().join(format!("snapshot-{}.tar", by_dir.len()));
-                cakwe_disk::spool_dir_with_progress(&dir, &spool, &path, progress)?;
+                cakwe_disk::spool_dir_with_progress(&dir, &spool, &path, progress).map_err(
+                    |error| match error {
+                        cakwe_disk::SnapshotError::Io(source)
+                            if source.kind() == std::io::ErrorKind::StorageFull =>
+                        {
+                            spool_write_error(source, &spool)
+                        }
+                        other => other.into(),
+                    },
+                )?;
                 by_dir.insert(dir, spool.clone());
                 spool
             }
@@ -610,6 +641,7 @@ steps:
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &Progress::noop(),
         )?;
 
@@ -657,6 +689,7 @@ steps:
             CakweConfig::from_yaml(yaml)?,
             base.path(),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &progress,
         )?;
 
@@ -718,6 +751,7 @@ steps:
             CakweConfig::from_yaml(yaml)?,
             base.path(),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &Progress::noop(),
         )?;
 
@@ -781,6 +815,7 @@ steps:
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &Progress::noop(),
         )?;
 
@@ -806,6 +841,7 @@ steps:
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &Progress::noop(),
         )?;
         assert_eq!(job.resources.vcpus, 0);
@@ -852,8 +888,12 @@ steps:
             "-n",
             "hello",
         ])?;
-        let (job, _spools) =
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let (job, _spools) = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        )?;
 
         assert!(!job.network, "network access is disabled by default");
         assert_eq!(job.resources, cakwe_core::Resources::default());
@@ -889,8 +929,12 @@ steps:
             "alpine:3.20",
             "true",
         ])?;
-        let (job, _spools) =
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let (job, _spools) = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        )?;
 
         let mut expected = cakwe_core::Resources::new(4, 4096);
         expected = expected.with_disk_mib(8192);
@@ -898,8 +942,12 @@ steps:
         assert!(job.network, "--network enables network access");
 
         let args = run_args(&["--vcpus", "8", "alpine:3.20", "true"])?;
-        let (job, _spools) =
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let (job, _spools) = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        )?;
         let defaults = cakwe_core::Resources::default();
         let expected =
             cakwe_core::Resources::new(8, defaults.memory_mib).with_disk_mib(defaults.disk_mib);
@@ -919,8 +967,12 @@ steps:
         ];
         for (values, field) in cases {
             let args = run_args(values)?;
-            let result =
-                super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop());
+            let result = super::job_from_run_args(
+                &args,
+                std::path::Path::new("."),
+                &std::env::temp_dir(),
+                &Progress::noop(),
+            );
             assert!(
                 matches!(
                     &result,
@@ -935,8 +987,12 @@ steps:
         }
 
         let args = run_args(&["--disk-mib", "0", "alpine:3.20", "true"])?;
-        let (job, _spools) =
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let (job, _spools) = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        )?;
         let defaults = cakwe_core::Resources::default();
         let expected =
             cakwe_core::Resources::new(defaults.vcpus, defaults.memory_mib).with_disk_mib(0);
@@ -954,9 +1010,14 @@ steps:
         // the parsed value to reach the conversion check.
         let mut args = run_args(&["--vcpus", "0", "alpine:3.20", "true"])?;
         args.image = None;
-        let error = super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())
-            .err()
-            .ok_or("a run with no image must fail")?;
+        let error = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        )
+        .err()
+        .ok_or("a run with no image must fail")?;
 
         assert!(
             matches!(error, Error::MissingImage),
@@ -986,8 +1047,12 @@ steps:
             "alpine:3.20",
             "true",
         ])?;
-        let (job, _spools) =
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let (job, _spools) = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        )?;
         let env: std::collections::BTreeMap<_, _> = job.steps[0].env.iter().cloned().collect();
 
         assert_eq!(env.get("A").map(String::as_str), Some("one"));
@@ -1071,6 +1136,7 @@ steps:
             config,
             base.path(),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &Progress::noop(),
         );
 
@@ -1101,6 +1167,7 @@ steps:
             config,
             base.path(),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &Progress::noop(),
         );
 
@@ -1134,6 +1201,7 @@ steps:
             config,
             base.path(),
             &file_args_without_overrides()?,
+            &std::env::temp_dir(),
             &Progress::noop(),
         )?;
 
@@ -1158,7 +1226,12 @@ steps:
             "true",
         ])?;
 
-        let result = super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop());
+        let result = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        );
 
         assert!(
             matches!(result, Err(Error::DuplicateMountPath(_))),
@@ -1168,10 +1241,37 @@ steps:
     }
 
     #[test]
+    fn the_spool_tempdir_sits_in_the_cache_directory() -> TestResult {
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("hello.txt"), "hello")?;
+        let cache = tempfile::tempdir()?;
+        let spec = format!("{}:/data", source.path().display());
+        let args = run_args(&["--data-dir", &spec, "alpine:3.20", "true"])?;
+
+        let (_job, spools) = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            cache.path(),
+            &Progress::noop(),
+        )?;
+
+        assert_eq!(
+            spools.path().parent(),
+            Some(cache.path()),
+            "the spool tempdir shares the cache filesystem"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn adhoc_run_accepts_a_workload_platform() -> TestResult {
         let args = run_args(&["--platform", "linux/arm64", "alpine:3.20", "uname", "-m"])?;
-        let (job, _spools) =
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop())?;
+        let (job, _spools) = super::job_from_run_args(
+            &args,
+            std::path::Path::new("."),
+            &std::env::temp_dir(),
+            &Progress::noop(),
+        )?;
         assert_eq!(
             job.platform.as_ref().map(ToString::to_string).as_deref(),
             Some("linux/arm64")
@@ -1183,7 +1283,12 @@ steps:
     fn adhoc_run_rejects_a_bad_workload_platform() -> TestResult {
         let args = run_args(&["--platform", "windows/amd64", "alpine:3.20", "true"])?;
         assert!(matches!(
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
+            super::job_from_run_args(
+                &args,
+                std::path::Path::new("."),
+                &std::env::temp_dir(),
+                &Progress::noop()
+            ),
             Err(Error::Platform(
                 cakwe_core::WorkloadError::UnsupportedPlatform { .. }
             ))
@@ -1195,13 +1300,23 @@ steps:
     fn adhoc_run_rejects_conflicting_modes() -> TestResult {
         let args = run_args(&["--file", "cakwe.yaml", "alpine", "true"])?;
         assert!(matches!(
-            super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
+            super::job_from_run_args(
+                &args,
+                std::path::Path::new("."),
+                &std::env::temp_dir(),
+                &Progress::noop()
+            ),
             Err(Error::ConflictingRunMode)
         ));
         let args = run_args(&["--file", "cakwe.yaml", "--network"])?;
         assert!(
             matches!(
-                super::job_from_run_args(&args, std::path::Path::new("."), &Progress::noop()),
+                super::job_from_run_args(
+                    &args,
+                    std::path::Path::new("."),
+                    &std::env::temp_dir(),
+                    &Progress::noop()
+                ),
                 Err(Error::ConflictingRunMode)
             ),
             "--network with --file must fail"
@@ -1239,6 +1354,7 @@ steps:
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
             &args,
+            &std::env::temp_dir(),
             &Progress::noop(),
         )?;
         let env: std::collections::BTreeMap<_, _> = job.env.iter().cloned().collect();
@@ -1309,6 +1425,7 @@ steps:
             CakweConfig::from_yaml(yaml)?,
             std::path::Path::new("."),
             &args,
+            &std::env::temp_dir(),
             &Progress::noop(),
         )?;
         let env: std::collections::BTreeMap<_, _> = job.env.iter().cloned().collect();
@@ -1368,6 +1485,7 @@ steps:
                 CakweConfig::from_yaml(yaml)?,
                 std::path::Path::new("."),
                 &args,
+                &std::env::temp_dir(),
                 &Progress::noop(),
             )?;
             let expected = cakwe_core::Resources::new(vcpus, memory_mib).with_disk_mib(disk_mib);
@@ -1400,6 +1518,7 @@ steps:
                 CakweConfig::from_yaml(yaml)?,
                 std::path::Path::new("."),
                 &args,
+                &std::env::temp_dir(),
                 &Progress::noop(),
             );
             assert!(
@@ -1441,6 +1560,7 @@ steps:
                 CakweConfig::from_yaml(yaml)?,
                 std::path::Path::new("."),
                 &args,
+                &std::env::temp_dir(),
                 &Progress::noop(),
             );
             assert!(
@@ -1476,6 +1596,7 @@ steps:
                 CakweConfig::from_yaml(yaml)?,
                 std::path::Path::new("."),
                 &args,
+                &std::env::temp_dir(),
                 &Progress::noop(),
             );
             let error = result.err().ok_or("an invalid env override must fail")?;

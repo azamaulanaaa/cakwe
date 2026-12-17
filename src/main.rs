@@ -545,10 +545,16 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         }
         let base = config_base_dir(file);
         let sink = logging::progress_sink(None);
-        convert::job_from_config(read_config(file).await?, &base, args, &sink)?
+        convert::job_from_config(
+            read_config(file).await?,
+            &base,
+            args,
+            &cli.cache_dir(),
+            &sink,
+        )?
     } else {
         let sink = logging::progress_sink(None);
-        convert::job_from_run_args(args, &current_dir(), &sink)?
+        convert::job_from_run_args(args, &current_dir(), &cli.cache_dir(), &sink)?
     };
     let span = logging::run_span(
         0,
