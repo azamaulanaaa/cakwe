@@ -114,7 +114,7 @@ steps:
       CARGO_TARGET_DIR: "/cargo-cache"
     run: |
       target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
-      cargo build --release -p cakwe --target "$target"
+      cargo build --locked --release -p cakwe --target "$target"
     timeout: "7200s"
     volumes:
       - name: mise-cache
