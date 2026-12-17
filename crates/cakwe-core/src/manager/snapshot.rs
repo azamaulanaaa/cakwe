@@ -76,9 +76,10 @@ pub(crate) async fn attach(
         let (id, path) = volume::slot(directory, "snapshot", first_index + offset)?;
         let spool = mount.spool.clone();
         let target = path.clone();
+        let guest_path = mount.path.clone();
         let build_progress = progress.clone();
         tokio::task::spawn_blocking(move || {
-            cakwe_disk::build_snapshot_qcow2(&spool, &target, &build_progress)
+            cakwe_disk::build_snapshot_qcow2(&spool, &target, &guest_path, &build_progress)
         })
         .await
         .map_err(Error::from)?

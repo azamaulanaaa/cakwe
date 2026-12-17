@@ -326,7 +326,7 @@ impl OciLayers {
                 }
             };
 
-            measured = measured.saturating_add(measure_file(&path)?);
+            measured = measured.saturating_add(measure_file(&path)?.bytes);
             seed.extend_from_slice(digest.to_string().as_bytes());
             seed.push(0);
             files.push(path);
@@ -512,24 +512,102 @@ where
     }
 }
 
-/// Return the bytes that one tar file needs in an image.
+/// The measured footprint of one tar file.
+///
+/// The byte total keeps the footprint rule for each entry. The
+/// count fields hold one inode per entry. The directory bytes hold
+/// the directory entry space per directory, rounded up to blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TarMeasure {
+    /// The byte footprint of all entries. One block per directory
+    /// entry is part of the byte total.
+    pub(crate) bytes: u64,
+    /// The count of entries that are not directories. Each such
+    /// entry needs one inode.
+    pub(crate) files: u64,
+    /// The count of directories. The count includes the root
+    /// directory. Each directory needs one inode.
+    pub(crate) directories: u64,
+    /// The directory entry bytes. The value sums one block run per
+    /// directory. Each run covers the entries in that directory.
+    /// The value is a lower-bound estimate. Indexed directory blocks
+    /// are not part of the value.
+    pub(crate) directory_bytes: u64,
+}
+
+/// Return the measured footprint of the tar file at `path`.
 ///
 /// The function counts the footprint of each entry. The function also
-/// counts one block for each directory entry.
-pub(crate) fn measure_file(path: &Path) -> Result<u64> {
+/// counts one block for each directory entry in the byte total. The
+/// function counts files and directories for the inode plan. The
+/// function sums directory entry bytes per directory. One entry
+/// record takes eight bytes plus the name length. The record rounds
+/// up to four bytes. Each directory takes at least one block. The
+/// dot records take space in each directory. The root directory
+/// also holds the `lost+found` record.
+///
+/// # Errors
+///
+/// Returns [`OciError::Io`] when a file operation fails.
+/// Returns [`OciError::Zstd`] when a zstd stream is not valid.
+pub(crate) fn measure_file(path: &Path) -> Result<TarMeasure> {
     let file = File::open(path)?;
     let mut archive = Archive::new(decompressed(file)?);
-    let mut total = 0_u64;
+    let mut measure = TarMeasure::default();
+    let mut entry_bytes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut directory_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in archive.entries()? {
         let entry = entry?;
-        total = total.saturating_add(file_footprint(entry.size()));
-        if entry.header().entry_type().is_dir() {
-            total = total.saturating_add(BLOCK_SIZE as u64);
+        measure.bytes = measure.bytes.saturating_add(file_footprint(entry.size()));
+        let entry_path = entry.path()?;
+        let is_dir = entry.header().entry_type().is_dir();
+        if is_dir {
+            measure.bytes = measure.bytes.saturating_add(BLOCK_SIZE as u64);
+            measure.directories = measure.directories.saturating_add(1);
+            directory_paths.insert(
+                entry_path
+                    .to_string_lossy()
+                    .trim_end_matches('/')
+                    .to_owned(),
+            );
+        } else {
+            measure.files = measure.files.saturating_add(1);
         }
+        let parent = entry_path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name_len = entry_path
+            .file_name()
+            .map(|name| name.to_string_lossy().len() as u64)
+            .unwrap_or(0);
+        let record = name_len.saturating_add(8).div_ceil(4).saturating_mul(4);
+        let sum = entry_bytes.entry(parent).or_default();
+        *sum = sum.saturating_add(record);
     }
 
-    Ok(total)
+    measure.directories = measure.directories.saturating_add(1);
+    let mut parents: std::collections::HashSet<String> = entry_bytes.keys().cloned().collect();
+    parents.extend(directory_paths);
+    parents.insert(String::new());
+    let block = BLOCK_SIZE as u64;
+    for parent in parents {
+        // The dot records take 24 bytes in each directory. The root
+        // directory also holds the `lost+found` record of 20 bytes.
+        let mut grouped = entry_bytes
+            .get(&parent)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(24);
+        if parent.is_empty() {
+            grouped = grouped.saturating_add(20);
+        }
+        let grouped = grouped.div_ceil(block).saturating_mul(block);
+        measure.directory_bytes = measure.directory_bytes.saturating_add(grouped.max(block));
+    }
+
+    Ok(measure)
 }
 
 const _: () = {
@@ -542,7 +620,7 @@ const _: () = {
 };
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use tar::Archive;
 
@@ -600,6 +678,90 @@ mod tests {
                 Path::new(".cakwe/agent").to_path_buf(),
                 Path::new(".cakwe/qemu-aarch64-static").to_path_buf(),
             ]
+        );
+        Ok(())
+    }
+
+    /// Write one tar file with `entries` and return its path.
+    fn tar_with_entries(
+        directory: &Path,
+        entries: &[(&str, tar::EntryType, &[u8])],
+    ) -> Result<PathBuf> {
+        let path = directory.join("measure.tar");
+        let file = std::fs::File::create(&path)?;
+        let mut builder = tar::Builder::new(file);
+        for (name, kind, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(*kind);
+            builder.append_data(&mut header, *name, *bytes)?;
+        }
+        builder.finish()?;
+        Ok(path)
+    }
+
+    #[test]
+    fn measure_counts_files_directories_and_directory_bytes() -> Result<()> {
+        use tar::EntryType;
+
+        let directory = tempfile::tempdir()?;
+        let path = tar_with_entries(
+            directory.path(),
+            &[
+                ("a.txt", EntryType::Regular, b"hello"),
+                ("b.txt", EntryType::Regular, b""),
+                ("sub", EntryType::Directory, b""),
+                ("sub/c.txt", EntryType::Regular, b"abc"),
+            ],
+        )?;
+
+        let measure = super::measure_file(&path)?;
+
+        assert_eq!(measure.files, 3, "three regular entries need inodes");
+        assert_eq!(
+            measure.directories, 2,
+            "the count holds the sub directory and the root"
+        );
+        assert_eq!(
+            measure.bytes,
+            4352 + 256 + (256 + 4096) + 4352,
+            "the byte total keeps the footprint rule"
+        );
+        assert_eq!(
+            measure.directory_bytes,
+            2 * 4096,
+            "one block run per directory holds the small entry lists"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn measure_grows_directory_bytes_for_one_wide_directory() -> Result<()> {
+        use tar::EntryType;
+
+        let directory = tempfile::tempdir()?;
+        let owned: Vec<(String, EntryType, Vec<u8>)> = (0..1000)
+            .map(|index| (format!("wide/f{index:04}"), EntryType::Regular, Vec::new()))
+            .collect();
+        let entries: Vec<(&str, EntryType, &[u8])> =
+            std::iter::once(("wide", EntryType::Directory, &[][..]))
+                .chain(
+                    owned
+                        .iter()
+                        .map(|(name, kind, bytes)| (name.as_str(), *kind, bytes.as_slice())),
+                )
+                .collect();
+        let path = tar_with_entries(directory.path(), &entries)?;
+
+        let measure = super::measure_file(&path)?;
+
+        assert_eq!(measure.files, 1000, "every wide entry needs an inode");
+        assert_eq!(measure.directories, 2, "the count holds wide and the root");
+        assert_eq!(
+            measure.directory_bytes,
+            5 * 4096,
+            "1000 short names need four blocks in wide and one in the root"
         );
         Ok(())
     }

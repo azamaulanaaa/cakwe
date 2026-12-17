@@ -53,8 +53,8 @@ use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use cakwe_store::Digest;
 use tar::{Builder, EntryType, Header};
 
-use crate::ext4::Ext4Disk;
-use crate::oci::measure_file;
+use crate::ext4::{Ext4Disk, Ext4Error};
+use crate::oci::{TarMeasure, measure_file};
 use crate::size::{GROUP_ALIGN, plan_size};
 
 /// A result with [`SnapshotError`] as the error type.
@@ -97,6 +97,19 @@ pub enum SnapshotError {
     /// A digest operation returned an error.
     #[error("the object store returned an error: {0}")]
     Digest(#[from] cakwe_store::DigestError),
+
+    /// The snapshot content does not fit the planned image size.
+    #[error(
+        "the snapshot at `{guest_path}` exceeds the planned image size (files: `{files}`, directories: `{directories}`). Exclude files with `.cakweignore`, or split the directory."
+    )]
+    SnapshotTooLarge {
+        /// The guest mount path of the snapshot.
+        guest_path: String,
+        /// The measured file count.
+        files: u64,
+        /// The measured directory count.
+        directories: u64,
+    },
 }
 
 impl SnapshotError {
@@ -111,6 +124,7 @@ impl SnapshotError {
             Self::Ext4(error) => error.code(),
             Self::Oci(error) => error.code(),
             Self::Digest(error) => error.code(),
+            Self::SnapshotTooLarge { .. } => "disk.snapshot_too_large",
         }
     }
 }
@@ -241,6 +255,12 @@ pub fn spool_dir_with_progress(
 /// The function reuses the ext4 and qcow2 machinery. The function writes
 /// the qcow2 file directly to `qcow_path`. The function stores no bytes
 /// in the object store. The parent directory of `qcow_path` must exist.
+/// `guest_path` names the snapshot in an overflow error. The caller
+/// passes the guest mount path of the snapshot. `guest_path` must
+/// not be empty. The tar file must list each directory as an entry.
+/// [`spool_dir`] writes such a file. A tar without directory
+/// entries undercounts the inode plan. That tar can fail with
+/// [`SnapshotError::SnapshotTooLarge`].
 ///
 /// The caller must keep the tar file until this function returns. The
 /// caller deletes the tar file after this function returns when the
@@ -248,20 +268,29 @@ pub fn spool_dir_with_progress(
 ///
 /// The snapshot disk is always writable in the guest. The function
 /// sizes the disk with deliberate headroom for in-job writes. The size
-/// is the larger of [`plan_size`] for the measured content and the
-/// measured content plus at least 1 GiB of free space.
+/// is the larger of [`plan_size`] for the measured content with the
+/// directory entry bytes, the measured content plus at least 1 GiB of
+/// free space, and the size that holds one inode per measured entry.
 ///
 /// Return the virtual size of the qcow2 file in bytes.
 ///
 /// # Errors
 ///
+/// Returns [`SnapshotError::SnapshotTooLarge`] when the content does
+/// not fit the planned image. The error names `guest_path`, the file
+/// count, and the directory count.
 /// Returns [`SnapshotError::Io`] when a file operation fails.
 /// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
 /// Returns [`crate::OciError::Zstd`] when a zstd stream is not valid. A plain tar
 /// file from [`spool_dir`] does not produce this error.
-pub fn build_snapshot_qcow2(tar_path: &Path, qcow_path: &Path, progress: &Progress) -> Result<u64> {
+pub fn build_snapshot_qcow2(
+    tar_path: &Path,
+    qcow_path: &Path,
+    guest_path: &str,
+    progress: &Progress,
+) -> Result<u64> {
     let measured = measure_file(tar_path)?;
-    let size = plan_snapshot_size(measured);
+    let size = plan_snapshot_size(&measured);
 
     let tar_file = File::open(tar_path)?;
     let mut seed = Digest::hash_reader(tar_file)?.hex().as_bytes().to_vec();
@@ -270,9 +299,13 @@ pub fn build_snapshot_qcow2(tar_path: &Path, qcow_path: &Path, progress: &Progre
 
     let directory = tempfile::tempdir()?;
     let raw = directory.path().join("snapshot.ext4");
-    let mut disk = Ext4Disk::create(&raw, size, &seed)?;
-    disk.add_tar(File::open(tar_path)?)?;
-    let image = disk.finish()?;
+    let mut disk = Ext4Disk::create(&raw, size, &seed)
+        .map_err(|error| snapshot_overflow(error, &measured, guest_path))?;
+    disk.add_tar(File::open(tar_path)?)
+        .map_err(|error| snapshot_overflow(error, &measured, guest_path))?;
+    let image = disk
+        .finish()
+        .map_err(|error| snapshot_overflow(error, &measured, guest_path))?;
 
     let converted = crate::qcow2::convert_with_progress(image.path(), qcow_path, progress)?;
     Ok(converted.size())
@@ -280,15 +313,54 @@ pub fn build_snapshot_qcow2(tar_path: &Path, qcow_path: &Path, progress: &Progre
 
 /// Return the snapshot disk size for one measured footprint.
 ///
-/// The return value is a multiple of one block group. The return value
-/// is at least the measured footprint plus [`SNAPSHOT_MIN_FREE`].
-fn plan_snapshot_size(measured: u64) -> u64 {
-    let planned = plan_size(measured);
+/// The byte plan adds the directory entry bytes before slack and
+/// rounding. The byte total already holds one legacy block per
+/// directory. The overlap stays within the slack. The free space
+/// minimum stays on the byte total. The inode plan holds one
+/// allocatable inode per file and per non-root directory. The plan
+/// adds eleven reserved inodes below the first allocatable inode.
+/// The root directory and the `lost+found` directory sit in the
+/// reserved range. The return value is a multiple of one block
+/// group.
+fn plan_snapshot_size(measured: &TarMeasure) -> u64 {
+    let planned = plan_size(measured.bytes.saturating_add(measured.directory_bytes));
     let minimum = measured
+        .bytes
         .saturating_add(SNAPSHOT_MIN_FREE)
         .div_ceil(GROUP_ALIGN)
         .saturating_mul(GROUP_ALIGN);
-    planned.max(minimum)
+    let inodes = measured
+        .files
+        .saturating_add(measured.directories.saturating_sub(1))
+        .saturating_add(11);
+    let inode_size = inodes
+        .saturating_mul(cakwe_ext4::BYTES_PER_INODE)
+        .div_ceil(GROUP_ALIGN)
+        .saturating_mul(GROUP_ALIGN);
+    planned.max(minimum).max(inode_size)
+}
+
+/// Map one ext4 build failure to a snapshot overflow error.
+///
+/// A size failure at image creation or in the writer reads as
+/// [`SnapshotError::SnapshotTooLarge`] with the measured counts.
+/// Each other failure keeps the ext4 error.
+fn snapshot_overflow(error: Ext4Error, measured: &TarMeasure, guest_path: &str) -> SnapshotError {
+    match error {
+        Ext4Error::Format(
+            cakwe_ext4::WriteError::OutOfSpace | cakwe_ext4::WriteError::OutOfInodes,
+        )
+        | Ext4Error::Geometry(_)
+        | Ext4Error::Size(_)
+        | Ext4Error::Storage(cakwe_ext4::StorageError::SizeTooLarge(_)) => {
+            SnapshotError::SnapshotTooLarge {
+                guest_path: guest_path.to_owned(),
+                files: measured.files,
+                directories: measured.directories,
+            }
+        }
+        other => SnapshotError::Ext4(other),
+    }
 }
 
 /// One `.cakweignore` pattern.
@@ -792,10 +864,11 @@ mod tests {
 
     use super::{
         IgnoreRule, RuleSet, build_snapshot_qcow2, is_ignored, parse_ignore_rules,
-        plan_snapshot_size, spool_dir, spool_dir_with_progress,
+        plan_snapshot_size, snapshot_overflow, spool_dir, spool_dir_with_progress,
     };
     use super::{Result, SnapshotError};
     use crate::export::export_to_dir;
+    use crate::oci::TarMeasure;
     use cakwe_progress::{Progress, ProgressEvent};
 
     /// Create one source directory with the given relative files.
@@ -1440,7 +1513,12 @@ mod tests {
     #[test]
     fn snapshot_size_includes_write_headroom() {
         for measured in [0_u64, 4096, 10 * 1024 * 1024, 10 * 1024 * 1024 * 1024] {
-            let size = plan_snapshot_size(measured);
+            let size = plan_snapshot_size(&TarMeasure {
+                bytes: measured,
+                files: 0,
+                directories: 1,
+                directory_bytes: 0,
+            });
 
             assert!(
                 size >= measured + 1024 * 1024 * 1024,
@@ -1455,6 +1533,81 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_size_holds_one_inode_per_measured_entry() {
+        let measure = TarMeasure {
+            bytes: 0,
+            files: 70_000,
+            directories: 3,
+            directory_bytes: 0,
+        };
+
+        let size = plan_snapshot_size(&measure);
+
+        let groups = size / crate::size::GROUP_ALIGN;
+        let inodes = groups * u64::from(cakwe_ext4::INODES_PER_GROUP);
+        assert!(
+            inodes >= measure.files + measure.directories,
+            "the planned size holds one inode per entry: {inodes}"
+        );
+        assert_eq!(
+            size,
+            9 * crate::size::GROUP_ALIGN,
+            "70013 inodes need nine groups of 8192 inodes"
+        );
+    }
+
+    #[test]
+    fn snapshot_size_reserves_the_eleven_fixed_inodes() {
+        let measure = TarMeasure {
+            bytes: 0,
+            files: 73_718,
+            directories: 1,
+            directory_bytes: 0,
+        };
+
+        let size = plan_snapshot_size(&measure);
+
+        assert_eq!(
+            size,
+            10 * crate::size::GROUP_ALIGN,
+            "73718 files plus 11 reserved inodes need ten groups"
+        );
+    }
+
+    #[test]
+    fn a_residual_overflow_reads_as_snapshot_too_large() {
+        let measure = TarMeasure {
+            bytes: 0,
+            files: 80_000,
+            directories: 2,
+            directory_bytes: 0,
+        };
+
+        let mapped = snapshot_overflow(
+            crate::ext4::Ext4Error::Format(cakwe_ext4::WriteError::OutOfInodes),
+            &measure,
+            "/data",
+        );
+
+        assert_eq!(mapped.code(), "disk.snapshot_too_large");
+        let message = mapped.to_string();
+        assert!(
+            message.contains("`/data`")
+                && message.contains("`80000`")
+                && message.contains("directories: `2`"),
+            "the message names the path and both counts: {message}"
+        );
+        assert!(
+            message.contains("`.cakweignore`"),
+            "the message states the remedy: {message}"
+        );
+        assert!(
+            !message.contains(';'),
+            "the message must contain no semicolon: {message}"
+        );
+    }
+
+    #[test]
     fn snapshot_build_produces_a_qcow2_with_the_expected_files()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (source_dir, source) =
@@ -1464,12 +1617,17 @@ mod tests {
         assert_eq!(tar_text(&tar_path, "hello.txt")?, "hello\n");
 
         let qcow2 = out.path().join("snapshot.qcow2");
-        let size = build_snapshot_qcow2(&tar_path, &qcow2, &Progress::noop())?;
+        let size = build_snapshot_qcow2(&tar_path, &qcow2, "/data", &Progress::noop())?;
 
         assert!(size > 0, "the virtual size must be positive");
         assert!(
             size >= 1024 * 1024 * 1024,
             "the snapshot disk has at least 1 GiB of write headroom: {size}"
+        );
+        assert_eq!(
+            size,
+            9 * crate::size::GROUP_ALIGN,
+            "a small snapshot keeps the legacy planned size"
         );
         assert_eq!(crate::qcow2::size(&qcow2)?, size);
 
@@ -1484,6 +1642,83 @@ mod tests {
             "#!/bin/sh\n"
         );
         drop(source_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_with_many_empty_files_in_one_directory_holds_every_entry()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        let many = source.join("many");
+        std::fs::create_dir_all(&many)?;
+        let count = 80_000_u32;
+        for index in 0..count {
+            std::fs::write(many.join(format!("f{index:05}")), b"")?;
+        }
+        let out = tempfile::tempdir()?;
+        let tar_path = spool(&source, out.path())?;
+        let qcow2 = out.path().join("snapshot.qcow2");
+
+        let size = build_snapshot_qcow2(&tar_path, &qcow2, "/data", &Progress::noop())?;
+
+        assert!(
+            size >= 10 * crate::size::GROUP_ALIGN,
+            "the size holds one inode per file: {size}"
+        );
+        let extracted = out.path().join("extracted");
+        export_to_dir(&qcow2, &extracted, &Progress::noop())?;
+        let held = std::fs::read_dir(extracted.join("many"))?.count();
+        assert_eq!(
+            held, count as usize,
+            "every entry stays in the wide directory"
+        );
+        drop(directory);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_build_overflow_returns_snapshot_too_large_through_the_build()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let tar_path = directory.path().join("deep.tar");
+        {
+            let file = std::fs::File::create(&tar_path)?;
+            let mut builder = tar::Builder::new(file);
+            for index in 0..40_000_u32 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o644);
+                builder.append_data(
+                    &mut header,
+                    format!("d{index}/e{index}/f"),
+                    std::io::empty(),
+                )?;
+            }
+            builder.finish()?;
+        }
+        let qcow2 = directory.path().join("snapshot.qcow2");
+
+        // The tar has no directory entries. The writer allocates
+        // two parent directories per file. The plan counts one
+        // root directory only. The build must fail in the writer.
+        let result = build_snapshot_qcow2(&tar_path, &qcow2, "/data", &Progress::noop());
+
+        assert!(
+            matches!(
+                &result,
+                Err(SnapshotError::SnapshotTooLarge { guest_path, files: 40_000, directories: 1 })
+                    if guest_path == "/data"
+            ),
+            "the build must map the overflow with the guest path: {result:?}"
+        );
+        if let Err(error) = &result {
+            assert_eq!(
+                error.code(),
+                "disk.snapshot_too_large",
+                "the overflow carries the stable code"
+            );
+        }
         Ok(())
     }
 }
@@ -1511,13 +1746,18 @@ mod error_tests {
             )),
             SnapshotError::Oci(crate::oci::OciError::EmptyLayer),
             SnapshotError::Digest(digest),
+            SnapshotError::SnapshotTooLarge {
+                guest_path: "/data".to_owned(),
+                files: 80_000,
+                directories: 2,
+            },
         ])
     }
 
     #[test]
     fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let errors = all_errors()?;
-        assert_eq!(errors.len(), 7);
+        assert_eq!(errors.len(), 8);
         let codes: BTreeSet<_> = errors.iter().map(SnapshotError::code).collect();
         assert_eq!(codes.len(), errors.len());
         Ok(())
@@ -1550,6 +1790,17 @@ mod error_tests {
         assert_eq!(
             SnapshotError::InvalidPath(PathBuf::from("path")).to_string(),
             "the path is not valid UTF-8: `path`"
+        );
+        assert_eq!(
+            SnapshotError::SnapshotTooLarge {
+                guest_path: "/data".to_owned(),
+                files: 80_000,
+                directories: 2,
+            }
+            .to_string(),
+            "the snapshot at `/data` exceeds the planned image size \
+             (files: `80000`, directories: `2`). Exclude files with `.cakweignore`, \
+             or split the directory."
         );
     }
 
