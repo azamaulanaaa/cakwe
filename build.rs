@@ -20,7 +20,7 @@
 //!
 //! 1. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
 //! 2. `qemu-<target>-static` in `CAKWE_QEMU_DIR`.
-//! 3. A cached copy under `target/qemu-cache`.
+//! 3. A cached copy under `CAKWE_QEMU_CACHE_DIR`, else `target/qemu-cache`.
 //! 4. A verified download of the Debian `qemu-user-static` package.
 //!
 //! An x86_64 or aarch64 build fails when it cannot obtain qemu. Docs.rs builds
@@ -31,7 +31,8 @@
 //! source is selected in this order:
 //!
 //! 1. `CAKWE_GVPROXY_BIN` names a gvproxy binary for the target.
-//! 2. A cached copy under `target/gvproxy-cache`.
+//! 2. A cached copy under `CAKWE_GVPROXY_CACHE_DIR`, else
+//!    `target/gvproxy-cache`.
 //! 3. A verified download of the pinned gvproxy release binary.
 //!
 //! A build for a mapped target fails when it cannot obtain gvproxy.
@@ -48,6 +49,13 @@
 //! A build with no git source adds `+nogit`.
 //! The `-V` flag prints the plain package version always.
 //! The `version` command and the server print `CAKWE_VERSION`.
+//!
+//! The `BuildError` type is private to this build script.
+//! The `main` function prints each error once and then exits.
+//! No caller reads a stable error code from this type.
+//! The hand-written `Display` impl gives each message one problem and one fix.
+//! The Cargo-owned environment errors state the problem only.
+//! The reader cannot set the Cargo-owned variables.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -75,10 +83,16 @@ fn main() {
     }
 }
 
+/// Run the build script.
+///
+/// # Errors
+///
+/// Each failure returns one `BuildError` variant.
+/// Cargo prints the returned error text.
 fn try_main() -> Result<(), BuildError> {
     let target_text = env::var("TARGET").map_err(|_| BuildError::MissingTarget)?;
     let target = BuildTarget::parse(&target_text);
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutDir)?);
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutputDirectory)?);
     let manifest =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
 
@@ -89,7 +103,9 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_AARCH64_BIN");
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_X86_64_BIN");
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_DIR");
+    println!("cargo:rerun-if-env-changed=CAKWE_QEMU_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_BIN");
+    println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-changed=versions.toml");
 
@@ -105,9 +121,7 @@ fn try_main() -> Result<(), BuildError> {
         let source = Source::from_env(&target)?;
         let data = source.load(&target)?;
         if data.is_empty() {
-            return Err(BuildError::EmptyArtifact {
-                origin: source.origin().to_owned(),
-            });
+            return Err(BuildError::EmptyArtifact(source.origin().to_owned()));
         }
         match &source {
             Source::Explicit(_) => {
@@ -351,6 +365,10 @@ fn check_git_source(manifest_dir: &Path) -> Option<GitSource> {
 }
 
 /// Write the embedded payload data and the generated manifest.
+///
+/// # Errors
+///
+/// Each write failure returns `CopyToOutputDirectory` or `WriteGenerated`.
 fn write_payload_data(
     out_dir: &Path,
     payloads: &[payload::build::BuildPayload],
@@ -360,7 +378,7 @@ fn write_payload_data(
     for (index, payload) in payloads.iter().enumerate() {
         let file = format!("payload-{index}.bin");
         std::fs::write(out_dir.join(&file), &payload.bytes)
-            .map_err(|source| BuildError::CopyToOutDir { source })?;
+            .map_err(BuildError::CopyToOutputDirectory)?;
         let _ = writeln!(
             body,
             "    EmbeddedPayload {{ cache: \"{}\", file_name: \"{}\", sha256: \"{}\", bytes: include_bytes!(\"{}\") }},",
@@ -368,8 +386,7 @@ fn write_payload_data(
         );
     }
     body.push_str("];\n");
-    std::fs::write(out_dir.join("payload_data.rs"), body)
-        .map_err(|source| BuildError::WriteGenerated { source })?;
+    std::fs::write(out_dir.join("payload_data.rs"), body).map_err(BuildError::WriteGenerated)?;
 
     let mut versions_body =
         String::from("pub(crate) static EMBEDDED_VERSIONS: &[EmbeddedVersionInfo] = &[\n");
@@ -396,20 +413,26 @@ fn write_payload_data(
     }
     versions_body.push_str("];\n");
     std::fs::write(out_dir.join("versions_data.rs"), versions_body)
-        .map_err(|source| BuildError::WriteGenerated { source })
+        .map_err(BuildError::WriteGenerated)
 }
 
 /// Build the qemu payload for the opposite architecture.
+///
+/// The function returns `None` for a target with no opposite architecture.
+///
+/// # Errors
+///
+/// Each payload failure returns `Payload`.
+/// Each binary defect returns `EmptyQemu`, `QemuArtifactMismatch`, or `QemuNotStatic`.
 fn qemu_payload(
     target: &BuildTarget,
     manifest: &Path,
     versions: &Versions,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
-    let Some(qemu_target) = target.foreign() else {
+    let Some(qemu_target) = target.opposite_arch() else {
         return Ok(None);
     };
     let file_name = format!("qemu-{qemu_target}-static");
-    let builder = payload::build::BuildPayloadBuilder::new().cache_root(qemu_cache_dir(manifest));
     let explicit = explicit_qemu(qemu_target, &file_name);
     let source = match &explicit {
         Some(path) => payload::build::Source::File(path.clone()),
@@ -427,7 +450,9 @@ fn qemu_payload(
             }
         }
     };
-    let payload = builder.build("cakwe-qemu", file_name, source)?;
+    let payload = payload::build::BuildPayloadBuilder::new()
+        .cache_root(qemu_cache_dir(manifest))
+        .build("cakwe-qemu", file_name, source)?;
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: EmbeddedKind::QemuUser,
@@ -498,6 +523,12 @@ fn gvproxy_asset<'a>(target: &BuildTarget, versions: &'a Versions) -> Option<Gvp
 ///
 /// The file named by `CAKWE_GVPROXY_BIN` wins. Otherwise the build
 /// downloads the pinned release binary and checks its SHA-256.
+/// The function returns `None` for a target with no gvproxy asset.
+///
+/// # Errors
+///
+/// Each payload failure returns `Payload`.
+/// Each binary defect returns `EmptyGvproxy` or `GvproxyArtifactMismatch`.
 fn gvproxy_payload(
     target: &BuildTarget,
     manifest: &Path,
@@ -506,8 +537,6 @@ fn gvproxy_payload(
     let Some(asset) = gvproxy_asset(target, versions) else {
         return Ok(None);
     };
-    let builder =
-        payload::build::BuildPayloadBuilder::new().cache_root(gvproxy_cache_dir(manifest));
     let explicit = env::var_os("CAKWE_GVPROXY_BIN").map(PathBuf::from);
     let source = match &explicit {
         Some(path) => payload::build::Source::File(path.clone()),
@@ -522,7 +551,9 @@ fn gvproxy_payload(
             }
         }
     };
-    let payload = builder.build("cakwe-gvproxy", asset.file_name, source)?;
+    let payload = payload::build::BuildPayloadBuilder::new()
+        .cache_root(gvproxy_cache_dir(manifest))
+        .build("cakwe-gvproxy", asset.file_name, source)?;
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: EmbeddedKind::Gvproxy,
@@ -543,22 +574,27 @@ fn gvproxy_payload(
 
 /// Return the build cache directory for downloaded gvproxy binaries.
 fn gvproxy_cache_dir(manifest: &Path) -> PathBuf {
+    if let Some(dir) = env::var_os("CAKWE_GVPROXY_CACHE_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
     let root = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest.join("target"));
     root.join("gvproxy-cache")
 }
 
-/// Check that one gvproxy binary is not empty and matches the build target.
+/// Validate that one gvproxy binary is not empty and matches the build target.
+///
+/// # Errors
+///
+/// Each defect returns `EmptyGvproxy` or `GvproxyArtifactMismatch`.
 fn validate_gvproxy_binary(
     data: &[u8],
     path: &Path,
     target: &BuildTarget,
 ) -> Result<(), BuildError> {
     if data.is_empty() {
-        return Err(BuildError::EmptyGvproxy {
-            path: path.to_path_buf(),
-        });
+        return Err(BuildError::EmptyGvproxy(path.to_path_buf()));
     }
     let Some(expected) = target.arch else {
         return Ok(());
@@ -622,18 +658,18 @@ fn explicit_qemu(qemu_target: &str, file_name: &str) -> Option<PathBuf> {
     }
 }
 
-/// Check that one qemu binary is empty-free, static, and for the build target.
+/// Validate that one qemu binary is not empty, is static, and matches the build target.
+///
+/// # Errors
+///
+/// Each defect returns `EmptyQemu`, `QemuArtifactMismatch`, or `QemuNotStatic`.
 fn validate_qemu_binary(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
     if data.is_empty() {
-        return Err(BuildError::EmptyQemu {
-            path: path.to_path_buf(),
-        });
+        return Err(BuildError::EmptyQemu(path.to_path_buf()));
     }
-    check_qemu_arch(data, path, target)?;
+    validate_qemu_arch(data, path, target)?;
     if elf_has_interp(data) {
-        return Err(BuildError::QemuNotStatic {
-            path: path.to_path_buf(),
-        });
+        return Err(BuildError::QemuNotStatic(path.to_path_buf()));
     }
     Ok(())
 }
@@ -663,17 +699,24 @@ fn qemu_package<'a>(target: &BuildTarget, versions: &'a Versions) -> QemuPackage
 
 /// Return the build cache directory for downloaded qemu packages.
 fn qemu_cache_dir(manifest: &Path) -> PathBuf {
+    if let Some(dir) = env::var_os("CAKWE_QEMU_CACHE_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
     let root = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest.join("target"));
     root.join("qemu-cache")
 }
 
-/// Check that the embedded qemu binary has the build architecture.
+/// Validate that the embedded qemu binary has the build architecture.
 ///
 /// The binary runs in the guest kernel, so it must match the build target,
 /// not the emulated architecture in its file name.
-fn check_qemu_arch(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
+///
+/// # Errors
+///
+/// Each defect returns `QemuArtifactMismatch`.
+fn validate_qemu_arch(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
     let Some(expected) = target.arch else {
         return Ok(());
     };
@@ -789,15 +832,17 @@ enum Source {
 
 impl Source {
     /// Decide the source from the environment.
+    ///
+    /// # Errors
+    ///
+    /// Each defect returns `UnsupportedTarget`, `MissingManifest`, or `MissingOutputDirectory`.
     fn from_env(target: &BuildTarget) -> Result<Self, BuildError> {
         if let Some(path) = env::var_os("CAKWE_LIBKRUNFW_BIN") {
             return Ok(Self::Explicit(PathBuf::from(path)));
         }
 
         if !target.driver.supported() {
-            return Err(BuildError::UnsupportedTarget {
-                target: target.raw.to_owned(),
-            });
+            return Err(BuildError::UnsupportedTarget(target.raw.to_owned()));
         }
 
         // The Rust source build runs from a Linux host, natively or
@@ -806,7 +851,8 @@ impl Source {
 
         let workspace =
             PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
-        let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutDir)?);
+        let out_dir =
+            PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutputDirectory)?);
         let out = workspace
             .join("target/libkrunfw")
             .join(target.driver.out_name());
@@ -828,6 +874,10 @@ impl Source {
     }
 
     /// Load the bytes for this source.
+    ///
+    /// # Errors
+    ///
+    /// Each failure returns the `BuildError` variant for that failure.
     fn load(&self, target: &BuildTarget) -> Result<Vec<u8>, BuildError> {
         match self {
             Self::Explicit(path) => {
@@ -922,7 +972,7 @@ impl Source {
                     .arg(out)
                     .status()
                     .map_err(|source| BuildError::RunDriver {
-                        exe: exe.clone(),
+                        executable: exe.clone(),
                         source,
                     })?;
                 if !status.success() {
@@ -931,7 +981,7 @@ impl Source {
                         status,
                     });
                 }
-                let lib = find_installed_lib(out)?;
+                let lib = find_installed_library(out)?;
                 let data = std::fs::read(&lib).map_err(|source| BuildError::ReadArtifact {
                     path: lib.clone(),
                     source,
@@ -943,10 +993,14 @@ impl Source {
     }
 }
 
-fn find_installed_lib(dir: &Path) -> Result<PathBuf, BuildError> {
-    let entries = std::fs::read_dir(dir).map_err(|_| BuildError::MissingBuiltArtifact {
-        path: dir.to_path_buf(),
-    })?;
+/// Return the one installed libkrunfw library in `dir`.
+///
+/// # Errors
+///
+/// Each defect returns `MissingBuiltArtifact` or `AmbiguousBuiltArtifact`.
+fn find_installed_library(dir: &Path) -> Result<PathBuf, BuildError> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|_| BuildError::MissingBuiltArtifact(dir.to_path_buf()))?;
     let mut found: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -960,9 +1014,7 @@ fn find_installed_lib(dir: &Path) -> Result<PathBuf, BuildError> {
     }
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => Err(BuildError::MissingBuiltArtifact {
-            path: dir.to_path_buf(),
-        }),
+        0 => Err(BuildError::MissingBuiltArtifact(dir.to_path_buf())),
         _ => Err(BuildError::AmbiguousBuiltArtifact {
             dir: dir.to_path_buf(),
             found,
@@ -1082,8 +1134,8 @@ impl<'a> BuildTarget<'a> {
         }
     }
 
-    /// Return the qemu target for the opposite architecture.
-    fn foreign(self) -> Option<&'static str> {
+    /// Return the opposite architecture for qemu.
+    fn opposite_arch(self) -> Option<&'static str> {
         match self.arch {
             Some(Arch::X86_64) => Some("aarch64"),
             Some(Arch::Aarch64) => Some("x86_64"),
@@ -1092,6 +1144,9 @@ impl<'a> BuildTarget<'a> {
     }
 }
 
+/// Return the architecture of `data`.
+///
+/// The function returns `None` for data with no known architecture.
 fn artifact_arch(data: &[u8]) -> Option<Arch> {
     if data.len() >= 20 && &data[0..4] == b"\x7fELF" && data[4] == 2 && data[5] == 1 {
         let machine = u16::from_le_bytes([data[18], data[19]]);
@@ -1123,6 +1178,11 @@ fn artifact_arch(data: &[u8]) -> Option<Arch> {
     None
 }
 
+/// Validate that one libkrunfw artifact matches the build target.
+///
+/// # Errors
+///
+/// Each defect returns `ArtifactMismatch`.
 fn validate_artifact(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
     let Some(expected) = target.arch else {
         return Ok(());
@@ -1140,16 +1200,13 @@ fn validate_artifact(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(
 #[derive(Debug)]
 enum BuildError {
     /// Cargo did not set `OUT_DIR`.
-    MissingOutDir,
+    MissingOutputDirectory,
     /// Cargo did not set `TARGET`.
     MissingTarget,
     /// Cargo did not set `CARGO_MANIFEST_DIR`.
     MissingManifest,
     /// No source build exists for this target.
-    UnsupportedTarget {
-        /// The build target triple.
-        target: String,
-    },
+    UnsupportedTarget(String),
     /// A libkrunfw file does not match the target architecture.
     ArtifactMismatch {
         /// The file that does not match.
@@ -1165,15 +1222,9 @@ enum BuildError {
         target: String,
     },
     /// The qemu file is not statically linked.
-    QemuNotStatic {
-        /// The file with the dynamic loader.
-        path: PathBuf,
-    },
+    QemuNotStatic(PathBuf),
     /// The selected qemu source gave no bytes.
-    EmptyQemu {
-        /// The empty file.
-        path: PathBuf,
-    },
+    EmptyQemu(PathBuf),
     /// A gvproxy file does not match the target architecture.
     GvproxyArtifactMismatch {
         /// The file that does not match.
@@ -1182,10 +1233,7 @@ enum BuildError {
         target: String,
     },
     /// The selected gvproxy source gave no bytes.
-    EmptyGvproxy {
-        /// The empty file.
-        path: PathBuf,
-    },
+    EmptyGvproxy(PathBuf),
     /// A build artifact cannot be read.
     ReadArtifact {
         /// The file that cannot be read.
@@ -1194,10 +1242,7 @@ enum BuildError {
         source: std::io::Error,
     },
     /// The selected libkrunfw source gave no bytes.
-    EmptyArtifact {
-        /// Where the bytes were supposed to come from.
-        origin: String,
-    },
+    EmptyArtifact(String),
     /// A payload source or cache failed.
     Payload(Box<payload::build::BuildError>),
     /// Cargo did not set `CARGO`.
@@ -1219,7 +1264,7 @@ enum BuildError {
     /// The driver binary cannot start.
     RunDriver {
         /// The driver executable that cannot start.
-        exe: PathBuf,
+        executable: PathBuf,
         /// The OS error.
         source: std::io::Error,
     },
@@ -1231,10 +1276,7 @@ enum BuildError {
         status: std::process::ExitStatus,
     },
     /// The driver build did not leave the expected library.
-    MissingBuiltArtifact {
-        /// The missing library path.
-        path: PathBuf,
-    },
+    MissingBuiltArtifact(PathBuf),
     /// The driver build left more than one candidate library.
     AmbiguousBuiltArtifact {
         /// The directory that holds the candidates.
@@ -1243,15 +1285,9 @@ enum BuildError {
         found: Vec<PathBuf>,
     },
     /// The embedded copy cannot be written into `OUT_DIR`.
-    CopyToOutDir {
-        /// The OS error.
-        source: std::io::Error,
-    },
+    CopyToOutputDirectory(std::io::Error),
     /// The generated data file cannot be written.
-    WriteGenerated {
-        /// The OS error.
-        source: std::io::Error,
-    },
+    WriteGenerated(std::io::Error),
     /// The shared pin file has no value for one required key.
     MissingVersionValue(String),
     /// One line in the shared pin file is outside the subset.
@@ -1289,34 +1325,33 @@ impl From<versions::VersionsError> for BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingOutDir => formatter.write_str("Cargo did not set OUT_DIR."),
-            Self::MissingTarget => formatter.write_str("Cargo did not set TARGET."),
-            Self::MissingManifest => formatter.write_str("Cargo did not set CARGO_MANIFEST_DIR."),
-            Self::UnsupportedTarget { target } => write!(
+            Self::MissingOutputDirectory => formatter.write_str("cargo did not set `OUT_DIR`."),
+            Self::MissingTarget => formatter.write_str("cargo did not set `TARGET`."),
+            Self::MissingManifest => formatter.write_str("cargo did not set `CARGO_MANIFEST_DIR`."),
+            Self::UnsupportedTarget(target) => write!(
                 formatter,
-                "The build cannot compile libkrunfw from source for {target}. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library for this target. \
-                 Build variants with the driver binary in `tools/libkrunfw-rs`."
+                "the build cannot compile libkrunfw from source for `{target}`. \
+                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library for this target."
             ),
             Self::ArtifactMismatch { path, target } => write!(
                 formatter,
-                "`{}` is not a libkrunfw library for {target}. \
+                "`{}` is not a libkrunfw library for `{target}`. \
                  Set CAKWE_LIBKRUNFW_BIN to a library that matches the target.",
                 path.display()
             ),
             Self::QemuArtifactMismatch { path, target } => write!(
                 formatter,
-                "`{}` is not a qemu-user binary for {target}. \
+                "`{}` is not a qemu-user binary for `{target}`. \
                  Set CAKWE_QEMU_<TARGET>_BIN to a binary that matches the build target.",
                 path.display()
             ),
-            Self::QemuNotStatic { path } => write!(
+            Self::QemuNotStatic(path) => write!(
                 formatter,
-                "`{}` has a dynamic loader. The embedded qemu binary must be \
-                 statically linked.",
+                "`{}` has a dynamic loader. \
+                 Point the qemu build variable at a statically linked qemu-user binary.",
                 path.display()
             ),
-            Self::EmptyQemu { path } => write!(
+            Self::EmptyQemu(path) => write!(
                 formatter,
                 "`{}` gave no bytes. Point the qemu build variable at a static \
                  qemu-user binary.",
@@ -1324,11 +1359,11 @@ impl fmt::Display for BuildError {
             ),
             Self::GvproxyArtifactMismatch { path, target } => write!(
                 formatter,
-                "`{}` is not a gvproxy binary for {target}. \
+                "`{}` is not a gvproxy binary for `{target}`. \
                  Set CAKWE_GVPROXY_BIN to a binary that matches the build target.",
                 path.display()
             ),
-            Self::EmptyGvproxy { path } => write!(
+            Self::EmptyGvproxy(path) => write!(
                 formatter,
                 "`{}` gave no bytes. Point CAKWE_GVPROXY_BIN at a gvproxy binary.",
                 path.display()
@@ -1336,41 +1371,42 @@ impl fmt::Display for BuildError {
             Self::ReadArtifact { path, source } => {
                 write!(
                     formatter,
-                    "The build cannot read `{}`: {source}",
+                    "the build cannot read `{}`: {source}. \
+                     Check the file path and permissions.",
                     path.display()
                 )
             }
-            Self::EmptyArtifact { origin } => write!(
+            Self::EmptyArtifact(origin) => write!(
                 formatter,
-                "The libkrunfw source {origin} gave no bytes. \
-                 Point CAKWE_LIBKRUNFW_BIN at a libkrunfw shared library for this target (ABI 6)"
+                "the libkrunfw source {origin} gave no bytes. \
+                 Point CAKWE_LIBKRUNFW_BIN at an ABI 6 libkrunfw shared library for this target."
             ),
-            Self::MissingCargo => formatter.write_str("Cargo did not set CARGO."),
+            Self::MissingCargo => formatter.write_str("cargo did not set `CARGO`."),
             Self::RunCargo { cargo, source } => write!(
                 formatter,
-                "The build cannot run `{}`: {source}. \
+                "the build cannot run `{}`: {source}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
                 cargo.display()
             ),
             Self::DriverBuildFailed { target, status } => write!(
                 formatter,
-                "The libkrunfw driver build for {target} failed with {status}. \
+                "the libkrunfw driver build for `{target}` failed with {status}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead."
             ),
-            Self::RunDriver { exe, source } => write!(
+            Self::RunDriver { executable, source } => write!(
                 formatter,
-                "The build cannot run the driver `{}`: {source}. \
+                "the build cannot run the driver `{}`: {source}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
-                exe.display()
+                executable.display()
             ),
             Self::DriverRunFailed { target, status } => write!(
                 formatter,
-                "The libkrunfw driver for {target} failed with {status}. \
+                "the libkrunfw driver for `{target}` failed with {status}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead."
             ),
-            Self::MissingBuiltArtifact { path } => write!(
+            Self::MissingBuiltArtifact(path) => write!(
                 formatter,
-                "The libkrunfw source build did not install a library in `{}`. \
+                "the libkrunfw source build did not install a library in `{}`. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
                 path.display()
             ),
@@ -1379,31 +1415,33 @@ impl fmt::Display for BuildError {
                     .iter()
                     .map(|path| {
                         path.file_name().map_or_else(
-                            || path.display().to_string(),
-                            |name| name.to_string_lossy().into_owned(),
+                            || format!("`{}`", path.display()),
+                            |name| format!("`{}`", name.to_string_lossy()),
                         )
                     })
                     .collect();
                 write!(
                     formatter,
-                    "The libkrunfw source build left {} candidate libraries in `{}` ({}). \
-                     Remove the stale files or set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
+                    "the libkrunfw source build left {} candidate libraries in `{}` ({}). \
+                     Remove the stale files.",
                     found.len(),
                     dir.display(),
                     names.join(", ")
                 )
             }
             Self::Payload(error) => write!(formatter, "{error}"),
-            Self::CopyToOutDir { source } => {
+            Self::CopyToOutputDirectory(source) => {
                 write!(
                     formatter,
-                    "The build cannot copy an embedded payload into OUT_DIR: {source}"
+                    "the build cannot copy an embedded payload into `OUT_DIR`: {source}. \
+                     Check the `OUT_DIR` path and permissions."
                 )
             }
-            Self::WriteGenerated { source } => {
+            Self::WriteGenerated(source) => {
                 write!(
                     formatter,
-                    "The build cannot write a generated data file: {source}"
+                    "the build cannot write a generated data file: {source}. \
+                     Check the `OUT_DIR` path and permissions."
                 )
             }
             Self::MissingVersionValue(name) => {
@@ -1425,8 +1463,8 @@ impl std::error::Error for BuildError {
             Self::ReadArtifact { source, .. }
             | Self::RunCargo { source, .. }
             | Self::RunDriver { source, .. }
-            | Self::CopyToOutDir { source }
-            | Self::WriteGenerated { source }
+            | Self::CopyToOutputDirectory(source)
+            | Self::WriteGenerated(source)
             | Self::MissingKernelVersion { source, .. } => Some(source),
             Self::Payload(error) => Some(error.as_ref()),
             _ => None,
