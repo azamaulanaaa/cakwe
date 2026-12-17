@@ -2,10 +2,13 @@
 //!
 //! The manager keeps one stable local copy per named volume. A
 //! finished job hands the copy and the volume lock to a background
-//! sync task. The task compresses the copy and uploads it to the
-//! store. The registry tracks each volume as hot, syncing, cold, or
-//! dirty. Attach, export, and remove each cancel a running sync
-//! first. A cold attach verifies the local copy by digest before use.
+//! sync task. The task writes a dirty marker beside the copy. The
+//! task then compresses the copy and uploads it to the store.
+//! A successful sync deletes the local copy and the marker. A
+//! failed sync keeps the local copy and the marker. The registry
+//! tracks each volume as hot, syncing, or dirty. The registry also
+//! records the last sync outcome of a syncing volume. Attach,
+//! export, and remove each cancel a running sync first.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,11 +17,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use cakwe_disk::{DiskCache, DiskError};
-use cakwe_store::Digest;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::volume::VolumeLock;
+use super::volume::{VolumeLock, marker_path, remove_if_exists, write_dirty_marker};
 use crate::resource::VolumeName;
 
 /// The wait step between two checks for a taken sync handle.
@@ -30,8 +32,8 @@ const CANCEL_WAIT_ATTEMPTS: usize = 500;
 /// The lifecycle state of one named volume in this process.
 ///
 /// The registry keeps the state in memory only. A process restart
-/// forgets every state. The first attach after a restart loads the
-/// volume from the store.
+/// forgets every state. The marker file and the local copy on disk
+/// carry the dirty fact across a restart.
 #[derive(Debug)]
 enum VolumeState {
     /// A session has the volume attached. The session holds the lock.
@@ -39,13 +41,6 @@ enum VolumeState {
     /// A background task uploads the local copy to the store.
     /// The task holds the lock.
     Syncing(SyncingVolume),
-    /// The store copy matches the local copy.
-    ///
-    /// The digest covers the raw local image.
-    Cold {
-        /// The raw image digest recorded at sync completion.
-        digest: Digest,
-    },
     /// The local copy is the newest truth. The store copy is stale.
     Dirty,
 }
@@ -54,38 +49,40 @@ enum VolumeState {
 ///
 /// The task handle is `None` while the sync starts. The handle is
 /// also `None` while `cancel_sync` or `join_syncs` owns the task.
-/// The cancel flag stops the compression phase of the sync.
+/// The cancel flag stops the compression phase of the sync. The
+/// outcome is `Some` after the task records its end. The task
+/// records the outcome before the task returns.
 #[derive(Debug)]
 struct SyncingVolume {
     /// The running task, when neither `cancel_sync` nor `join_syncs`
     /// owns it.
-    task: Option<JoinHandle<SyncOutcome>>,
+    task: Option<JoinHandle<()>>,
     /// The flag that stops the compression phase.
     cancelled: Arc<AtomicBool>,
+    /// The recorded outcome, when the task recorded its end.
+    outcome: Option<SyncOutcome>,
 }
 
 /// The result of one background sync task.
 #[derive(Debug)]
 pub(crate) enum SyncOutcome {
     /// The task published the local copy to the store.
-    Synced(Digest),
+    /// The task deleted the local copy and the dirty marker.
+    Synced,
     /// The task stopped before it published anything.
+    /// An explicit cancel before publish is the only source.
+    /// The local copy and the marker stay for a later retry.
     Cancelled,
     /// The task failed. The local copy stays the newest truth.
+    /// The local copy and the marker stay for a later retry.
     Failed(DiskError),
 }
 
 /// The pre-attach state of one volume, without the sync task.
 ///
-/// A snapshot resumes after a session that does not save. The cold
-/// variant carries the registry digest for the attach hash check.
+/// A snapshot resumes after a session that does not save.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VolumeSnapshot {
-    /// The store copy matched the local copy at sync completion.
-    Cold {
-        /// The raw image digest recorded at sync completion.
-        digest: Digest,
-    },
     /// The local copy is the newest truth.
     Dirty,
 }
@@ -96,6 +93,46 @@ pub(crate) enum VolumeSnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct VolumeRegistry {
     states: Arc<Mutex<HashMap<VolumeName, VolumeState>>>,
+}
+
+/// Run one background sync and return its outcome.
+///
+/// The function writes the dirty marker beside the local copy. The
+/// function then uploads the copy to the store. A success deletes
+/// the local copy and the marker. A failure keeps both files. An
+/// explicit cancel before publish keeps both files too.
+async fn run_sync(
+    cache: &DiskCache,
+    stable_path: &std::path::Path,
+    cancelled: Arc<AtomicBool>,
+) -> SyncOutcome {
+    if let Err(source) = write_dirty_marker(stable_path) {
+        return SyncOutcome::Failed(DiskError::Io(source));
+    }
+    match cache.save_cancellable(stable_path, cancelled.clone()).await {
+        Ok(_) => match remove_synced_copy(stable_path) {
+            Ok(()) => SyncOutcome::Synced,
+            Err(source) => SyncOutcome::Failed(DiskError::Io(source)),
+        },
+        Err(_) if cancelled.load(Ordering::SeqCst) => SyncOutcome::Cancelled,
+        Err(source) => SyncOutcome::Failed(source),
+    }
+}
+
+/// Remove the local copy and the dirty marker after a sync success.
+///
+/// # Errors
+///
+/// Returns the io error of the first failed removal.
+fn remove_synced_copy(stable_path: &std::path::Path) -> std::io::Result<()> {
+    fn io_error(error: crate::Error) -> std::io::Error {
+        match error {
+            crate::Error::Host(crate::error::HostError::Io(source)) => source,
+            other => std::io::Error::other(other.to_string()),
+        }
+    }
+    remove_if_exists(stable_path).map_err(io_error)?;
+    remove_if_exists(&marker_path(stable_path)).map_err(io_error)
 }
 
 impl VolumeRegistry {
@@ -114,9 +151,6 @@ impl VolumeRegistry {
     pub(crate) fn snapshot(&self, name: &VolumeName) -> Option<VolumeSnapshot> {
         let states = self.lock_states();
         match states.get(name) {
-            Some(VolumeState::Cold { digest }) => Some(VolumeSnapshot::Cold {
-                digest: digest.clone(),
-            }),
             Some(VolumeState::Dirty | VolumeState::Syncing(_)) => Some(VolumeSnapshot::Dirty),
             _ => None,
         }
@@ -150,9 +184,6 @@ impl VolumeRegistry {
             return;
         }
         match resume {
-            Some(VolumeSnapshot::Cold { digest }) => {
-                states.insert(name.clone(), VolumeState::Cold { digest });
-            }
             Some(VolumeSnapshot::Dirty) => {
                 states.insert(name.clone(), VolumeState::Dirty);
             }
@@ -171,8 +202,9 @@ impl VolumeRegistry {
     ///
     /// The function inserts the syncing state. It spawns the task on
     /// `handle` and stores the task handle. The task owns `lock`
-    /// until it ends. The task sets the cold or dirty state when it
-    /// ends, unless `cancel_sync` owns the transition.
+    /// until it ends. The task writes the dirty marker at its start.
+    /// The task records its outcome in the state before it returns.
+    /// A successful task deletes the local copy and the marker.
     pub(crate) fn begin_sync(
         &self,
         handle: &Handle,
@@ -187,6 +219,7 @@ impl VolumeRegistry {
             VolumeState::Syncing(SyncingVolume {
                 task: None,
                 cancelled: cancelled.clone(),
+                outcome: None,
             }),
         );
         let registry = self.clone();
@@ -194,16 +227,8 @@ impl VolumeRegistry {
         let task_cancelled = cancelled.clone();
         let task = handle.spawn(async move {
             let _lock = lock;
-            let outcome = match cache
-                .save_cancellable(&stable_path, task_cancelled.clone())
-                .await
-            {
-                Ok((_, digest)) => SyncOutcome::Synced(digest),
-                Err(_) if task_cancelled.load(Ordering::SeqCst) => SyncOutcome::Cancelled,
-                Err(source) => SyncOutcome::Failed(source),
-            };
-            registry.complete_sync(&task_name, &outcome);
-            outcome
+            let outcome = run_sync(&cache, &stable_path, task_cancelled).await;
+            registry.complete_sync(&task_name, outcome);
         });
         let mut task = Some(task);
         {
@@ -232,7 +257,7 @@ impl VolumeRegistry {
         // One take attempt inside the lock. The guard ends with the
         // block, before any await.
         enum Take {
-            Taken(Arc<AtomicBool>, JoinHandle<SyncOutcome>),
+            Taken(Arc<AtomicBool>, JoinHandle<()>),
             Busy,
             Empty,
         }
@@ -268,6 +293,11 @@ impl VolumeRegistry {
             task.abort();
             let _ = task.await;
         }
+        // A task that already recorded a synced outcome cleared its
+        // entry in `take_recorded_outcome`. Any other recorded
+        // outcome settles as dirty there. A task with no recorded
+        // outcome stopped at the abort. That state is dirty too.
+        let _recorded = self.take_recorded_outcome(name);
         let mut states = self.lock_states();
         if matches!(states.get(name), Some(VolumeState::Syncing(_))) {
             states.insert(name.clone(), VolumeState::Dirty);
@@ -276,12 +306,30 @@ impl VolumeRegistry {
 
     /// Wait for the syncs running at the call and return the outcomes.
     ///
-    /// The function takes each task handle from the registry at the
-    /// call. A sync that starts later is absent from the result. A
-    /// sync that `cancel_sync` already owns is absent too. A task
-    /// that ends without an outcome reads as cancelled.
+    /// The function drains the outcomes that the tasks already
+    /// recorded. The function then takes each live task handle.
+    /// A sync that starts later is absent from the result. A sync
+    /// that `cancel_sync` already owns is absent too. A task that
+    /// stops without a recorded outcome reads as failed.
     pub(crate) async fn join_syncs(&self) -> Vec<(VolumeName, SyncOutcome)> {
-        let mut tasks: Vec<(VolumeName, JoinHandle<SyncOutcome>)> = Vec::new();
+        let mut outcomes = Vec::new();
+        let recorded: Vec<VolumeName> = {
+            let states = self.lock_states();
+            states
+                .iter()
+                .filter(|(_, state)| {
+                    matches!(state, VolumeState::Syncing(syncing) if syncing.outcome.is_some())
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        for name in recorded {
+            if let Some(outcome) = self.take_recorded_outcome(&name) {
+                outcomes.push((name, outcome));
+            }
+        }
+
+        let mut tasks: Vec<(VolumeName, JoinHandle<()>)> = Vec::new();
         {
             let mut states = self.lock_states();
             for (name, state) in states.iter_mut() {
@@ -292,9 +340,26 @@ impl VolumeRegistry {
                 }
             }
         }
-        let mut outcomes = Vec::with_capacity(tasks.len());
         for (name, task) in tasks {
-            let outcome = task.await.unwrap_or(SyncOutcome::Cancelled);
+            let joined = task.await;
+            if let Some(outcome) = self.take_recorded_outcome(&name) {
+                outcomes.push((name, outcome));
+                continue;
+            }
+            let outcome = match joined {
+                Ok(()) => SyncOutcome::Failed(DiskError::Io(std::io::Error::other(
+                    "the volume sync task ended without an outcome",
+                ))),
+                Err(source) => SyncOutcome::Failed(DiskError::Io(std::io::Error::other(format!(
+                    "the volume sync task stopped before it finished: {source}"
+                )))),
+            };
+            {
+                let mut states = self.lock_states();
+                if matches!(states.get(&name), Some(VolumeState::Syncing(_))) {
+                    states.insert(name.clone(), VolumeState::Dirty);
+                }
+            }
             outcomes.push((name, outcome));
         }
         outcomes
@@ -302,33 +367,40 @@ impl VolumeRegistry {
 
     /// Record the end of the sync of `name`.
     ///
-    /// The function changes only a `Syncing` state. `cancel_sync`
-    /// owns the final transition and sets `Dirty` when the state is
-    /// still `Syncing` after the join. The function logs a failed
-    /// sync with the volume name and the error.
-    fn complete_sync(&self, name: &VolumeName, outcome: &SyncOutcome) {
-        let failure = match outcome {
-            SyncOutcome::Failed(source) => Some(source),
-            _ => None,
+    /// The function stores the outcome in the syncing state. The
+    /// state stays syncing until a drain settles it. A drain clears
+    /// the entry after a synced outcome. A drain sets dirty after
+    /// each other outcome. The function changes only a `Syncing`
+    /// state.
+    fn complete_sync(&self, name: &VolumeName, outcome: SyncOutcome) {
+        let mut states = self.lock_states();
+        if let Some(VolumeState::Syncing(syncing)) = states.get_mut(name) {
+            syncing.outcome = Some(outcome);
+        }
+    }
+
+    /// Take the recorded outcome of `name` and settle its state.
+    ///
+    /// A synced outcome removes the registry entry. Each other
+    /// outcome sets the dirty state. The function returns `None`
+    /// when no outcome is recorded.
+    fn take_recorded_outcome(&self, name: &VolumeName) -> Option<SyncOutcome> {
+        let mut states = self.lock_states();
+        let (outcome, synced) = {
+            let state = states.get_mut(name)?;
+            let VolumeState::Syncing(syncing) = state else {
+                return None;
+            };
+            let outcome = syncing.outcome.take()?;
+            let synced = matches!(outcome, SyncOutcome::Synced);
+            (outcome, synced)
         };
-        {
-            let mut states = self.lock_states();
-            let Some(state) = states.get_mut(name) else {
-                return;
-            };
-            if !matches!(state, VolumeState::Syncing(_)) {
-                return;
-            }
-            *state = match outcome {
-                SyncOutcome::Synced(digest) => VolumeState::Cold {
-                    digest: digest.clone(),
-                },
-                SyncOutcome::Failed(_) | SyncOutcome::Cancelled => VolumeState::Dirty,
-            };
+        if synced {
+            states.remove(name);
+        } else if matches!(states.get(name), Some(VolumeState::Syncing(_))) {
+            states.insert(name.clone(), VolumeState::Dirty);
         }
-        if let Some(source) = failure {
-            tracing::warn!(volume = %name, error = %source, "the volume sync failed");
-        }
+        Some(outcome)
     }
 
     /// Lock the state map.
@@ -378,19 +450,13 @@ mod tests {
     fn restore_replaces_hot_with_the_snapshot() -> Result<()> {
         let registry = VolumeRegistry::new();
         let name: VolumeName = "fixture".parse()?;
-        let digest = Digest::hash_bytes(b"disk");
 
         registry.mark_hot(&name);
-        registry.restore(
-            &name,
-            Some(VolumeSnapshot::Cold {
-                digest: digest.clone(),
-            }),
-        );
+        registry.restore(&name, Some(VolumeSnapshot::Dirty));
         assert_eq!(
             registry.snapshot(&name),
-            Some(VolumeSnapshot::Cold { digest }),
-            "the restore must bring back the cold state"
+            Some(VolumeSnapshot::Dirty),
+            "the restore must bring back the dirty state"
         );
 
         registry.mark_hot(&name);
@@ -405,7 +471,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_finished_sync_records_the_cold_digest() -> Result<()> {
+    async fn a_finished_sync_deletes_the_local_copy_and_the_marker() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = stable_file(directory.path(), 4096)?;
         let store = Store::new(InMemory::new());
@@ -425,16 +491,15 @@ mod tests {
         let outcomes = registry.join_syncs().await;
 
         assert_eq!(outcomes.len(), 1, "one sync must run");
-        let expected = Digest::hash_bytes(std::fs::read(&path)?);
         assert!(
-            matches!(&outcomes[0].1, SyncOutcome::Synced(digest) if *digest == expected),
-            "the sync must publish the copy with the raw digest: {:?}",
+            matches!(&outcomes[0].1, SyncOutcome::Synced),
+            "the sync must publish the copy: {:?}",
             outcomes[0].1
         );
         assert_eq!(
             registry.snapshot(&name),
-            Some(VolumeSnapshot::Cold { digest: expected }),
-            "a finished sync must leave the volume cold"
+            None,
+            "a finished sync must clear the registry entry"
         );
         assert!(
             store
@@ -442,6 +507,112 @@ mod tests {
                 .await
                 .is_ok_and(|present| present),
             "the sync must publish the store copy"
+        );
+        assert!(
+            !path.exists(),
+            "a synced volume has no local copy after the sync"
+        );
+        assert!(
+            !marker_path(&path).exists(),
+            "a synced volume has no dirty marker after the sync"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_sync_keeps_the_marker_and_records_the_outcome() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // No stable file. The save must fail on the missing copy.
+        let path = directory.path().join("fixture.qcow2");
+        let store = Store::new(InMemory::new());
+        let name: VolumeName = "fixture".parse()?;
+        let locks = directory.path().join("locks");
+        let lock = VolumeLock::acquire(&locks, &name)?;
+        let registry = VolumeRegistry::new();
+        let cache = DiskCache::new(store.clone(), name.as_str());
+
+        registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            path.clone(),
+            lock,
+        );
+        // Wait until the task records the failure. The join call
+        // below must still drain the recorded outcome.
+        let mut recorded = false;
+        for _ in 0..200 {
+            recorded = {
+                let states = registry.lock_states();
+                matches!(states.get(&name), Some(VolumeState::Syncing(syncing)) if syncing.outcome.is_some())
+            };
+            if recorded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            recorded,
+            "the task must record the outcome before the join runs"
+        );
+        let outcomes = registry.join_syncs().await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Failed(_)),
+            "a sync that fails before the join must read as failed: {:?}",
+            outcomes[0].1
+        );
+        assert_eq!(
+            registry.snapshot(&name),
+            Some(VolumeSnapshot::Dirty),
+            "a failed sync must leave the volume dirty"
+        );
+        assert!(
+            marker_path(&path).exists(),
+            "a failed sync must keep the dirty marker"
+        );
+        assert!(
+            store
+                .has_named("volumes.fixture")
+                .await
+                .is_ok_and(|present| !present),
+            "a failed sync must publish nothing"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_sync_task_reads_as_failed_in_join_syncs() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        // An aborted task joins with an error. A panicked task
+        // joins with an error too. Both must read as failed.
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        task.abort();
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                outcome: None,
+            }),
+        );
+
+        let outcomes = registry.join_syncs().await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Failed(_)),
+            "a stopped sync must read as failed: {:?}",
+            outcomes[0].1
+        );
+        assert_eq!(
+            registry.snapshot(&name),
+            Some(VolumeSnapshot::Dirty),
+            "a stopped sync must leave the volume dirty"
         );
 
         Ok(())
@@ -462,15 +633,30 @@ mod tests {
             &tokio::runtime::Handle::current(),
             name.clone(),
             cache,
-            path,
+            path.clone(),
             lock,
         );
+        // Wait for the marker. The task writes it at its start.
+        for _ in 0..200 {
+            if marker_path(&path).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         registry.cancel_sync(&name).await;
 
         assert_eq!(
             registry.snapshot(&name),
             Some(VolumeSnapshot::Dirty),
             "a cancelled sync must leave the local copy as the truth"
+        );
+        assert!(
+            path.exists(),
+            "a cancelled sync must keep the local copy for a later retry"
+        );
+        assert!(
+            marker_path(&path).exists(),
+            "a cancelled sync must keep the dirty marker for a later retry"
         );
         assert!(
             store

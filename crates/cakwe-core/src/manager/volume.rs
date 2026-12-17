@@ -5,6 +5,8 @@
 //! holds the virtio device path for the guest. The store keeps one
 //! compressed image per volume name. A background sync uploads the
 //! local copy after the job stops.
+//! A successful sync deletes the local copy and its dirty marker.
+//! The next attach then loads the copy from the store.
 //!
 //! This module also holds the shared attached-disk mechanics: the slot
 //! allocation, the device id rule, and the agent mount steps. Snapshot
@@ -21,7 +23,7 @@ use std::time::Duration;
 
 use cakwe_disk::DiskCache;
 use cakwe_progress::Progress;
-use cakwe_store::{Digest, Store};
+use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
 
 use super::volume_sync::{VolumeRegistry, VolumeSnapshot};
@@ -148,8 +150,8 @@ pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Ve
 /// before the volumes, for example the lower root disks.
 ///
 /// The attach uses the stable local copy of each volume. A
-/// running sync of the volume stops first. A cold copy attaches
-/// after a hash match. Any other copy loads from the store.
+/// running sync of the volume stops first. A present valid local
+/// copy attaches direct. Any other state loads from the store.
 ///
 /// A volume that is not in the store is created there. A request
 /// with no size creates a new volume with [`DEFAULT_VOLUME_SIZE`].
@@ -189,7 +191,7 @@ pub(crate) async fn attach(
         let mut cache = DiskCache::new(store.clone(), name.as_str()).progress(progress.clone());
         cache = cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
-        let (size, _) = ensure_local_copy(&cache, &stable, name, &resume, true).await?;
+        let (size, _) = ensure_local_copy(&cache, &stable, name, true).await?;
         if let Some(wanted) = request.size
             && size != wanted
         {
@@ -228,61 +230,186 @@ pub(crate) fn stable_path(cache_dir: &Path, name: &VolumeName) -> PathBuf {
         .join(format!("{}.qcow2", name.as_str()))
 }
 
-/// Ensure the stable local copy of one volume exists and is current.
+/// Return the dirty marker path of the stable local copy at `stable`.
 ///
-/// A cold snapshot with a matching hash keeps the copy. A dirty
-/// snapshot with a present copy keeps the copy. Any other state
-/// loads the copy from the store.
+/// The marker sits beside the stable copy. The path appends `.dirty`
+/// to the stable file name. A background sync writes the marker at
+/// its start. A successful sync deletes the marker with the copy.
+pub(crate) fn marker_path(stable: &Path) -> PathBuf {
+    let mut path = stable.as_os_str().to_owned();
+    path.push(".dirty");
+    PathBuf::from(path)
+}
+
+/// Write the dirty marker of the stable local copy at `stable`.
 ///
-/// With `create_missing`, the function also creates a new volume
-/// when the store has no copy. Without it, the function errors when
-/// the store has no copy either. The function returns the virtual
-/// size of the copy and `true` when the copy loaded or created
-/// during the call.
+/// The function writes a temporary file in the copy directory. The
+/// function then renames the temporary file to the marker path.
+/// # Errors
+///
+/// Returns an io error when a file operation fails.
+pub(crate) fn write_dirty_marker(stable: &Path) -> std::io::Result<()> {
+    let parent = stable
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary
+        .persist(marker_path(stable))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Remove one file. A missing file is not an error.
+/// # Errors
+///
+/// Returns [`crate::Error`] when a file operation fails.
+pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(source.into()),
+    }
+}
+
+/// Remove the stable local copy and its dirty marker.
+/// # Errors
+///
+/// Returns [`crate::Error`] when a file operation fails.
+pub(crate) fn remove_copy_files(stable: &Path) -> Result<()> {
+    remove_if_exists(stable)?;
+    remove_if_exists(&marker_path(stable))
+}
+
+/// Ensure the stable local copy of one volume exists.
+///
+/// A present valid local copy always hits.
+/// No check compares the local copy with the store copy.
+/// Validity means the file exists.
+/// Validity also means the qcow2 header reads without error.
+/// Validity also means the ext4 superblock read succeeds.
+///
+/// A corrupt local copy gets deleted with its marker.
+/// The operation then loads the store copy.
+/// A marker with no local copy means unsynced writes got lost.
+/// The operation logs that loss at error level.
+/// The operation then loads the store copy.
+///
+/// A corrupt store copy gets deleted.
+/// The operation then creates a fresh empty volume.
+/// An absent store copy creates a fresh empty volume direct.
+/// With no `create_missing` and no lost copy, an absent store
+/// copy is a missing volume error.
+///
+/// The function returns the virtual size of the copy and `true`
+/// when the copy loaded or created during the call.
 ///
 /// # Errors
 ///
 /// Returns [`crate::Error`] with a missing volume when the store
-/// has no copy and `create_missing` is `false`.
+/// has no copy and `create_missing` is `false` and no copy got lost.
 /// Returns [`crate::Error`] when a disk operation fails.
 /// Returns [`crate::Error`] when a file operation fails.
 pub(crate) async fn ensure_local_copy(
     cache: &DiskCache,
     stable: &Path,
     name: &VolumeName,
-    resume: &Option<VolumeSnapshot>,
     create_missing: bool,
 ) -> Result<(u64, bool)> {
-    if let Some(VolumeSnapshot::Cold { digest }) = resume
-        && cold_copy_matches(stable, digest).await
-    {
-        return Ok((cakwe_disk::qcow2_size(stable)?, false));
+    let marker = marker_path(stable);
+    let mut cause: Option<String> = None;
+    if stable.is_file() {
+        match cakwe_disk::check_volume_image(stable) {
+            Ok(size) => return Ok((size, false)),
+            Err(error) => {
+                tracing::warn!(volume = %name, path = %stable.display(), error = %error, "the local volume copy is corrupt");
+                cause = Some(error.to_string());
+                remove_copy_files(stable)?;
+            }
+        }
+    } else if marker.is_file() {
+        tracing::error!(volume = %name, path = %stable.display(), "the dirty local volume copy is missing: the unsynced writes to the volume are lost");
+        cause = Some(format!(
+            "the dirty local copy `{}` is missing",
+            stable.display()
+        ));
     }
-    if matches!(resume, Some(VolumeSnapshot::Dirty)) && stable.is_file() {
-        return Ok((cakwe_disk::qcow2_size(stable)?, false));
+
+    if !cache.exists().await? {
+        if !create_missing && cause.is_none() {
+            return Err(Error::Resource(ResourceError::VolumeNotFound(name.clone())));
+        }
+        if let Some(cause_text) = &cause {
+            tracing::warn!(volume = %name, path = %stable.display(), error = %cause_text, "no usable store copy exists: a fresh empty volume replaces the lost copy");
+        }
+        let disk = cache.materialize(stable).await?;
+        remove_if_exists(&marker)?;
+        return Ok((disk.size(), true));
     }
-    if !create_missing && !cache.exists().await? {
-        return Err(Error::Resource(ResourceError::VolumeNotFound(name.clone())));
+
+    match cache.materialize(stable).await {
+        Ok(disk) => match cakwe_disk::check_volume_image(stable) {
+            Ok(_) => {
+                remove_if_exists(&marker)?;
+                Ok((disk.size(), true))
+            }
+            Err(error) => {
+                replace_corrupt_store(cache, stable, name, cause.as_deref(), error.to_string())
+                    .await
+            }
+        },
+        Err(error) => {
+            let corrupt_load = matches!(
+                &error,
+                cakwe_disk::DiskError::Io(source)
+                    if matches!(
+                        source.kind(),
+                        std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+                    )
+            );
+            if corrupt_load {
+                replace_corrupt_store(cache, stable, name, cause.as_deref(), error.to_string())
+                    .await
+            } else {
+                Err(error.into())
+            }
+        }
     }
-    let disk = cache.materialize(stable).await?;
-    Ok((disk.size(), true))
 }
 
-/// Return `true` when the stable copy hashes to `digest`.
+/// Delete a corrupt store copy and create a fresh empty volume.
 ///
-/// Any read failure reads as a mismatch. The caller then loads the
-/// copy from the store.
-async fn cold_copy_matches(stable: &Path, digest: &Digest) -> bool {
-    let path = stable.to_owned();
-    let expected = digest.clone();
-    let hashed = tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path).ok()?;
-        Digest::hash_reader(std::io::BufReader::new(file)).ok()
-    })
-    .await
-    .ok()
-    .flatten();
-    hashed == Some(expected)
+/// The store copy at `cache` did not load or did not check.
+/// The function warns with the store cause and the local cause.
+/// The function deletes the store copy.
+/// The function then creates a fresh empty volume at `stable`.
+///
+/// # Errors
+///
+/// Returns [`crate::Error`] when a disk operation fails.
+/// Returns [`crate::Error`] when a file operation fails.
+async fn replace_corrupt_store(
+    cache: &DiskCache,
+    stable: &Path,
+    name: &VolumeName,
+    local_cause: Option<&str>,
+    store_cause: String,
+) -> Result<(u64, bool)> {
+    match local_cause {
+        Some(local_cause) => {
+            tracing::warn!(volume = %name, path = %stable.display(), local_error = %local_cause, store_error = %store_cause, "the store volume copy is corrupt: a fresh empty volume replaces the lost copy");
+        }
+        None => {
+            tracing::warn!(volume = %name, path = %stable.display(), error = %store_cause, "the store volume copy is corrupt: a fresh empty volume replaces the lost copy");
+        }
+    }
+    if let Err(error) = cache.delete().await {
+        tracing::warn!(volume = %name, path = %stable.display(), error = %error, "the corrupt store volume copy could not be deleted");
+        return Err(error.into());
+    }
+    let disk = cache.materialize(stable).await?;
+    remove_if_exists(&marker_path(stable))?;
+    Ok((disk.size(), true))
 }
 
 /// Build the block devices for `volumes`.
@@ -480,6 +607,37 @@ mod tests {
         drop(lock);
 
         assert!(VolumeLock::acquire(root.path(), &name).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_copy_files_removes_the_copy_and_the_marker() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stable = root.path().join("volumes").join("cache.qcow2");
+        let Some(parent) = stable.parent() else {
+            return Err(std::io::Error::other("the stable path has no parent").into());
+        };
+        std::fs::create_dir_all(parent)?;
+        std::fs::write(&stable, b"copy")?;
+        write_dirty_marker(&stable)?;
+
+        assert_eq!(
+            marker_path(&stable),
+            root.path().join("volumes").join("cache.qcow2.dirty"),
+            "the marker path appends the dirty suffix"
+        );
+        assert!(
+            marker_path(&stable).exists(),
+            "the marker write must create the marker file"
+        );
+
+        remove_copy_files(&stable)?;
+
+        assert!(!stable.exists(), "the stable copy must be gone");
+        assert!(
+            !marker_path(&stable).exists(),
+            "the dirty marker must be gone"
+        );
         Ok(())
     }
 

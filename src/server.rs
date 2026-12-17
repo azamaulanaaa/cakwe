@@ -104,6 +104,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         builder = builder.library_dir(directory);
     }
     let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
+    let sync_manager = cakwe.clone();
     let service = Service {
         cakwe,
         live: Arc::new(LiveMonitors::default()),
@@ -133,6 +134,10 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
             shutdown_signal(),
         )
         .await;
+    // Wait for the pending volume syncs before the exit. Each
+    // failure logs at error level in `shutdown`. A cold sync
+    // failure alone does not change the server exit code.
+    let _sync_failure = sync_manager.shutdown().await;
     match result {
         Ok(()) => {
             logging::emit_server_shutdown(&args.listen, started, "ok", "", "");
@@ -1283,7 +1288,7 @@ impl CakweService for Service {
                             task_started,
                             "error",
                             &error.code(),
-                            "",
+                            &error.to_string(),
                         );
                         pb::RunJobEvent {
                             event: Some(pb::run_job_event::Event::Error(error_info(&error))),

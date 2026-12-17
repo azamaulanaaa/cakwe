@@ -568,6 +568,10 @@ impl Cakwe {
         })
         .await?;
 
+        // A stale local copy from a removed volume must not hit
+        // at the next attach. The new store copy is the truth now.
+        volume::remove_copy_files(&volume::stable_path(&self.cache_dir, name))?;
+
         let size = cache
             .stored_size()
             .await?
@@ -582,7 +586,8 @@ impl Cakwe {
     ///
     /// The function cancels a running background sync of the
     /// volume. It then holds the volume lock while it deletes the
-    /// store copy, the stable local copy, and the registry entry.
+    /// store copy, the stable local copy, the dirty marker, and
+    /// the registry entry.
     ///
     /// Fails with [`crate::Error`] when the name is not stored.
     /// Fails with [`crate::Error`] when a session has the volume
@@ -601,11 +606,7 @@ impl Cakwe {
         let _lock = volume::VolumeLock::acquire(&self.cache_dir.join("locks"), name)?;
         cache.delete().await?;
         let stable = volume::stable_path(&self.cache_dir, name);
-        match std::fs::remove_file(&stable) {
-            Ok(()) => {}
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(source.into()),
-        }
+        volume::remove_copy_files(&stable)?;
         self.volume_registry.forget(name);
         Ok(())
     }
@@ -614,22 +615,32 @@ impl Cakwe {
     ///
     /// A standalone run calls the function before process exit. The
     /// syncs started by finished jobs then complete before the exit.
-    /// The function returns an error for one failed sync, when a
-    /// sync fails. A cancelled sync is not a failure.
+    /// The function logs each failed sync at error level. Each log
+    /// line holds the stable code, the volume name, and the full
+    /// message. The function returns an error for the first failed
+    /// sync. A cancelled sync is not a failure.
     /// # Errors
     ///
-    /// Returns [`crate::Error`] with one failed sync, when a sync
-    /// fails.
+    /// Returns [`crate::Error`] with the first failed sync, when a
+    /// sync fails.
     pub async fn shutdown(&self) -> Result<()> {
+        let mut failure = None;
         for (name, outcome) in self.volume_registry.join_syncs().await {
             if let SyncOutcome::Failed(source) = outcome {
-                return Err(Error::Guest(GuestError::VolumeSave {
-                    volume: name,
+                let error = Error::Guest(GuestError::VolumeSave {
+                    volume: name.clone(),
                     source,
-                }));
+                });
+                tracing::error!(volume = %name, error_code = error.code(), error = %error, "the volume save failed");
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
         }
-        Ok(())
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Write a volume to a directory on this host.
@@ -707,11 +718,9 @@ impl Cakwe {
         self.volume_registry.cancel_sync(name).await;
         let _lock = volume::VolumeLock::acquire(&self.cache_dir.join("locks"), name)?;
         let cache = DiskCache::new(self.store.clone(), name.as_str());
-        let snapshot = self.volume_registry.snapshot(name);
         let stable = volume::stable_path(&self.cache_dir, name);
         std::fs::create_dir_all(self.cache_dir.join("volumes"))?;
-        let loaded = match volume::ensure_local_copy(&cache, &stable, name, &snapshot, false).await
-        {
+        let loaded = match volume::ensure_local_copy(&cache, &stable, name, false).await {
             Ok((_, loaded)) => loaded,
             Err(Error::Host(HostError::Disk(source))) => {
                 return Err(Error::Guest(GuestError::VolumeExport {
@@ -2472,7 +2481,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn export_reads_a_cold_local_copy_and_keeps_the_state() -> Result<()> {
+    async fn export_loads_the_store_copy_after_a_sync() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = CakweBuilder::new().build(
             StoreSource::Directory(root.path().join("objects")),
@@ -2500,7 +2509,7 @@ mod tests {
         .await?;
         drop(attached);
 
-        // A finished sync leaves the volume cold.
+        // A finished sync deletes the local copy and the marker.
         let stable = volume::stable_path(manager.cache_dir(), &name);
         let lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
         let cache = DiskCache::new(manager.store.clone(), name.as_str());
@@ -2508,31 +2517,31 @@ mod tests {
             &tokio::runtime::Handle::current(),
             name.clone(),
             cache,
-            stable,
+            stable.clone(),
             lock,
         );
         manager.shutdown().await?;
-        let cold = manager.volume_registry.snapshot(&name);
+        assert_eq!(
+            manager.volume_registry.snapshot(&name),
+            None,
+            "a finished sync must clear the registry entry"
+        );
         assert!(
-            matches!(cold, Some(volume_sync::VolumeSnapshot::Cold { .. })),
-            "the finished sync must leave the volume cold: {cold:?}"
+            !stable.exists(),
+            "a synced volume has no local copy after the sync"
         );
 
-        // The store copy goes away. The verified local copy stays.
-        DiskCache::new(manager.store.clone(), name.as_str())
-            .delete()
-            .await?;
-
+        // The export loads the store copy. The load marks dirty.
         let target = root.path().join("cold-out");
         manager.export_volume(&name, &target).await?;
         assert!(
             target.is_dir(),
-            "the cold local copy must export without a store copy"
+            "the export must load the store copy after a sync"
         );
         assert_eq!(
             manager.volume_registry.snapshot(&name),
-            cold,
-            "the export must keep the cold state"
+            Some(volume_sync::VolumeSnapshot::Dirty),
+            "a load at export must mark the volume dirty"
         );
         Ok(())
     }
@@ -2573,6 +2582,476 @@ mod tests {
             "the export must reject a hot volume: {result:?}"
         );
         drop(attached);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_uses_a_present_valid_local_copy_without_a_store_copy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "hit-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        let before = cakwe_store::Digest::hash_bytes(std::fs::read(&stable)?);
+        DiskCache::new(manager.store.clone(), name.as_str())
+            .delete()
+            .await?;
+
+        let second_directory = tempfile::tempdir()?;
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            second_directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        assert_eq!(
+            cakwe_store::Digest::hash_bytes(std::fs::read(&stable)?),
+            before,
+            "a present valid local copy must hit without a store load"
+        );
+        assert!(
+            !DiskCache::new(manager.store.clone(), name.as_str())
+                .exists()
+                .await?,
+            "a local hit must not recreate the store copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_replaces_a_corrupt_local_copy_from_the_store_copy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "corrupt-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        std::fs::write(&stable, b"not a qcow2 image")?;
+
+        let second_directory = tempfile::tempdir()?;
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            second_directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        assert_eq!(
+            cakwe_disk::check_volume_image(&stable)?,
+            cakwe_disk::MIN_IMAGE_SIZE,
+            "a corrupt local copy must fall back to the store copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_replaces_a_torn_local_copy_from_the_store_copy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "torn-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        // A valid qcow2 header over a zeroed virtual disk. The
+        // ext4 superblock read must fail the probe.
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        let raw = root.path().join("zero.ext4");
+        let file = std::fs::File::create(&raw)?;
+        file.set_len(cakwe_disk::MIN_IMAGE_SIZE)?;
+        drop(file);
+        cakwe_disk::convert(&raw, &stable)?;
+
+        let second_directory = tempfile::tempdir()?;
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            second_directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        assert_eq!(
+            cakwe_disk::check_volume_image(&stable)?,
+            cakwe_disk::MIN_IMAGE_SIZE,
+            "a torn local copy must reconstruct from the store copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_creates_a_fresh_volume_when_both_copies_are_corrupt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "fresh-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        std::fs::write(&stable, b"not a qcow2 image")?;
+        let key = DiskCache::new(manager.store.clone(), name.as_str())
+            .key()
+            .to_owned();
+        let garbage = root.path().join("garbage.gz");
+        std::fs::write(&garbage, b"not gzip data")?;
+        let file = tokio::fs::File::open(&garbage).await?;
+        manager.store.put_named(&key, file).await?;
+
+        let second_directory = tempfile::tempdir()?;
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            second_directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        assert_eq!(
+            cakwe_disk::check_volume_image(&stable)?,
+            crate::DEFAULT_VOLUME_SIZE,
+            "two corrupt copies must create a fresh empty volume"
+        );
+        assert!(
+            manager.volume(&name).await.is_ok(),
+            "a fresh volume must store a usable copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_creates_a_fresh_volume_when_the_store_copy_is_not_a_qcow2_image() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "gzip-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        std::fs::write(&stable, b"not a qcow2 image")?;
+        // A valid gzip object over invalid qcow2 content. The
+        // decompress step succeeds. The qcow2 read must fail.
+        let garbage = root.path().join("garbage.bin");
+        std::fs::write(&garbage, b"not a qcow2 image")?;
+        DiskCache::new(manager.store.clone(), name.as_str())
+            .save(&garbage)
+            .await?;
+
+        let second_directory = tempfile::tempdir()?;
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            second_directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        assert_eq!(
+            cakwe_disk::check_volume_image(&stable)?,
+            crate::DEFAULT_VOLUME_SIZE,
+            "a store copy with no qcow2 header must create a fresh empty volume"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_loads_the_store_copy_when_only_the_marker_stays() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "marker-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        std::fs::remove_file(&stable)?;
+        volume::write_dirty_marker(&stable)?;
+
+        let second_directory = tempfile::tempdir()?;
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            second_directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        assert_eq!(
+            cakwe_disk::check_volume_image(&stable)?,
+            cakwe_disk::MIN_IMAGE_SIZE,
+            "a marker with no local copy must load the store copy"
+        );
+        assert!(
+            !volume::marker_path(&stable).exists(),
+            "a store load must clear the stale marker"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_returns_volume_save_for_a_failed_sync() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "failed-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        // The save must fail on the missing local copy. The
+        // marker stays. The shutdown must report the failure.
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        std::fs::remove_file(&stable)?;
+        let lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
+        let cache = DiskCache::new(manager.store.clone(), name.as_str());
+        manager.volume_registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            stable.clone(),
+            lock,
+        );
+
+        let shutdown = manager.shutdown().await;
+        assert!(
+            matches!(shutdown, Err(Error::Guest(GuestError::VolumeSave { .. }))),
+            "the shutdown must return volume_save for a failed sync: {shutdown:?}"
+        );
+        if let Err(error) = &shutdown {
+            assert_eq!(
+                error.code(),
+                "core.volume_save",
+                "the shutdown error must carry the stable code"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("the manager could not save the volume `failed-cache`"),
+                "the shutdown error must carry the full message: {error}"
+            );
+            assert!(
+                !error.to_string().contains(';'),
+                "the shutdown error message must contain no semicolon: {error}"
+            );
+        }
+        assert!(
+            volume::marker_path(&stable).exists(),
+            "a failed sync must keep the dirty marker"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_volume_clears_the_local_copy_and_the_marker() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().build(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+        )?;
+        let name: VolumeName = "remove-cache".parse()?;
+        manager
+            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        volume::write_dirty_marker(&stable)?;
+        manager.remove_volume(&name).await?;
+
+        assert!(!stable.exists(), "remove must clear the stable local copy");
+        assert!(
+            !volume::marker_path(&stable).exists(),
+            "remove must clear the dirty marker"
+        );
         Ok(())
     }
 

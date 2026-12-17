@@ -98,9 +98,9 @@ pub(crate) struct SessionEnv {
 /// host directory.
 ///
 /// A manual session does not sync volume changes to the store.
-/// `stop` and `delete` restore the pre-attach registry state. A
-/// cold volume then discards its manual changes at the next attach.
-/// A dirty volume keeps its manual changes in the local copy. The
+/// `stop` and `delete` restore the pre-attach registry state. The
+/// local copy stays on disk after a manual session. The next attach
+/// uses a present valid local copy. The
 /// recipe [`crate::Cakwe::run`] starts a background sync of each
 /// volume after the VM stops, whatever the outcome.
 pub struct VmSession {
@@ -799,11 +799,17 @@ impl VmSession {
     /// Discard the attached volumes after a failed stop.
     ///
     /// The function forgets the registry state of each volume. The
-    /// next attach loads the volume from the store. The local copy
-    /// may hold torn guest writes. No sync uploads it.
+    /// function removes the stable local copy and its dirty marker.
+    /// The next attach loads the volume from the store. The local
+    /// copy may hold torn guest writes. No sync uploads it.
     pub(crate) fn discard_volumes(&mut self, registry: &VolumeRegistry) {
         for volume in &mut self.volumes {
             let _lock = volume.take_lock();
+            // Best effort. A failed removal leaves the probe and
+            // the store load as the next attach fallback.
+            if let Err(error) = volume::remove_copy_files(&volume.stable_path) {
+                tracing::warn!(volume = %volume.name, path = %volume.stable_path.display(), error = %error, "the discarded local volume copy could not be removed");
+            }
             registry.forget(&volume.name);
         }
     }

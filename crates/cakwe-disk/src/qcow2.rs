@@ -72,6 +72,34 @@ pub fn size(path: &Path) -> Result<u64> {
     Ok(FormatAccess::new(driver).size())
 }
 
+/// Check one volume image and return its virtual size.
+///
+/// The function reads the qcow2 header.
+/// The function then reads the ext4 superblock at byte offset 1024.
+/// The function returns an error when the header does not read.
+/// The function returns an error when the superblock does not parse.
+/// # Errors
+///
+/// Returns [`Qcow2Error::Io`] when the qcow2 image cannot be read.
+/// Returns [`Qcow2Error::Io`] when the ext4 superblock is not valid.
+pub fn check_volume_image(path: &Path) -> Result<u64> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    let storage = ImagoFile::try_from(file)?;
+    let driver = Qcow2::<ImagoFile>::builder(storage)
+        .backing(None)
+        .open(DenyImplicitOpenGate::default())?;
+    let image = FormatAccess::new(driver);
+    let size = image.size();
+    let mut superblock = [0_u8; cakwe_ext4::SUPERBLOCK_SIZE];
+    image.read(&mut superblock[..], cakwe_ext4::SUPERBLOCK_OFFSET)?;
+    cakwe_ext4::Superblock::from_bytes(&superblock).map_err(|error| {
+        Qcow2Error::Io(std::io::Error::other(format!(
+            "the ext4 superblock is not valid: {error}"
+        )))
+    })?;
+    Ok(size)
+}
+
 /// Convert a raw image to a standalone qcow2 image.
 ///
 /// The function copies only non-zero chunks, so a sparse raw image stays
@@ -240,5 +268,71 @@ mod error_tests {
         let error = Qcow2Error::Io(std::io::Error::other("example qcow2 failure"));
         assert_eq!(error.to_string(), "example qcow2 failure");
         assert_eq!(error.code(), "disk.io");
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use std::path::Path;
+
+    use super::{check_volume_image, convert};
+    use crate::ext4::Ext4Disk;
+    use crate::size::MIN_IMAGE_SIZE;
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    /// Build one valid volume image at `directory` and return its qcow2 path.
+    fn valid_volume_image(directory: &Path) -> Result<std::path::PathBuf> {
+        let raw = directory.join("volume.ext4");
+        let disk = Ext4Disk::create(&raw, MIN_IMAGE_SIZE, b"check-test")?;
+        let image = disk.finish()?;
+        let qcow2 = directory.join("volume.qcow2");
+        convert(image.path(), &qcow2)?;
+        Ok(qcow2)
+    }
+
+    #[test]
+    fn a_valid_volume_image_passes_the_check() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let qcow2 = valid_volume_image(directory.path())?;
+
+        assert_eq!(
+            check_volume_image(&qcow2)?,
+            MIN_IMAGE_SIZE,
+            "the check returns the virtual size"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_qcow2_image_without_an_ext4_superblock_fails_the_check() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let raw = directory.path().join("zero.ext4");
+        let file = std::fs::File::create(&raw)?;
+        file.set_len(MIN_IMAGE_SIZE)?;
+        drop(file);
+        let qcow2 = directory.path().join("zero.qcow2");
+        convert(&raw, &qcow2)?;
+
+        let result = check_volume_image(&qcow2);
+        assert!(
+            result.is_err(),
+            "a zeroed virtual disk has no valid superblock: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_qcow2_image_fails_the_check() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let qcow2 = directory.path().join("broken.qcow2");
+        std::fs::write(&qcow2, b"not a qcow2 image")?;
+
+        let result = check_volume_image(&qcow2);
+        assert!(
+            result.is_err(),
+            "a file with no qcow2 header must fail: {result:?}"
+        );
+        Ok(())
     }
 }

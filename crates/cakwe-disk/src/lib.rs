@@ -168,6 +168,7 @@ pub use export::{ExportError, Exported, export_to_dir, extract_tar_to_dir, write
 pub use ext4::{Ext4Disk, Ext4Error, Ext4Image};
 pub use job::{JobDisk, create_job};
 pub use oci::{LayerFile, LayerPlan, OciError, OciLayers, PreparedLayers, file_layer, files_layer};
+pub use qcow2::check_volume_image;
 pub use qcow2::size as qcow2_size;
 pub use qcow2::{Qcow2Error, QcowImage, convert, convert_with_progress};
 pub use root::{MAX_LOWERS, RootBuilder, RootDisks, RootError, UpperDisk, create_blank_upper};
