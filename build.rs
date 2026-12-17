@@ -352,10 +352,20 @@ fn check_git_source(manifest_dir: &Path) -> Option<GitSource> {
     let mut options = git2::StatusOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(true);
     let statuses = repository.statuses(Some(&mut options)).ok()?;
-    let state = if statuses.is_empty() {
-        GitState::Clean
-    } else {
+    // The snapshot spool omits each `.cakweignore` file. A tracked
+    // `.cakweignore` file reads as deleted in the guest worktree.
+    // That one deletion kind does not dirty the tree.
+    let dirty = statuses.iter().any(|entry| {
+        let omitted = entry.status().contains(git2::Status::WT_DELETED)
+            && entry
+                .path()
+                .is_some_and(source_version::is_snapshot_omitted);
+        !omitted
+    });
+    let state = if dirty {
         GitState::Dirty
+    } else {
+        GitState::Clean
     };
     Some(GitSource {
         commit,

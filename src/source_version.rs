@@ -47,6 +47,15 @@ pub(crate) fn is_publish_enabled(value: Option<&str>) -> bool {
     }
 }
 
+/// Return true when the snapshot spool omits the path at `path`.
+///
+/// The spool never writes a `.cakweignore` file into the guest.
+/// A tracked `.cakweignore` file reads as deleted in the guest
+/// worktree. The version check ignores that one deletion kind.
+pub(crate) fn is_snapshot_omitted(path: &str) -> bool {
+    path.rsplit('/').next() == Some(".cakweignore")
+}
+
 /// Format the version text for one base version and one build source.
 ///
 /// A publish source returns the base version alone.
@@ -66,7 +75,7 @@ pub(crate) fn format_version(base_version: &str, source: &BuildSource) -> String
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildSource, format_version, is_publish_enabled};
+    use super::{BuildSource, format_version, is_publish_enabled, is_snapshot_omitted};
 
     #[test]
     fn published_source_keeps_the_plain_version() {
@@ -108,6 +117,15 @@ mod tests {
             "0.1.0+nogit",
             "source: no-git"
         );
+    }
+
+    #[test]
+    fn a_cakweignore_file_reads_as_snapshot_omitted() {
+        assert!(is_snapshot_omitted(".cakweignore"));
+        assert!(is_snapshot_omitted("examples/go/.cakweignore"));
+        assert!(!is_snapshot_omitted(".gitignore"));
+        assert!(!is_snapshot_omitted("examples/go/.cakweignore.bak"));
+        assert!(!is_snapshot_omitted("src/.cakweignore2"));
     }
 
     #[test]
