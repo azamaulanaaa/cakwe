@@ -189,7 +189,7 @@ Put this file at the root of the snapshot directory to exclude paths:
 - It is read at the root and in each subdirectory the walk enters.
 - A nested file governs the subtree below its directory.
 - A deeper file wins over a shallower file.
-- It never enters the guest, at any level.
+- It enters the guest as a regular file, at any level.
 - Each line is one pattern.
 
 Pattern rules:

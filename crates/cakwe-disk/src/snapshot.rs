@@ -16,8 +16,8 @@
 //! directory. The spool step also reads `.cakweignore` in each
 //! subdirectory it enters. A nested file governs the subtree below
 //! its directory. Patterns in a nested file anchor at that directory.
-//! A deeper file wins over a shallower file. A `.cakweignore` file
-//! at any entered level never enters the guest.
+//! A deeper file wins over a shallower file. Each `.cakweignore`
+//! file at an entered level enters the tar file as a regular file.
 //!
 //! Each line holds one pattern. The spool step ignores a blank line. The
 //! spool step ignores a line that starts with `#`.
@@ -208,7 +208,8 @@ pub fn spool_dir(source: &Path, tar_path: &Path) -> Result<()> {
 /// directory is not descended. A broken symbolic link is preserved.
 ///
 /// The function reads `.cakweignore` at the root of `source` and in
-/// each subdirectory it enters. Ignore files never enter the tar file.
+/// each subdirectory it enters. Each ignore file enters the tar
+/// file as a regular entry.
 /// The function does not descend into an excluded directory.
 ///
 /// The parent directory of `tar_path` must exist. The function creates
@@ -483,7 +484,7 @@ fn read_rule_set(directory: &Path, base: &str) -> Result<RuleSet> {
 /// Return no rules when the file does not exist.
 /// Return no rules when the path is not a regular file.
 /// A symbolic link counts as not a regular file.
-/// The walk excludes a `.cakweignore` file at each entered level.
+/// The walk includes each `.cakweignore` file as a regular entry.
 fn read_ignore_rules(path: &Path) -> Result<Vec<IgnoreRule>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -772,7 +773,7 @@ impl Read for CountingReader<'_> {
 /// Return the total regular file bytes below `directory`.
 ///
 /// The count obeys the same ignore rules as the spool walk. The count
-/// skips each entered `.cakweignore` entry. A symbolic link counts zero
+/// counts each entered `.cakweignore` entry. A symbolic link counts zero
 /// bytes. The function does not descend into a symbolic link.
 fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &mut Vec<RuleSet>) -> Result<u64> {
     let mut total = 0_u64;
@@ -795,9 +796,6 @@ fn snapshot_total_bytes(directory: &Path, prefix: &str, rules: &mut Vec<RuleSet>
         let metadata = entry.metadata()?;
         let file_type = metadata.file_type();
         let is_dir = file_type.is_dir();
-        if name == ".cakweignore" && !is_dir {
-            continue;
-        }
         if is_ignored(rules, &relative, is_dir) {
             continue;
         }
@@ -849,9 +847,6 @@ fn walk<W: std::io::Write>(
         let metadata = entry.metadata()?;
         let file_type = metadata.file_type();
         let is_dir = file_type.is_dir();
-        if name == ".cakweignore" && !is_dir {
-            continue;
-        }
         if is_ignored(rules, &relative, is_dir) {
             continue;
         }
@@ -1151,7 +1146,10 @@ mod tests {
         );
         assert!(matches!(
             events.first(),
-            Some(ProgressEvent::SnapshotSpoolStarted { total_bytes: 4, .. })
+            Some(ProgressEvent::SnapshotSpoolStarted {
+                total_bytes: 10,
+                ..
+            })
         ));
         drop(directory);
         Ok(())
@@ -1173,7 +1171,10 @@ mod tests {
         assert!(
             matches!(
                 events.first(),
-                Some(ProgressEvent::SnapshotSpoolStarted { total_bytes: 7, .. })
+                Some(ProgressEvent::SnapshotSpoolStarted {
+                    total_bytes: 13,
+                    ..
+                })
             ),
             "the nested ignored file must not count: {events:?}"
         );
@@ -1214,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn spool_excludes_ignore_files_at_every_level() -> Result<()> {
+    fn spool_includes_ignore_files_at_every_level() -> Result<()> {
         let (source_dir, source) = source_with(&[
             (".cakweignore", "*.log\n"),
             ("a/.cakweignore", "x.txt\n"),
@@ -1228,14 +1229,25 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["a", "a/b", "a/b/keep.txt", "keep.txt"]);
+        assert_eq!(
+            paths,
+            [
+                ".cakweignore",
+                "a",
+                "a/.cakweignore",
+                "a/b",
+                "a/b/.cakweignore",
+                "a/b/keep.txt",
+                "keep.txt"
+            ]
+        );
         drop(source_dir);
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn spool_skips_a_symlink_named_ignore_file() -> Result<()> {
+    fn spool_includes_a_symlink_named_ignore_file_as_a_link() -> Result<()> {
         let (source_dir, source) = source_with(&[("keep.txt", "keep"), ("drop.txt", "drop")])?;
         let target = source.join("rules.txt");
         std::fs::write(&target, "drop.txt\n")?;
@@ -1244,20 +1256,20 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["drop.txt", "keep.txt", "rules.txt"]);
+        assert_eq!(paths, [".cakweignore", "drop.txt", "keep.txt", "rules.txt"]);
         drop(source_dir);
         Ok(())
     }
 
     #[test]
-    fn spool_excludes_the_ignore_file_itself() -> Result<()> {
+    fn spool_includes_the_ignore_file_itself() -> Result<()> {
         let (source_dir, source) =
             source_with(&[(".cakweignore", "*.log\n"), ("keep.txt", "keep")])?;
         let out = tempfile::tempdir()?;
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["keep.txt"]);
+        assert_eq!(paths, [".cakweignore", "keep.txt"]);
         drop(source_dir);
         Ok(())
     }
@@ -1274,7 +1286,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["sub", "sub/keep.txt"]);
+        assert_eq!(paths, [".cakweignore", "sub", "sub/keep.txt"]);
         drop(source_dir);
         Ok(())
     }
@@ -1291,7 +1303,10 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["sub", "sub/keep.txt", "top.log"]);
+        assert_eq!(
+            paths,
+            ["sub", "sub/.cakweignore", "sub/keep.txt", "top.log"]
+        );
         drop(source_dir);
         Ok(())
     }
@@ -1309,7 +1324,10 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["sub", "sub/keep.log"]);
+        assert_eq!(
+            paths,
+            [".cakweignore", "sub", "sub/.cakweignore", "sub/keep.log"]
+        );
         drop(source_dir);
         Ok(())
     }
@@ -1326,7 +1344,16 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["only.txt", "sub", "sub/deep", "sub/deep/only.txt"]);
+        assert_eq!(
+            paths,
+            [
+                "only.txt",
+                "sub",
+                "sub/.cakweignore",
+                "sub/deep",
+                "sub/deep/only.txt"
+            ]
+        );
         drop(source_dir);
         Ok(())
     }
@@ -1342,7 +1369,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["sub", "sub/only.txt"]);
+        assert_eq!(paths, [".cakweignore", "sub", "sub/only.txt"]);
         drop(source_dir);
         Ok(())
     }
@@ -1360,7 +1387,10 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["a", "a/b", "a/b/keep.txt", "top.txt"]);
+        assert_eq!(
+            paths,
+            [".cakweignore", "a", "a/b", "a/b/keep.txt", "top.txt"]
+        );
         drop(source_dir);
         Ok(())
     }
@@ -1376,7 +1406,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["sub", "sub/cache"]);
+        assert_eq!(paths, [".cakweignore", "sub", "sub/cache"]);
         drop(source_dir);
         Ok(())
     }
@@ -1392,7 +1422,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["keep.log"]);
+        assert_eq!(paths, [".cakweignore", "keep.log"]);
         drop(source_dir);
         Ok(())
     }
@@ -1408,7 +1438,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["open.txt"]);
+        assert_eq!(paths, [".cakweignore", "open.txt"]);
         drop(source_dir);
         Ok(())
     }
@@ -1426,7 +1456,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["filea.txt", "item12.txt"]);
+        assert_eq!(paths, [".cakweignore", "filea.txt", "item12.txt"]);
         drop(source_dir);
         Ok(())
     }
@@ -1442,7 +1472,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["a", "a/b", "a/b/deep.txt"]);
+        assert_eq!(paths, [".cakweignore", "a", "a/b", "a/b/deep.txt"]);
         drop(source_dir);
         Ok(())
     }
@@ -1458,7 +1488,7 @@ mod tests {
 
         let paths = tar_paths(&source, out.path())?;
 
-        assert_eq!(paths, ["ok.txt"]);
+        assert_eq!(paths, [".cakweignore", "ok.txt"]);
         drop(source_dir);
         Ok(())
     }
