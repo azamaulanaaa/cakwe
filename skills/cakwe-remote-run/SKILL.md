@@ -1,7 +1,7 @@
 ---
 name: cakwe-remote-run
 description: "Use when the user asks to run tests, builds, or benchmarks on a cakwe server, or to offload a job from the local machine. Triggers: cakwe server run, remote build, run tests on the server, benchmark on the CI machine, CAKWE_ADDR job, offload to cakwe server."
-version: 1.0.0
+version: 0.1.0
 ---
 
 # Cakwe Remote Run

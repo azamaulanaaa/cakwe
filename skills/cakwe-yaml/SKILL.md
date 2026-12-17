@@ -1,7 +1,7 @@
 ---
 name: cakwe-yaml
 description: "Use when the user asks to create, update, or fix a cakwe job YAML file for a development workflow. Triggers: cakwe.yaml, .cakwe job file, CI pipeline in cakwe, add a step, add a cache volume, run a build in a VM, convert a local command to a cakwe job."
-version: 1.0.0
+version: 0.1.0
 ---
 
 # Cakwe YAML

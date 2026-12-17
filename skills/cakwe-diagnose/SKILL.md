@@ -1,7 +1,7 @@
 ---
 name: cakwe-diagnose
 description: "Use when a cakwe job fails, times out, hangs in queue, returns a wrong result, or cache behaviour looks wrong. Triggers: job failed, step failed, timeout, queued job, volume busy, cache poisoned, works local but fails on server, diagnose this cakwe run."
-version: 1.0.0
+version: 0.1.0
 ---
 
 # Cakwe Diagnose
