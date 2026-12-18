@@ -337,7 +337,22 @@ impl VolumeRegistry {
         grace: Duration,
     ) -> Vec<(VolumeName, SyncOutcome)> {
         let deadline = tokio::time::Instant::now() + grace;
-        self.join_syncs_inner(deadline).await
+        self.join_syncs_inner(deadline, None).await
+    }
+
+    /// Wait for the running syncs against `grace` and `interrupts`.
+    ///
+    /// The first interrupt removes the grace deadline. The saves
+    /// then run to their end. The second interrupt cancels each
+    /// save that still runs. A closed interrupt channel counts as
+    /// no further interrupt.
+    pub(crate) async fn join_syncs_with_grace_and_interrupts(
+        &self,
+        grace: Duration,
+        interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) -> Vec<(VolumeName, SyncOutcome)> {
+        let deadline = tokio::time::Instant::now() + grace;
+        self.join_syncs_inner(deadline, Some(interrupts)).await
     }
 
     /// Wait for the running syncs against `deadline` and return the
@@ -347,6 +362,7 @@ impl VolumeRegistry {
     async fn join_syncs_inner(
         &self,
         deadline: tokio::time::Instant,
+        mut interrupts: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
     ) -> Vec<(VolumeName, SyncOutcome)> {
         let mut outcomes = Vec::new();
         let recorded: Vec<VolumeName> = {
@@ -377,13 +393,52 @@ impl VolumeRegistry {
             }
         }
         let mut unfinished: Vec<(VolumeName, Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
+        let mut interrupt_count = 0_usize;
+        let mut grace_active = true;
+        let mut force_cancel = false;
         for (name, cancelled, mut task) in tasks {
-            let joined = match tokio::time::timeout_at(deadline, &mut task).await {
-                Ok(joined) => joined,
-                Err(_) => {
-                    unfinished.push((name, cancelled, task));
-                    continue;
+            if force_cancel {
+                unfinished.push((name, cancelled, task));
+                continue;
+            }
+            let joined: Option<Result<(), tokio::task::JoinError>> = loop {
+                if grace_active {
+                    tokio::select! {
+                        joined = tokio::time::timeout_at(deadline, &mut task) => {
+                            break joined.ok();
+                        }
+                        signal = recv_interrupt(&mut interrupts) => {
+                            if signal {
+                                match note_interrupt(&mut interrupt_count) {
+                                    InterruptEffect::Extended => grace_active = false,
+                                    InterruptEffect::Force => {
+                                        force_cancel = true;
+                                        break None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        joined = &mut task => break Some(joined),
+                        signal = recv_interrupt(&mut interrupts) => {
+                            if signal {
+                                match note_interrupt(&mut interrupt_count) {
+                                    InterruptEffect::Extended => grace_active = false,
+                                    InterruptEffect::Force => {
+                                        force_cancel = true;
+                                        break None;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+            };
+            let Some(joined) = joined else {
+                unfinished.push((name, cancelled, task));
+                continue;
             };
             if let Some(outcome) = self.take_recorded_outcome(&name) {
                 outcomes.push((name, outcome));
@@ -472,6 +527,49 @@ impl VolumeRegistry {
     fn lock_states(&self) -> MutexGuard<'_, HashMap<VolumeName, VolumeState>> {
         self.states.lock().expect("volume registry lock poisoned")
     }
+}
+
+/// Wait for one interrupt signal.
+///
+/// Return `true` for a signal. Return `false` when the channel
+/// closes. The function then drops the receiver. A missing
+/// receiver waits forever.
+async fn recv_interrupt(
+    interrupts: &mut Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
+) -> bool {
+    match interrupts {
+        Some(receiver) => match receiver.recv().await {
+            Some(()) => true,
+            None => {
+                *interrupts = None;
+                false
+            }
+        },
+        None => std::future::pending::<bool>().await,
+    }
+}
+
+/// The effect of one interrupt during the grace join.
+enum InterruptEffect {
+    /// Remove the grace deadline. The saves continue.
+    Extended,
+    /// Cancel each save that still runs at once.
+    Force,
+}
+
+/// Record one interrupt during the grace join.
+///
+/// The first interrupt removes the grace deadline. The second
+/// interrupt forces cancellation.
+fn note_interrupt(count: &mut usize) -> InterruptEffect {
+    *count += 1;
+    if *count > 1 {
+        return InterruptEffect::Force;
+    }
+    tracing::warn!(
+        "an interrupt arrived while volume saves run. The saves continue with no deadline. Press Ctrl+C again to exit now."
+    );
+    InterruptEffect::Extended
 }
 
 const _: () = {
@@ -816,6 +914,154 @@ mod tests {
         assert!(
             !marker_path(&path).exists(),
             "a synced volume has no dirty marker after the sync"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_interrupts_extends_the_grace_on_the_first_interrupt() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let task_registry = registry.clone();
+        let task_name = name.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            task_registry.complete_sync(&task_name, SyncOutcome::Synced);
+        });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                outcome: None,
+            }),
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let _sent = sender.send(());
+
+        let outcomes = registry
+            .join_syncs_with_grace_and_interrupts(Duration::from_millis(20), &mut receiver)
+            .await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Synced),
+            "the first interrupt must extend the wait past the grace: {:?}",
+            outcomes[0].1
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_interrupts_cancels_on_the_second_interrupt() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let _sent = sender.send(());
+        let _sent = sender.send(());
+
+        let outcomes = tokio::time::timeout(
+            Duration::from_secs(5),
+            registry.join_syncs_with_grace_and_interrupts(Duration::from_secs(30), &mut receiver),
+        )
+        .await;
+
+        assert!(
+            outcomes.is_ok(),
+            "the second interrupt must cancel the wait at once"
+        );
+        let outcomes = outcomes.unwrap_or_default();
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "the second interrupt must cancel the sync: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "the second interrupt must set the cancel flag"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_interrupts_cancels_at_the_grace_without_a_press() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let outcomes = registry
+            .join_syncs_with_grace_and_interrupts(Duration::from_millis(50), &mut receiver)
+            .await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "a sync without a press must read as cancelled at the grace: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "the grace join must set the cancel flag"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_interrupts_cancels_at_the_grace_when_the_channel_closes() -> Result<()>
+    {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        drop(sender);
+
+        let outcomes = registry
+            .join_syncs_with_grace_and_interrupts(Duration::from_millis(50), &mut receiver)
+            .await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "a sync with a closed channel must read as cancelled at the grace: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "the grace join must set the cancel flag"
         );
 
         Ok(())

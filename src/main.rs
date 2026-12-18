@@ -25,8 +25,8 @@ use std::process::ExitCode;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
 use cakwe_core::{
-    Cakwe, CakweBuilder, ImageId, ObjectSweep, PullOptions, ResourceError, RunOptions, StoreSource,
-    VolumeName,
+    Cakwe, CakweBuilder, CancelToken, ImageId, ObjectSweep, PullOptions, ResourceError, RunOptions,
+    StoreSource, VolumeName,
 };
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
@@ -598,6 +598,21 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             }
         }
     });
+    // The first interrupt cancels the run cooperatively. The run
+    // stops the guest step and saves the volume changes. Each
+    // interrupt also feeds the shutdown wait after the run. The
+    // first interrupt during that wait removes the grace deadline.
+    // The second interrupt cancels the saves.
+    let cancel = CancelToken::new();
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let signal_cancel = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        loop {
+            server::shutdown_signal().await;
+            signal_cancel.cancel();
+            let _sent = interrupt_tx.send(());
+        }
+    });
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let start_error = print_error.clone();
@@ -613,6 +628,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let outcome_result = manager
         .run_with(&job, {
             let mut options = RunOptions::new();
+            options = options.cancel_token(cancel.clone());
             options = options.on_step_start(move |started| {
                 queued_start_renderer.finish_queued();
                 let printed: Result<()> = match start_printer.lock() {
@@ -690,8 +706,10 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     queued_renderer.finish_queued();
     // Join the background volume syncs before the process exits. A
     // failed job keeps its syncs. The run error keeps priority over
-    // a sync error.
-    let shutdown_result = manager.shutdown().await;
+    // a sync error. An interrupt during the wait removes the grace
+    // deadline. A second interrupt cancels the saves.
+    let shutdown_result = manager.shutdown_with_interrupts(&mut interrupt_rx).await;
+    signal_task.abort();
     let outcome = match (outcome_result, shutdown_result) {
         (Ok(outcome), Ok(())) => outcome,
         (Err(error), _) => return Err(error.into()),

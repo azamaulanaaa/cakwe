@@ -165,7 +165,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
 
 /// Wait for an interrupt or a terminate signal.
 #[cfg(unix)]
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut terminate) => {
             tokio::select! {
@@ -181,7 +181,7 @@ async fn shutdown_signal() {
 
 /// Wait for an interrupt signal.
 #[cfg(not(unix))]
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let _result = tokio::signal::ctrl_c().await;
 }
 

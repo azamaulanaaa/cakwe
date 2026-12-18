@@ -643,6 +643,26 @@ impl Cakwe {
         self.shutdown_with_grace(SHUTDOWN_SYNC_GRACE).await
     }
 
+    /// Wait for the background volume syncs at the call, with
+    /// interrupt control.
+    ///
+    /// A standalone run calls the function after the run ends. The
+    /// first interrupt during the wait removes the grace deadline.
+    /// The saves then run to their end. The second interrupt
+    /// cancels each save that still runs. See [`Cakwe::shutdown`]
+    /// for the full contract.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] with the first failed sync, when a
+    /// sync fails.
+    pub async fn shutdown_with_interrupts(
+        &self,
+        interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) -> Result<()> {
+        self.shutdown_with_grace_and_interrupts(SHUTDOWN_SYNC_GRACE, Some(interrupts))
+            .await
+    }
+
     /// Wait for the pending volume syncs, at most `grace` for the
     /// running ones.
     ///
@@ -654,6 +674,14 @@ impl Cakwe {
     /// Returns [`crate::Error`] with the first failed sync, when a
     /// sync fails.
     async fn shutdown_with_grace(&self, grace: Duration) -> Result<()> {
+        self.shutdown_with_grace_and_interrupts(grace, None).await
+    }
+
+    async fn shutdown_with_grace_and_interrupts(
+        &self,
+        grace: Duration,
+        interrupts: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
+    ) -> Result<()> {
         let running = self.volume_registry.running_sync_names();
         if !running.is_empty() {
             let names = running
@@ -662,10 +690,23 @@ impl Cakwe {
                 .collect::<Vec<_>>()
                 .join(", ");
             let grace_seconds = grace.as_secs();
-            tracing::warn!(volumes = %names, grace_seconds, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish. A save that runs longer than the grace period is cancelled.");
+            let grace_note = if interrupts.is_some() {
+                "A save that runs longer than the grace period is cancelled unless an interrupt extends the wait."
+            } else {
+                "A save that runs longer than the grace period is cancelled."
+            };
+            tracing::warn!(volumes = %names, grace_seconds, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish. {grace_note}");
         }
+        let outcomes = match interrupts {
+            Some(receiver) => {
+                self.volume_registry
+                    .join_syncs_with_grace_and_interrupts(grace, receiver)
+                    .await
+            }
+            None => self.volume_registry.join_syncs_with_grace(grace).await,
+        };
         let mut failure = None;
-        for (name, outcome) in self.volume_registry.join_syncs_with_grace(grace).await {
+        for (name, outcome) in outcomes {
             match outcome {
                 SyncOutcome::Failed(source) => {
                     let error = Error::Guest(GuestError::VolumeSave {
