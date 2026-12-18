@@ -48,6 +48,7 @@ lzma-rs = "0.3"
 sha2 = "0.10"
 tar = "0.4"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+zstd = "0.14"
 
 [dependencies]
 clap = { version = "4", default-features = false, features = [
@@ -75,3 +76,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio = { version = "1", features = ["fs", "io-std", "rt-multi-thread", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "server"] }
+zstd = "0.14"

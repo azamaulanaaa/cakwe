@@ -500,6 +500,7 @@ cargo build --release --target x86_64-unknown-linux-gnu
 **Embedded payloads:**
 
 - The CLI embeds libkrunfw, the opposite architecture's qemu-user binary (for x86_64-* and aarch64-* targets; see [Foreign-architecture workloads](#foreign-architecture-workloads)), and gvproxy for the build target.
+- The build compresses each embedded payload with zstd level 19. The CLI decompresses each payload into the cache when its cached file is missing or has the wrong SHA-256.
 - Override any of them locally: CAKWE_LIBKRUNFW_BIN for libkrunfw, CAKWE_QEMU_<TARGET>_BIN or CAKWE_QEMU_DIR for qemu, CAKWE_GVPROXY_BIN for gvproxy.
 - Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
 - Guest networking runs through gvproxy with DHCP in the guest. DNS is fixed public resolvers, isolated from your host resolver — host-only names will not resolve in the guest.

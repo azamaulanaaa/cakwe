@@ -377,11 +377,11 @@ fn write_payload_data(
     let mut body = String::from("pub(crate) static EMBEDDED_PAYLOADS: &[EmbeddedPayload] = &[\n");
     for (index, payload) in payloads.iter().enumerate() {
         let file = format!("payload-{index}.bin");
-        std::fs::write(out_dir.join(&file), &payload.bytes)
+        std::fs::write(out_dir.join(&file), &payload.compressed)
             .map_err(BuildError::CopyToOutputDirectory)?;
         let _ = writeln!(
             body,
-            "    EmbeddedPayload {{ cache: \"{}\", file_name: \"{}\", sha256: \"{}\", bytes: include_bytes!(\"{}\") }},",
+            "    EmbeddedPayload {{ cache: \"{}\", file_name: \"{}\", sha256: \"{}\", compressed: include_bytes!(\"{}\") }},",
             payload.cache, payload.file_name, payload.sha256, file
         );
     }

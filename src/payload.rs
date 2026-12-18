@@ -1,8 +1,9 @@
 //! Payload helpers shared by the build script and the CLI.
 //!
 //! The build side resolves bytes from an explicit file, a direct download, or
-//! a file inside a Debian package. The runtime side extracts embedded bytes to
-//! a predefined directory under the cache directory. The runtime side hashes
+//! a file inside a Debian package. The build side compresses each payload with
+//! zstd at level 19. The runtime side decompresses embedded bytes to a
+//! predefined directory under the cache directory. The runtime side hashes
 //! each extracted file against the embedded SHA-256 before use. The build
 //! side uses a builder.
 #![allow(unexpected_cfgs)]
@@ -19,15 +20,22 @@ pub(crate) mod build {
     use std::io::{Cursor, Read};
     use std::path::{Path, PathBuf};
 
+    /// The zstd compression level for one embedded payload.
+    ///
+    /// Level 19 is the highest standard level without long-distance mode.
+    const COMPRESSION_LEVEL: i32 = 19;
+
     /// One payload to embed in the CLI binary.
     pub(crate) struct BuildPayload {
         /// The cache directory name for extraction.
         pub(crate) cache: &'static str,
         /// The file name on disk.
         pub(crate) file_name: String,
-        /// The payload bytes.
+        /// The uncompressed payload bytes.
         pub(crate) bytes: Vec<u8>,
-        /// The SHA-256 of the payload bytes, as lowercase hex.
+        /// The compressed payload bytes.
+        pub(crate) compressed: Vec<u8>,
+        /// The SHA-256 of the uncompressed payload bytes, as lowercase hex.
         pub(crate) sha256: String,
     }
 
@@ -100,6 +108,7 @@ pub(crate) mod build {
         /// Returns [`BuildError::ChecksumMismatch`] when a download has the wrong SHA-256.
         /// Returns [`BuildError::CacheDir`] when a cache directory cannot be created.
         /// Returns [`BuildError::WriteCache`] when a cache file cannot be written.
+        /// Returns [`BuildError::Compress`] when the payload cannot be compressed.
         /// Returns [`BuildError::Decompress`] when a Debian package cannot be decompressed.
         /// Returns [`BuildError::ReadDeb`] when a Debian package cannot be read.
         /// Returns [`BuildError::MissingDebMember`] when a Debian package has no `data.tar.xz` member.
@@ -127,10 +136,13 @@ pub(crate) mod build {
                 return Err(BuildError::EmptyPayload { cache });
             }
             let sha256 = sha256_hex(&bytes);
+            let compressed = zstd::bulk::compress(&bytes, COMPRESSION_LEVEL)
+                .map_err(|source| BuildError::Compress { cache, source })?;
             Ok(BuildPayload {
                 cache,
                 file_name: file_name.into(),
                 bytes,
+                compressed,
                 sha256,
             })
         }
@@ -266,6 +278,13 @@ pub(crate) mod build {
             /// The OS error.
             source: std::io::Error,
         },
+        /// A payload cannot be compressed.
+        Compress {
+            /// The cache name of the payload.
+            cache: &'static str,
+            /// The zstd error.
+            source: std::io::Error,
+        },
         /// A Debian package cannot be decompressed.
         Decompress {
             /// The decompressor error.
@@ -328,6 +347,10 @@ pub(crate) mod build {
                     "The build cannot write the payload cache file `{}`: {source}",
                     path.display()
                 ),
+                Self::Compress { cache, source } => write!(
+                    formatter,
+                    "The build cannot compress the {cache} payload: {source}"
+                ),
                 Self::Decompress { reason } => write!(
                     formatter,
                     "The Debian package cannot be decompressed: {reason}"
@@ -352,6 +375,7 @@ pub(crate) mod build {
                 | Self::DownloadRead { source, .. }
                 | Self::CacheDir { source, .. }
                 | Self::WriteCache { source, .. }
+                | Self::Compress { source, .. }
                 | Self::ReadDeb { source } => Some(source),
                 Self::Download { source, .. } => Some(source),
                 _ => None,
@@ -535,6 +559,9 @@ mod runtime {
     /// The grace period before an old version directory is deleted.
     const VERSION_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+    /// The buffer size for one payload copy, in bytes.
+    const COPY_BUFFER_SIZE: usize = 64 * 1024;
+
     /// The hash prefix length in the mismatch warning.
     const HASH_PREFIX_LEN: usize = 12;
 
@@ -565,15 +592,16 @@ mod runtime {
         Some(version_payload_dir(cache_dir, VERSION))
     }
 
-    /// Extract the payload for `cache` under `cache_dir` and verify it.
+    /// Decompress and extract the payload for `cache` under `cache_dir`.
     ///
     /// The function returns the payload directory. A file with the wrong
     /// content warns on standard error and moves to a `.bk` file beside
-    /// it. The function writes the embedded bytes in its place. A build
-    /// with no such payload returns the directory without a write.
+    /// it. The function writes the decompressed embedded bytes in its place.
+    /// A build with no such payload returns the directory without a write.
     ///
     /// # Errors
     ///
+    /// Returns [`Error::Decompress`] when the embedded bytes cannot be decompressed.
     /// Returns [`Error::Io`] when a directory or file operation fails.
     /// Returns [`Error::HashMismatch`] when repeated extraction still
     /// leaves the wrong content.
@@ -586,7 +614,7 @@ mod runtime {
             VERSION,
             record.cache,
             record.file_name,
-            record.bytes,
+            record.compressed,
             record.sha256,
         )
     }
@@ -602,6 +630,15 @@ mod runtime {
             /// The cache directory name.
             cache: &'static str,
             /// The OS error.
+            #[source]
+            source: std::io::Error,
+        },
+        /// An embedded payload cannot be decompressed.
+        #[error("the {cache} payload cannot be decompressed: {source}. Reinstall cakwe.")]
+        Decompress {
+            /// The cache directory name.
+            cache: &'static str,
+            /// The zstd error.
             #[source]
             source: std::io::Error,
         },
@@ -624,12 +661,13 @@ mod runtime {
         pub(crate) fn code(&self) -> &str {
             match self {
                 Self::Io { .. } => "cli.io",
+                Self::Decompress { .. } => "cli.payload_decompress",
                 Self::HashMismatch { .. } => "cli.payload_hash_mismatch",
             }
         }
     }
 
-    /// Extract `bytes` as `file_name` under the version payload directory.
+    /// Decompress `compressed` as `file_name` under the version payload directory.
     ///
     /// The function verifies an existing file against `sha256` on every
     /// call. A long-lived server therefore pays one streaming hash per
@@ -641,6 +679,7 @@ mod runtime {
     ///
     /// # Errors
     ///
+    /// Returns [`Error::Decompress`] when the embedded bytes cannot be decompressed.
     /// Returns [`Error::Io`] when a directory or file operation fails.
     /// Returns [`Error::HashMismatch`] when repeated extraction still
     /// leaves the wrong content.
@@ -649,7 +688,7 @@ mod runtime {
         version: &str,
         cache: &'static str,
         file_name: &str,
-        bytes: &[u8],
+        compressed: &[u8],
         sha256: &str,
     ) -> Result<PathBuf, Error> {
         let root = payload_root(cache_dir);
@@ -680,7 +719,7 @@ mod runtime {
                 Ok(None) => {}
                 Err(source) => return Err(map_io(source)),
             }
-            extract_fresh(&directory, &target, bytes).map_err(map_io)?;
+            extract_fresh(cache, &directory, &target, compressed)?;
         }
 
         match hash_file(&target) {
@@ -733,11 +772,16 @@ mod runtime {
         }
     }
 
-    /// Write `bytes` to `target` through a unique temporary file in `directory`.
+    /// Decompress `compressed` to `target` through a unique temporary file in `directory`.
     ///
     /// A concurrent process can publish the same file first. The function
     /// then drops the temporary file. The caller re-checks the target.
-    fn extract_fresh(directory: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    fn extract_fresh(
+        cache: &'static str,
+        directory: &Path,
+        target: &Path,
+        compressed: &[u8],
+    ) -> Result<(), Error> {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temporary = directory.join(format!(
@@ -748,7 +792,10 @@ mod runtime {
                 .and_then(|name| name.to_str())
                 .unwrap_or("payload")
         ));
-        std::fs::write(&temporary, bytes)?;
+        if let Err(error) = write_decompressed(&temporary, compressed, cache) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
         match std::fs::rename(&temporary, target) {
             Ok(()) => Ok(()),
             Err(source) => {
@@ -756,10 +803,35 @@ mod runtime {
                 if target.is_file() {
                     Ok(())
                 } else {
-                    Err(source)
+                    Err(Error::Io { cache, source })
                 }
             }
         }
+    }
+
+    /// Decompress `compressed` into a new file at `path`.
+    fn write_decompressed(
+        path: &Path,
+        compressed: &[u8],
+        cache: &'static str,
+    ) -> Result<(), Error> {
+        use std::io::{Read as _, Write as _};
+
+        let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
+            .map_err(|source| Error::Decompress { cache, source })?;
+        let mut file = std::fs::File::create(path).map_err(|source| Error::Io { cache, source })?;
+        let mut buffer = [0_u8; COPY_BUFFER_SIZE];
+        loop {
+            let count = decoder
+                .read(&mut buffer)
+                .map_err(|source| Error::Decompress { cache, source })?;
+            if count == 0 {
+                break;
+            }
+            file.write_all(&buffer[..count])
+                .map_err(|source| Error::Io { cache, source })?;
+        }
+        Ok(())
     }
 
     /// Move the bad file at `target` to `{file_name}.bk` in the same directory.
@@ -997,25 +1069,45 @@ mod tests {
 
     use super::runtime::{Error, ensure_record, prune_versions};
 
+    /// The fast zstd level for test payloads.
+    const TEST_COMPRESSION_LEVEL: i32 = 3;
+
+    /// The large payload size for streaming tests, in bytes.
+    const STREAM_PAYLOAD_SIZE: usize = 128 * 1024;
+
     /// Return the SHA-256 of `bytes`, as lowercase hex.
     fn sha256(bytes: &[u8]) -> String {
         cakwe_core::Digest::hash_bytes(bytes).hex().to_owned()
     }
 
-    /// Extract `bytes` for `version` under `cache_dir`. Return the payload directory.
+    /// Compress `bytes` for one test payload.
+    fn compress(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        zstd::bulk::compress(bytes, TEST_COMPRESSION_LEVEL)
+    }
+
+    /// Return deterministic payload bytes larger than one copy buffer.
+    fn large_payload() -> Vec<u8> {
+        (0..STREAM_PAYLOAD_SIZE)
+            .map(|index| (index % 251) as u8)
+            .collect()
+    }
+
+    /// Decompress `bytes` for `version` under `cache_dir`. Return the payload directory.
     fn ensure_fake(
         cache_dir: &Path,
         version: &str,
         bytes: &[u8],
-    ) -> Result<std::path::PathBuf, Error> {
-        ensure_record(
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let compressed = compress(bytes)?;
+        let directory = ensure_record(
             cache_dir,
             version,
             "cakwe-payload-test",
             "payload.bin",
-            bytes,
+            &compressed,
             &sha256(bytes),
-        )
+        )?;
+        Ok(directory)
     }
 
     #[test]
@@ -1081,6 +1173,97 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ensure_decompresses_a_payload_larger_than_one_buffer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let bytes = large_payload();
+
+        let directory = ensure_fake(&cache_dir, "1.2.3", &bytes)?;
+
+        let extracted = std::fs::read(directory.join("payload.bin"))?;
+        assert!(
+            extracted == bytes,
+            "a large payload must decompress across the copy buffer boundary"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_removes_partial_output_after_truncated_compressed_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let bytes = large_payload();
+        let compressed = compress(&bytes)?;
+        let truncated = &compressed[..compressed.len() / 2];
+        let digest = sha256(&bytes);
+
+        let result = ensure_record(
+            &cache_dir,
+            "1.2.3",
+            "cakwe-payload-test",
+            "payload.bin",
+            truncated,
+            &digest,
+        );
+
+        assert!(
+            matches!(result, Err(Error::Decompress { .. })),
+            "truncated compressed bytes must return a decompress error"
+        );
+        let directory = cache_dir.join("cakwe/1.2.3/payload");
+        assert!(
+            !directory.join("payload.bin").exists(),
+            "truncated compressed bytes must not publish a payload"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&directory)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "truncated compressed bytes must remove the temporary file: {entries:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_rejects_invalid_compressed_payload() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let digest = sha256(b"fake payload");
+
+        let result = ensure_record(
+            &cache_dir,
+            "1.2.3",
+            "cakwe-payload-test",
+            "payload.bin",
+            b"not zstd",
+            &digest,
+        );
+
+        assert!(
+            matches!(result, Err(Error::Decompress { .. })),
+            "invalid compressed bytes must return a decompress error"
+        );
+        let directory = cache_dir.join("cakwe/1.2.3/payload");
+        assert!(
+            !directory.join("payload.bin").exists(),
+            "invalid compressed bytes must not publish a payload"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&directory)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "invalid compressed bytes must remove the temporary file: {entries:?}"
+        );
+        Ok(())
+    }
+
     /// Create one version directory with a marker at `modified`.
     fn version_dir(root: &Path, version: &str, modified: SystemTime) -> Result<(), std::io::Error> {
         let directory = root.join(version);
@@ -1136,19 +1319,21 @@ mod tests {
         let cache_dir = root.path().join("cache");
         let bytes: &[u8] = b"shared payload bytes";
         let digest = sha256(bytes);
+        let compressed = zstd::bulk::compress(bytes, TEST_COMPRESSION_LEVEL)?;
 
         let results: Vec<Result<std::path::PathBuf, Error>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _index in 0..2 {
                 let cache_dir = &cache_dir;
                 let digest = &digest;
+                let compressed = &compressed;
                 handles.push(scope.spawn(move || {
                     ensure_record(
                         cache_dir,
                         "1.2.3",
                         "cakwe-payload-test",
                         "payload.bin",
-                        bytes,
+                        compressed,
                         digest,
                     )
                 }));
@@ -1209,6 +1394,10 @@ mod tests {
                 cache: "cakwe-test",
                 source: std::io::Error::other("test failure"),
             },
+            Error::Decompress {
+                cache: "cakwe-test",
+                source: std::io::Error::other("test failure"),
+            },
             Error::HashMismatch {
                 cache: "cakwe-test",
                 expected: "0".repeat(64),
@@ -1228,6 +1417,19 @@ mod tests {
         let errors = all_runtime_errors();
         let codes: std::collections::BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn decompress_message_states_the_cache_and_reinstall_fix() {
+        let error = Error::Decompress {
+            cache: "cakwe-qemu",
+            source: std::io::Error::other("bad frame"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the cakwe-qemu payload cannot be decompressed: bad frame. Reinstall cakwe."
+        );
+        assert_eq!(error.code(), "cli.payload_decompress");
     }
 
     #[test]
