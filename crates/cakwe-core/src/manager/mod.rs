@@ -647,10 +647,11 @@ impl Cakwe {
     /// interrupt control.
     ///
     /// A standalone run calls the function after the run ends. The
-    /// first interrupt during the wait removes the grace deadline.
-    /// The saves then run to their end. The second interrupt
-    /// cancels each save that still runs. See [`Cakwe::shutdown`]
-    /// for the full contract.
+    /// wait has no deadline. The saves run to their end. The first
+    /// interrupt only warns. The second interrupt cancels each save
+    /// that still runs. See [`Cakwe::shutdown`] for the full
+    /// contract. This function replaces the grace period with the
+    /// interrupt stages.
     /// # Errors
     ///
     /// Returns [`crate::Error`] with the first failed sync, when a
@@ -689,18 +690,17 @@ impl Cakwe {
                 .map(|name| name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let grace_seconds = grace.as_secs();
-            let grace_note = if interrupts.is_some() {
-                "A save that runs longer than the grace period is cancelled unless an interrupt extends the wait."
+            if interrupts.is_some() {
+                tracing::warn!(volumes = %names, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish.");
             } else {
-                "A save that runs longer than the grace period is cancelled."
-            };
-            tracing::warn!(volumes = %names, grace_seconds, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish. {grace_note}");
+                let grace_seconds = grace.as_secs();
+                tracing::warn!(volumes = %names, grace_seconds, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish. A save that runs longer than the grace period is cancelled.");
+            }
         }
         let outcomes = match interrupts {
             Some(receiver) => {
                 self.volume_registry
-                    .join_syncs_with_grace_and_interrupts(grace, receiver)
+                    .join_syncs_with_interrupts(receiver)
                     .await
             }
             None => self.volume_registry.join_syncs_with_grace(grace).await,

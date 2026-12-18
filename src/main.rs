@@ -601,16 +601,26 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // The first interrupt cancels the run cooperatively. The run
     // stops the guest step and saves the volume changes. Each
     // interrupt also feeds the shutdown wait after the run. The
-    // first interrupt during that wait removes the grace deadline.
-    // The second interrupt cancels the saves.
+    // first interrupt during that wait only warns. The second
+    // interrupt cancels the saves. A terminate signal counts as an
+    // interrupt pair. The wait then cancels the saves at once.
     let cancel = CancelToken::new();
     let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let signal_cancel = cancel.clone();
     let signal_task = tokio::spawn(async move {
         loop {
-            server::shutdown_signal().await;
-            signal_cancel.cancel();
-            let _sent = interrupt_tx.send(());
+            match server::wait_for_shutdown_signal().await {
+                server::ShutdownSignalKind::Interrupt => {
+                    signal_cancel.cancel();
+                    let _sent = interrupt_tx.send(());
+                }
+                #[cfg(unix)]
+                server::ShutdownSignalKind::Terminate => {
+                    signal_cancel.cancel();
+                    let _first = interrupt_tx.send(());
+                    let _second = interrupt_tx.send(());
+                }
+            }
         }
     });
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
@@ -706,8 +716,8 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     queued_renderer.finish_queued();
     // Join the background volume syncs before the process exits. A
     // failed job keeps its syncs. The run error keeps priority over
-    // a sync error. An interrupt during the wait removes the grace
-    // deadline. A second interrupt cancels the saves.
+    // a sync error. The wait has no deadline. The first interrupt
+    // only warns. The second interrupt cancels the saves.
     let shutdown_result = manager.shutdown_with_interrupts(&mut interrupt_rx).await;
     signal_task.abort();
     let outcome = match (outcome_result, shutdown_result) {

@@ -163,26 +163,43 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     }
 }
 
-/// Wait for an interrupt or a terminate signal.
+/// The kind of one shutdown signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShutdownSignalKind {
+    /// An interrupt signal from Ctrl+C.
+    Interrupt,
+    /// A terminate signal.
+    #[cfg(unix)]
+    Terminate,
+}
+
+/// Wait for an interrupt or a terminate signal. Return the kind.
 #[cfg(unix)]
-pub(crate) async fn shutdown_signal() {
+pub(crate) async fn wait_for_shutdown_signal() -> ShutdownSignalKind {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut terminate) => {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = terminate.recv() => {},
+                _ = tokio::signal::ctrl_c() => ShutdownSignalKind::Interrupt,
+                _ = terminate.recv() => ShutdownSignalKind::Terminate,
             }
         }
         Err(_) => {
             let _result = tokio::signal::ctrl_c().await;
+            ShutdownSignalKind::Interrupt
         }
     }
 }
 
-/// Wait for an interrupt signal.
+/// Wait for an interrupt signal. Return the kind.
 #[cfg(not(unix))]
-pub(crate) async fn shutdown_signal() {
+pub(crate) async fn wait_for_shutdown_signal() -> ShutdownSignalKind {
     let _result = tokio::signal::ctrl_c().await;
+    ShutdownSignalKind::Interrupt
+}
+
+/// Wait for an interrupt or a terminate signal.
+pub(crate) async fn shutdown_signal() {
+    let _kind = wait_for_shutdown_signal().await;
 }
 
 /// The server bearer token check.
