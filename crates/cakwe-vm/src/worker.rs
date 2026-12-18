@@ -19,8 +19,8 @@ use crate::config::VmConfig;
 use crate::control::Control;
 use crate::vm::WorkerError;
 use krun::{
-    BlockDevice, ConsoleDevice, DiskFormat, FsDevice, FsOverlay, MmioDeviceManager, NetDevice,
-    NetFlags, Payload, TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
+    BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, FsDevice, FsOverlay,
+    MmioDeviceManager, NetDevice, NetFlags, Payload, TsiFlags, VmmBuilder, VmmHandle, VsockDevice,
 };
 
 /// A result with [`WorkerError`] as the error type.
@@ -158,18 +158,21 @@ fn run(config: VmConfig) -> Result<()> {
     // The default level is Error. A caller sets `RUST_LOG=debug` in
     // the environment to get libkrun debug records (for example vCPU
     // exit handling) in that file when a boot fails. The guest boot
-    // log is enabled with `loglevel=8` in `apply_init`.
+    // log is enabled with `loglevel=8` in `apply_init`. Upstream
+    // libkrun gates `init_log` behind its `ffi` feature at this
+    // revision. This code sets the same logging defaults with
+    // `env_logger` directly.
     #[cfg(windows)]
-    let _ = krun::init_log(
-        None,
-        krun::LogLevel::Error,
-        krun::LogStyle::Never,
-        krun::LogOptions::empty(),
-    );
+    let _ = env_logger::Builder::from_env(
+        env_logger::Env::new()
+            .default_filter_or("error")
+            .default_write_style_or("never"),
+    )
+    .format_timestamp_micros()
+    .try_init();
 
-    let root_disk = path_str(&config.root_disk)?;
     let socket = match &config.control {
-        Control::UnixSocket(path) => path_str(path)?,
+        Control::UnixSocket(path) => path.as_path(),
     };
     let idle: Vec<&str> = config.idle.iter().map(String::as_str).collect();
 
@@ -202,7 +205,7 @@ fn run(config: VmConfig) -> Result<()> {
     let mut init_fs = FsDevice::new_null("/dev/root")?;
     init_fs.set_overlay(overlay);
 
-    let root = BlockDevice::new("vda", root_disk, DiskFormat::Qcow2)?;
+    let root = BlockDevice::new("vda", &config.root_disk, DiskFormat::Qcow2)?;
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
 
@@ -211,8 +214,7 @@ fn run(config: VmConfig) -> Result<()> {
     devices.add(root);
 
     for disk in &config.disks {
-        let path = path_str(disk.path())?;
-        let mut device = BlockDevice::new(disk.id(), path, DiskFormat::Qcow2)?;
+        let mut device = BlockDevice::new(disk.id(), disk.path(), DiskFormat::Qcow2)?;
         device.set_read_only(disk.is_read_only());
         devices.add(device);
     }
@@ -235,20 +237,14 @@ fn run(config: VmConfig) -> Result<()> {
                 .map_or(0, |elapsed| elapsed.as_nanos() as u64),
         );
         #[cfg(windows)]
-        let net = NetDevice::new_unixstream_path(
-            "net0",
-            path_str(net_path)?,
-            &mac,
-            0,
-            NetFlags::empty(),
-        )?;
+        let net = NetDevice::new_unixstream_path("net0", net_path, mac, 0, NetFlags::empty())?;
         #[cfg(not(windows))]
-        let net =
-            NetDevice::new_unixgram_path("net0", path_str(net_path)?, &mac, 0, NetFlags::VFKIT)?;
+        let net = NetDevice::new_unixgram_path("net0", net_path, mac, 0, NetFlags::VFKIT)?;
         devices.add(net);
     }
 
-    let vmm_builder = VmmBuilder::new()
+    let mut vmm_builder = VmmBuilder::new();
+    vmm_builder
         .vcpus(config.vcpus)?
         .ram_mib(config.memory_mib)?
         .payload(payload)
@@ -259,7 +255,7 @@ fn run(config: VmConfig) -> Result<()> {
     // in the console stream instead of vanishing before hvc0 registers.
     // The primary console stays hvc0; step output is unchanged.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    let vmm_builder = vmm_builder.add_serial_console(None, Some(stdout.as_fd()))?;
+    vmm_builder.add_serial_console(None, Some(stdout.as_fd()))?;
     let vmm = vmm_builder.build()?;
 
     let handle = vmm.handle()?;
@@ -267,8 +263,10 @@ fn run(config: VmConfig) -> Result<()> {
 
     std::thread::spawn(move || command_loop(handle));
 
-    vmm.run();
-    Ok(())
+    match vmm.run_and_exit() {
+        Ok(never) => match never {},
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The VMM operations the parent can request.
@@ -333,7 +331,7 @@ const INIT_MOUNT_POINTS: [&str; 4] = ["dev", "proc", "sys", "newroot"];
 /// Add the directories the guest init expects on the initial root.
 fn add_mount_points(overlay: &mut FsOverlay<'_>) -> Result<()> {
     for dir in INIT_MOUNT_POINTS {
-        overlay.add_dir(dir, 0o040_755)?;
+        overlay.add_dir(dir.as_bytes(), 0o040_755)?;
     }
     Ok(())
 }
@@ -352,11 +350,11 @@ fn apply_init<'a>(
     payload: &mut Payload,
     vsock: &mut VsockDevice,
     guest_config: &'a [u8],
-    socket: &str,
+    socket: &Path,
 ) -> Result<()> {
     vsock.add_unix_port(krun_init_common::control::DEFAULT_VSOCK_PORT, socket, true);
-    overlay.add_file(INIT_PATH, crate::AGENT_BINARY, 0o755, true)?;
-    overlay.add_file("/.krun_config.json", guest_config, 0o644, true)?;
+    overlay.add_file(INIT_PATH.as_bytes(), crate::AGENT_BINARY, 0o755, true)?;
+    overlay.add_file(b"/.krun_config.json", guest_config, 0o644, true)?;
     payload.append_cmdline(KERNEL_INIT_ARG);
     #[cfg(windows)]
     payload.append_cmdline("loglevel=8");
@@ -464,12 +462,6 @@ fn status_line(line: &str) -> String {
     text
 }
 
-/// Return a path as UTF-8.
-fn path_str(path: &std::path::Path) -> crate::config::Result<&str> {
-    path.to_str()
-        .ok_or_else(|| crate::config::ConfigError::NonUtf8Path(path.to_owned()))
-}
-
 /// Build the guest network address from a process id and a nonce.
 ///
 /// The first three bytes stay fixed. The local bit in the first byte is
@@ -532,18 +524,14 @@ mod tests {
     }
 
     #[test]
-    fn overlay_declares_the_init_mount_points()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn overlay_accepts_the_init_mount_points() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
         let mut overlay = FsOverlay::new();
         add_mount_points(&mut overlay)?;
-
-        let names: Vec<String> = overlay
-            .into_entries()
-            .into_iter()
-            .map(|entry| entry.name.to_string_lossy().into_owned())
-            .collect();
-
-        assert_eq!(names, INIT_MOUNT_POINTS);
+        for directory in INIT_MOUNT_POINTS {
+            let probe = format!("{directory}/probe");
+            overlay.add_file(probe.as_bytes(), b"", 0o644, false)?;
+        }
         Ok(())
     }
 

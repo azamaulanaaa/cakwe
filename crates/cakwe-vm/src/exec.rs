@@ -141,10 +141,10 @@ impl ExecRequest {
     /// Convert to the wire exec spec of the guest control protocol.
     pub(crate) fn to_spec(&self) -> krun_init_common::control::ExecSpec {
         krun_init_common::control::ExecSpec {
-            program: self.program.clone(),
+            program: self.program.as_bytes().to_vec(),
             args: self.args.clone(),
             env: self.env.clone(),
-            cwd: self.cwd.clone(),
+            cwd: self.cwd.as_ref().map(|dir| dir.as_bytes().to_vec()),
             uid: self.uid,
             gid: self.gid,
             additional_gids: self.additional_gids.clone(),

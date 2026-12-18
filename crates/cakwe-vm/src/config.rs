@@ -194,9 +194,7 @@ impl VmConfig {
         // Windows paths instead of failing, so reject them here where
         // the caller can still pick a shorter socket path.
         if let Control::UnixSocket(path) = &self.control
-            && path
-                .to_str()
-                .is_some_and(|path| path.len() > MAX_SOCKET_PATH_BYTES)
+            && path.as_os_str().as_encoded_bytes().len() > MAX_SOCKET_PATH_BYTES
         {
             return Err(ConfigError::InvalidControlPath(path.clone()));
         }
@@ -766,6 +764,18 @@ mod tests {
         assert!(
             matches!(result, Err(ConfigError::InvalidControlPath(_))),
             "a 108+ byte socket path must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_non_utf8_overlong_control_socket_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&[0xff; 108]));
+        let result = VmBuilder::new().build("/missing/job.qcow2", Control::unix_socket(path));
+        assert!(
+            matches!(result, Err(ConfigError::InvalidControlPath(_))),
+            "a non-UTF8 overlong socket path must be rejected"
         );
     }
 

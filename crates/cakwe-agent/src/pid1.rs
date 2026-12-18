@@ -5,7 +5,7 @@
 //! The worker supplies this binary as the init program. The worker
 //! sets `init=/init.krun` at boot.
 //!
-//! This module is the one place in this crate with unsafe code.
+//! This module and the control server contain unsafe code.
 //! The crate lint set denies unsafe code. The inner attribute
 //! below turns that deny off for this file only. Audit scope:
 //! the stdio constructor, the environment application, the
@@ -36,9 +36,8 @@ use std::ffi::{CString, c_char};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
-use krun_init_common::server::Server;
-
 use crate::mounts;
+use crate::server::Server;
 
 /// Ensure that stdin, stdout, and stderr are open.
 ///

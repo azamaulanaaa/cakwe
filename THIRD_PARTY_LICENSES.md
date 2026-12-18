@@ -73,13 +73,27 @@ builds embed none.
 
 ## libkrun control protocol
 
-The `krun-init-common` library provides the guest control
-protocol: the host client, the guest server, and the protocol
-types. `cakwe-vm` uses the host client and the default vsock
-port. `cakwe-agent` uses the guest server as the guest init. It
-is licensed under **Apache-2.0**. The source is in the libkrun
-repository. The pinned revision is in `crates/cakwe-vm/Cargo.toml`
-and `crates/cakwe-agent/Cargo.toml`.
+`cakwe-agent` and `cakwe-vm` use a vendored copy of the
+`krun-init-common` crate. The copy lives in
+`third-party/krun-init-common/`. The copy holds the guest control
+protocol types, the host client, and the init schema types.
+`cakwe-vm` uses the protocol types and the default vsock port.
+`cakwe-agent` tests use the host client. The vendored copy
+removes the upstream `ffi` feature. The vendored copy keeps the
+`control` module on every platform. Upstream gates the module to
+Unix hosts at the pinned revision. The guest server does not
+come from the library. `cakwe-agent` contains a vendored,
+adapted copy of the guest server from libkrun
+`init/init-binary/src/server.rs`. The vendored server copy drops
+the upstream rlimit support. The vendored server copy adds
+safety comments for the unsafe code. The vendored server copy
+returns an error for a poisoned writer lock. The vendored crate
+and the vendored server are licensed under **Apache-2.0**. The
+pinned revision is `dce1c383b05b3a8df39b7ae2e5dc19143738bdf1`.
+The revision matches the libkrun git dependency in
+`crates/cakwe-vm/Cargo.toml`. Read
+`third-party/krun-init-common/VENDORED.md` for the sync
+procedure.
 
 A release that ships `cakwe-vm`, `cakwe-core`, the `cakwe` CLI, or a
 guest disk with the agent must include the Apache-2.0 license text

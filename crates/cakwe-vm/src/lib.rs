@@ -173,5 +173,5 @@ pub use vm::{
     CaptureOptions, ExecCapture, GuestExit, GuestProcess, Signaler, Vm, WaitOptions,
     exec_capture_with, exec_capture_with_output, run,
 };
-pub use vm::{Result, VmError, WorkerError};
+pub use vm::{KrunError, Result, VmError, WorkerError};
 pub use worker::{is_worker, worker_main};

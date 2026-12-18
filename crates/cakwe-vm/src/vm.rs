@@ -64,6 +64,36 @@ impl VmError {
     }
 }
 
+/// An error from libkrun.
+///
+/// The group keeps one stable code (`vm.krun`) for every libkrun
+/// failure. Callers match this group first. Callers match the
+/// detail variant second.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum KrunError {
+    /// The payload load failed.
+    #[error(transparent)]
+    Payload(#[from] krun::PayloadError),
+    /// The VM configuration failed.
+    #[error(transparent)]
+    Configuration(#[from] krun::ConfigurationError),
+    /// The VM start failed.
+    #[error(transparent)]
+    Start(#[from] krun::StartError),
+    /// The VM control call failed.
+    #[error(transparent)]
+    VmControl(#[from] krun::VmControlError),
+}
+
+impl KrunError {
+    /// Return the stable code for the libkrun error group.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        "vm.krun"
+    }
+}
+
 /// An error from the worker lifecycle.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -114,7 +144,7 @@ pub enum WorkerError {
     WorkerExit(ExitStatus),
     /// The libkrun VM failed.
     #[error("libkrun returned an error: {0}")]
-    Krun(#[from] krun::VmmError),
+    Krun(#[from] KrunError),
     /// The guest control channel failed.
     #[error("the guest control channel returned an error: {0}")]
     Control(#[from] crate::client::ControlError),
@@ -149,7 +179,7 @@ impl WorkerError {
             Self::WorkerExitedBeforeStart(_) => "vm.worker_exited_before_start",
             Self::StartupTimeout(_) => "vm.startup_timeout",
             Self::WorkerExit(_) => "vm.worker_exit",
-            Self::Krun(_) => "vm.krun",
+            Self::Krun(error) => error.code(),
             Self::Control(_) => "vm.control",
             Self::InvalidState { .. } => "vm.invalid_state",
             Self::Io(_) => "vm.io",
@@ -175,6 +205,30 @@ impl WorkerError {
 impl From<crate::client::ControlError> for VmError {
     fn from(error: crate::client::ControlError) -> Self {
         Self::Worker(WorkerError::Control(error))
+    }
+}
+
+impl From<krun::PayloadError> for WorkerError {
+    fn from(error: krun::PayloadError) -> Self {
+        Self::Krun(KrunError::Payload(error))
+    }
+}
+
+impl From<krun::ConfigurationError> for WorkerError {
+    fn from(error: krun::ConfigurationError) -> Self {
+        Self::Krun(KrunError::Configuration(error))
+    }
+}
+
+impl From<krun::StartError> for WorkerError {
+    fn from(error: krun::StartError) -> Self {
+        Self::Krun(KrunError::Start(error))
+    }
+}
+
+impl From<krun::VmControlError> for WorkerError {
+    fn from(error: krun::VmControlError) -> Self {
+        Self::Krun(KrunError::VmControl(error))
     }
 }
 
@@ -1891,7 +1945,7 @@ mod error_tests {
     use std::process::{Command, ExitStatus, Stdio};
     use std::time::Duration;
 
-    use super::{VmError, WorkerError, ensure_live, ensure_state};
+    use super::{KrunError, VmError, WorkerError, ensure_live, ensure_state};
     use crate::config::ConfigError;
     use crate::network_proxy::NetworkProxyError;
     use crate::state::VmState;
@@ -1928,15 +1982,22 @@ mod error_tests {
         receiver.recv().err().ok_or("the recv must fail".into())
     }
 
-    fn krun_error() -> Result<krun::VmmError, Box<dyn std::error::Error>> {
+    fn krun_error() -> Result<krun::PayloadError, Box<dyn std::error::Error>> {
         krun::Payload::load_external(
-            "/missing/kernel",
+            std::path::Path::new("/missing/kernel"),
             krun::KernelFormat::Raw,
-            Some("/missing/initrd"),
+            Some(std::path::Path::new("/missing/initrd")),
             "",
         )
         .err()
         .ok_or("the payload load must fail".into())
+    }
+
+    fn configuration_error() -> Result<krun::ConfigurationError, Box<dyn std::error::Error>> {
+        krun::VmmBuilder::new()
+            .build()
+            .err()
+            .ok_or("the VMM build must fail".into())
     }
 
     fn control_error() -> Result<crate::ControllerError, Box<dyn std::error::Error>> {
@@ -1963,7 +2024,7 @@ mod error_tests {
             WorkerError::WorkerExitedBeforeStart(exited_status()?),
             WorkerError::StartupTimeout(Duration::from_secs(1)),
             WorkerError::WorkerExit(exited_status()?),
-            WorkerError::Krun(krun_error()?),
+            WorkerError::Krun(KrunError::Payload(krun_error()?)),
             WorkerError::Control(control_error()?),
             WorkerError::InvalidState {
                 expected: "running",
@@ -2005,6 +2066,37 @@ mod error_tests {
                 "the message must contain no trailing period: {message}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn krun_error_details_keep_the_group_code() -> Result<(), Box<dyn std::error::Error>> {
+        let payload = WorkerError::Krun(KrunError::Payload(krun_error()?));
+        let configuration = WorkerError::Krun(KrunError::Configuration(configuration_error()?));
+        assert_eq!(payload.code(), "vm.krun");
+        assert_eq!(configuration.code(), "vm.krun");
+        assert!(
+            payload
+                .to_string()
+                .starts_with("libkrun returned an error: "),
+            "the payload message must state the libkrun prefix: {payload}"
+        );
+        assert!(
+            configuration
+                .to_string()
+                .starts_with("libkrun returned an error: "),
+            "the configuration message must state the libkrun prefix: {configuration}"
+        );
+        let configuration_message = configuration.to_string();
+        assert!(
+            !configuration_message.contains(';'),
+            "the configuration message must contain no semicolon: {configuration_message}"
+        );
+        assert!(
+            !configuration_message.ends_with('.'),
+            "the configuration message must contain no trailing period: {configuration_message}"
+        );
+        assert_eq!(KrunError::Payload(krun_error()?).code(), "vm.krun");
         Ok(())
     }
 

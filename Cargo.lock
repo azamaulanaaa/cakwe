@@ -388,6 +388,7 @@ dependencies = [
 name = "cakwe-vm"
 version = "0.1.0"
 dependencies = [
+ "env_logger",
  "krun-init-common",
  "libc",
  "libkrun",
@@ -794,9 +795,9 @@ dependencies = [
 
 [[package]]
 name = "env_logger"
-version = "0.11.12"
+version = "0.11.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82bdfc6e01c305a3ea46ed815b06ac0b379d7c5eac588fa4464048d731c4dcdf"
+checksum = "75847ee931171ade8f5ed56a733d210d192a925283b9f32a7cff9d50cd82fe47"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1417,9 +1418,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jiff"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -1431,18 +1432,18 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
  "jiff-core",
  "proc-macro2",
@@ -1538,7 +1539,7 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 [[package]]
 name = "krun-arch"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "acpi_tables",
  "krun-arch-gen",
@@ -1559,12 +1560,12 @@ dependencies = [
 [[package]]
 name = "krun-arch-gen"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 
 [[package]]
 name = "krun-cpuid"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -1574,7 +1575,7 @@ dependencies = [
 [[package]]
 name = "krun-devices"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "bitflags 1.3.2",
  "caps",
@@ -1603,7 +1604,7 @@ dependencies = [
 [[package]]
 name = "krun-hvf"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "crossbeam-channel",
  "krun-arch",
@@ -1614,7 +1615,6 @@ dependencies = [
 [[package]]
 name = "krun-init-common"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
 dependencies = [
  "bincode",
  "libc",
@@ -1624,7 +1624,7 @@ dependencies = [
 [[package]]
 name = "krun-kernel"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "krun-utils",
  "vm-memory",
@@ -1633,7 +1633,7 @@ dependencies = [
 [[package]]
 name = "krun-polly"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "krun-utils",
  "libc",
@@ -1642,7 +1642,7 @@ dependencies = [
 [[package]]
 name = "krun-smbios"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "vm-memory",
 ]
@@ -1650,7 +1650,7 @@ dependencies = [
 [[package]]
 name = "krun-utils"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "bitflags 1.3.2",
  "crossbeam-channel",
@@ -1665,7 +1665,7 @@ dependencies = [
 [[package]]
 name = "krun-whp"
 version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "log",
  "windows-sys 0.61.2",
@@ -1719,12 +1719,11 @@ dependencies = [
 [[package]]
 name = "libkrun"
 version = "2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=bf41255c22ae7be2d420354a07d5e8fd549632ef#bf41255c22ae7be2d420354a07d5e8fd549632ef"
+source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
 dependencies = [
  "bitflags 2.13.2",
  "bzip2",
  "crossbeam-channel",
- "env_logger",
  "flate2",
  "krun-arch",
  "krun-arch-gen",
