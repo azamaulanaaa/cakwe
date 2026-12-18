@@ -1,3 +1,3 @@
-/target
-/cakwe-out-libkrunfw/
-/cakwe-out/
+target/
+tools/clang-rs/target/
+tools/libkrunfw-rs/target/
