@@ -2,8 +2,8 @@
 
 This directory holds a vendored copy of the `krun-init-common` crate.
 
-The source is `init/common` in the libkrun repository. The pinned
-revision is `dce1c383b05b3a8df39b7ae2e5dc19143738bdf1`. The crate is
+The source is `init/common` in the libkrun 2.0.0 release. The release
+commit is `35010041be248e17d662730b1869d249151918e2`. The crate is
 licensed under Apache-2.0. Each source file keeps the upstream SPDX
 header.
 
@@ -19,7 +19,7 @@ drops the FFI re-export in `src/lib.rs`. The removal drops the
 FFI export attribute in `src/init_schema.rs`.
 
 This copy keeps the `control` module on every platform. Upstream
-gates the module with `#[cfg(unix)]` at the pinned revision. The
+gates the module with `#[cfg(unix)]` in the 2.0.0 release. The
 module holds plain protocol types. The module uses no platform
 calls. The `cakwe-vm` client speaks the protocol on Windows hosts
 through WinSock AF_UNIX sockets. A Unix-only gate breaks the
@@ -31,17 +31,18 @@ this directory. The cakwe workspace lints do not apply here.
 
 ## Sync procedure
 
-1. Copy `init/common` from the new libkrun revision over this
+1. Copy `init/common` from the new libkrun release over this
    directory.
 2. Remove the `ffi` feature from `Cargo.toml`. Remove the `ffier`
    dependency. Remove the `ffi` re-export from `src/lib.rs`.
    Remove every `ffier` export attribute from the sources.
 3. Remove `#[cfg(unix)]` from `pub mod control` in `src/lib.rs`.
-4. Update the revision string in `src/lib.rs`. Update the revision
-   string in this file. Update the revision string in
-   `THIRD_PARTY_LICENSES.md`. Update the revision string in
-   `crates/cakwe-agent/src/server.rs`. Move the libkrun git
-   revision in `crates/cakwe-vm/Cargo.toml` to the same revision.
+4. Update the version in `Cargo.toml`. Update the release commit string
+   in `src/lib.rs`. Update the release commit string in this file.
+   Update the release commit string in `THIRD_PARTY_LICENSES.md`.
+   Update the release commit string in
+   `crates/cakwe-agent/src/server.rs`. Move the `libkrun` version in
+   `crates/cakwe-vm/Cargo.toml` to the same release.
 5. Run the tests of this crate:
    `cargo test --manifest-path third-party/krun-init-common/Cargo.toml`.
    The cakwe workspace excludes this crate. Workspace test runs

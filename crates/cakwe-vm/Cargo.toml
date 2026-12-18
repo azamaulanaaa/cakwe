@@ -29,7 +29,7 @@ unreachable = "deny"
 dbg_macro = "deny"
 
 [dependencies]
-libkrun = { git = "https://github.com/libkrun/libkrun", rev = "dce1c383b05b3a8df39b7ae2e5dc19143738bdf1", features = ["blk", "net"] }
+libkrun = { version = "2.0.0", features = ["blk", "net"] }
 krun-init-common = { path = "../../third-party/krun-init-common", default-features = false }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

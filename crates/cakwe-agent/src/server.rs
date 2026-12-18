@@ -11,7 +11,7 @@
 //! the process is gone.
 //!
 //! This file adapts `init/init-binary/src/server.rs` from libkrun at
-//! revision `dce1c383b05b3a8df39b7ae2e5dc19143738bdf1`. The adaptation drops
+//! revision `35010041be248e17d662730b1869d249151918e2`. The adaptation drops
 //! the upstream rlimit support. The adaptation adds safety comments. The
 //! adaptation returns an error for a poisoned writer lock.
 //!

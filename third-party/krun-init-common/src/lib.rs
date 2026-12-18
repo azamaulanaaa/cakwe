@@ -7,7 +7,7 @@
 //! together, so the wire format in [`control`] may change at any time.
 //!
 //! This copy is vendored in cakwe. The source is libkrun `init/common` at
-//! revision `dce1c383b05b3a8df39b7ae2e5dc19143738bdf1`. This copy removes
+//! revision `35010041be248e17d662730b1869d249151918e2`. This copy removes
 //! the `ffi` feature. This copy keeps the `control` module on every
 //! platform. Upstream gates `control` to Unix hosts. The module holds
 //! plain protocol types only. Read `VENDORED.md` for the sync procedure.

@@ -1539,8 +1539,9 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "krun-arch"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "028730913096264831c20da918eef6c5bee1ca1c15165c003874990b63b5051d"
 dependencies = [
  "acpi_tables",
  "krun-arch-gen",
@@ -1560,13 +1561,15 @@ dependencies = [
 
 [[package]]
 name = "krun-arch-gen"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3e570c09b08b9c52f6664aecbb632c18357a1ed135c3c930fdd566e49d7bbc9"
 
 [[package]]
 name = "krun-cpuid"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a11be817890d3ee9d55d8075bd47c7a764579e1082f4ae52d28cb560962d9a8"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -1575,8 +1578,9 @@ dependencies = [
 
 [[package]]
 name = "krun-devices"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f0bcd02aa52868f8ce9869aab519ff0e266c41fa98fde65cf1c2d7cbf96e12b"
 dependencies = [
  "bitflags 1.3.2",
  "caps",
@@ -1604,8 +1608,9 @@ dependencies = [
 
 [[package]]
 name = "krun-hvf"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dffe298fa3578bee640908543f0562aab0d999b487cea8f2d8a97c80d7e9c92"
 dependencies = [
  "crossbeam-channel",
  "krun-arch",
@@ -1615,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "krun-init-common"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "bincode",
  "libc",
@@ -1624,8 +1629,9 @@ dependencies = [
 
 [[package]]
 name = "krun-kernel"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3f1a9e3c2a81bec9fe56900f4c04c35403c9d3a62e56379bbc7556355cfa23a"
 dependencies = [
  "krun-utils",
  "vm-memory",
@@ -1633,8 +1639,9 @@ dependencies = [
 
 [[package]]
 name = "krun-polly"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2942e92a9b3c03066a35c6f336e092f16c7a5f692fd7acfc80f7f7c5125c09c1"
 dependencies = [
  "krun-utils",
  "libc",
@@ -1642,16 +1649,18 @@ dependencies = [
 
 [[package]]
 name = "krun-smbios"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ffa053e4332693b26d75e514b44005710101510a300888a23cb6a7feca0960f"
 dependencies = [
  "vm-memory",
 ]
 
 [[package]]
 name = "krun-utils"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45769f18126374dd87cdf44d58671137ac633fe2decd10ebc70079ffd249d2e"
 dependencies = [
  "bitflags 1.3.2",
  "crossbeam-channel",
@@ -1665,8 +1674,9 @@ dependencies = [
 
 [[package]]
 name = "krun-whp"
-version = "0.1.0-2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "0.1.0-2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d64c173e2db690b9caf0f19ba29f828108852c134356a218c996666f943b96f7"
 dependencies = [
  "log",
  "windows-sys 0.61.2",
@@ -1719,8 +1729,9 @@ dependencies = [
 
 [[package]]
 name = "libkrun"
-version = "2.0.0-dev"
-source = "git+https://github.com/libkrun/libkrun?rev=dce1c383b05b3a8df39b7ae2e5dc19143738bdf1#dce1c383b05b3a8df39b7ae2e5dc19143738bdf1"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72611543e73f67133e26535633d7468d988271ee3b740cacc3fc0b2ca2618a7e"
 dependencies = [
  "bitflags 2.13.2",
  "bzip2",

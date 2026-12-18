@@ -65,15 +65,12 @@ skip = []
 skip-tree = []
 
 [sources]
-# All dependencies must come from crates.io, the git repositories pinned
-# below, or the vendored path crate in third-party/krun-init-common. The
-# workspace embeds libkrun from git.
+# All dependencies must come from crates.io or the vendored path crate in
+# third-party/krun-init-common. The workspace uses no git dependency.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = [
-    "https://github.com/libkrun/libkrun",
-]
+allow-git = []
 
 [sources.allow-org]
 github = []
