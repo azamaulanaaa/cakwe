@@ -6,7 +6,7 @@
 # The flow mirrors the README build flow. Bootstrap installs curl, git,
 # and ca-certificates with apt, then installs mise. mise install
 # provides the toolchain. The package-lists step checks each crate
-# package. The publish-dry-run step runs `cargo publish --dry-run` in
+# package. The publish-dry-run step runs `cargo publish --locked --dry-run` in
 # publish order with a temporary workspace patch so unpublished
 # dependencies resolve locally.
 #
@@ -95,7 +95,7 @@ steps:
         cakwe
       do
         echo "package list: $crate"
-        cargo package --list --allow-dirty -p "$crate" >/dev/null
+        cargo package --locked --list --allow-dirty -p "$crate" >/dev/null
       done
     timeout: "600s"
     volumes:
@@ -134,7 +134,7 @@ steps:
         cakwe
       do
         echo "publish dry-run: $crate"
-        cargo publish --dry-run --allow-dirty --config /tmp/crates-patch.toml -p "$crate"
+        cargo publish --locked --dry-run --allow-dirty --config /tmp/crates-patch.toml -p "$crate"
       done
     timeout: "7200s"
     volumes:

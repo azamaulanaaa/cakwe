@@ -93,7 +93,7 @@ steps:
   - name: clippy
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
-    run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+    run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     timeout: "3600s"
     volumes:
       - name: mise-cache
@@ -114,7 +114,7 @@ steps:
   - name: test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
-    run: cargo test --workspace --all-features
+    run: cargo test --locked --workspace --all-features
     timeout: "3600s"
     volumes:
       - name: mise-cache
@@ -134,11 +134,11 @@ steps:
       CARGO_TARGET_DIR: "/cargo-cache"
     run: |
       set -eu
-      cargo check -p cakwe-protocol --no-default-features
-      cargo check -p cakwe-protocol --no-default-features --features client
-      cargo check -p cakwe-protocol --no-default-features --features server
-      cargo check -p cakwe-protocol --no-default-features --features client,server
-      cargo check --workspace
+      cargo check --locked -p cakwe-protocol --no-default-features
+      cargo check --locked -p cakwe-protocol --no-default-features --features client
+      cargo check --locked -p cakwe-protocol --no-default-features --features server
+      cargo check --locked -p cakwe-protocol --no-default-features --features client,server
+      cargo check --locked --workspace
     timeout: "3600s"
     volumes:
       - name: mise-cache
@@ -156,7 +156,7 @@ steps:
   - name: protocol-default-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
-    run: cargo test -p cakwe-protocol
+    run: cargo test --locked -p cakwe-protocol
     timeout: "3600s"
     volumes:
       - name: mise-cache
@@ -174,7 +174,7 @@ steps:
   - name: protocol-client-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
-    run: cargo test -p cakwe-protocol --no-default-features --features client
+    run: cargo test --locked -p cakwe-protocol --no-default-features --features client
     timeout: "3600s"
     volumes:
       - name: mise-cache
@@ -192,7 +192,7 @@ steps:
   - name: protocol-server-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
-    run: cargo test -p cakwe-protocol --no-default-features --features server
+    run: cargo test --locked -p cakwe-protocol --no-default-features --features server
     timeout: "3600s"
     volumes:
       - name: mise-cache
@@ -212,7 +212,7 @@ steps:
   - name: driver-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
-    run: cargo test -p cakwe-libkrunfw --all-features
+    run: cargo test --locked -p cakwe-libkrunfw --all-features
     timeout: "3600s"
     volumes:
       - name: mise-cache
@@ -222,7 +222,7 @@ steps:
         path: /cargo-cache
         size: 20GiB
   - name: deny
-    run: cargo deny check
+    run: cargo deny --locked check
     timeout: "900s"
     volumes:
       - name: mise-cache
