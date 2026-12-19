@@ -20,8 +20,9 @@
 # and gvproxy payloads and is reused between runs. The cargo cache
 # volume mounts fresh, so each release rebuilds cargo artifacts from
 # clean state. The output volume mounts fresh at the build step and
-# holds the binary after a pass. Export it with:
-#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out ./cakwe-out
+# holds the binary for the target after a pass. Export it under the Cargo
+# target layout, target/<triple>/release:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out ./target/<triple>/release
 version: "1"
 image: debian:13-slim
 cwd: /work
@@ -142,10 +143,10 @@ steps:
       target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
       case "$target" in
         *-pc-windows-gnu)
-          cp "/cargo-cache/$target/release/cakwe.exe" "/out/cakwe-$target.exe"
+          cp "/cargo-cache/$target/release/cakwe.exe" "/out/cakwe.exe"
           ;;
         *)
-          cp "/cargo-cache/$target/release/cakwe" "/out/cakwe-$target"
+          cp "/cargo-cache/$target/release/cakwe" "/out/cakwe"
           ;;
       esac
     volumes:
@@ -168,8 +169,8 @@ steps:
     run: |
       target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
       case "$target" in
-        *-pc-windows-gnu) artifact="/out/cakwe-$target.exe" ;;
-        *) artifact="/out/cakwe-$target" ;;
+        *-pc-windows-gnu) artifact="/out/cakwe.exe" ;;
+        *) artifact="/out/cakwe" ;;
       esac
       sha256sum "$artifact"
     volumes:

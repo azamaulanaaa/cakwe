@@ -13,10 +13,11 @@
 # builds one static cakwe-agent binary for that target.
 #
 # The output volume mounts fresh at the build step, so each run holds only
-# the uncompressed binary for TARGET_PLATFORM: /out/cakwe-agent-<target>.
+# the uncompressed binary for TARGET_PLATFORM: /out/cakwe-agent.
 # The build does not compress the binary and does not write into the
-# repository. Do not commit the output. Export it with:
-#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-agent ./cakwe-out-agent
+# repository. Do not commit the output. Export it to the Cargo target
+# layout, target/<triple>/release:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-agent ./target/<triple>/release
 # The exported binary can supply CAKWE_AGENT_BIN for a build that does not
 # compile the agent.
 version: "1"
@@ -96,7 +97,7 @@ steps:
       esac
       rustup target add "$target"
       cargo build --locked --release -p cakwe-agent --target "$target"
-      cp "/cargo-cache/$target/release/cakwe-agent" "/out/cakwe-agent-$target"
+      cp "/cargo-cache/$target/release/cakwe-agent" "/out/cakwe-agent"
     timeout: "1800s"
     volumes:
       - name: mise-cache
@@ -116,7 +117,7 @@ steps:
         path: /out
         size: 128MiB
   - name: report-hash
-    run: sha256sum /out/cakwe-agent-*
+    run: sha256sum /out/cakwe-agent
     volumes:
       - name: cakwe-out-agent
         path: /out

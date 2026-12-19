@@ -20,8 +20,10 @@
 # volume holds cargo build artifacts between runs. The output volume
 # mounts fresh at the build step, so each run holds only the library
 # for TARGET_PLATFORM: libkrunfw.so.6.0.0 for x86_64 and
-# libkrunfw-aarch64-linux.so.6.0.0 for aarch64. Export it with:
-#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-libkrunfw ./cakwe-out-libkrunfw
+# libkrunfw-aarch64-linux.so.6.0.0 for aarch64. Export it into the
+# build.rs output layout, target/libkrunfw/out for x86_64 or
+# target/libkrunfw/out-linux-aarch64 for aarch64:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-libkrunfw ./target/libkrunfw/out
 version: "1"
 image: debian:13-slim
 cwd: /work
