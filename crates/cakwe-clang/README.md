@@ -55,7 +55,7 @@ Rules:
 - Relative paths resolve against the specification directory.
 - A download dependency verifies the SHA-256 of the downloaded file.
 - A git dependency clones the tree and checks out the pinned commit.
-- `build.stamp` defaults to false. A build without a stamp is always dirty and recompiles and relinks on every run. Set `stamp = true` to write `.clang-rs-stamp` in the output directory and reuse the output while the spec and source contents match.
+- `build.stamp` defaults to false. A build without a stamp is always dirty and recompiles and relinks on every run. Set `stamp = true` to write `.clang-rs-stamp` in the output directory and reuse the output while the specification values and source contents match.
 
 ## Usage
 

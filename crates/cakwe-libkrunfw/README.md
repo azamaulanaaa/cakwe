@@ -19,7 +19,7 @@ The toolkit owns the clang builder, the linker builder, the downloader
 builder, and the TOML build specification runner.
 This driver is one consumer of the toolkit. It adds the kernel stage,
 the kernel bundler, the ABI wrapper, and the `.config` editor.
-Only Kbuild (`make`, `gcc`, `/bin/sh`, `bc`, `bison`, `flex`, `perl`),
+Only Kbuild (`make`, `/bin/sh`, `bc`, `bison`, `flex`, `perl`),
 `git`, and `tar` remain external beside the LLVM tools.
 Source downloads run in process through `ureq`.
 The kernel stage needs eight LLVM tools: `clang`, `ld.lld`,
@@ -29,8 +29,9 @@ Clang links the ABI wrapper.
 A versioned name such as `clang-19` or `ld.lld-19` works when the
 unprefixed name is absent.
 On Debian, the apt packages `clang`, `lld`, and `llvm` provide the tools.
-The aarch64 library link also needs `gcc-aarch64-linux-gnu`.
-That package provides the GCC runtime objects that clang passes to LLD with `-B`.
+The aarch64 library link also needs the GCC runtime objects, from
+`gcc-aarch64-linux-gnu` on Debian or `conda:gcc_linux-aarch64` in `mise.toml`.
+They provide the objects that clang passes to LLD with `-B`.
 
 ## Files
 
@@ -126,12 +127,12 @@ args = []
 ```
 
 `driver.out` is the default output directory name under the cache.
-`driver.status` is `tested`, `experimental`, or `blocked`.
+`driver.status` is `tested`, `experimental`, `blocked`, or `unsupported`.
 `kernel.enable` and `kernel.disable` hold symbol names without the
 `CONFIG_` prefix.
 `HEADERS_INSTALL` is in `disable` for every target.
-The verify step uses the disable list.
-A disabled symbol must be absent from `auto.conf`.
+The verify step checks the full change list.
+A disabled symbol must be absent from `auto.conf`, and an enabled symbol must be present.
 After configuration the driver applies the full disable list again.
 The old code reapplied only the arch quirks at this point.
 The x86_64 kernel image hash is unchanged by the wider apply.
@@ -157,13 +158,13 @@ No stamp hashes the `[expected]` section.
 Filling the section changes no stamp.
 Filling the section triggers no rebuild.
 
-The section is a drift alarm only.
-A hash mismatch prints a warning.
-The build still succeeds.
+A hash mismatch prints a warning and fails the build with `ChecksumMismatch`,
+so a kernel that escaped the pin is not embedded.
 The warning states the toolchain state.
-A changed toolchain version points to a benign upgrade.
+A changed toolchain version points to a benign upgrade candidate.
 An unchanged toolchain with a drifted hash means a tool, source, or
 config input changed without a stamp change.
+Update the `[expected]` values after you review and accept the change.
 
 ## Output layout
 
@@ -182,7 +183,8 @@ Kbuild gets `LLVM=1`, `ARCH=<arch>`, and
 `CROSS_COMPILE=<arch>-linux-gnu-`.
 Kbuild gets `CC`, `LD`, `AR`, `NM`, `OBJCOPY`, `OBJDUMP`, `READELF`,
 and `STRIP` from the resolved LLVM tool set.
-`HOSTCC` stays plain `gcc`, so host tools stay with gcc.
+Kbuild gets `HOSTCC` from the resolved clang program too, so host tools
+build with clang.
 With `LLVM=1`, Kbuild passes `--target=<triple>` to clang itself.
 The triple follows `ARCH` in `scripts/Makefile.clang`.
 An explicit `CC=clang` needs no `--target` argument of its own.
@@ -212,8 +214,8 @@ The `.incbin` directive in `abi.c` finds `blob.bin` there.
 The `meta.h` header holds the load and entry defines.
 The link commands per target are:
 
-- `linux_amd64`: `clang -O2 -shared` with `-Wl,-soname,libkrunfw.so.6`. The native target takes no `--target` argument.
-- `linux_arm64`: `clang --target=aarch64-linux-gnu -fuse-ld=lld -B<runtime-lib-dir> -L<runtime-lib-dir> -shared` with the same soname.
+- `linux_amd64`: `clang -O2 -fvisibility=hidden -shared` with `-Wl,-soname,libkrunfw.so.6`. The native target takes no `--target` argument.
+- `linux_arm64`: `clang --target=aarch64-linux-gnu -O2 -fvisibility=hidden -fuse-ld=lld -B<runtime-lib-dir> -L<runtime-lib-dir> -shared` with the same soname.
   The runtime lib dir holds `crtbeginS.o` and the libgcc archives.
   The probe asks clang for `crtbeginS.o` first.
   The probe then searches the known install locations.
@@ -222,11 +224,11 @@ The link commands per target are:
   An explicit `--sysroot=/usr/aarch64-linux-gnu` breaks the link on Debian.
   The libc linker script under that sysroot names absolute paths.
   Debian clang finds the aarch64 headers and libraries without the sysroot.
-- `windows_amd64`: `clang --target=x86_64-w64-mingw32 -fuse-ld=lld -shared`.
+- `windows_amd64`: `clang --target=x86_64-w64-mingw32 -O2 -fvisibility=hidden -fuse-ld=lld -shared`, plus `--sysroot=/usr/x86_64-w64-mingw32` and `-B`/`-L` for the libgcc directory when present.
   The export table holds `krunfw_get_kernel` and `krunfw_get_version`.
-- `windows_arm64`: `clang --target=aarch64-w64-mingw32 -fuse-ld=lld -shared`.
+- `windows_arm64`: `clang --target=aarch64-w64-mingw32 -O2 -fvisibility=hidden -fuse-ld=lld -shared`, with the same sysroot and libgcc rules when present.
   The target stays blocked, as before.
-- `macos_arm64`: `clang -target arm64-apple-darwin -dynamiclib` on a macOS host only.
+- `macos_arm64`: `clang -O2 -fvisibility=hidden -dynamiclib` on a macOS host only. The native target takes no `--target` argument.
 
 A macOS library build needs a macOS host.
 The driver fails before any fetch on another host with
@@ -249,7 +251,8 @@ Toolkit files live under the sibling `cakwe-clang` crate.
 `src/fsutil.rs`, and `src/builder.rs` for the bundle;
 `abi.c`, `src/abi_link.rs`, `../cakwe-clang/src/linker.rs`, `src/config.rs`,
 `../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `../cakwe-clang/src/exec.rs`,
-`src/target.rs`, `../cakwe-clang/src/clang.rs`, and `src/builder.rs` for the
+`src/target.rs`, `../cakwe-clang/src/target.rs`, `../cakwe-clang/src/clang.rs`,
+and `src/builder.rs` for the
 library), plus the
 inputs that stage cannot see in its own files: the kernel config
 content, the pinned versions, the target tag, the normalized clang
@@ -267,7 +270,8 @@ A bundle change moves the bundle stamp only.
 Later stamps include earlier stamps.
 A kernel change cascades to a new bundle and library.
 A bundler-only or wrapper-only change does not recompile the kernel.
-Changes to orchestration-only files rebuild nothing.
+Changes to files outside the stage input lists, such as `src/lib.rs`,
+`src/cli.rs`, `src/main.rs`, and `src/error.rs`, rebuild nothing.
 
 The built kernel image is preserved as `kernel-image` in the output
 directory, outside the shared kernel tree that is deleted on every
@@ -279,14 +283,15 @@ The bundle cache checks that `meta.h` exists.
 The bundle cache does not hash `meta.h`.
 The libkrunfw checkout contributes only its kernel config content to
 the stamps.
-Its path, commit, and dirty state do not invalidate anything.
-The checkout pin lives in `versions.toml` at the workspace root.
+Its path and dirty state do not invalidate anything.
+The pins in `versions.toml` at the workspace root (the libkrunfw commit,
+kernel commit, and kernel SHA-256) enter the kernel stamp.
 
 The driver directory is explicit in every stamp.
 It cannot accidentally walk the repository.
 
-The driver takes an exclusive lock on `target/libkrunfw/.lock`
-around the whole build.
+The driver takes an exclusive lock on `.lock` in the cache directory
+(default `target/libkrunfw/.lock`) around the whole build.
 Two targets cannot delete each other's kernel tree.
 The kernel tarball downloads to a temporary file, is SHA-256 verified,
 then renamed.

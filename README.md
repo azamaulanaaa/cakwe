@@ -189,7 +189,7 @@ Put this file at the root of the snapshot directory to exclude paths:
 - It is read at the root and in each subdirectory the walk enters.
 - A nested file governs the subtree below its directory.
 - A deeper file wins over a shallower file.
-- It enters the guest as a regular file, at any level.
+- A regular `.cakweignore` enters the guest as a regular file at any level; a symlink named `.cakweignore` is kept as a symlink and supplies no rules.
 - Each line is one pattern.
 
 Pattern rules:
@@ -248,7 +248,7 @@ cakwe pull --platform linux/arm64 alpine:3.22   # the same reference can stay in
 
 **Where the qemu binary comes from:**
 
-The CLI selects exactly one qemu directory — the --qemu-dir option or the CAKWE_QEMU_DIR setting if set, else the directory holding the binary embedded in the CLI for the opposite architecture, else the qemu/ directory next to the executable if one exists, otherwise the directory containing the executable. Only that one directory is checked; an explicit directory that lacks the file does not fall back to the embedded copy. Within that single selected directory, resolution continues in order:
+The CLI selects one qemu directory — the --qemu-dir option or the CAKWE_QEMU_DIR setting if set, else the directory holding the binary embedded in the CLI for the opposite architecture, else the qemu/ directory next to the executable if one exists, otherwise the directory containing the executable. An explicit directory that lacks the file does not fall back to the embedded copy. With that directory selection fixed, resolution continues in order:
 
 1. qemu-<arch>-static in the selected qemu directory.
 2. The architecture-specific setting (for example CAKWE_QEMU_AARCH64_BIN).
@@ -403,11 +403,11 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 - RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
 - The standalone builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
 - Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError in cakwe-disk, Error in cakwe-config; cakwe-image has ResolveError and PullError, and cakwe-store has DigestError and StoreError). Each type's rustdoc lists its stable code strings.
-- `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.krun`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts its embedded agent payload and passes the extracted path to both builders.
+- `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.krun`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts its embedded agent payload and passes the extracted path to `CakweBuilder::agent_bin`; the manager forwards the same path to `VmBuilder::agent_bin` for each VM.
 - Debug output shows environment keys only, never values.
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.
 - with_progress returns a manager with another progress sink.
-- Outcome.steps holds one FinishedStep per step, with the result and the measured report.
+- Outcome.steps holds one FinishedStep per step, with its result and optional measured report.
 - boot is async and returns a VmSession for manual control whose methods block — run them on a blocking thread. into_async wraps it in an AsyncVmSession whose exec, stop, and delete methods each run on a blocking thread; call runs any other session method.
 
 Run cargo doc --open for the full API.
@@ -449,12 +449,12 @@ The apt package names below are Debian 13 names.
 
 ### Prerequisites: mise first
 
-- A release build compiles libkrunfw and the guest kernel from source. Install the kernel toolchain below before the first build, or the build stops with MissingTool.
-- Install the three bootstrap items first: `mise`, `curl`, and `git`. Inside debian:13-slim (running as root), the bootstrap install is:
+- A default build compiles libkrunfw and the guest kernel from source. Install the toolchain below before the first build, or the build stops because a required tool is missing.
+- Install the bootstrap items first: `curl`, `git`, `ca-certificates`, and `mise`. Inside debian:13-slim (running as root), the bootstrap install is:
 
 ```sh
 apt-get update
-apt-get install -y --no-install-recommends curl git
+apt-get install -y --no-install-recommends curl git ca-certificates
 curl -fsSL https://mise.run | sh
 ```
 
@@ -466,7 +466,7 @@ mise install
 rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 ```
 
-- `mise.toml` pins Rust 1.100 and cargo-deny. It also pins the full kernel and build toolchain from the conda backends: clang, LLD, and LLVM tools at 19.1.7, plus binutils, make, bc, bison, flex, perl, pkg-config, tar, xz, zstd, git, elfutils, openssl, and ca-certificates.
+- `mise.toml` pins Rust 1.100 and cargo-deny. It also pins the full kernel and build toolchain from the conda backends: clang, LLD, and LLVM tools at 19.1.7, plus binutils, make, bc, bison, flex, perl, pkg-config, tar, xz, zstd, git, elfutils, openssl, ca-certificates, zlib, and the aarch64 cross gcc package (`conda:gcc_linux-aarch64`).
 - `conda:llvm-tools` puts `llvm-ar` and the other `llvm-*` tools on PATH. `conda:llvmdev` does not.
 - The 19.1.7 pin matches the clang version that built the guest kernel by hand.
 - Newer majors are not tested with kernel 7.3.6 yet.
@@ -479,7 +479,7 @@ rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 - You do not install a musl target for the agent any more.
 - Or set `CAKWE_AGENT_BIN` to a static agent binary to skip the nested agent build.
 - A non-Linux root build without `CAKWE_AGENT_BIN` stops with an error that names `CAKWE_AGENT_BIN` and a Linux build host.
-- A `DOCS_RS` build embeds no agent payload.
+- A `DOCS_RS` build with no `CAKWE_LIBKRUNFW_BIN` embeds no agent payload.
 - `.cakwe/agent.yaml` builds one uncompressed static agent binary for one accepted target, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`, into a fresh `cakwe-out-agent` volume. Export the binary and pass it through `CAKWE_AGENT_BIN` when a build must skip the source build. Do not commit the output.
 - You need Rust 1.89 or newer. No system protoc, qemu-img, or mke2fs is needed.
 
@@ -510,16 +510,16 @@ cargo build --release --target x86_64-unknown-linux-gnu
 - The build compresses each embedded payload with zstd level 19. The CLI decompresses each payload into the cache when its cached file is missing or has the wrong SHA-256.
 - Override any of them locally: CAKWE_LIBKRUNFW_BIN for libkrunfw, CAKWE_QEMU_<TARGET>_BIN or CAKWE_QEMU_DIR for qemu, CAKWE_GVPROXY_BIN for gvproxy, and CAKWE_AGENT_BIN for the guest agent.
 - Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source through the cakwe-libkrunfw build dependency, the guest agent is built from source through the cakwe-agent build dependency, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
-- The CLI extracts the `cakwe-agent` payload and passes the extracted path to `CakweBuilder::agent_bin` before each manager build and before each job starts.
+- The CLI extracts the `cakwe-agent` payload and passes the extracted path to `CakweBuilder::agent_bin` when it builds a manager. Before each job starts, it ensures the embedded payloads, including the agent, are extracted and match their hashes.
 - Guest networking runs through gvproxy with DHCP in the guest. DNS is fixed public resolvers, isolated from your host resolver — host-only names will not resolve in the guest.
 
-- Without the kernel toolchain, set CAKWE_LIBKRUNFW_BIN to embed a prebuilt libkrunfw instead of building from source.
-- Accepted source-build triples are the rows in [Supported platforms](#supported-platforms); other Rust targets are rejected unless CAKWE_LIBKRUNFW_BIN is set.
-- Docs.rs builds embed no libkrunfw and no guest agent (an explicit CAKWE_LIBKRUNFW_BIN still wins for libkrunfw there).
+- Without the kernel toolchain, set `CAKWE_LIBKRUNFW_BIN` to embed a prebuilt libkrunfw instead of building from source. The guest agent still needs clang, LLD, and `llvm-ar` unless `CAKWE_AGENT_BIN` supplies a prebuilt agent.
+- Accepted source-build triples are the rows in [Supported platforms](#supported-platforms); other Rust targets are rejected unless `CAKWE_LIBKRUNFW_BIN` is set.
+- Docs.rs builds without `CAKWE_LIBKRUNFW_BIN` embed no payloads. Setting `CAKWE_LIBKRUNFW_BIN` takes the normal build path, so the build also embeds qemu-user, gvproxy, and the guest agent.
 
 ### Publishing to crates.io
 
-Every workspace crate has a versioned path dependency, so Cargo replaces
+Every workspace path dependency carries a version, so Cargo replaces
 each path with the matching crates.io version. Publish in dependency order:
 
 1. `cakwe-clang` and `cakwe-versions`: publish `cakwe-clang` with `cargo publish -p cakwe-clang` and `cakwe-versions` with `cargo publish -p cakwe-versions`.
@@ -540,8 +540,8 @@ dependency. Publish `cakwe-agent` before the root `cakwe` crate.
 
 ```sh
 cargo fmt                          # no compile/link step: plain cargo
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --workspace   # registry and KVM boot tests are #[ignore]d; run them with --ignored (needs network/KVM)
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features   # network and KVM boot tests are #[ignore]d; run them with --ignored (needs network/KVM)
 cargo deny check                  # advisories, bans, licenses, and sources with all features
 ```
 
@@ -622,7 +622,7 @@ CC_x86_64_pc_windows_gnu=$PWD/tools/clang-linkers/x86_64-w64-mingw32 \
 cargo build --release --target aarch64-apple-darwin
 ```
 
-- On the Mac, the driver links the dylib with `clang -target arm64-apple-darwin -dynamiclib`.
+- On the Mac, the driver links the dylib with `clang -O2 -fvisibility=hidden -dynamiclib`. The native target takes no `--target` argument.
 - A prebuilt dylib still works through `CAKWE_LIBKRUNFW_BIN` on the Mac.
 
 **Musl host targets:**
@@ -660,7 +660,7 @@ CC_aarch64_unknown_linux_gnu=$PWD/tools/clang-linkers/aarch64-linux-gnu \
 ## License
 
 - This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
-- The libkrunfw library and the Rust build driver are LGPL-2.1-only.
+- The libkrunfw library, the `cakwe-libkrunfw` Rust build driver, and the `cakwe-clang` build toolkit are LGPL-2.1-only.
 - The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only.
 - qemu-user is in the GPL-2.0 family:
   - The CLI embeds one qemu-user binary for the opposite architecture.
