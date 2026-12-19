@@ -4,7 +4,11 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -400,6 +404,13 @@ impl Vm {
         for directory in &config.library_dirs {
             prepend_loader_search_path(&mut command_builder, directory);
         }
+        // The worker runs in its own process group. A terminal
+        // Ctrl+C then reaches this process only. This supervisor
+        // owns the worker stop decision.
+        #[cfg(unix)]
+        command_builder.process_group(0);
+        #[cfg(windows)]
+        command_builder.creation_flags(0x0000_0200);
         let mut child = command_builder.spawn().map_err(WorkerError::WorkerSpawn)?;
 
         let Some(command) = child.stdin.take() else {

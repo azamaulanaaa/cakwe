@@ -8,6 +8,10 @@
 //! A full log pipe would stall a long-lived proxy network thread.
 
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -133,6 +137,13 @@ impl NetworkProxy {
         command
             .arg("-listen-vfkit")
             .arg(format!("unixgram://{socket_text}"));
+        // The proxy runs in its own process group. A terminal
+        // Ctrl+C then reaches the supervisor only. The supervisor
+        // owns the proxy lifetime through the drop guard.
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x0000_0200);
         let mut child = command
             .arg("-ssh-port")
             .arg(port.to_string())

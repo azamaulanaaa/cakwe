@@ -76,6 +76,9 @@ pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
 /// Return an error for a remote listen address with no token. Return an
 /// error for a listen address conflict with the client `--server` option.
 /// Return an error for two different server token values.
+/// The first interrupt only warns. The server continues. The
+/// confirming interrupt cancels each running job and stops the
+/// transport. A terminate signal confirms at once.
 /// After `server_started` is logged, the function emits one shutdown
 /// event for a transport failure. The event carries the failure text.
 /// The function returns exit code 1. The caller writes no second
@@ -105,9 +108,11 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     }
     let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     let sync_manager = cakwe.clone();
+    let job_cancels = Arc::new(JobCancels::new());
     let service = Service {
         cakwe,
         live: Arc::new(LiveMonitors::default()),
+        job_cancels: job_cancels.clone(),
         next_job_id: AtomicU64::new(1),
     };
 
@@ -121,6 +126,45 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if !auth_present {
         logging::emit_server_auth_disabled(&args.listen);
     }
+    // The signal watcher owns the warn-first stages. The first
+    // interrupt only warns. The server continues. The confirming
+    // interrupt cancels each running job and stops the transport.
+    // Each signal also feeds the save wait after the transport
+    // stops. A terminate signal counts as an interrupt pair.
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let signal_job_cancels = job_cancels.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        let mut stage = InterruptStage::new();
+        loop {
+            let kind = wait_for_shutdown_signal().await;
+            match kind {
+                ShutdownSignalKind::Interrupt => {
+                    let _sent = interrupt_tx.send(());
+                }
+                #[cfg(unix)]
+                ShutdownSignalKind::Terminate => {
+                    let _first = interrupt_tx.send(());
+                    let _second = interrupt_tx.send(());
+                }
+            }
+            match stage.on_signal(kind) {
+                InterruptAction::Warn => {
+                    tracing::warn!(
+                        "an interrupt arrived. The server continues. Press Ctrl+C again to stop it now."
+                    );
+                }
+                InterruptAction::Confirm => {
+                    signal_job_cancels.cancel_all();
+                    let _sent = shutdown_tx.send(true);
+                }
+            }
+        }
+    });
+    let shutdown_future = async move {
+        let mut shutdown_rx = shutdown_rx;
+        let _changed = shutdown_rx.wait_for(|stopped| *stopped).await;
+    };
     let result = tonic::transport::Server::builder()
         .serve_with_shutdown(
             args.listen,
@@ -131,15 +175,21 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
                     gate: Arc::new(AuthRejectionGate::default()),
                 },
             ),
-            shutdown_signal(),
+            shutdown_future,
         )
         .await;
-    // Join the pending volume syncs before the exit. `shutdown`
-    // warns about each running save. `shutdown` waits one grace
-    // period. `shutdown` cancels each save that still runs. Each
-    // failure logs at error level there. A sync failure alone does
-    // not change the server exit code.
-    let _sync_failure = sync_manager.shutdown().await;
+    // Join the pending volume syncs before the exit. The save wait
+    // counts interrupts from its own start. Drain the signals from
+    // the serve phase. The wait has no deadline. The first
+    // interrupt only warns. The second interrupt cancels the
+    // saves. Each failure logs at error level in the shutdown
+    // call. A sync failure alone does not change the server exit
+    // code.
+    while interrupt_rx.try_recv().is_ok() {}
+    let _sync_failure = sync_manager
+        .shutdown_with_interrupts(&mut interrupt_rx)
+        .await;
+    signal_task.abort();
     match result {
         Ok(()) => {
             logging::emit_server_shutdown(&args.listen, started, "ok", "", "");
@@ -197,9 +247,48 @@ pub(crate) async fn wait_for_shutdown_signal() -> ShutdownSignalKind {
     ShutdownSignalKind::Interrupt
 }
 
-/// Wait for an interrupt or a terminate signal.
-pub(crate) async fn shutdown_signal() {
-    let _kind = wait_for_shutdown_signal().await;
+/// The action for one shutdown signal in warn-first handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterruptAction {
+    /// Warn only. Active work continues.
+    Warn,
+    /// Confirm the stop. Cancel the active work.
+    Confirm,
+}
+
+/// Track shutdown signals for one phase.
+///
+/// The first interrupt warns. Each later interrupt confirms. A
+/// terminate signal confirms at once.
+pub(crate) struct InterruptStage {
+    /// The confirming signal arrived.
+    confirmed: bool,
+}
+
+impl InterruptStage {
+    /// Create a stage with no signal yet.
+    pub(crate) fn new() -> Self {
+        Self { confirmed: false }
+    }
+
+    /// Map one signal kind to its action.
+    pub(crate) fn on_signal(&mut self, kind: ShutdownSignalKind) -> InterruptAction {
+        match kind {
+            ShutdownSignalKind::Interrupt => {
+                if self.confirmed {
+                    InterruptAction::Confirm
+                } else {
+                    self.confirmed = true;
+                    InterruptAction::Warn
+                }
+            }
+            #[cfg(unix)]
+            ShutdownSignalKind::Terminate => {
+                self.confirmed = true;
+                InterruptAction::Confirm
+            }
+        }
+    }
 }
 
 /// The server bearer token check.
@@ -479,6 +568,56 @@ impl LiveMonitors {
     }
 }
 
+/// The cancel tokens of the running jobs, by server job id.
+///
+/// A job registers its token when the job stream opens. The job
+/// stream removes its entry on drop. The shutdown watcher cancels
+/// each registered token on the confirming interrupt.
+struct JobCancels {
+    /// The job cancel tokens by server job id.
+    state: Mutex<HashMap<u64, CancelToken>>,
+}
+
+impl JobCancels {
+    /// Create an empty registry.
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Lock the registry state.
+    ///
+    /// Lock poisoning is fatal. Resuming on poisoned state can
+    /// lose a job cancel token.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned job cancel registry must not drop a job token silently"
+    )]
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, CancelToken>> {
+        self.state
+            .lock()
+            .expect("job cancel registry lock poisoned")
+    }
+
+    /// Register one job cancel token.
+    fn register(&self, job_id: u64, token: CancelToken) {
+        let _previous = self.lock().insert(job_id, token);
+    }
+
+    /// Remove one job cancel token. An unknown job id changes nothing.
+    fn remove(&self, job_id: u64) {
+        self.lock().remove(&job_id);
+    }
+
+    /// Cancel each registered job token.
+    fn cancel_all(&self) {
+        for token in self.lock().values() {
+            token.cancel();
+        }
+    }
+}
+
 /// Clear one live monitor entry on drop.
 ///
 /// The guard clears only its own job entry. A normal job removes the
@@ -563,6 +702,10 @@ struct RunJobEventStream {
     job_abort: AbortHandle,
     /// The cancel token of the job task, shared with the run options.
     cancel: CancelToken,
+    /// The server job id, for the cancel registry entry.
+    job_id: u64,
+    /// The cancel token registry of the server.
+    job_cancels: Arc<JobCancels>,
     /// The done flag the supervisor sets when the job task ends.
     job_done: Arc<AtomicBool>,
     /// The job image reference for the disconnect event.
@@ -600,6 +743,7 @@ impl tokio_stream::Stream for RunJobEventStream {
 
 impl Drop for RunJobEventStream {
     fn drop(&mut self) {
+        self.job_cancels.remove(self.job_id);
         if self.finished {
             return;
         }
@@ -679,6 +823,8 @@ struct Service {
     cakwe: CoreCakwe,
     /// The live monitor registry. One entry exists per running job.
     live: Arc<LiveMonitors>,
+    /// The cancel tokens of the running jobs, by server job id.
+    job_cancels: Arc<JobCancels>,
     /// The next server job identifier for span fields.
     next_job_id: AtomicU64,
 }
@@ -1076,6 +1222,7 @@ impl CakweService for Service {
         let task_started = started;
         let progress_log_state = Arc::new(Mutex::new(logging::ProgressLogState::new()));
         let cancel = CancelToken::new();
+        self.job_cancels.register(job_id, cancel.clone());
         let job_cancel = cancel.clone();
         let job_done = Arc::new(AtomicBool::new(false));
         let job_task = tokio::spawn(
@@ -1354,6 +1501,8 @@ impl CakweService for Service {
             inner: ReceiverStream::new(receiver),
             job_abort,
             cancel,
+            job_id,
+            job_cancels: self.job_cancels.clone(),
             job_done,
             image: job_image,
             finished: false,
@@ -2095,9 +2244,10 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     use super::{
-        AUTH_REJECTED_INTERVAL, AuthRejectionGate, LiveMonitorGuard, LiveMonitors,
-        RunJobEventStream, fail, panic_detail, serve_admission_policy, server_token,
-        spawn_job_supervisor, token_matches, validate_snapshot_set,
+        AUTH_REJECTED_INTERVAL, AuthRejectionGate, InterruptAction, InterruptStage, JobCancels,
+        LiveMonitorGuard, LiveMonitors, RunJobEventStream, ShutdownSignalKind, fail, panic_detail,
+        serve_admission_policy, server_token, spawn_job_supervisor, token_matches,
+        validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -2121,6 +2271,42 @@ mod tests {
             tokio::task::yield_now().await;
         }
         true
+    }
+
+    #[test]
+    fn interrupt_stage_warns_on_the_first_interrupt_only() {
+        let mut stage = InterruptStage::new();
+        assert_eq!(
+            stage.on_signal(ShutdownSignalKind::Interrupt),
+            InterruptAction::Warn,
+            "the first interrupt must warn only"
+        );
+        assert_eq!(
+            stage.on_signal(ShutdownSignalKind::Interrupt),
+            InterruptAction::Confirm,
+            "the second interrupt must confirm"
+        );
+        assert_eq!(
+            stage.on_signal(ShutdownSignalKind::Interrupt),
+            InterruptAction::Confirm,
+            "each later interrupt must stay confirmed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_stage_confirms_at_once_on_terminate() {
+        let mut stage = InterruptStage::new();
+        assert_eq!(
+            stage.on_signal(ShutdownSignalKind::Terminate),
+            InterruptAction::Confirm,
+            "a terminate signal must confirm at once"
+        );
+        assert_eq!(
+            stage.on_signal(ShutdownSignalKind::Interrupt),
+            InterruptAction::Confirm,
+            "an interrupt after a terminate must stay confirmed"
+        );
     }
 
     #[test]
@@ -2283,6 +2469,8 @@ mod tests {
                 inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
                 job_abort: job.abort_handle(),
                 cancel: cancel.clone(),
+                job_id: 1,
+                job_cancels: Arc::new(JobCancels::new()),
                 job_done: Arc::new(AtomicBool::new(false)),
                 image: "alpine".to_owned(),
                 finished: false,
@@ -2323,6 +2511,8 @@ mod tests {
                 inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
                 job_abort: job.abort_handle(),
                 cancel: cancel.clone(),
+                job_id: 1,
+                job_cancels: Arc::new(JobCancels::new()),
                 job_done: Arc::new(AtomicBool::new(false)),
                 image: "alpine".to_owned(),
                 finished: false,

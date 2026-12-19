@@ -598,31 +598,11 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             }
         }
     });
-    // The first interrupt cancels the run cooperatively. The run
-    // stops the guest step and saves the volume changes. Each
-    // interrupt also feeds the shutdown wait after the run. The
-    // first interrupt during that wait only warns. The second
-    // interrupt cancels the saves. A terminate signal counts as an
-    // interrupt pair. The wait then cancels the saves at once.
+    // The run phase handles interrupts in the select loop below.
+    // The first interrupt only warns. The confirming interrupt
+    // cancels the run through this token. The save wait after the
+    // run gets a fresh interrupt channel.
     let cancel = CancelToken::new();
-    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let signal_cancel = cancel.clone();
-    let signal_task = tokio::spawn(async move {
-        loop {
-            match server::wait_for_shutdown_signal().await {
-                server::ShutdownSignalKind::Interrupt => {
-                    signal_cancel.cancel();
-                    let _sent = interrupt_tx.send(());
-                }
-                #[cfg(unix)]
-                server::ShutdownSignalKind::Terminate => {
-                    signal_cancel.cancel();
-                    let _first = interrupt_tx.send(());
-                    let _second = interrupt_tx.send(());
-                }
-            }
-        }
-    });
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let start_error = print_error.clone();
@@ -635,89 +615,135 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         .collect();
     let chunk_labels = labels.clone();
     let mut live_index = 0_u32;
-    let outcome_result = manager
-        .run_with(&job, {
-            let mut options = RunOptions::new();
-            options = options.cancel_token(cancel.clone());
-            options = options.on_step_start(move |started| {
-                queued_start_renderer.finish_queued();
-                let printed: Result<()> = match start_printer.lock() {
-                    Ok(mut printer) => {
-                        printer.start(started.index, &started.name);
-                        Ok(())
-                    }
-                    Err(_) => Err(Error::Io(std::io::Error::other(
-                        "the step printer lock is poisoned",
-                    ))),
-                };
-                if let Err(error) = printed {
-                    record_print_error(&start_error, error);
+    let run_options = {
+        let mut options = RunOptions::new();
+        options = options.cancel_token(cancel.clone());
+        options = options.on_step_start(move |started| {
+            queued_start_renderer.finish_queued();
+            let printed: Result<()> = match start_printer.lock() {
+                Ok(mut printer) => {
+                    printer.start(started.index, &started.name);
+                    Ok(())
                 }
-            });
-            options = options.on_step(move |finished| {
-                live_index += 1;
-                let label = live_index
-                    .checked_sub(1)
-                    .and_then(|index| labels.get(usize::try_from(index).unwrap_or(usize::MAX)))
-                    .map(String::as_str)
-                    .unwrap_or(&finished.result.program);
-                let printed = match printer.lock() {
-                    Ok(mut printer) => printer.finish(output::StepOutput {
-                        index: live_index,
-                        label,
-                        timed_out: finished.result.timed_out,
-                        code: finished.result.code,
-                        stdout: &finished.result.stdout,
-                        stderr: &finished.result.stderr,
-                        truncated: finished.result.stdout_truncated
-                            || finished.result.stderr_truncated,
-                        report: finished.report.as_ref(),
-                    }),
-                    Err(_) => Err(Error::Io(std::io::Error::other(
-                        "the step printer lock is poisoned",
-                    ))),
-                };
-                if let Err(error) = printed {
-                    record_print_error(&callback_error, error);
-                }
-            });
-            options = options.on_output(move |chunk| {
-                let label = match chunk.index.checked_sub(1).and_then(|index| {
+                Err(_) => Err(Error::Io(std::io::Error::other(
+                    "the step printer lock is poisoned",
+                ))),
+            };
+            if let Err(error) = printed {
+                record_print_error(&start_error, error);
+            }
+        });
+        options = options.on_step(move |finished| {
+            live_index += 1;
+            let label = live_index
+                .checked_sub(1)
+                .and_then(|index| labels.get(usize::try_from(index).unwrap_or(usize::MAX)))
+                .map(String::as_str)
+                .unwrap_or(&finished.result.program);
+            let printed = match printer.lock() {
+                Ok(mut printer) => printer.finish(output::StepOutput {
+                    index: live_index,
+                    label,
+                    timed_out: finished.result.timed_out,
+                    code: finished.result.code,
+                    stdout: &finished.result.stdout,
+                    stderr: &finished.result.stderr,
+                    truncated: finished.result.stdout_truncated || finished.result.stderr_truncated,
+                    report: finished.report.as_ref(),
+                }),
+                Err(_) => Err(Error::Io(std::io::Error::other(
+                    "the step printer lock is poisoned",
+                ))),
+            };
+            if let Err(error) = printed {
+                record_print_error(&callback_error, error);
+            }
+        });
+        options = options.on_output(move |chunk| {
+            let label =
+                match chunk.index.checked_sub(1).and_then(|index| {
                     chunk_labels.get(usize::try_from(index).unwrap_or(usize::MAX))
                 }) {
                     Some(label) => label.as_str(),
                     None => "",
                 };
-                let printed = match chunk_printer.lock() {
-                    Ok(mut printer) => printer.chunk(chunk.index, label, chunk.stream, &chunk.data),
-                    Err(_) => Err(Error::Io(std::io::Error::other(
-                        "the step printer lock is poisoned",
+            let printed = match chunk_printer.lock() {
+                Ok(mut printer) => printer.chunk(chunk.index, label, chunk.stream, &chunk.data),
+                Err(_) => Err(Error::Io(std::io::Error::other(
+                    "the step printer lock is poisoned",
+                ))),
+            };
+            if let Err(error) = printed {
+                record_print_error(&chunk_error, error);
+            }
+        });
+        // The local path calls the renderer direct. The remote
+        // path calls the same renderer methods. One line form
+        // serves both paths.
+        options = options.on_queued(move |notice| {
+            queued_notice_renderer.note_queued(
+                &wire::queued_reason_text(&notice.reason),
+                Some(notice.position),
+            );
+        });
+        options = options.progress(logging::progress_sink(Some(span.clone())));
+        options
+    };
+    let run_manager = manager.clone();
+    let task_span = span.clone();
+    let mut run_task = tokio::spawn(async move {
+        run_manager
+            .run_with(&job, run_options)
+            .instrument(task_span)
+            .await
+    });
+    let mut stage = server::InterruptStage::new();
+    let outcome_result = loop {
+        tokio::select! {
+            joined = &mut run_task => {
+                break match joined {
+                    Ok(result) => result,
+                    Err(source) => Err(cakwe_core::Error::Host(cakwe_core::HostError::Io(
+                        std::io::Error::other(format!(
+                            "the job run task stopped before it finished: {source}"
+                        )),
                     ))),
                 };
-                if let Err(error) = printed {
-                    record_print_error(&chunk_error, error);
+            }
+            kind = server::wait_for_shutdown_signal() => {
+                match stage.on_signal(kind) {
+                    server::InterruptAction::Warn => {
+                        tracing::warn!(
+                            "an interrupt arrived. The job continues. Press Ctrl+C again to stop it now."
+                        );
+                    }
+                    server::InterruptAction::Confirm => cancel.cancel(),
                 }
-            });
-            // The local path calls the renderer direct. The remote
-            // path calls the same renderer methods. One line form
-            // serves both paths.
-            options = options.on_queued(move |notice| {
-                queued_notice_renderer.note_queued(
-                    &wire::queued_reason_text(&notice.reason),
-                    Some(notice.position),
-                );
-            });
-            options = options.progress(logging::progress_sink(Some(span.clone())));
-            options
-        })
-        .instrument(span.clone())
-        .await;
+            }
+        }
+    };
     queued_ticker.abort();
     queued_renderer.finish_queued();
     // Join the background volume syncs before the process exits. A
     // failed job keeps its syncs. The run error keeps priority over
     // a sync error. The wait has no deadline. The first interrupt
-    // only warns. The second interrupt cancels the saves.
+    // only warns. The second interrupt cancels the saves. A
+    // terminate signal counts as an interrupt pair.
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let signal_task = tokio::spawn(async move {
+        loop {
+            match server::wait_for_shutdown_signal().await {
+                server::ShutdownSignalKind::Interrupt => {
+                    let _sent = interrupt_tx.send(());
+                }
+                #[cfg(unix)]
+                server::ShutdownSignalKind::Terminate => {
+                    let _first = interrupt_tx.send(());
+                    let _second = interrupt_tx.send(());
+                }
+            }
+        }
+    });
     let shutdown_result = manager.shutdown_with_interrupts(&mut interrupt_rx).await;
     signal_task.abort();
     let outcome = match (outcome_result, shutdown_result) {
