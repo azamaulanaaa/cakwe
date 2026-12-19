@@ -21,8 +21,6 @@ exclude = [
     "mise.toml",
     "skills",
     "tests",
-    "tools/clang-rs",
-    "tools/libkrunfw-rs",
 ]
 
 [lints]
@@ -30,17 +28,15 @@ workspace = true
 
 [workspace]
 members = ["crates/*"]
-exclude = [
-    "tools/clang-rs",
-    "tools/libkrunfw-rs",
-]
 
 [workspace.dependencies]
+cakwe-clang = { version = "0.1.0", path = "crates/cakwe-clang" }
 cakwe-config = { version = "0.1.0", path = "crates/cakwe-config" }
 cakwe-core = { version = "0.1.0", path = "crates/cakwe-core" }
 cakwe-disk = { version = "0.1.0", path = "crates/cakwe-disk" }
 cakwe-ext4 = { version = "0.1.0", path = "crates/cakwe-ext4" }
 cakwe-image = { version = "0.1.0", path = "crates/cakwe-image" }
+cakwe-libkrunfw = { version = "0.1.0", path = "crates/cakwe-libkrunfw" }
 cakwe-platform = { version = "0.1.0", path = "crates/cakwe-platform" }
 cakwe-progress = { version = "0.1.0", path = "crates/cakwe-progress" }
 cakwe-proto = { version = "0.1.0", path = "crates/cakwe-proto" }
@@ -65,7 +61,7 @@ dbg_macro = "deny"
 
 [build-dependencies]
 cakwe-agent = { version = "0.1.0", path = "crates/cakwe-agent" }
-cakwe-libkrunfw-driver = { version = "0.1.0", path = "tools/libkrunfw-rs" }
+cakwe-libkrunfw.workspace = true
 cakwe-versions.workspace = true
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 libz-sys = { version = "1", features = ["stock-zlib"] }

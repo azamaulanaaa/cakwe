@@ -8,7 +8,7 @@
 //!
 //! 1. `CAKWE_LIBKRUNFW_BIN` names a libkrunfw shared library for the target.
 //! 2. Otherwise the build calls the published Rust driver crate
-//!    `cakwe-libkrunfw-driver` for the target. The driver builds natively
+//!    `cakwe-libkrunfw` for the target. The driver builds natively
 //!    or cross-builds from a Linux host. A macOS target builds only
 //!    natively on a macOS host.
 //! 3. Docs.rs builds embed nothing. An explicit file still wins there.
@@ -1061,8 +1061,8 @@ fn default_cache_root(manifest: &Path, out_dir: &Path) -> PathBuf {
     if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
-    let checkout = manifest.join("tools/libkrunfw-rs/Cargo.toml").is_file()
-        || manifest.join("tools/clang-rs/Cargo.toml").is_file();
+    let checkout = manifest.join("crates/cakwe-libkrunfw/Cargo.toml").is_file()
+        || manifest.join("crates/cakwe-clang/Cargo.toml").is_file();
     if checkout {
         manifest.join("target")
     } else {
@@ -1344,8 +1344,8 @@ impl Source {
         // The driver selects the toolchain per target.
 
         let workspace = manifest.to_path_buf();
-        let checkout = manifest.join("tools/libkrunfw-rs/Cargo.toml").is_file()
-            || manifest.join("tools/clang-rs/Cargo.toml").is_file();
+        let checkout = manifest.join("crates/cakwe-libkrunfw/Cargo.toml").is_file()
+            || manifest.join("crates/cakwe-clang/Cargo.toml").is_file();
         let cache = match env::var_os("CAKWE_LIBKRUNFW_CACHE").filter(|value| !value.is_empty()) {
             Some(dir) => resolve_against(manifest, PathBuf::from(dir)),
             None if checkout => manifest.join("target/libkrunfw"),
@@ -1420,12 +1420,12 @@ impl Source {
                 // The build script passes the pin file and cache paths
                 // explicitly so the published crate does not depend on
                 // the current directory.
-                let driver_target = cakwe_libkrunfw_driver::Target::from_name_or_triple(target.raw)
+                let driver_target = cakwe_libkrunfw::Target::from_name_or_triple(target.raw)
                     .ok_or_else(|| BuildError::UnsupportedTarget(target.raw.to_owned()))?;
-                let args = cakwe_libkrunfw_driver::Args {
+                let args = cakwe_libkrunfw::Args {
                     target: driver_target,
                     out_dir: Some(out.clone()),
-                    driver_dir: Some(cakwe_libkrunfw_driver::driver_dir()),
+                    driver_dir: Some(cakwe_libkrunfw::driver_dir()),
                     libkrunfw_bin: None,
                     jobs: None,
                     force: false,
@@ -1434,7 +1434,7 @@ impl Source {
                     versions: Some(versions.clone()),
                     cache: Some(cache.clone()),
                 };
-                cakwe_libkrunfw_driver::run_with_args(args).map_err(|error| {
+                cakwe_libkrunfw::run_with_args(args).map_err(|error| {
                     BuildError::DriverRunFailed {
                         target: target.raw.to_owned(),
                         message: error.to_string(),

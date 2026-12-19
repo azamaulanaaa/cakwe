@@ -5,7 +5,7 @@
 //! The values pin the blob bytes for a synthetic raw image and a
 //! synthetic ELF image.
 
-use cakwe_libkrunfw_driver::{BundleFormat, DriverError, bundle, sha256_hex};
+use cakwe_libkrunfw::{BundleFormat, DriverError, bundle, sha256_hex};
 
 #[test]
 fn golden_raw_image_blob_bytes() -> Result<(), DriverError> {

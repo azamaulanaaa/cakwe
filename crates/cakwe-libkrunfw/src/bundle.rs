@@ -16,7 +16,7 @@ use crate::cli::{print_bundled, print_cached_bundle};
 use crate::fsutil::{Stage, stage_stamp};
 use crate::target::Target;
 use crate::{DriverError, MAX_BUNDLE_INPUT_BYTES};
-use clang_rs::fsutil::{
+use cakwe_clang::fsutil::{
     FsError, path_exists, read_file_limited, sha256_file_hex, stamp_first_line_matches,
     stamp_second_line_matches, write_atomic, write_stamp_atomic,
 };

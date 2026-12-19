@@ -2,7 +2,7 @@
 //!
 //! This module owns the per-stage stamp inputs and hashing only.
 //! Generic file helpers live in the clang toolkit `fsutil` module.
-//! Driver code imports those helpers from `clang_rs` directly.
+//! Driver code imports those helpers from `cakwe_clang` directly.
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -23,10 +23,10 @@ fn hex(digest: &[u8]) -> String {
 /// Map toolkit stamp inputs to driver-relative paths.
 ///
 /// The toolkit lists paths relative to the toolkit crate root.
-/// The driver directory sits next to the toolkit crate under `tools/`.
+/// The driver directory sits next to the toolkit crate under `crates/`.
 fn toolkit_inputs(list: &[&str]) -> Vec<String> {
     list.iter()
-        .map(|relative| format!("../clang-rs/{relative}"))
+        .map(|relative| format!("../cakwe-clang/{relative}"))
         .collect()
 }
 
@@ -68,12 +68,14 @@ impl Stage {
                     "src/kernel_config.rs".to_owned(),
                     "src/config.rs".to_owned(),
                 ];
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::exec_stamp_inputs()));
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::downloader_stamp_inputs()));
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::fsutil_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::exec_stamp_inputs()));
+                inputs.extend(toolkit_inputs(
+                    cakwe_clang::fsutil::downloader_stamp_inputs(),
+                ));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::fsutil_stamp_inputs()));
                 inputs.push("src/fsutil.rs".to_owned());
                 inputs.push("src/target.rs".to_owned());
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::clang_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::clang_stamp_inputs()));
                 inputs.push("src/builder.rs".to_owned());
                 inputs
             }
@@ -81,7 +83,7 @@ impl Stage {
             // helpers, and the orchestration that drives both.
             Self::Bundle => {
                 let mut inputs = vec!["src/bundle.rs".to_owned(), "src/config.rs".to_owned()];
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::fsutil_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::fsutil_stamp_inputs()));
                 inputs.push("src/fsutil.rs".to_owned());
                 inputs.push("src/builder.rs".to_owned());
                 inputs
@@ -92,14 +94,14 @@ impl Stage {
             // clang resolution, and the stamp helpers.
             Self::Lib => {
                 let mut inputs = vec!["abi.c".to_owned(), "src/abi_link.rs".to_owned()];
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::linker_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::linker_stamp_inputs()));
                 inputs.push("src/config.rs".to_owned());
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::fsutil_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::fsutil_stamp_inputs()));
                 inputs.push("src/fsutil.rs".to_owned());
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::exec_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::exec_stamp_inputs()));
                 inputs.push("src/target.rs".to_owned());
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::target_stamp_inputs()));
-                inputs.extend(toolkit_inputs(clang_rs::fsutil::clang_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::target_stamp_inputs()));
+                inputs.extend(toolkit_inputs(cakwe_clang::fsutil::clang_stamp_inputs()));
                 inputs.push("src/builder.rs".to_owned());
                 inputs
             }
@@ -123,7 +125,7 @@ pub fn stage_stamp(
     driver: &Path,
     stage: Stage,
     extra_parts: &[String],
-) -> Result<String, clang_rs::fsutil::FsError> {
+) -> Result<String, cakwe_clang::fsutil::FsError> {
     let mut hasher = Sha256::new();
     hasher.update(stage.name().as_bytes());
     hasher.update(b"\x00");
@@ -146,8 +148,8 @@ fn hash_input(
     hasher: &mut Sha256,
     relative: &str,
     full: &Path,
-) -> Result<(), clang_rs::fsutil::FsError> {
-    use clang_rs::fsutil::FsError;
+) -> Result<(), cakwe_clang::fsutil::FsError> {
+    use cakwe_clang::fsutil::FsError;
 
     match std::fs::metadata(full) {
         Ok(_) => {}
@@ -170,8 +172,8 @@ fn hash_input(
 }
 
 /// Hash the bytes of one file into `hasher`.
-fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<(), clang_rs::fsutil::FsError> {
-    use clang_rs::fsutil::FsError;
+fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<(), cakwe_clang::fsutil::FsError> {
+    use cakwe_clang::fsutil::FsError;
 
     let mut file = std::fs::File::open(path).map_err(|source| FsError::ReadFile {
         path: path.to_path_buf(),
@@ -194,7 +196,7 @@ fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<(), clang_rs::fsutil::F
 #[cfg(test)]
 mod tests {
     use super::{Stage, stage_stamp};
-    use clang_rs::fsutil::FsError;
+    use cakwe_clang::fsutil::FsError;
     use std::path::{Path, PathBuf};
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -205,7 +207,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("tools/libkrunfw-rs");
+        let dir = root.join("crates/cakwe-libkrunfw");
         std::fs::create_dir_all(dir.join("src"))?;
         Ok(dir)
     }
@@ -278,12 +280,12 @@ mod tests {
             "src/kernel.rs",
             "src/kernel_config.rs",
             "src/config.rs",
-            "../clang-rs/src/exec.rs",
-            "../clang-rs/src/downloader.rs",
-            "../clang-rs/src/fsutil.rs",
+            "../cakwe-clang/src/exec.rs",
+            "../cakwe-clang/src/downloader.rs",
+            "../cakwe-clang/src/fsutil.rs",
             "src/fsutil.rs",
             "src/target.rs",
-            "../clang-rs/src/clang.rs",
+            "../cakwe-clang/src/clang.rs",
             "src/builder.rs",
         ] {
             assert!(
@@ -295,7 +297,7 @@ mod tests {
         for expected in [
             "src/bundle.rs",
             "src/config.rs",
-            "../clang-rs/src/fsutil.rs",
+            "../cakwe-clang/src/fsutil.rs",
             "src/fsutil.rs",
             "src/builder.rs",
         ] {
@@ -308,14 +310,14 @@ mod tests {
         for expected in [
             "abi.c",
             "src/abi_link.rs",
-            "../clang-rs/src/linker.rs",
+            "../cakwe-clang/src/linker.rs",
             "src/config.rs",
-            "../clang-rs/src/fsutil.rs",
+            "../cakwe-clang/src/fsutil.rs",
             "src/fsutil.rs",
-            "../clang-rs/src/exec.rs",
+            "../cakwe-clang/src/exec.rs",
             "src/target.rs",
-            "../clang-rs/src/target.rs",
-            "../clang-rs/src/clang.rs",
+            "../cakwe-clang/src/target.rs",
+            "../cakwe-clang/src/clang.rs",
             "src/builder.rs",
         ] {
             assert!(

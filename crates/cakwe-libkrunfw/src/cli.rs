@@ -100,7 +100,7 @@ pub struct Args {
     pub out_dir: Option<PathBuf>,
     /// The driver source directory.
     ///
-    /// The default detects the `tools/libkrunfw-rs` directory.
+    /// The default detects the `crates/cakwe-libkrunfw` directory.
     /// The last call wins.
     #[arg(long = "driver-dir", value_name = "DIR")]
     pub driver_dir: Option<PathBuf>,

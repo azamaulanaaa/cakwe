@@ -7,13 +7,13 @@
 //! A config failure exits with code 2.
 //! A driver failure exits with code 1.
 
-use cakwe_libkrunfw_driver::{Args, RunError};
+use cakwe_libkrunfw::{Args, RunError};
 use clap::Parser;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match cakwe_libkrunfw_driver::run_with_args(args) {
+    match cakwe_libkrunfw::run_with_args(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(RunError::Parse(error)) => {
             eprintln!("{}: {error}", error.name());

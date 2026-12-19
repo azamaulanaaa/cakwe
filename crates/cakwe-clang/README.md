@@ -1,4 +1,4 @@
-# clang-rs
+# cakwe-clang
 
 Build C and C++ code with clang from a TOML specification.
 
@@ -7,7 +7,7 @@ One specification file names the target, the sources, and the output.
 The toolkit resolves the clang program, fetches verified dependencies,
 then compiles and links the output.
 
-The libkrunfw driver in `tools/libkrunfw-rs/` is the first consumer.
+The libkrunfw driver in `crates/cakwe-libkrunfw/` is the first consumer.
 It builds one shared library per target with this toolkit.
 The toolkit stays usable alone for other C and C++ builds.
 
@@ -62,13 +62,13 @@ Rules:
 Run the binary:
 
 ```sh
-cargo run --manifest-path tools/clang-rs/Cargo.toml -- build --spec build.toml --out-dir out
+cargo run --manifest-path crates/cakwe-clang/Cargo.toml -- build --spec build.toml --out-dir out
 ```
 
 Use the library:
 
 ```rust
-use clang_rs::{BuildSpec, ClangBuilder, LinkerBuilder};
+use cakwe_clang::{BuildSpec, ClangBuilder, LinkerBuilder};
 use std::path::{Path, PathBuf};
 
 fn example() -> Result<(), Box<dyn std::error::Error>> {

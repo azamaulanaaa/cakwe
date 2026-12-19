@@ -11,10 +11,10 @@ The build passes the target, the pin file, the cache, and the output directory.
 Run the driver by hand from the workspace root:
 
 ```sh
-cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64
+cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64
 ```
 
-The driver uses the agnostic `clang-rs` toolkit in `tools/clang-rs/`.
+The driver uses the agnostic `cakwe-clang` toolkit in `crates/cakwe-clang/`.
 The toolkit owns the clang builder, the linker builder, the downloader
 builder, and the TOML build specification runner.
 This driver is one consumer of the toolkit. It adds the kernel stage,
@@ -40,20 +40,20 @@ That package provides the GCC runtime objects that clang passes to LLD with `-B`
 | `src/lib.rs` | Orchestration. Parses options and calls the builder. |
 | `src/target.rs` | Target tags and config file stems. |
 | `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the shared pins from `versions.toml` at the workspace root. |
-| `../clang-rs/src/clang.rs` | Toolkit clang builder and LLVM tool resolution. The target defaults to the host target. |
+| `../cakwe-clang/src/clang.rs` | Toolkit clang builder and LLVM tool resolution. The target defaults to the host target. |
 | `src/cli.rs` | Clap options, checks, and spec output. |
 | `src/builder.rs` | Build orchestration. Holds the merged config. Runs the stages. |
 | `src/kernel.rs` | Kernel stage. Prepares the tree. Runs Kbuild. |
 | `src/abi_link.rs` | Link wrapper. Copies `abi.c`. Links the library through the toolkit linker. |
-| `../clang-rs/src/linker.rs` | Toolkit linker builder. Computes the per-target link flags. |
+| `../cakwe-clang/src/linker.rs` | Toolkit linker builder. Computes the per-target link flags. |
 | `config/*.toml` | One config file per target. See the config section below. |
-| `../clang-rs/src/downloader.rs` | Toolkit downloader builder. Pinned git checkout and kernel tarball over `ureq`. |
+| `../cakwe-clang/src/downloader.rs` | Toolkit downloader builder. Pinned git checkout and kernel tarball over `ureq`. |
 | `src/kernel_config.rs` | Kernel `.config` editor. |
 | `src/bundle.rs` | Bundler builder and bundle stage. Checks the stamp. Writes `blob.bin` and `meta.h`. |
 | `abi.c` | libkrunfw ABI 6 wrapper. Linked with clang. |
-| `../clang-rs/src/exec.rs` | Toolkit process and output helpers. |
-| `src/fsutil.rs` | Stage stamp helpers. Generic file helpers live in `../clang-rs/src/fsutil.rs`. |
-| `../clang-rs/` | The agnostic clang toolkit crate. See its README. |
+| `../cakwe-clang/src/exec.rs` | Toolkit process and output helpers. |
+| `src/fsutil.rs` | Stage stamp helpers. Generic file helpers live in `../cakwe-clang/src/fsutil.rs`. |
+| `../cakwe-clang/` | The agnostic clang toolkit crate. See its README. |
 | `src/error.rs` | Error codes and messages. |
 | `examples/bundle.rs` | Bundle one image from the command line. The example exists for golden byte checks. |
 
@@ -63,16 +63,16 @@ From the workspace root:
 
 ```sh
 # Show one target's spec (no build)
-cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --print-spec
+cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64 --print-spec
 
 # Build one target
-cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64
+cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64
 
 # Use an already built library (no build)
-cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --libkrunfw-bin target/libkrunfw/out-linux-aarch64/libkrunfw-aarch64-linux.so.6.0.0
+cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64 --libkrunfw-bin target/libkrunfw/out-linux-aarch64/libkrunfw-aarch64-linux.so.6.0.0
 
 # Rebuild one target from source
-cargo run --release --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --force
+cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64 --force
 ```
 
 `--target` accepts a target name or a Rust target triple.
@@ -240,16 +240,16 @@ with `CAKWE_LIBKRUNFW_BIN`.
 
 There is one stamp per stage: kernel, bundle, and library.
 Each stage stamp hashes only the files that stage consumes.
-Toolkit files live under the sibling `clang-rs` crate.
+Toolkit files live under the sibling `cakwe-clang` crate.
 (`src/kernel.rs`, `src/kernel_config.rs`, `src/config.rs`,
-`../clang-rs/src/exec.rs`, `../clang-rs/src/downloader.rs`,
-`../clang-rs/src/fsutil.rs`, `src/fsutil.rs`, `src/target.rs`,
-`../clang-rs/src/clang.rs`, and `src/builder.rs` for the kernel;
-`src/bundle.rs`, `src/config.rs`, `../clang-rs/src/fsutil.rs`,
+`../cakwe-clang/src/exec.rs`, `../cakwe-clang/src/downloader.rs`,
+`../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `src/target.rs`,
+`../cakwe-clang/src/clang.rs`, and `src/builder.rs` for the kernel;
+`src/bundle.rs`, `src/config.rs`, `../cakwe-clang/src/fsutil.rs`,
 `src/fsutil.rs`, and `src/builder.rs` for the bundle;
-`abi.c`, `src/abi_link.rs`, `../clang-rs/src/linker.rs`, `src/config.rs`,
-`../clang-rs/src/fsutil.rs`, `src/fsutil.rs`, `../clang-rs/src/exec.rs`,
-`src/target.rs`, `../clang-rs/src/clang.rs`, and `src/builder.rs` for the
+`abi.c`, `src/abi_link.rs`, `../cakwe-clang/src/linker.rs`, `src/config.rs`,
+`../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `../cakwe-clang/src/exec.rs`,
+`src/target.rs`, `../cakwe-clang/src/clang.rs`, and `src/builder.rs` for the
 library), plus the
 inputs that stage cannot see in its own files: the kernel config
 content, the pinned versions, the target tag, the normalized clang

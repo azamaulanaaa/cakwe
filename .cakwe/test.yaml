@@ -8,8 +8,7 @@
 # provides the toolchain. Each check runs in its own step with the
 # mise shims on PATH. The protocol steps check each cakwe-protocol
 # feature combination and guard the tree against bincode and
-# The libkrunfw driver crate lives outside the root workspace, so its
-# tests run as a separate step that names its manifest directly.
+# The driver-test step runs the libkrunfw driver crate tests with all features.
 #
 # Volumes hold the large consumers. The apt cache volume persists the
 # downloaded Debian packages between runs. The mise volume mounts at
@@ -213,7 +212,7 @@ steps:
   - name: driver-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
-    run: cargo test --manifest-path tools/libkrunfw-rs/Cargo.toml --all-features
+    run: cargo test -p cakwe-libkrunfw --all-features
     timeout: "3600s"
     volumes:
       - name: mise-cache

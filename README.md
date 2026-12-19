@@ -509,7 +509,7 @@ cargo build --release --target x86_64-unknown-linux-gnu
 - The CLI embeds libkrunfw, the opposite architecture's qemu-user binary (for x86_64-* and aarch64-* targets; see [Foreign-architecture workloads](#foreign-architecture-workloads)), gvproxy for the build target, and the static guest agent.
 - The build compresses each embedded payload with zstd level 19. The CLI decompresses each payload into the cache when its cached file is missing or has the wrong SHA-256.
 - Override any of them locally: CAKWE_LIBKRUNFW_BIN for libkrunfw, CAKWE_QEMU_<TARGET>_BIN or CAKWE_QEMU_DIR for qemu, CAKWE_GVPROXY_BIN for gvproxy, and CAKWE_AGENT_BIN for the guest agent.
-- Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source through the cakwe-libkrunfw-driver build dependency, the guest agent is built from source through the cakwe-agent build dependency, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
+- Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source through the cakwe-libkrunfw build dependency, the guest agent is built from source through the cakwe-agent build dependency, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
 - The CLI extracts the `cakwe-agent` payload and passes the extracted path to `CakweBuilder::agent_bin` before each manager build and before each job starts.
 - Guest networking runs through gvproxy with DHCP in the guest. DNS is fixed public resolvers, isolated from your host resolver — host-only names will not resolve in the guest.
 
@@ -522,8 +522,8 @@ cargo build --release --target x86_64-unknown-linux-gnu
 Every workspace crate has a versioned path dependency, so Cargo replaces
 each path with the matching crates.io version. Publish in dependency order:
 
-1. `cakwe-versions` and `clang-rs`: publish `clang-rs` with `cargo publish --manifest-path tools/clang-rs/Cargo.toml` and `cakwe-versions` with `cargo publish -p cakwe-versions`.
-2. `cakwe-libkrunfw-driver` with `cargo publish --manifest-path tools/libkrunfw-rs/Cargo.toml`.
+1. `cakwe-clang` and `cakwe-versions`: publish `cakwe-clang` with `cargo publish -p cakwe-clang` and `cakwe-versions` with `cargo publish -p cakwe-versions`.
+2. `cakwe-libkrunfw` with `cargo publish -p cakwe-libkrunfw`.
 3. The leaves: `cakwe-platform`, `cakwe-progress`, `cakwe-store`, `cakwe-ext4`, `cakwe-proto`, and `cakwe-protocol`.
 4. `cakwe-config`, `cakwe-image`, and `cakwe-agent`.
 5. `cakwe-disk` and `cakwe-vm`.
@@ -532,8 +532,8 @@ each path with the matching crates.io version. Publish in dependency order:
 
 Use `cargo publish -p <name>` from the repository root for the workspace
 crates. Each `cakwe-vm` package carries source only and has no prebuilt agent
-files. The root `cakwe` package builds libkrunfw through its driver build
-dependency and gets the `cakwe-agent` source through its versioned build
+files. The root `cakwe` package builds libkrunfw through its `cakwe-libkrunfw`
+build dependency and gets the `cakwe-agent` source through its versioned build
 dependency. Publish `cakwe-agent` before the root `cakwe` crate.
 
 ### Checks
@@ -564,7 +564,7 @@ That is the whole model; the rest is implementation. Disk layout, boot sequence,
 - The exercised build host is the x86_64-unknown-linux-gnu reference host; the scripts impose no host gate for Linux and Windows targets.
 - Cross-builds use plain cargo with an explicit --target (a Rust target triple).
 - `.cargo/config.toml` selects the checked-in clang wrappers in `tools/clang-linkers/` as the linker for two cross targets: `aarch64-unknown-linux-gnu` and `x86_64-pc-windows-gnu`.
-- Use target-specific flags such as `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` or `[target.<triple>]` rustflags for cross builds. A global `RUSTFLAGS` also applies to host build dependencies, including `cakwe-libkrunfw-driver`.
+- Use target-specific flags such as `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` or `[target.<triple>]` rustflags for cross builds. A global `RUSTFLAGS` also applies to host build dependencies, including `cakwe-libkrunfw`.
 - Cargo resolves the relative wrapper paths against the workspace root that holds `.cargo`.
 - The wrappers also serve as the C compiler for the target.
 - Set `CC_<target>` and `AR_<target>` for C code in build scripts (for example ring).

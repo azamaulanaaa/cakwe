@@ -114,22 +114,22 @@ impl Target {
 
     /// Return the equivalent clang toolkit target.
     #[must_use]
-    pub fn clang_target(self) -> clang_rs::Target {
+    pub fn clang_target(self) -> cakwe_clang::Target {
         match self {
             Self::X86_64_Linux => {
-                clang_rs::Target::new(clang_rs::Arch::X86_64, clang_rs::Os::Linux)
+                cakwe_clang::Target::new(cakwe_clang::Arch::X86_64, cakwe_clang::Os::Linux)
             }
             Self::Aarch64_Linux => {
-                clang_rs::Target::new(clang_rs::Arch::Aarch64, clang_rs::Os::Linux)
+                cakwe_clang::Target::new(cakwe_clang::Arch::Aarch64, cakwe_clang::Os::Linux)
             }
             Self::X86_64_Windows => {
-                clang_rs::Target::new(clang_rs::Arch::X86_64, clang_rs::Os::Windows)
+                cakwe_clang::Target::new(cakwe_clang::Arch::X86_64, cakwe_clang::Os::Windows)
             }
             Self::Aarch64_Windows => {
-                clang_rs::Target::new(clang_rs::Arch::Aarch64, clang_rs::Os::Windows)
+                cakwe_clang::Target::new(cakwe_clang::Arch::Aarch64, cakwe_clang::Os::Windows)
             }
             Self::Aarch64_Macos => {
-                clang_rs::Target::new(clang_rs::Arch::Aarch64, clang_rs::Os::Macos)
+                cakwe_clang::Target::new(cakwe_clang::Arch::Aarch64, cakwe_clang::Os::Macos)
             }
         }
     }
@@ -262,7 +262,7 @@ mod tests {
     fn clang_target_matches_the_toolkit_target() {
         assert_eq!(
             Target::Aarch64_Linux.clang_target(),
-            clang_rs::Target::new(clang_rs::Arch::Aarch64, clang_rs::Os::Linux)
+            cakwe_clang::Target::new(cakwe_clang::Arch::Aarch64, cakwe_clang::Os::Linux)
         );
         assert_eq!(
             Target::Aarch64_Linux.clang_target().clang_triple(),

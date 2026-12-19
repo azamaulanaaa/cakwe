@@ -11,8 +11,8 @@
 //! Run from the repository root:
 //!
 //! ```text
-//! cargo run --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64 --print-spec
-//! cargo run --manifest-path tools/libkrunfw-rs/Cargo.toml -- --target linux-aarch64
+//! cargo run --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64 --print-spec
+//! cargo run --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64
 //! ```
 //!
 //! Environment variables: `JOBS`, `FORCE`, `LIBKRUNFW_DIR`,
@@ -32,7 +32,7 @@
 //! - `error` holds the top-level error type.
 //!
 //! The agnostic clang, linker, and downloader builders live in the
-//! sibling `clang-rs` toolkit crate. This module stitches plain values
+//! sibling `cakwe-clang` toolkit crate. This module stitches plain values
 //! from the merged config into the toolkit builders and the stages.
 
 pub(crate) mod bundle;
@@ -51,8 +51,8 @@ pub use builder::Rebuild;
 pub use bundle::{
     BundleError, BundleFormat, BundleOutput, Bundler, BundlerBuilder, bundle, parse_format,
 };
-pub use clang_rs::MAX_DOWNLOAD_BYTES as MAX_BUNDLE_INPUT_BYTES;
-pub use clang_rs::fsutil::{FsError, read_file_limited, sha256_hex};
+pub use cakwe_clang::MAX_DOWNLOAD_BYTES as MAX_BUNDLE_INPUT_BYTES;
+pub use cakwe_clang::fsutil::{FsError, read_file_limited, sha256_hex};
 pub use cli::Args;
 pub use config::{Config, ConfigError, Status, Versions};
 pub use error::DriverError;
@@ -100,7 +100,7 @@ impl From<DriverError> for RunError {
     }
 }
 
-use clang_rs::fsutil::{path_exists, write_atomic};
+use cakwe_clang::fsutil::{path_exists, write_atomic};
 use std::path::{Path, PathBuf};
 
 /// Return the directory that holds this crate's driver config files.
@@ -137,7 +137,7 @@ pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
     let driver = absolute_path(&root, &driver_arg);
     let workspace = match &args.workspace {
         Some(dir) => absolute_path(&root, dir),
-        // The driver lives in tools/libkrunfw-rs in a source checkout.
+        // The driver lives in crates/cakwe-libkrunfw in a source checkout.
         // Its cache and source tree belong to the workspace.
         None => workspace_root(&driver).unwrap_or_else(|| root.clone()),
     };
@@ -311,26 +311,26 @@ fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
 
 /// Return the workspace root for the conventional driver location.
 ///
-/// The driver lives at `<workspace>/tools/libkrunfw-rs`.
+/// The driver lives at `<workspace>/crates/cakwe-libkrunfw`.
 /// Anything else keeps the caller directory as the root.
 fn workspace_root(driver: &Path) -> Option<PathBuf> {
     if driver
         .file_name()
-        .is_some_and(|name| name != "libkrunfw-rs")
+        .is_some_and(|name| name != "cakwe-libkrunfw")
     {
         return None;
     }
-    let tools_dir = driver.parent()?;
-    if tools_dir.file_name().is_some_and(|name| name != "tools") {
+    let crates_dir = driver.parent()?;
+    if crates_dir.file_name().is_some_and(|name| name != "crates") {
         return None;
     }
-    tools_dir.parent().map(Path::to_path_buf)
+    crates_dir.parent().map(Path::to_path_buf)
 }
 
 /// Find the directory that holds the driver sources.
 ///
 /// The compile time manifest directory is the first candidate.
-/// The conventional tools location is the second candidate.
+/// The conventional crates location is the second candidate.
 ///
 /// # Errors
 ///
@@ -341,7 +341,7 @@ fn detect_driver_dir(root: &Path) -> Result<PathBuf, cli::CliError> {
     if is_driver_dir(&compiled) {
         return Ok(compiled);
     }
-    let fallback = root.join("tools/libkrunfw-rs");
+    let fallback = root.join("crates/cakwe-libkrunfw");
     if is_driver_dir(&fallback) {
         return Ok(fallback);
     }
@@ -375,12 +375,16 @@ mod tests {
     #[test]
     fn workspace_root_reads_the_conventional_location() {
         assert_eq!(
-            workspace_root(&PathBuf::from("/ws/tools/libkrunfw-rs")),
+            workspace_root(&PathBuf::from("/ws/crates/cakwe-libkrunfw")),
             Some(PathBuf::from("/ws"))
         );
         assert_eq!(workspace_root(&PathBuf::from("/ws/somewhere-else")), None);
         assert_eq!(
-            workspace_root(&PathBuf::from("/ws/libkrunfw-rs/tools")),
+            workspace_root(&PathBuf::from("/ws").join("tools").join("libkrunfw-rs")),
+            None
+        );
+        assert_eq!(
+            workspace_root(&PathBuf::from("/ws/cakwe-libkrunfw/crates")),
             None
         );
     }

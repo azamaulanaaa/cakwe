@@ -11,10 +11,10 @@ use crate::config::Config;
 use crate::error::DriverError;
 use crate::kernel_config as kernel_editor;
 use crate::target::{KBUILD_TIMESTAMP, KERNEL_DIR, KERNEL_TARBALL};
-use clang_rs::fsutil::{
+use cakwe_clang::fsutil::{
     FsError, path_exists, read_file_limited, sha256_file_hex, write_atomic, write_stamp_atomic,
 };
-use clang_rs::{
+use cakwe_clang::{
     Clang, ClangError, Downloader, DownloaderError, LlvmTools, check_tool, run,
     run_logged_env_cleared,
 };
@@ -625,7 +625,7 @@ mod tests {
         use crate::config::load_config;
         use crate::error::DriverError;
         use crate::target::Target;
-        use clang_rs::{ClangBuilder, DownloaderBuilder, DownloaderError, LlvmTools};
+        use cakwe_clang::{ClangBuilder, DownloaderBuilder, DownloaderError, LlvmTools};
         use std::path::PathBuf;
 
         let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

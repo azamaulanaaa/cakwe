@@ -5,7 +5,7 @@
 //! The line holds the error name and the message.
 //! A build failure exits with code 1.
 
-use clang_rs::{BuildSpec, SpecError};
+use cakwe_clang::{BuildSpec, SpecError};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

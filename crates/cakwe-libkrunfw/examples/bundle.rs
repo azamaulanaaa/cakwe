@@ -4,7 +4,7 @@
 //!
 //! Usage: bundle <input> <blob-out> <meta-out> [page-size] [elf|raw]
 
-use cakwe_libkrunfw_driver::{
+use cakwe_libkrunfw::{
     BundleError, BundleFormat, DriverError, FsError, MAX_BUNDLE_INPUT_BYTES, bundle, parse_format,
     read_file_limited,
 };

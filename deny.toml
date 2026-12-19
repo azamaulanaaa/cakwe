@@ -23,11 +23,11 @@ ignore = []
 # Only accept licenses that are permissive or that this workspace already
 # depends on. Anything else requires an explicit exception or clarification.
 #
-# The libkrunfw Rust driver is a build dependency of the root `cakwe` crate
-# and uses an exception for LGPL-2.1-only below. The embedded libkrunfw
-# library is LGPL-2.1-only and the guest kernel is GPL-2.0-only. Those
-# payloads are not Cargo dependencies, so this check never sees them. See
-# THIRD_PARTY_LICENSES.md.
+# The libkrunfw Rust driver crate `cakwe-libkrunfw` is a build dependency
+# of the root `cakwe` crate and uses an exception for LGPL-2.1-only below.
+# The embedded libkrunfw library is LGPL-2.1-only and the guest kernel is
+# GPL-2.0-only. Those payloads are not Cargo dependencies, so this check
+# never sees them. See THIRD_PARTY_LICENSES.md.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -45,16 +45,18 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
-# The libkrunfw build driver and its clang toolkit are build-time crates
-# with LGPL-2.1-only terms. Limit the exception to those two crates.
+# The `cakwe-libkrunfw` build driver and its `cakwe-clang` toolkit are
+# build-time crates with LGPL-2.1-only terms. Limit the exception to those
+# two crates.
 exceptions = [
-    { name = "clang-rs", allow = ["LGPL-2.1-only"] },
-    { name = "cakwe-libkrunfw-driver", allow = ["LGPL-2.1-only"] },
+    { name = "cakwe-clang", allow = ["LGPL-2.1-only"] },
+    { name = "cakwe-libkrunfw", allow = ["LGPL-2.1-only"] },
 ]
 
 [licenses.private]
 # Check licenses for workspace crates too. Each workspace crate uses
-# MIT OR Apache-2.0 except `cakwe-protocol`, which uses Apache-2.0 only.
+# MIT OR Apache-2.0 except `cakwe-protocol`, which uses Apache-2.0 only,
+# and `cakwe-clang` and `cakwe-libkrunfw`, which use LGPL-2.1-only.
 ignore = false
 
 [bans]

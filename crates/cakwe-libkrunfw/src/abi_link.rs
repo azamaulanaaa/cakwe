@@ -7,9 +7,9 @@
 use crate::config::LinkConfig;
 use crate::error::DriverError;
 use crate::target::Target;
-use clang_rs::fsutil::{read_file_limited, write_atomic};
-use clang_rs::{Clang, Os, RuntimeDir};
-use clang_rs::{LinkKind, LinkerBuilder};
+use cakwe_clang::fsutil::{read_file_limited, write_atomic};
+use cakwe_clang::{Clang, Os, RuntimeDir};
+use cakwe_clang::{LinkKind, LinkerBuilder};
 use std::path::{Path, PathBuf};
 
 /// Copy the ABI wrapper and link the libkrunfw library.

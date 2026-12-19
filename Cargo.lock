@@ -223,7 +223,7 @@ dependencies = [
  "cakwe-config",
  "cakwe-core",
  "cakwe-disk",
- "cakwe-libkrunfw-driver",
+ "cakwe-libkrunfw",
  "cakwe-platform",
  "cakwe-progress",
  "cakwe-proto",
@@ -259,6 +259,19 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cakwe-clang"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "ureq",
 ]
 
 [[package]]
@@ -341,11 +354,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "cakwe-libkrunfw-driver"
+name = "cakwe-libkrunfw"
 version = "0.1.0"
 dependencies = [
+ "cakwe-clang",
  "cakwe-versions",
- "clang-rs",
  "clap",
  "serde",
  "serde_json",
@@ -475,19 +488,6 @@ dependencies = [
  "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "clang-rs"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde",
- "sha2 0.10.9",
- "tempfile",
- "thiserror",
- "toml",
- "ureq",
 ]
 
 [[package]]

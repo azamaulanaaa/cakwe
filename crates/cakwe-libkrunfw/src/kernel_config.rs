@@ -5,7 +5,7 @@
 //! This module edits `.config` directly.
 //! The edits remove the bash dependency.
 
-use clang_rs::fsutil::{FsError, read_file_limited, write_atomic};
+use cakwe_clang::fsutil::{FsError, read_file_limited, write_atomic};
 use std::path::Path;
 
 /// One error of the kernel config editor.
@@ -254,7 +254,7 @@ fn write_change(out: &mut String, change: &Change) {
 #[cfg(test)]
 mod tests {
     use super::{Change, KernelConfigError, SymbolState, apply, verify};
-    use clang_rs::fsutil::FsError;
+    use cakwe_clang::fsutil::FsError;
     use std::path::PathBuf;
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;

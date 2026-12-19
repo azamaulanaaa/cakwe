@@ -2,7 +2,7 @@
 //!
 //! The parser reads the payload pin file `versions.toml`.
 //! One crate serves every reader: the `cakwe` build script, the `cakwe`
-//! binary tests, and the `cakwe-libkrunfw-driver` crate.
+//! binary tests, and the `cakwe-libkrunfw` crate.
 //! The defect texts live in this crate only.
 //! Change a defect text here and every reader changes with it.
 //!

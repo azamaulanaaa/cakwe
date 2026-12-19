@@ -19,11 +19,11 @@ use crate::cli::CliError;
 use crate::config::ConfigError;
 use crate::kernel::KernelError;
 use crate::kernel_config::KernelConfigError;
-use clang_rs::ClangError;
-use clang_rs::DownloaderError;
-use clang_rs::ExecError;
-use clang_rs::LinkerError;
-use clang_rs::fsutil::FsError;
+use cakwe_clang::ClangError;
+use cakwe_clang::DownloaderError;
+use cakwe_clang::ExecError;
+use cakwe_clang::LinkerError;
+use cakwe_clang::fsutil::FsError;
 
 /// One error of the libkrunfw driver.
 #[derive(Debug, thiserror::Error)]
@@ -91,11 +91,11 @@ mod tests {
     use crate::config::ConfigError;
     use crate::kernel::KernelError;
     use crate::kernel_config::KernelConfigError;
-    use clang_rs::ClangError;
-    use clang_rs::DownloaderError;
-    use clang_rs::ExecError;
-    use clang_rs::LinkerError;
-    use clang_rs::fsutil::FsError;
+    use cakwe_clang::ClangError;
+    use cakwe_clang::DownloaderError;
+    use cakwe_clang::ExecError;
+    use cakwe_clang::LinkerError;
+    use cakwe_clang::fsutil::FsError;
 
     use std::path::PathBuf;
 

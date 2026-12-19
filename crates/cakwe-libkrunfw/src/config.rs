@@ -24,8 +24,8 @@
 use crate::bundle::BundleFormat;
 use crate::kernel_config::{Change, SymbolState};
 use crate::target::Target;
+use cakwe_clang::fsutil::{FsError, read_file_limited};
 use cakwe_versions::VersionsError;
-use clang_rs::fsutil::{FsError, read_file_limited};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -539,8 +539,8 @@ mod tests {
     };
     use crate::bundle::BundleFormat;
     use crate::target::Target;
+    use cakwe_clang::fsutil::FsError;
     use cakwe_versions::VersionsError;
-    use clang_rs::fsutil::FsError;
     use std::path::{Path, PathBuf};
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;

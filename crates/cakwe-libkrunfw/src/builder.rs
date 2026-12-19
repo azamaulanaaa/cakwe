@@ -13,13 +13,13 @@ use crate::error::DriverError;
 use crate::fsutil::{Stage, stage_stamp};
 use crate::kernel::KernelBuilder;
 use crate::target::Target;
-use clang_rs::clang::check_tool;
-use clang_rs::fsutil::{
+use cakwe_clang::clang::check_tool;
+use cakwe_clang::fsutil::{
     FsError, path_exists, sha256_file_hex, stamp_first_line_matches, stamp_matches,
     stamp_second_line_matches, write_atomic,
 };
-use clang_rs::linker::runtime_dir;
-use clang_rs::{
+use cakwe_clang::linker::runtime_dir;
+use cakwe_clang::{
     Clang, ClangBuilder, Downloader, DownloaderBuilder, DownloaderError, LlvmTools, RuntimeDir,
     SourceKind,
 };
@@ -481,7 +481,7 @@ mod tests {
     use crate::config::{Config, Versions, load_config};
     use crate::error::DriverError;
     use crate::target::Target;
-    use clang_rs::fsutil::write_stamp_atomic;
+    use cakwe_clang::fsutil::write_stamp_atomic;
     use std::path::PathBuf;
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;

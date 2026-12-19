@@ -14,12 +14,12 @@ release artifact must include the notices and the source offer below.
 ## libkrunfw library and build driver
 
 The libkrunfw shared library and the Rust build driver in
-`tools/libkrunfw-rs/` are licensed under **LGPL-2.1-only**. See
-`tools/libkrunfw-rs/LICENSE` and `tools/libkrunfw-rs/NOTICE`.
+`crates/cakwe-libkrunfw/` are licensed under **LGPL-2.1-only**. See
+`crates/cakwe-libkrunfw/LICENSE` and `crates/cakwe-libkrunfw/NOTICE`.
 
 The root `cakwe` crate depends on the driver crate
-`cakwe-libkrunfw-driver` as a build dependency. The driver crate depends
-on the `clang-rs` build toolkit in `tools/clang-rs/`, which is also
+`cakwe-libkrunfw` as a build dependency. The driver crate depends
+on the `cakwe-clang` build toolkit in `crates/cakwe-clang/`, which is also
 licensed under **LGPL-2.1-only**. Cargo publishes both crates before
 `cakwe`.
 
@@ -108,7 +108,7 @@ the libkrun notice for that server file.
 ## cargo-deny scope
 
 `cargo deny check` scans Cargo dependencies, including the
-`cakwe-libkrunfw-driver` and `clang-rs` build dependencies of the
+`cakwe-libkrunfw` and `cakwe-clang` build dependencies of the
 `cakwe` crate. The `LGPL-2.1-only` license is allowed for those crates.
-Keep this file and the `LICENSE`/`NOTICE` files in `tools/libkrunfw-rs/`
-and `tools/clang-rs/` in sync when those crates change.
+Keep this file and the `LICENSE`/`NOTICE` files in `crates/cakwe-libkrunfw/`
+and `crates/cakwe-clang/` in sync when those crates change.
