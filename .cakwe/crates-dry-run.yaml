@@ -29,8 +29,8 @@ env:
   CARGO_HOME: "/root/.local/share/mise/cargo-home"
   PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
-  CAKWE_QEMU_CACHE_DIR: "/payload/qemu-cache"
-  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy-cache"
+  CAKWE_QEMU_CACHE_DIR: "/payload/qemu"
+  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy"
 resources:
   vcpus: 0
   memory_mib: 12288
@@ -148,5 +148,5 @@ steps:
         path: /cargo-cache
         size: 20GiB
       - name: cakwe-out-libkrunfw
-        path: /work/target/libkrunfw/out
+        path: /work/target/libkrunfw
         size: 1GiB

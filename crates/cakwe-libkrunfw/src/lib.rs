@@ -405,9 +405,9 @@ mod tests {
         std::fs::create_dir_all(&out)?;
         std::fs::write(out.join("libkrunfw.so.5"), b"stale")?;
 
-        let installed = install_prebuilt_library(&source, &out, "libkrunfw.so.6.0.0")?;
+        let installed = install_prebuilt_library(&source, &out, "libkrunfw.so.6")?;
 
-        assert_eq!(installed, out.join("libkrunfw.so.6.0.0"));
+        assert_eq!(installed, out.join("libkrunfw.so.6"));
         assert_eq!(std::fs::read(&installed)?, b"prebuilt bytes");
         assert!(
             !out.join("libkrunfw.so.5").exists(),
@@ -421,10 +421,10 @@ mod tests {
         let dir = temp_dir("install-same")?;
         let out = dir.join("out");
         std::fs::create_dir_all(&out)?;
-        let installed = out.join("libkrunfw.so.6.0.0");
+        let installed = out.join("libkrunfw.so.6");
         std::fs::write(&installed, b"installed bytes")?;
 
-        let result = install_prebuilt_library(&installed, &out, "libkrunfw.so.6.0.0")?;
+        let result = install_prebuilt_library(&installed, &out, "libkrunfw.so.6")?;
 
         assert_eq!(result, installed);
         assert_eq!(std::fs::read(&installed)?, b"installed bytes");

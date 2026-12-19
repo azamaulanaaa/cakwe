@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn linux_x86_64_config_matches_the_matrix() -> TestResult<()> {
         let config = load(Target::X86_64_Linux)?;
-        assert_eq!(config.driver.out, "out");
+        assert_eq!(config.driver.out, "x86_64-unknown-linux-gnu/release");
         assert_eq!(config.driver.status, Status::Tested);
         assert_eq!(config.kernel.seed_config, "config-libkrunfw_x86_64");
         assert_eq!(config.kernel.arch, "x86_64");
@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(config.bundle.input, "vmlinux");
         assert_eq!(config.bundle.page_size, 65536);
         assert_eq!(config.link.target, "x86_64-linux-gnu");
-        assert_eq!(config.link.lib_name, "libkrunfw.so.6.0.0");
+        assert_eq!(config.link.lib_name, "libkrunfw.so.6");
         assert_eq!(config.link.soname.as_deref(), Some("libkrunfw.so.6"));
         assert!(config.link.args.is_empty());
         Ok(())
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn linux_arm64_config_matches_the_matrix() -> TestResult<()> {
         let config = load(Target::Aarch64_Linux)?;
-        assert_eq!(config.driver.out, "out-linux-aarch64");
+        assert_eq!(config.driver.out, "aarch64-unknown-linux-gnu/release");
         assert_eq!(config.driver.status, Status::Tested);
         assert_eq!(config.kernel.seed_config, "config-libkrunfw_aarch64");
         assert_eq!(config.kernel.arch, "arm64");
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(config.bundle.input, "arch/arm64/boot/Image");
         assert_eq!(config.bundle.page_size, 65536);
         assert_eq!(config.link.target, "aarch64-linux-gnu");
-        assert_eq!(config.link.lib_name, "libkrunfw-aarch64-linux.so.6.0.0");
+        assert_eq!(config.link.lib_name, "libkrunfw.so.6");
         assert_eq!(config.link.soname.as_deref(), Some("libkrunfw.so.6"));
         assert!(config.link.args.is_empty());
         Ok(())
@@ -603,7 +603,7 @@ mod tests {
     #[test]
     fn windows_and_macos_configs_match_the_matrix() -> TestResult<()> {
         let windows_amd64 = load(Target::X86_64_Windows)?;
-        assert_eq!(windows_amd64.driver.out, "out-windows");
+        assert_eq!(windows_amd64.driver.out, "x86_64-pc-windows-gnu/release");
         assert_eq!(windows_amd64.driver.status, Status::Tested);
         assert_eq!(windows_amd64.driver.blocked_reason, None);
         assert_eq!(
@@ -620,7 +620,7 @@ mod tests {
         assert!(windows_amd64.link.args.is_empty());
 
         let windows_arm64 = load(Target::Aarch64_Windows)?;
-        assert_eq!(windows_arm64.driver.out, "out-windows-aarch64");
+        assert_eq!(windows_arm64.driver.out, "aarch64-pc-windows-gnu/release");
         assert_eq!(windows_arm64.driver.status, Status::Blocked);
         assert_eq!(
             windows_arm64.driver.blocked_reason.as_deref(),
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(windows_arm64.bundle.page_size, 4096);
         assert_eq!(windows_arm64.bundle.format, BundleFormat::Raw);
         assert_eq!(windows_arm64.link.target, "aarch64-windows-gnu");
-        assert_eq!(windows_arm64.link.lib_name, "libkrunfw-aarch64-windows.dll");
+        assert_eq!(windows_arm64.link.lib_name, "libkrunfw.dll");
         assert_eq!(windows_arm64.kernel.enable, ["HYPERV"]);
         assert_eq!(
             windows_arm64.kernel.disable,
@@ -637,7 +637,7 @@ mod tests {
         );
 
         let macos = load(Target::Aarch64_Macos)?;
-        assert_eq!(macos.driver.out, "out-macos-aarch64");
+        assert_eq!(macos.driver.out, "aarch64-apple-darwin/release");
         assert_eq!(macos.driver.status, Status::Experimental);
         assert_eq!(macos.kernel.seed_config, "config-libkrunfw_aarch64");
         assert_eq!(macos.kernel.arch, "arm64");
@@ -646,7 +646,7 @@ mod tests {
             ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
         );
         assert_eq!(macos.link.target, "arm64-apple-darwin");
-        assert_eq!(macos.link.lib_name, "libkrunfw-aarch64-macos.dylib");
+        assert_eq!(macos.link.lib_name, "libkrunfw.6.dylib");
         assert_eq!(macos.link.soname, None);
         Ok(())
     }
@@ -695,7 +695,7 @@ mod tests {
             [driver]\nout = \"out\"\nstatus = \"tested\"\nbogus = 1\n\
             [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
             [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n";
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n";
         let result = parse_config(text, Path::new("/tmp/driver/config/linux-x86_64.toml"));
         assert!(result.is_err(), "an unknown field must fail");
         if let Err(error) = result {
@@ -712,7 +712,7 @@ mod tests {
             [driver]\nout = \"out\"\nstatus = \"tested\"\n\
             [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
             [bundle]\nformat = \"zip\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n";
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n";
         let result = parse_config(text, Path::new("/tmp/config.toml"));
         assert!(result.is_err(), "a bad bundle format must fail");
     }
@@ -724,7 +724,7 @@ mod tests {
             [driver]\nout = \"out\"\nstatus = \"tested\"\n\
             [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
             [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n";
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n";
         let result = parse_config(text, Path::new("/tmp/config.toml"));
         assert!(result.is_ok(), "a minimal config must parse: {result:?}");
         if let Ok(config) = result {
@@ -757,7 +757,7 @@ mod tests {
             schema = 1\n\
             [driver]\nout = \"out\"\nstatus = \"tested\"\n\
             [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n";
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n";
         let result = parse_config(text, Path::new("/tmp/config.toml"));
         assert!(result.is_err(), "a missing kernel section must fail");
         if let Err(error) = result {
@@ -778,7 +778,7 @@ mod tests {
         assert_ne!(config.link.canonical_bytes()?, link_before);
         assert_eq!(config.kernel.canonical_bytes()?, kernel_first);
         assert_eq!(config.bundle.canonical_bytes()?, bundle_before);
-        config.link.lib_name = "libkrunfw.so.6.0.0".to_owned();
+        config.link.lib_name = "libkrunfw.so.6".to_owned();
 
         config.bundle.page_size = 4096;
         assert_ne!(config.bundle.canonical_bytes()?, bundle_before);
@@ -794,7 +794,7 @@ mod tests {
             [driver]\nout = \"out\"\nstatus = \"tested\"\n\
             [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
             [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n\
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n\
             [expected]\nkernel_image_sha256 = \"abc123\"\n\
                     clang_version = \"19.1.7\"\n\
                     lld_version = \"19.1.7\"\n";
@@ -829,7 +829,7 @@ mod tests {
             [driver]\nout = \"out\"\nstatus = \"tested\"\n\
             [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
             [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n";
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n";
         let result = parse_config(text, Path::new("/tmp/config.toml"));
         assert!(result.is_err(), "schema 2 must fail");
         if let Err(error) = result {
@@ -854,7 +854,7 @@ mod tests {
             [driver]\nout = \"out\"\nstatus = \"tested\"\n\
             [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
             [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n";
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n";
         let result = parse_config(text, Path::new("/tmp/config.toml"));
         assert!(result.is_err(), "a missing schema must fail");
         if let Err(error) = result {
@@ -873,7 +873,7 @@ mod tests {
             [driver]\nout = \"out\"\nstatus = \"tested\"\n\
             [kernel]\nseed_config = \"seed\"\narch = \"x86_64\"\ncross_compile = \"x86_64-linux-gnu-\"\n\
             [bundle]\nformat = \"elf\"\ninput = \"vmlinux\"\npage_size = 4096\n\
-            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6.0.0\"\n";
+            [link]\ntarget = \"x86_64-linux-gnu\"\nlib_name = \"libkrunfw.so.6\"\n";
         let cases: &[(&str, &str, &str)] = &[
             ("out = \"out\"", "out = \"\"", "driver.out"),
             ("out = \"out\"", "out = \"../out\"", "driver.out"),
@@ -884,17 +884,17 @@ mod tests {
                 "kernel.seed_config",
             ),
             (
-                "lib_name = \"libkrunfw.so.6.0.0\"",
+                "lib_name = \"libkrunfw.so.6\"",
                 "lib_name = \"../x.so\"",
                 "link.lib_name",
             ),
             (
-                "lib_name = \"libkrunfw.so.6.0.0\"",
+                "lib_name = \"libkrunfw.so.6\"",
                 "lib_name = \"a/b.so\"",
                 "link.lib_name",
             ),
             (
-                "lib_name = \"libkrunfw.so.6.0.0\"",
+                "lib_name = \"libkrunfw.so.6\"",
                 "lib_name = \"\"",
                 "link.lib_name",
             ),

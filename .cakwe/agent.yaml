@@ -16,7 +16,7 @@
 # the uncompressed binary for TARGET_PLATFORM: /out/cakwe-agent.
 # The build does not compress the binary and does not write into the
 # repository. Do not commit the output. Export it to the Cargo target
-# layout, target/<triple>/release:
+# layout, target/<triple>/release/cakwe-agent:
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-agent ./target/<triple>/release
 # The exported binary can supply CAKWE_AGENT_BIN for a build that does not
 # compile the agent.

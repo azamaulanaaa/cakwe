@@ -1,7 +1,7 @@
 schema = 1
 
 [driver]
-out = "out-linux-aarch64"
+out = "aarch64-unknown-linux-gnu/release"
 status = "tested"
 
 [kernel]
@@ -18,7 +18,7 @@ page_size = 65536
 
 [link]
 target = "aarch64-linux-gnu"
-lib_name = "libkrunfw-aarch64-linux.so.6.0.0"
+lib_name = "libkrunfw.so.6"
 soname = "libkrunfw.so.6"
 args = []
 

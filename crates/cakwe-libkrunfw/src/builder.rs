@@ -624,18 +624,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("libkrunfw.so.5"), b"old")?;
-        std::fs::write(dir.join("libkrunfw.so.6.0.0"), b"current")?;
+        std::fs::write(dir.join("libkrunfw.so.6"), b"current")?;
         std::fs::write(dir.join("unrelated.txt"), b"keep")?;
         std::fs::create_dir(dir.join("libkrunfw-dir"))?;
 
-        super::remove_stale_libkrunfw_outputs(&dir, "libkrunfw.so.6.0.0")?;
+        super::remove_stale_libkrunfw_outputs(&dir, "libkrunfw.so.6")?;
 
         assert!(
             !dir.join("libkrunfw.so.5").exists(),
             "the stale library must go"
         );
         assert!(
-            dir.join("libkrunfw.so.6.0.0").is_file(),
+            dir.join("libkrunfw.so.6").is_file(),
             "the current library stays"
         );
         assert!(dir.join("unrelated.txt").is_file(), "unrelated files stay");
@@ -651,7 +651,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let lib_path = dir.join("libkrunfw.so.6.0.0");
+        let lib_path = dir.join("libkrunfw.so.6");
         std::fs::write(&lib_path, b"library bytes")?;
         let stamp_path = dir.join(".stamp");
         write_stamp_atomic(&stamp_path, "matching-stamp")?;

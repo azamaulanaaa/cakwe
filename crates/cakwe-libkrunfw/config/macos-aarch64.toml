@@ -1,7 +1,7 @@
 schema = 1
 
 [driver]
-out = "out-macos-aarch64"
+out = "aarch64-apple-darwin/release"
 status = "experimental"
 
 [kernel]
@@ -18,5 +18,5 @@ page_size = 65536
 
 [link]
 target = "arm64-apple-darwin"
-lib_name = "libkrunfw-aarch64-macos.dylib"
+lib_name = "libkrunfw.6.dylib"
 args = []

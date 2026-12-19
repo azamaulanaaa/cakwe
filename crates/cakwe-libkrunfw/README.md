@@ -70,7 +70,7 @@ cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --targe
 cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64
 
 # Use an already built library (no build)
-cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64 --libkrunfw-bin target/libkrunfw/out-linux-aarch64/libkrunfw-aarch64-linux.so.6.0.0
+cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64 --libkrunfw-bin target/libkrunfw/aarch64-unknown-linux-gnu/release/libkrunfw.so.6
 
 # Rebuild one target from source
 cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64 --force
@@ -104,7 +104,7 @@ The driver supports schema 1 only.
 schema = 1
 
 [driver]
-out = "out-linux-aarch64"
+out = "aarch64-unknown-linux-gnu/release"
 status = "tested"
 
 [kernel]
@@ -121,12 +121,12 @@ page_size = 65536
 
 [link]
 target = "aarch64-linux-gnu"
-lib_name = "libkrunfw-aarch64-linux.so.6.0.0"
+lib_name = "libkrunfw.so.6"
 soname = "libkrunfw.so.6"
 args = []
 ```
 
-`driver.out` is the default output directory name under the cache.
+`driver.out` is the default output path under the cache.
 `driver.status` is `tested`, `experimental`, `blocked`, or `unsupported`.
 `kernel.enable` and `kernel.disable` hold symbol names without the
 `CONFIG_` prefix.
@@ -171,7 +171,7 @@ Update the `[expected]` values after you review and accept the change.
 By default artifacts go to:
 
 ```text
-target/libkrunfw/<default_out>/<lib_name>
+target/libkrunfw/<triple>/release/<lib_name>
 ```
 
 Set `--out-dir` to change it.

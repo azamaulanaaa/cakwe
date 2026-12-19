@@ -1,7 +1,7 @@
 schema = 1
 
 [driver]
-out = "out-windows"
+out = "x86_64-pc-windows-gnu/release"
 status = "tested"
 
 [kernel]

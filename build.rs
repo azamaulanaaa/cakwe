@@ -19,7 +19,8 @@
 //!
 //! 1. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
 //! 2. `qemu-<target>-static` in `CAKWE_QEMU_DIR`.
-//! 3. A cached copy under `CAKWE_QEMU_CACHE_DIR`, else `target/qemu-cache`.
+//! 3. A cached copy under `CAKWE_QEMU_CACHE_DIR`, else
+//!    `target/qemu/<target>/release`.
 //! 4. A verified download of the Debian `qemu-user-static` package.
 //!
 //! An x86_64 or aarch64 build fails when it cannot obtain qemu. Docs.rs builds
@@ -31,7 +32,7 @@
 //!
 //! 1. `CAKWE_GVPROXY_BIN` names a gvproxy binary for the target.
 //! 2. A cached copy under `CAKWE_GVPROXY_CACHE_DIR`, else
-//!    `target/gvproxy-cache`.
+//!    `target/gvproxy/<target>/release`.
 //! 3. A verified download of the pinned gvproxy release binary.
 //!
 //! A build for a mapped target fails when it cannot obtain gvproxy.
@@ -476,7 +477,7 @@ fn qemu_payload(
         }
     };
     let payload = payload::build::BuildPayloadBuilder::new()
-        .cache_root(qemu_cache_dir(manifest, out_dir))
+        .cache_root(qemu_cache_dir(manifest, out_dir, target))
         .build("cakwe-qemu", file_name, source)?;
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
@@ -578,7 +579,7 @@ fn gvproxy_payload(
         }
     };
     let payload = payload::build::BuildPayloadBuilder::new()
-        .cache_root(gvproxy_cache_dir(manifest, out_dir))
+        .cache_root(gvproxy_cache_dir(manifest, out_dir, target))
         .build("cakwe-gvproxy", asset.file_name, source)?;
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
@@ -1071,11 +1072,12 @@ fn default_cache_root(manifest: &Path, out_dir: &Path) -> PathBuf {
 }
 
 /// Return the build cache directory for downloaded gvproxy binaries.
-fn gvproxy_cache_dir(manifest: &Path, out_dir: &Path) -> PathBuf {
-    if let Some(dir) = env::var_os("CAKWE_GVPROXY_CACHE_DIR").filter(|value| !value.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    default_cache_root(manifest, out_dir).join("gvproxy-cache")
+fn gvproxy_cache_dir(manifest: &Path, out_dir: &Path, target: &BuildTarget) -> PathBuf {
+    let root = match env::var_os("CAKWE_GVPROXY_CACHE_DIR").filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => default_cache_root(manifest, out_dir).join("gvproxy"),
+    };
+    root.join(target.raw).join("release")
 }
 
 /// Validate that one gvproxy binary is not empty and matches the build target.
@@ -1193,11 +1195,12 @@ fn qemu_package<'a>(target: &BuildTarget, versions: &'a Versions) -> QemuPackage
 }
 
 /// Return the build cache directory for downloaded qemu packages.
-fn qemu_cache_dir(manifest: &Path, out_dir: &Path) -> PathBuf {
-    if let Some(dir) = env::var_os("CAKWE_QEMU_CACHE_DIR").filter(|value| !value.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    default_cache_root(manifest, out_dir).join("qemu-cache")
+fn qemu_cache_dir(manifest: &Path, out_dir: &Path, target: &BuildTarget) -> PathBuf {
+    let root = match env::var_os("CAKWE_QEMU_CACHE_DIR").filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => default_cache_root(manifest, out_dir).join("qemu"),
+    };
+    root.join(target.raw).join("release")
 }
 
 /// Validate that the embedded qemu binary has the build architecture.
@@ -1354,9 +1357,13 @@ impl Source {
         let out = if checkout {
             manifest
                 .join("target/libkrunfw")
-                .join(target.driver.out_name())
+                .join(target.raw)
+                .join("release")
         } else {
-            out_dir.join("libkrunfw-out").join(target.driver.out_name())
+            out_dir
+                .join("libkrunfw-out")
+                .join(target.raw)
+                .join("release")
         };
         let versions = manifest.join("versions.toml");
 
@@ -1512,8 +1519,7 @@ enum TargetOs {
 
 /// The libkrunfw driver target of one build target.
 ///
-/// The variants carry the driver default output directory name. The names
-/// match the target matrix in the Rust driver.
+/// The variants match the target matrix in the Rust driver.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DriverKind {
     /// An x86_64 Linux target.
@@ -1534,19 +1540,6 @@ impl DriverKind {
     /// Return `true` when the driver builds this target.
     fn supported(self) -> bool {
         self != Self::Unsupported
-    }
-
-    /// Return the driver default output directory name.
-    ///
-    /// Unsupported targets map to the host Linux name.
-    fn out_name(self) -> &'static str {
-        match self {
-            Self::LinuxX86_64 | Self::Unsupported => "out",
-            Self::LinuxAarch64 => "out-linux-aarch64",
-            Self::WindowsX86_64 => "out-windows",
-            Self::WindowsAarch64 => "out-windows-aarch64",
-            Self::MacosAarch64 => "out-macos-aarch64",
-        }
     }
 }
 

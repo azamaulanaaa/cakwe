@@ -485,7 +485,7 @@ mod tests {
              link target: aarch64-linux-gnu\n\
              kernel arch: arm64\n\
              bundle:      raw (65536-byte pages)\n\
-             library:     libkrunfw-aarch64-linux.so.6.0.0\n\
+             library:     libkrunfw.so.6\n\
              status:      tested\n\
              \n"
         );

@@ -120,11 +120,12 @@ pub(crate) mod build {
             source: Source,
         ) -> Result<BuildPayload, BuildError> {
             let Self { cache_root } = self;
+            let file_name = file_name.into();
             let bytes = match source {
                 Source::Bytes(bytes) => bytes,
                 Source::File(path) => read_file(&path)?,
                 Source::Download { url, sha256 } => {
-                    fetch_download(cache_root.as_deref(), cache, &url, &sha256)?
+                    fetch_download(cache_root.as_deref(), cache, &file_name, &url, &sha256)?
                 }
                 Source::Deb {
                     url,
@@ -140,7 +141,7 @@ pub(crate) mod build {
                 .map_err(|source| BuildError::Compress { cache, source })?;
             Ok(BuildPayload {
                 cache,
-                file_name: file_name.into(),
+                file_name,
                 bytes,
                 compressed,
                 sha256,
@@ -154,15 +155,15 @@ pub(crate) mod build {
         }
     }
 
-    /// Download one payload and cache it by SHA-256.
+    /// Download one payload and cache it at `file_name`.
     fn fetch_download(
         cache_root: Option<&Path>,
         cache_name: &'static str,
+        file_name: &str,
         url: &str,
         sha256: &str,
     ) -> Result<Vec<u8>, BuildError> {
-        let cache = cache_dir(cache_root, cache_name, sha256)?;
-        let file_name = url_file_name(url);
+        let cache = cache_dir(cache_root, cache_name)?;
         let path = cache.join(file_name);
         if path.is_file() {
             let bytes = read_file(&path)?;
@@ -182,7 +183,7 @@ pub(crate) mod build {
         sha256: &str,
         member: &str,
     ) -> Result<Vec<u8>, BuildError> {
-        let cache = cache_dir(cache_root, cache_name, sha256)?;
+        let cache = cache_dir(cache_root, cache_name)?;
         let deb_name = url_file_name(url);
         let deb_path = cache.join(deb_name);
         let deb = if deb_path.is_file() {
@@ -204,16 +205,15 @@ pub(crate) mod build {
         Ok(bytes)
     }
 
-    /// Return the cache directory for one SHA-256.
+    /// Return the cache directory for one payload package and target.
     fn cache_dir(
         cache_root: Option<&Path>,
         cache_name: &'static str,
-        sha256: &str,
     ) -> Result<PathBuf, BuildError> {
         let Some(root) = cache_root else {
             return Err(BuildError::MissingCacheRoot { cache: cache_name });
         };
-        let directory = root.join(sha256);
+        let directory = root.to_path_buf();
         std::fs::create_dir_all(&directory).map_err(|source| BuildError::CacheDir {
             path: directory.clone(),
             source,
