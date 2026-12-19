@@ -103,6 +103,14 @@ impl From<DriverError> for RunError {
 use clang_rs::fsutil::{path_exists, write_atomic};
 use std::path::{Path, PathBuf};
 
+/// Return the directory that holds this crate's driver config files.
+///
+/// The root build script passes this directory explicitly.
+#[must_use]
+pub fn driver_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
 /// Run the driver with parsed command line options.
 ///
 /// The function loads the merged target config and the shared pins.
@@ -127,12 +135,18 @@ pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
         None => detect_driver_dir(&root).map_err(RunError::Parse)?,
     };
     let driver = absolute_path(&root, &driver_arg);
-    // The driver lives in tools/libkrunfw-rs. Its cache and source tree
-    // belong to the workspace, not to the directory it runs in.
-    let workspace = workspace_root(&driver).unwrap_or_else(|| root.clone());
+    let workspace = match &args.workspace {
+        Some(dir) => absolute_path(&root, dir),
+        // The driver lives in tools/libkrunfw-rs in a source checkout.
+        // Its cache and source tree belong to the workspace.
+        None => workspace_root(&driver).unwrap_or_else(|| root.clone()),
+    };
+    let versions_path = match &args.versions {
+        Some(path) => absolute_path(&root, path),
+        None => workspace.join("versions.toml"),
+    };
 
-    let config = config::load_config(&driver, &workspace.join("versions.toml"), target)
-        .map_err(RunError::Config)?;
+    let config = config::load_config(&driver, &versions_path, target).map_err(RunError::Config)?;
 
     if args.print_spec {
         cli::print_status(target, &config);
@@ -146,9 +160,12 @@ pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
     // natively on a macOS host.
     cli::print_status(target, &config);
 
-    let cache = match std::env::var_os("CAKWE_LIBKRUNFW_CACHE") {
-        Some(dir) => absolute_path(&workspace, &PathBuf::from(dir)),
-        None => workspace.join("target/libkrunfw"),
+    let cache = match &args.cache {
+        Some(dir) => absolute_path(&workspace, dir),
+        None => match std::env::var_os("CAKWE_LIBKRUNFW_CACHE") {
+            Some(dir) => absolute_path(&workspace, &PathBuf::from(dir)),
+            None => workspace.join("target/libkrunfw"),
+        },
     };
     // Keep the driver's artifacts under the cache by default. An explicit
     // --out-dir wins.
@@ -320,7 +337,7 @@ fn workspace_root(driver: &Path) -> Option<PathBuf> {
 /// The function returns `DriverDirNotFound` when no candidate holds the
 /// driver sources.
 fn detect_driver_dir(root: &Path) -> Result<PathBuf, cli::CliError> {
-    let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let compiled = driver_dir();
     if is_driver_dir(&compiled) {
         return Ok(compiled);
     }

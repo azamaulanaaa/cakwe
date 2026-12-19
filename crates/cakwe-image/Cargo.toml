@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 description = "Resolves OCI image references and pulls manifests, configs, and layers into a content-addressed store, skipping cached layers"
 license = "MIT OR Apache-2.0"
+authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
+repository = "https://github.com/azamaulanaaa/cakwe"
+keywords = ["oci", "containers"]
+categories = ["command-line-utilities"]
 
 [lints]
 workspace = true

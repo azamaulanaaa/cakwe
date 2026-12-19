@@ -134,6 +134,24 @@ pub struct Args {
     /// No build runs.
     #[arg(long = "print-spec")]
     pub print_spec: bool,
+    /// The workspace root for a library caller.
+    ///
+    /// The CLI derives the workspace from `--driver-dir` and the current
+    /// directory. The root build script passes the workspace explicitly.
+    /// The last call wins.
+    #[arg(skip)]
+    pub workspace: Option<PathBuf>,
+    /// The shared pin file for a library caller.
+    ///
+    /// The CLI reads `<workspace>/versions.toml`. The last call wins.
+    #[arg(skip)]
+    pub versions: Option<PathBuf>,
+    /// The build cache root for a library caller.
+    ///
+    /// The default reads `CAKWE_LIBKRUNFW_CACHE`, then
+    /// `<workspace>/target/libkrunfw`. The last call wins.
+    #[arg(skip)]
+    pub cache: Option<PathBuf>,
 }
 
 /// Read one target from a target name, an alias, or a Rust triple.
@@ -287,7 +305,7 @@ mod tests {
 
     fn config_of(target: Target) -> Result<Config, ConfigError> {
         let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        load_config(&driver, &driver.join("../../versions.toml"), target)
+        load_config(&driver, &driver.join("tests/data/versions.toml"), target)
     }
 
     fn temp_dir(label: &str) -> TestResult<PathBuf> {

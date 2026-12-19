@@ -631,7 +631,7 @@ mod tests {
         let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut config = load_config(
             &driver,
-            &driver.join("../../versions.toml"),
+            &driver.join("tests/data/versions.toml"),
             Target::X86_64_Linux,
         )?;
         config.expected.kernel_image_sha256 = Some("expected123".to_owned());

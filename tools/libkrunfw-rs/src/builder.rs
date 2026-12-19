@@ -496,19 +496,18 @@ mod tests {
     }
 
     fn test_versions() -> Versions {
-        Versions {
-            kernel_sha256: "kernel-sha".to_owned(),
-            kernel_commit: "kernel-commit".to_owned(),
-            libkrunfw_commit: "libkrunfw-commit".to_owned(),
-            ..Versions::default()
-        }
+        let mut versions = Versions::default();
+        versions.kernel_sha256 = "kernel-sha".to_owned();
+        versions.kernel_commit = "kernel-commit".to_owned();
+        versions.libkrunfw_commit = "libkrunfw-commit".to_owned();
+        versions
     }
 
     fn linux_config() -> TestResult<Config> {
         let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         Ok(load_config(
             &driver,
-            &driver.join("../../versions.toml"),
+            &driver.join("tests/data/versions.toml"),
             Target::X86_64_Linux,
         )?)
     }

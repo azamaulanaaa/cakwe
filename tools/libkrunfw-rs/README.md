@@ -6,8 +6,8 @@ Kbuild still runs through `make`.
 Its recipes use `/bin/sh`.
 That is the only shell left.
 
-The root `build.rs` builds this driver with a nested cargo build.
-The build then runs the driver binary for the selected target.
+The root `build.rs` depends on this driver crate and calls its library.
+The build passes the target, the pin file, the cache, and the output directory.
 Run the driver by hand from the workspace root:
 
 ```sh

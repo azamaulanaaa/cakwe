@@ -17,6 +17,12 @@ The libkrunfw shared library and the Rust build driver in
 `tools/libkrunfw-rs/` are licensed under **LGPL-2.1-only**. See
 `tools/libkrunfw-rs/LICENSE` and `tools/libkrunfw-rs/NOTICE`.
 
+The root `cakwe` crate depends on the driver crate
+`cakwe-libkrunfw-driver` as a build dependency. The driver crate depends
+on the `clang-rs` build toolkit in `tools/clang-rs/`, which is also
+licensed under **LGPL-2.1-only**. Cargo publishes both crates before
+`cakwe`.
+
 The driver ports parts of libkrunfw's build code:
 
 - the Rust bundler in `src/bundle.rs` ports `bin2cbundle.py`
@@ -101,7 +107,8 @@ the libkrun notice for that server file.
 
 ## cargo-deny scope
 
-`cargo deny check` scans Cargo dependencies. It does not scan
-`tools/libkrunfw-rs/` because the driver builds in its own workspace. Keep
-this file and the driver's `LICENSE`/`NOTICE` in sync when the driver
-changes.
+`cargo deny check` scans Cargo dependencies, including the
+`cakwe-libkrunfw-driver` and `clang-rs` build dependencies of the
+`cakwe` crate. The `LGPL-2.1-only` license is allowed for those crates.
+Keep this file and the `LICENSE`/`NOTICE` files in `tools/libkrunfw-rs/`
+and `tools/clang-rs/` in sync when those crates change.

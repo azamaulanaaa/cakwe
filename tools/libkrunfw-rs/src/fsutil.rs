@@ -200,11 +200,12 @@ mod tests {
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
     fn temp_driver(label: &str) -> TestResult<PathBuf> {
-        let dir = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "cakwe-libkrunfw-driver-fsutil-{label}-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("tools/libkrunfw-rs");
         std::fs::create_dir_all(dir.join("src"))?;
         Ok(dir)
     }

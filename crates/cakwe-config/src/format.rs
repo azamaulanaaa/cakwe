@@ -483,7 +483,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// The committed example text.
-    const EXAMPLE: &str = include_str!("../../../examples/zig/cakwe.yaml");
+    const EXAMPLE: &str = include_str!("../tests/data/cakwe.yaml");
 
     /// A mangled text with valid YAML syntax.
     const MANGLED: &str = "# top comment\nversion:    \"1\"   \nimage:  alpine:3.22\ncwd:   /work\ntimeout: \"600s\"  \nenv:\n    CI:    \"true\"\n    ZIG_GLOBAL_CACHE_DIR:   \"/zig-cache\"\ndata:\n    -    dir: .\n         path: /work\nsteps:\n    -    name:    install-zig\n         cmd:   [\"apk\",   \"add\",  \"--no-cache\",  \"zig\"]\n    -    name: test\n         cmd: [\"zig\", \"build\", \"--cache-dir\", \"/tmp/zig-test-cache\", \"test\"]\n         volumes:\n            -    name: zig-cache\n                 path: /zig-cache\n";

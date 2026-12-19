@@ -7,9 +7,8 @@
 //! The libkrunfw source is selected in this order:
 //!
 //! 1. `CAKWE_LIBKRUNFW_BIN` names a libkrunfw shared library for the target.
-//! 2. Otherwise the build runs the Rust driver in
-//!    `tools/libkrunfw-rs` for the target, on top of the sibling
-//!    `tools/clang-rs` toolkit crate. The driver builds natively
+//! 2. Otherwise the build calls the published Rust driver crate
+//!    `cakwe-libkrunfw-driver` for the target. The driver builds natively
 //!    or cross-builds from a Linux host. A macOS target builds only
 //!    natively on a macOS host.
 //! 3. Docs.rs builds embed nothing. An explicit file still wins there.
@@ -62,6 +61,10 @@
 //! The `-V` flag prints the plain package version always.
 //! The `version` command and the server print `CAKWE_VERSION`.
 //!
+//! The driver crate is a build dependency. Use target-specific flags such as
+//! `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for cross builds. A global `RUSTFLAGS`
+//! value also applies to this host build dependency.
+//!
 //! The `BuildError` type is private to this build script.
 //! The `main` function prints each error once and then exits.
 //! No caller reads a stable error code from this type.
@@ -80,13 +83,11 @@ mod agent_build;
 mod payload;
 #[path = "src/source_version.rs"]
 mod source_version;
-#[path = "src/versions.rs"]
-mod versions;
 
 use agent_build::{
     AgentArch, AgentSource, AgentSourceError, detach_workspace_manifest, select_agent_source,
 };
-use versions::{Versions, read_kernel_version, read_versions_file};
+use cakwe_versions::{Versions, read_kernel_version, read_versions_file};
 
 /// The URL prefix for the Debian qemu-user-static packages.
 const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
@@ -136,7 +137,7 @@ fn try_main() -> Result<(), BuildError> {
     let mut payloads = Vec::new();
     let mut version_infos: Vec<VersionInfo> = Vec::new();
     if !docs_build {
-        let source = Source::from_env(&target)?;
+        let source = Source::from_env(&target, &manifest, &out_dir)?;
         let data = source.load(&target)?;
         if data.is_empty() {
             return Err(BuildError::EmptyArtifact(source.origin().to_owned()));
@@ -190,11 +191,15 @@ fn try_main() -> Result<(), BuildError> {
             libkrunfw_file_name(&target),
             payload::build::Source::Bytes(data),
         )?);
-        if let Some((payload, version_info)) = qemu_payload(&target, &manifest, &versions)? {
+        if let Some((payload, version_info)) =
+            qemu_payload(&target, &manifest, &out_dir, &versions)?
+        {
             payloads.push(payload);
             version_infos.push(version_info);
         }
-        if let Some((payload, version_info)) = gvproxy_payload(&target, &manifest, &versions)? {
+        if let Some((payload, version_info)) =
+            gvproxy_payload(&target, &manifest, &out_dir, &versions)?
+        {
             payloads.push(payload);
             version_infos.push(version_info);
         }
@@ -446,6 +451,7 @@ fn write_payload_data(
 fn qemu_payload(
     target: &BuildTarget,
     manifest: &Path,
+    out_dir: &Path,
     versions: &Versions,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
     let Some(qemu_target) = target.opposite_arch() else {
@@ -470,7 +476,7 @@ fn qemu_payload(
         }
     };
     let payload = payload::build::BuildPayloadBuilder::new()
-        .cache_root(qemu_cache_dir(manifest))
+        .cache_root(qemu_cache_dir(manifest, out_dir))
         .build("cakwe-qemu", file_name, source)?;
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
@@ -551,6 +557,7 @@ fn gvproxy_asset<'a>(target: &BuildTarget, versions: &'a Versions) -> Option<Gvp
 fn gvproxy_payload(
     target: &BuildTarget,
     manifest: &Path,
+    out_dir: &Path,
     versions: &Versions,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
     let Some(asset) = gvproxy_asset(target, versions) else {
@@ -571,7 +578,7 @@ fn gvproxy_payload(
         }
     };
     let payload = payload::build::BuildPayloadBuilder::new()
-        .cache_root(gvproxy_cache_dir(manifest))
+        .cache_root(gvproxy_cache_dir(manifest, out_dir))
         .build("cakwe-gvproxy", asset.file_name, source)?;
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
@@ -1045,15 +1052,30 @@ fn lib_dir_from_crtbegin(text: &str) -> Option<String> {
     Some(parent.display().to_string())
 }
 
+/// Return the default build cache root.
+///
+/// A repository checkout uses `CARGO_TARGET_DIR` or `target`.
+/// A packaged crate uses `OUT_DIR`, so the build never writes into the
+/// registry source directory.
+fn default_cache_root(manifest: &Path, out_dir: &Path) -> PathBuf {
+    if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let checkout = manifest.join("tools/libkrunfw-rs/Cargo.toml").is_file()
+        || manifest.join("tools/clang-rs/Cargo.toml").is_file();
+    if checkout {
+        manifest.join("target")
+    } else {
+        out_dir.to_path_buf()
+    }
+}
+
 /// Return the build cache directory for downloaded gvproxy binaries.
-fn gvproxy_cache_dir(manifest: &Path) -> PathBuf {
+fn gvproxy_cache_dir(manifest: &Path, out_dir: &Path) -> PathBuf {
     if let Some(dir) = env::var_os("CAKWE_GVPROXY_CACHE_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
-    let root = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("target"));
-    root.join("gvproxy-cache")
+    default_cache_root(manifest, out_dir).join("gvproxy-cache")
 }
 
 /// Validate that one gvproxy binary is not empty and matches the build target.
@@ -1171,14 +1193,11 @@ fn qemu_package<'a>(target: &BuildTarget, versions: &'a Versions) -> QemuPackage
 }
 
 /// Return the build cache directory for downloaded qemu packages.
-fn qemu_cache_dir(manifest: &Path) -> PathBuf {
+fn qemu_cache_dir(manifest: &Path, out_dir: &Path) -> PathBuf {
     if let Some(dir) = env::var_os("CAKWE_QEMU_CACHE_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
-    let root = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("target"));
-    root.join("qemu-cache")
+    default_cache_root(manifest, out_dir).join("qemu-cache")
 }
 
 /// Validate that the embedded qemu binary has the build architecture.
@@ -1292,14 +1311,16 @@ fn read_u64(data: &[u8], offset: usize, little: bool) -> u64 {
 enum Source {
     /// Read the file named by `CAKWE_LIBKRUNFW_BIN`.
     Explicit(PathBuf),
-    /// Build the target library with the Rust driver.
+    /// Build the target library with the Rust driver crate.
     Build {
-        /// The workspace root that holds `tools/libkrunfw-rs`.
+        /// The workspace root that holds the libkrunfw cache.
         workspace: PathBuf,
+        /// The shared pin file.
+        versions: PathBuf,
+        /// The driver cache root.
+        cache: PathBuf,
         /// The driver output directory for the target.
         out: PathBuf,
-        /// The cargo target directory for the nested driver build.
-        driver_target: PathBuf,
     },
 }
 
@@ -1308,8 +1329,8 @@ impl Source {
     ///
     /// # Errors
     ///
-    /// Each defect returns `UnsupportedTarget`, `MissingManifest`, or `MissingOutputDirectory`.
-    fn from_env(target: &BuildTarget) -> Result<Self, BuildError> {
+    /// Each defect returns `UnsupportedTarget` or `MissingManifest`.
+    fn from_env(target: &BuildTarget, manifest: &Path, out_dir: &Path) -> Result<Self, BuildError> {
         if let Some(path) = env::var_os("CAKWE_LIBKRUNFW_BIN") {
             return Ok(Self::Explicit(PathBuf::from(path)));
         }
@@ -1322,19 +1343,28 @@ impl Source {
         // cross-building. A macOS target builds only on a macOS host.
         // The driver selects the toolchain per target.
 
-        let workspace =
-            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
-        let out_dir =
-            PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutputDirectory)?);
-        let out = workspace
-            .join("target/libkrunfw")
-            .join(target.driver.out_name());
-        let driver_target = out_dir.join("libkrunfw-driver-target");
+        let workspace = manifest.to_path_buf();
+        let checkout = manifest.join("tools/libkrunfw-rs/Cargo.toml").is_file()
+            || manifest.join("tools/clang-rs/Cargo.toml").is_file();
+        let cache = match env::var_os("CAKWE_LIBKRUNFW_CACHE").filter(|value| !value.is_empty()) {
+            Some(dir) => resolve_against(manifest, PathBuf::from(dir)),
+            None if checkout => manifest.join("target/libkrunfw"),
+            None => out_dir.join("libkrunfw-cache"),
+        };
+        let out = if checkout {
+            manifest
+                .join("target/libkrunfw")
+                .join(target.driver.out_name())
+        } else {
+            out_dir.join("libkrunfw-out").join(target.driver.out_name())
+        };
+        let versions = manifest.join("versions.toml");
 
         Ok(Self::Build {
             workspace,
+            versions,
+            cache,
             out,
-            driver_target,
         })
     }
 
@@ -1367,19 +1397,12 @@ impl Source {
             }
             Self::Build {
                 workspace,
+                versions,
+                cache,
                 out,
-                driver_target,
             } => {
-                let driver_dir = workspace.join("tools/libkrunfw-rs");
-                println!("cargo:rerun-if-changed={}", driver_dir.display());
-                println!(
-                    "cargo:rerun-if-changed={}",
-                    workspace.join("tools/clang-rs").display()
-                );
-                println!(
-                    "cargo:rerun-if-changed={}",
-                    workspace.join("target/libkrunfw").display()
-                );
+                println!("cargo:rerun-if-changed={}", versions.display());
+                println!("cargo:rerun-if-changed={}", cache.display());
                 println!(
                     "cargo:rerun-if-changed={}",
                     workspace
@@ -1392,68 +1415,31 @@ impl Source {
                 println!("cargo:rerun-if-env-changed=FORCE");
                 println!("cargo:rerun-if-changed={}", out.display());
 
-                // Build the driver with a nested cargo build first.
-                // The nested target directory sits under OUT_DIR.
-                // The host triple pins the nested build to the host,
-                // even under an outer cross build.
-                // Outer rustflags must not leak into the host binary.
-                let cargo = PathBuf::from(env::var_os("CARGO").ok_or(BuildError::MissingCargo)?);
-                let host = env::var_os("HOST");
-                let mut nested = Command::new(&cargo);
-                nested
-                    .arg("build")
-                    .arg("--release")
-                    .arg("--manifest-path")
-                    .arg(driver_dir.join("Cargo.toml"))
-                    .arg("--target-dir")
-                    .arg(driver_target.as_path())
-                    .env_remove("CARGO_BUILD_TARGET")
-                    .env_remove("TARGET")
-                    .env_remove("RUSTFLAGS")
-                    .env_remove("CARGO_ENCODED_RUSTFLAGS");
-                if let Some(host) = &host {
-                    nested.arg("--target").arg(host);
-                }
-                let status = nested.status().map_err(|source| BuildError::RunCargo {
-                    cargo: cargo.clone(),
-                    source,
+                // Call the published driver crate directly. The driver
+                // crate carries its configs and ABI source in its package.
+                // The build script passes the pin file and cache paths
+                // explicitly so the published crate does not depend on
+                // the current directory.
+                let driver_target = cakwe_libkrunfw_driver::Target::from_name_or_triple(target.raw)
+                    .ok_or_else(|| BuildError::UnsupportedTarget(target.raw.to_owned()))?;
+                let args = cakwe_libkrunfw_driver::Args {
+                    target: driver_target,
+                    out_dir: Some(out.clone()),
+                    driver_dir: Some(cakwe_libkrunfw_driver::driver_dir()),
+                    libkrunfw_bin: None,
+                    jobs: None,
+                    force: false,
+                    print_spec: false,
+                    workspace: Some(workspace.clone()),
+                    versions: Some(versions.clone()),
+                    cache: Some(cache.clone()),
+                };
+                cakwe_libkrunfw_driver::run_with_args(args).map_err(|error| {
+                    BuildError::DriverRunFailed {
+                        target: target.raw.to_owned(),
+                        message: error.to_string(),
+                    }
                 })?;
-                if !status.success() {
-                    return Err(BuildError::DriverBuildFailed {
-                        target: target.raw.to_owned(),
-                        status,
-                    });
-                }
-                let exe_name = if cfg!(windows) {
-                    "cakwe-libkrunfw-driver.exe"
-                } else {
-                    "cakwe-libkrunfw-driver"
-                };
-                let exe = match &host {
-                    Some(host) => driver_target
-                        .join(host.to_string_lossy().into_owned())
-                        .join("release")
-                        .join(exe_name),
-                    None => driver_target.join("release").join(exe_name),
-                };
-                let status = Command::new(&exe)
-                    .arg("--target")
-                    .arg(target.raw)
-                    .arg("--driver-dir")
-                    .arg(&driver_dir)
-                    .arg("--out-dir")
-                    .arg(out)
-                    .status()
-                    .map_err(|source| BuildError::RunDriver {
-                        executable: exe.clone(),
-                        source,
-                    })?;
-                if !status.success() {
-                    return Err(BuildError::DriverRunFailed {
-                        target: target.raw.to_owned(),
-                        status,
-                    });
-                }
                 let lib = find_installed_library(out)?;
                 let data = std::fs::read(&lib).map_err(|source| BuildError::ReadArtifact {
                     path: lib.clone(),
@@ -1463,6 +1449,15 @@ impl Source {
                 Ok(data)
             }
         }
+    }
+}
+
+/// Resolve one path against `base` when it is relative.
+fn resolve_against(base: &Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
     }
 }
 
@@ -1678,6 +1673,8 @@ enum BuildError {
     MissingTarget,
     /// Cargo did not set `CARGO_MANIFEST_DIR`.
     MissingManifest,
+    /// Cargo did not set `CARGO`.
+    MissingCargo,
     /// The guest agent source build needs a Linux build host.
     AgentNeedsLinuxHost,
     /// The guest agent build does not support this target.
@@ -1753,35 +1750,12 @@ enum BuildError {
     EmptyArtifact(String),
     /// A payload source or cache failed.
     Payload(Box<payload::build::BuildError>),
-    /// Cargo did not set `CARGO`.
-    MissingCargo,
-    /// The nested driver build cannot start.
-    RunCargo {
-        /// The cargo executable that cannot start.
-        cargo: PathBuf,
-        /// The OS error.
-        source: std::io::Error,
-    },
-    /// The nested driver build exited unsuccessfully.
-    DriverBuildFailed {
-        /// The build target triple.
-        target: String,
-        /// The exit status.
-        status: std::process::ExitStatus,
-    },
-    /// The driver binary cannot start.
-    RunDriver {
-        /// The driver executable that cannot start.
-        executable: PathBuf,
-        /// The OS error.
-        source: std::io::Error,
-    },
-    /// The driver binary exited unsuccessfully.
+    /// The driver crate exited unsuccessfully.
     DriverRunFailed {
         /// The build target triple.
         target: String,
-        /// The exit status.
-        status: std::process::ExitStatus,
+        /// The driver error message.
+        message: String,
     },
     /// The driver build did not leave the expected library.
     MissingBuiltArtifact(PathBuf),
@@ -1800,6 +1774,8 @@ enum BuildError {
     MissingVersionValue(String),
     /// One line in the shared pin file is outside the subset.
     InvalidVersionLine(usize),
+    /// The shared pin parser returned an error variant this build does not know.
+    UnknownVersionsError,
     /// The Rust driver build wrote no kernel version.
     MissingKernelVersion {
         /// The kernel version file.
@@ -1815,17 +1791,22 @@ impl From<payload::build::BuildError> for BuildError {
     }
 }
 
-impl From<versions::VersionsError> for BuildError {
-    fn from(error: versions::VersionsError) -> Self {
+impl From<cakwe_versions::VersionsError> for BuildError {
+    fn from(error: cakwe_versions::VersionsError) -> Self {
         match error {
-            versions::VersionsError::MissingVersionValue { name } => {
+            cakwe_versions::VersionsError::MissingVersionValue { name } => {
                 Self::MissingVersionValue(name)
             }
-            versions::VersionsError::InvalidVersionLine { line } => Self::InvalidVersionLine(line),
-            versions::VersionsError::Read { path, source } => Self::ReadArtifact { path, source },
-            versions::VersionsError::MissingKernelVersion { path, source } => {
+            cakwe_versions::VersionsError::InvalidVersionLine { line } => {
+                Self::InvalidVersionLine(line)
+            }
+            cakwe_versions::VersionsError::Read { path, source } => {
+                Self::ReadArtifact { path, source }
+            }
+            cakwe_versions::VersionsError::MissingKernelVersion { path, source } => {
                 Self::MissingKernelVersion { path, source }
             }
+            _ => Self::UnknownVersionsError,
         }
     }
 }
@@ -1836,6 +1817,44 @@ impl fmt::Display for BuildError {
             Self::MissingOutputDirectory => formatter.write_str("cargo did not set `OUT_DIR`."),
             Self::MissingTarget => formatter.write_str("cargo did not set `TARGET`."),
             Self::MissingManifest => formatter.write_str("cargo did not set `CARGO_MANIFEST_DIR`."),
+            Self::MissingCargo => formatter.write_str("cargo did not set `CARGO`."),
+            Self::AgentNeedsLinuxHost => formatter.write_str(
+                "the guest agent needs a Linux build host. \
+                 Run the build on a Linux host or set CAKWE_AGENT_BIN to a static agent binary.",
+            ),
+            Self::UnsupportedAgentTarget(target) => write!(
+                formatter,
+                "the guest agent build does not support `{target}`. \
+                 Build for x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu, \
+                 or set CAKWE_AGENT_BIN to a static agent binary."
+            ),
+            Self::AgentBuildFailed { target } => write!(
+                formatter,
+                "the guest agent did not build for `{target}`. \
+                 Install the target with `rustup target add {target}`, \
+                 or set CAKWE_AGENT_BIN to a static agent binary."
+            ),
+            Self::MissingTool { tool, package } => write!(
+                formatter,
+                "the guest agent build cannot find the required tool `{tool}`. \
+                 Install the `{package}` apt package or set CAKWE_AGENT_BIN to a static agent binary."
+            ),
+            Self::WriteWrapper { path, source } => write!(
+                formatter,
+                "the build cannot write the clang wrapper script at `{}`: {source}. \
+                 Check the `OUT_DIR` path and permissions.",
+                path.display()
+            ),
+            Self::RunAgentBuild { source } => write!(
+                formatter,
+                "the build cannot run the guest agent build command: {source}."
+            ),
+            Self::AgentSourceIo { path, source } => write!(
+                formatter,
+                "the build cannot prepare the guest agent source at `{}`: {source}. \
+                 Check the path and permissions.",
+                path.display()
+            ),
             Self::UnsupportedTarget(target) => write!(
                 formatter,
                 "the build cannot compile libkrunfw from source for `{target}`. \
@@ -1889,65 +1908,11 @@ impl fmt::Display for BuildError {
                 "the libkrunfw source {origin} gave no bytes. \
                  Point CAKWE_LIBKRUNFW_BIN at an ABI 6 libkrunfw shared library for this target."
             ),
-            Self::AgentNeedsLinuxHost => formatter.write_str(
-                "the guest agent needs a Linux build host. \
-                 Run the build on a Linux host or set CAKWE_AGENT_BIN to a static agent binary.",
-            ),
-            Self::UnsupportedAgentTarget(target) => write!(
+            Self::DriverRunFailed { target, message } => write!(
                 formatter,
-                "the guest agent build does not support `{target}`. \
-                 Build for x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu, \
-                 or set CAKWE_AGENT_BIN to a static agent binary."
-            ),
-            Self::AgentBuildFailed { target } => write!(
-                formatter,
-                "the guest agent did not build for `{target}`. \
-                 Install the target with `rustup target add {target}`, \
-                 or set CAKWE_AGENT_BIN to a static agent binary."
-            ),
-            Self::MissingTool { tool, package } => write!(
-                formatter,
-                "the guest agent build cannot find the required tool `{tool}`. \
-                 Install the `{package}` apt package or set CAKWE_AGENT_BIN to a static agent binary."
-            ),
-            Self::WriteWrapper { path, source } => write!(
-                formatter,
-                "the build cannot write the clang wrapper script at `{}`: {source}. \
-                 Check the `OUT_DIR` path and permissions.",
-                path.display()
-            ),
-            Self::RunAgentBuild { source } => write!(
-                formatter,
-                "the build cannot run the guest agent build command: {source}."
-            ),
-            Self::AgentSourceIo { path, source } => write!(
-                formatter,
-                "the build cannot prepare the guest agent source at `{}`: {source}. \
-                 Check the path and permissions.",
-                path.display()
-            ),
-            Self::MissingCargo => formatter.write_str("cargo did not set `CARGO`."),
-            Self::RunCargo { cargo, source } => write!(
-                formatter,
-                "the build cannot run `{}`: {source}. \
+                "the libkrunfw driver for `{target}` failed: {}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
-                cargo.display()
-            ),
-            Self::DriverBuildFailed { target, status } => write!(
-                formatter,
-                "the libkrunfw driver build for `{target}` failed with {status}. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead."
-            ),
-            Self::RunDriver { executable, source } => write!(
-                formatter,
-                "the build cannot run the driver `{}`: {source}. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
-                executable.display()
-            ),
-            Self::DriverRunFailed { target, status } => write!(
-                formatter,
-                "the libkrunfw driver for `{target}` failed with {status}. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead."
+                message.trim_end_matches('.')
             ),
             Self::MissingBuiltArtifact(path) => write!(
                 formatter,
@@ -1990,13 +1955,17 @@ impl fmt::Display for BuildError {
                 )
             }
             Self::MissingVersionValue(name) => {
-                versions::write_missing_value_message(formatter, name)
+                cakwe_versions::write_missing_value_message(formatter, name)
             }
             Self::InvalidVersionLine(line) => {
-                versions::write_invalid_line_message(formatter, *line)
+                cakwe_versions::write_invalid_line_message(formatter, *line)
             }
+            Self::UnknownVersionsError => formatter.write_str(
+                "the shared pin parser returned an unknown error. \
+                 Update `cakwe` and `cakwe-versions` together.",
+            ),
             Self::MissingKernelVersion { path, source } => {
-                versions::write_missing_kernel_message(formatter, path, source)
+                cakwe_versions::write_missing_kernel_message(formatter, path, source)
             }
         }
     }
@@ -2006,13 +1975,11 @@ impl std::error::Error for BuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ReadArtifact { source, .. }
-            | Self::RunCargo { source, .. }
-            | Self::RunDriver { source, .. }
+            | Self::CopyToOutputDirectory(source)
+            | Self::WriteGenerated(source)
             | Self::WriteWrapper { source, .. }
             | Self::RunAgentBuild { source }
             | Self::AgentSourceIo { source, .. }
-            | Self::CopyToOutputDirectory(source)
-            | Self::WriteGenerated(source)
             | Self::MissingKernelVersion { source, .. } => Some(source),
             Self::Payload(error) => Some(error.as_ref()),
             _ => None,

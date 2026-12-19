@@ -17,8 +17,6 @@ mod server;
 mod source_version;
 mod table;
 mod version;
-#[cfg(test)]
-mod versions;
 mod wire;
 
 use std::io::Write;

@@ -80,7 +80,7 @@ impl Server {
     pub fn start(self, workload: i32) -> io::Result<()> {
         let workload = Arc::new(pidfd_open(workload)?);
         thread::Builder::new()
-            .name("cakwe-control".into())
+            .name("cakwe-protocol".into())
             .spawn(move || accept_loop(self.listener, workload))?;
         Ok(())
     }
@@ -1191,7 +1191,7 @@ mod tests {
     fn connect(workload: Option<i32>) -> Connection {
         let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cakwe-control-test-{}-{id}.sock",
+            "cakwe-protocol-test-{}-{id}.sock",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

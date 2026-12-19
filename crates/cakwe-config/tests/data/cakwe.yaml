@@ -1,0 +1,70 @@
+# Build and run the Zig example inside a guest.
+#
+# The job copies this directory to /work in the guest. It installs
+# Zig with apk, then checks formatting, runs the tests, builds the
+# program, emits docs, and runs it. Steps mount two volumes.
+# `zig-cache` holds Zig's global cache. `zig-out` holds build
+# output, ready to export after the job. The build step starts both
+# fresh each run.
+#
+# Run from the repository root:
+#
+#   cakwe run --file examples/zig/cakwe.yaml
+version: "1"
+image: alpine:3.22
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  ZIG_GLOBAL_CACHE_DIR: "/zig-cache"
+# One CPU is plenty for this example.
+resources:
+  vcpus: 1
+data:
+  - dir: .
+    path: /work
+steps:
+  - name: install-zig
+    cmd: ["apk", "add", "--no-cache", "zig"]
+  - name: version
+    cmd: ["zig", "version"]
+  - name: fmt
+    cmd: ["zig", "build", "fmt"]
+  # Tests keep their own local cache. A shared local cache can fail
+  # the next plain build.
+  - name: test
+    cmd: ["zig", "build", "--cache-dir", "/tmp/zig-test-cache", "test"]
+    timeout: "300s"
+    volumes:
+      - name: zig-cache
+        path: /zig-cache
+        size: 512MiB
+  - name: build
+    cmd: ["zig", "build", "-Doptimize=ReleaseSafe"]
+    volumes:
+      - name: zig-cache
+        path: /zig-cache
+        size: 512MiB
+        fresh: true
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
+        fresh: true
+  # Docs build twice. Zig 0.14.1 can race itself opening the cache
+  # directory. The first build creates it, so the second passes.
+  # See README.md.
+  - name: docs
+    run: zig build -Ddocs docs || zig build -Ddocs docs; test -f zig-out/docs/index.html && ls zig-out/docs
+    volumes:
+      - name: zig-cache
+        path: /zig-cache
+        size: 512MiB
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB
+  - name: run
+    cmd: ["/work/zig-out/bin/cakwe_zig_example"]
+    volumes:
+      - name: zig-out
+        path: /work/zig-out
+        size: 128MiB

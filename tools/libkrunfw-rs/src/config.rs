@@ -4,7 +4,7 @@
 //! One TOML file per target lives in the `config` directory.
 //! The loader reads one file for the requested target.
 //! The file holds the driver, kernel, bundle, and link settings.
-//! The loader also reads the shared pin file at the workspace root.
+//! The loader also reads the shared pin file at the given pin path.
 //! The pin values land in [`Config::versions`].
 //! The clang, linker, bundler, and downloader modules read no config.
 //! The stitch code passes plain values from this config to each module.
@@ -17,13 +17,14 @@
 //! A kernel change cascades into the bundle output and the library.
 //!
 //! The pin file has one shared parser.
-//! The parser lives in `src/versions.rs` at the workspace root.
+//! The parser lives in the `cakwe-versions` crate.
 //! The root build script, the root binary tests, and this module
-//! include that one file. The defect texts live there only.
+//! use that crate. The defect texts live there only.
 
 use crate::bundle::BundleFormat;
 use crate::kernel_config::{Change, SymbolState};
 use crate::target::Target;
+use cakwe_versions::VersionsError;
 use clang_rs::fsutil::{FsError, read_file_limited};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -493,16 +494,7 @@ pub fn load_config(
     Ok(config)
 }
 
-/// The shared pin parser.
-///
-/// One parser file at the workspace root serves the root build script,
-/// the root binary tests, and this driver.
-/// Each inclusion compiles a private copy for that crate.
-#[path = "../../../src/versions.rs"]
-mod shared_versions;
-
-use shared_versions::VersionsError;
-pub use shared_versions::{Versions, parse_versions_text};
+pub use cakwe_versions::{Versions, parse_versions_text};
 
 /// Read and parse the shared pin file at `path` with the size limit.
 ///
@@ -524,6 +516,10 @@ pub fn read_versions_file(path: &Path) -> Result<Versions, ConfigError> {
         VersionsError::MissingKernelVersion { path, source } => {
             ConfigError::Fs(FsError::ReadFile { path, source })
         }
+        _ => ConfigError::InvalidConfig {
+            path: path.to_path_buf(),
+            detail: "unknown shared pin error".to_owned(),
+        },
     })
 }
 
@@ -537,13 +533,13 @@ fn invalid(path: &Path, source: &str) -> ConfigError {
 
 #[cfg(test)]
 mod tests {
-    use super::shared_versions::VersionsError;
     use super::{
         Config, ConfigError, Status, load_config, parse_config, parse_versions_text, read_config,
         read_versions_file,
     };
     use crate::bundle::BundleFormat;
     use crate::target::Target;
+    use cakwe_versions::VersionsError;
     use clang_rs::fsutil::FsError;
     use std::path::{Path, PathBuf};
 
@@ -554,7 +550,7 @@ mod tests {
     }
 
     fn versions_path() -> PathBuf {
-        driver_dir().join("../../versions.toml")
+        driver_dir().join("tests/data/versions.toml")
     }
 
     fn load(target: Target) -> TestResult<Config> {

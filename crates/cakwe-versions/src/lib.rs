@@ -1,12 +1,9 @@
 //! The shared pin file parser.
 //!
-//! The parser reads the payload pin file `versions.toml` at the workspace
-//! root. One parser serves every reader.
-//! The root build script includes this file by path.
-//! The `cakwe` binary includes this file for tests.
-//! The libkrunfw driver includes this file from its config module.
-//! Each inclusion compiles a private copy for that crate.
-//! The defect texts live in this file only.
+//! The parser reads the payload pin file `versions.toml`.
+//! One crate serves every reader: the `cakwe` build script, the `cakwe`
+//! binary tests, and the `cakwe-libkrunfw-driver` crate.
+//! The defect texts live in this crate only.
 //! Change a defect text here and every reader changes with it.
 //!
 //! The subset holds section headers and quoted assignments only.
@@ -78,10 +75,7 @@ enum Section {
 
 /// One error of the shared pin file parser.
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "each inclusion context uses a different subset of variants"
-)]
+#[non_exhaustive]
 pub enum VersionsError {
     /// The pin file has no value for one required key.
     MissingVersionValue {
@@ -149,6 +143,19 @@ pub fn write_missing_kernel_message(
     )
 }
 
+impl VersionsError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MissingVersionValue { .. } => "versions.missing_value",
+            Self::InvalidVersionLine { .. } => "versions.invalid_line",
+            Self::Read { .. } => "versions.read",
+            Self::MissingKernelVersion { .. } => "versions.missing_kernel_version",
+        }
+    }
+}
+
 impl fmt::Display for VersionsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -183,10 +190,6 @@ impl std::error::Error for VersionsError {
 /// `Read` when the filesystem read fails. The function returns
 /// `InvalidVersionLine` for a line outside the subset. The function
 /// returns `MissingVersionValue` for an empty required value.
-#[allow(
-    dead_code,
-    reason = "the driver reads through its limited wrapper instead"
-)]
 pub fn read_versions_file(path: &Path) -> Result<Versions, VersionsError> {
     let text = std::fs::read_to_string(path).map_err(|source| VersionsError::Read {
         path: path.to_path_buf(),
@@ -199,10 +202,6 @@ pub fn read_versions_file(path: &Path) -> Result<Versions, VersionsError> {
 ///
 /// The function reads the file at `path`. The function returns
 /// `MissingKernelVersion` when the file is missing or empty.
-#[allow(
-    dead_code,
-    reason = "the driver reads the kernel version through its kernel stage"
-)]
 pub fn read_kernel_version(path: &Path) -> Result<String, VersionsError> {
     let text =
         std::fs::read_to_string(path).map_err(|source| VersionsError::MissingKernelVersion {
@@ -230,10 +229,6 @@ pub fn read_kernel_version(path: &Path) -> Result<String, VersionsError> {
 /// section. The function keeps the last value for a duplicate key. The
 /// function returns `InvalidVersionLine` for a line outside the subset.
 /// The function returns `MissingVersionValue` for an empty required value.
-#[allow(
-    dead_code,
-    reason = "the root build script reads through read_versions_file"
-)]
 pub fn parse_versions_text(text: &str) -> Result<Versions, VersionsError> {
     let mut versions = Versions::default();
     let mut section: Option<Section> = None;
@@ -523,5 +518,54 @@ license = "Apache-2.0"
             "`versions.toml` has no `kernel.sha256` value. \
              Add the `kernel.sha256` value to the file."
         );
+    }
+
+    const _: () = {
+        const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+        assert_send_sync_static::<VersionsError>();
+    };
+
+    /// Return one value per error variant.
+    ///
+    /// Add each new variant to this list.
+    fn all_errors() -> Vec<VersionsError> {
+        let missing = || std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        vec![
+            VersionsError::MissingVersionValue {
+                name: "kernel.sha256".to_owned(),
+            },
+            VersionsError::InvalidVersionLine { line: 2 },
+            VersionsError::Read {
+                path: PathBuf::from("/tmp/versions.toml"),
+                source: missing(),
+            },
+            VersionsError::MissingKernelVersion {
+                path: PathBuf::from("/tmp/kernel-version.txt"),
+                source: missing(),
+            },
+        ]
+    }
+
+    #[test]
+    fn error_codes_are_unique() {
+        let errors = all_errors();
+        let mut codes: Vec<&'static str> = Vec::new();
+        for error in &errors {
+            let code = error.code();
+            assert!(!codes.contains(&code), "duplicate error code: {code}");
+            codes.push(code);
+        }
+        assert_eq!(codes.len(), errors.len());
+    }
+
+    #[test]
+    fn error_messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "error message contains a semicolon: {message}"
+            );
+        }
     }
 }

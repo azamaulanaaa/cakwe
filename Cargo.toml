@@ -10,21 +10,44 @@ repository = "https://github.com/azamaulanaaa/cakwe"
 keywords = ["virtualization", "containers"]
 categories = ["command-line-utilities"]
 build = "build.rs"
+exclude = [
+    ".cakwe",
+    ".cakweignore",
+    ".opencode",
+    "cakwe-out",
+    "cakwe-out-agent",
+    "deny.toml",
+    "examples",
+    "mise.toml",
+    "skills",
+    "tests",
+    "tools/clang-rs",
+    "tools/libkrunfw-rs",
+]
 
 [lints]
 workspace = true
 
 [workspace]
 members = ["crates/*"]
+exclude = [
+    "tools/clang-rs",
+    "tools/libkrunfw-rs",
+]
 
 [workspace.dependencies]
-cakwe-ext4 = { path = "crates/cakwe-ext4" }
-cakwe-store = { path = "crates/cakwe-store" }
-cakwe-image = { path = "crates/cakwe-image" }
-cakwe-platform = { path = "crates/cakwe-platform" }
-cakwe-progress = { path = "crates/cakwe-progress" }
-cakwe-disk = { path = "crates/cakwe-disk" }
-cakwe-vm = { path = "crates/cakwe-vm" }
+cakwe-config = { version = "0.1.0", path = "crates/cakwe-config" }
+cakwe-core = { version = "0.1.0", path = "crates/cakwe-core" }
+cakwe-disk = { version = "0.1.0", path = "crates/cakwe-disk" }
+cakwe-ext4 = { version = "0.1.0", path = "crates/cakwe-ext4" }
+cakwe-image = { version = "0.1.0", path = "crates/cakwe-image" }
+cakwe-platform = { version = "0.1.0", path = "crates/cakwe-platform" }
+cakwe-progress = { version = "0.1.0", path = "crates/cakwe-progress" }
+cakwe-proto = { version = "0.1.0", path = "crates/cakwe-proto" }
+cakwe-protocol = { version = "0.1.0", path = "crates/cakwe-protocol" }
+cakwe-store = { version = "0.1.0", path = "crates/cakwe-store" }
+cakwe-versions = { version = "0.1.0", path = "crates/cakwe-versions" }
+cakwe-vm = { version = "0.1.0", path = "crates/cakwe-vm" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -42,6 +65,8 @@ dbg_macro = "deny"
 
 [build-dependencies]
 cakwe-agent = { version = "0.1.0", path = "crates/cakwe-agent" }
+cakwe-libkrunfw-driver = { version = "0.1.0", path = "tools/libkrunfw-rs" }
+cakwe-versions.workspace = true
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 libz-sys = { version = "1", features = ["stock-zlib"] }
 lzma-rs = "0.3"
@@ -60,13 +85,13 @@ clap = { version = "4", default-features = false, features = [
     "env",
 ] }
 clap_complete = "4"
-cakwe-config = { path = "crates/cakwe-config" }
-cakwe-core = { path = "crates/cakwe-core" }
-cakwe-disk = { path = "crates/cakwe-disk" }
-cakwe-progress = { path = "crates/cakwe-progress" }
-cakwe-platform = { path = "crates/cakwe-platform" }
-cakwe-proto = { path = "crates/cakwe-proto" }
-cakwe-vm = { path = "crates/cakwe-vm" }
+cakwe-config.workspace = true
+cakwe-core.workspace = true
+cakwe-disk.workspace = true
+cakwe-progress.workspace = true
+cakwe-platform.workspace = true
+cakwe-proto.workspace = true
+cakwe-vm.workspace = true
 indicatif = "0.18"
 strip-ansi-escapes = "0.2"
 tempfile = "3"

@@ -33,6 +33,7 @@ dependencies = [
 name = "cakwe-libkrunfw-driver"
 version = "0.1.0"
 dependencies = [
+ "cakwe-versions",
  "clang-rs",
  "clap",
  "serde",
@@ -41,6 +42,10 @@ dependencies = [
  "thiserror",
  "toml",
 ]
+
+[[package]]
+name = "cakwe-versions"
+version = "0.1.0"
 
 [[package]]
 name = "cc"

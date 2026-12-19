@@ -23,9 +23,11 @@ ignore = []
 # Only accept licenses that are permissive or that this workspace already
 # depends on. Anything else requires an explicit exception or clarification.
 #
-# The libkrunfw Rust driver and the embedded library are LGPL-2.1-only, and the
-# guest kernel is GPL-2.0-only. They are not Cargo dependencies, so this check
-# never sees them. See THIRD_PARTY_LICENSES.md.
+# The libkrunfw Rust driver is a build dependency of the root `cakwe` crate
+# and uses an exception for LGPL-2.1-only below. The embedded libkrunfw
+# library is LGPL-2.1-only and the guest kernel is GPL-2.0-only. Those
+# payloads are not Cargo dependencies, so this check never sees them. See
+# THIRD_PARTY_LICENSES.md.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -43,7 +45,12 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
-exceptions = []
+# The libkrunfw build driver and its clang toolkit are build-time crates
+# with LGPL-2.1-only terms. Limit the exception to those two crates.
+exceptions = [
+    { name = "clang-rs", allow = ["LGPL-2.1-only"] },
+    { name = "cakwe-libkrunfw-driver", allow = ["LGPL-2.1-only"] },
+]
 
 [licenses.private]
 # Check licenses for workspace crates too. Each workspace crate uses
@@ -54,8 +61,8 @@ ignore = false
 # Duplicate versions are reported but do not fail the check. Upgrade when
 # possible; use `skip` only for transitive duplicates that cannot be removed.
 multiple-versions = "warn"
-# Workspace path dependencies intentionally omit a version, so wildcard
-# requirements are allowed. External crates are pinned through Cargo.lock.
+# Workspace path dependencies carry versions for crates.io packaging.
+# External crates are pinned through Cargo.lock.
 wildcards = "allow"
 highlight = "all"
 workspace-default-features = "allow"
@@ -66,8 +73,8 @@ skip = []
 skip-tree = []
 
 [sources]
-# All dependencies must come from crates.io. The workspace uses no git
-# dependency.
+# All dependencies must come from crates.io. The workspace uses no git or
+# vendored dependency.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
