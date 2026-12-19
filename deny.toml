@@ -46,7 +46,8 @@ confidence-threshold = 0.8
 exceptions = []
 
 [licenses.private]
-# Check licenses for workspace crates too. They are licensed MIT OR Apache-2.0.
+# Check licenses for workspace crates too. Each workspace crate uses
+# MIT OR Apache-2.0 except `cakwe-protocol`, which uses Apache-2.0 only.
 ignore = false
 
 [bans]
@@ -65,8 +66,8 @@ skip = []
 skip-tree = []
 
 [sources]
-# All dependencies must come from crates.io or the vendored path crate in
-# third-party/krun-init-common. The workspace uses no git dependency.
+# All dependencies must come from crates.io. The workspace uses no git
+# dependency.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

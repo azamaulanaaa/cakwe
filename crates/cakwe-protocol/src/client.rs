@@ -1,8 +1,7 @@
 //! Host-side guest control client for every host.
 //!
-//! The client speaks the private wire protocol
-//! (`krun-init-common`'s `control` module) over a `socket2` AF_UNIX
-//! stream. Unix hosts connect to the libkrun vsock-to-socket mapping
+//! The client speaks the cakwe guest control protocol over a `socket2`
+//! AF_UNIX stream. Unix hosts connect to the libkrun vsock-to-socket mapping
 //! directly. Windows hosts reach the same mapping through libkrun's
 //! Windows vsock proxy. WinSock has had AF_UNIX since Windows 10 1809.
 //!
@@ -10,6 +9,10 @@
 //! arbitrary pipe and file handles, so stdin, signal, and
 //! socket-write each get a thread and the response reader runs on
 //! the calling thread. The same threaded relay runs on Unix hosts.
+//!
+//! The error messages are lowercase problem statements with no trailing
+//! period. A wrapped I/O error keeps its own text. A guest failure message
+//! keeps the guest text.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,10 +20,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use krun_init_common::control::{self, ExitStatus, IO_CHUNK_LEN, Request, Response, STDIN_WINDOW};
+use crate::protocol::{
+    self as control, ExecSpec, ExitStatus, IO_CHUNK_LEN, Request, Response, STDIN_WINDOW,
+};
 use socket2::{Domain, SockAddr, Socket, Type};
-
-use crate::exec::ExecRequest;
 
 /// How long to wait between connect retries while the guest starts.
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -28,16 +31,16 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// An error from the guest control channel.
 ///
 /// The variants mirror upstream's `ControlError` so callers see the same
-/// shapes on every host.
+/// shapes on every host. Each variant has one stable [`code`](Self::code).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ControlError {
     /// I/O error talking to the control socket.
-    #[error("{0}")]
-    Io(Box<str>),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     /// The guest control server did not reply before the deadline.
     #[error("the guest control server did not reply before the deadline")]
-    Timeout(),
+    Timeout,
     /// The guest answered something unexpected.
     #[error("control protocol error: {0}")]
     Protocol(Box<str>),
@@ -52,17 +55,33 @@ pub enum ControlError {
     Rejected(Box<str>),
     /// The connection ended before the process did.
     #[error("the connection to the guest control server was lost")]
-    Disconnected(),
+    Disconnected,
     /// The caller already waited for the guest process.
     #[error("the caller already waited for the guest process")]
-    AlreadyWaited(),
+    AlreadyWaited,
 }
 
-impl From<std::io::Error> for ControlError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error.to_string().into())
+impl ControlError {
+    /// Return a stable code for this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "protocol.io",
+            Self::Timeout => "protocol.timeout",
+            Self::Protocol(_) => "protocol.protocol",
+            Self::ExecutableNotFound(_) => "protocol.executable_not_found",
+            Self::SpawnFailed(_) => "protocol.spawn_failed",
+            Self::Rejected(_) => "protocol.rejected",
+            Self::Disconnected => "protocol.disconnected",
+            Self::AlreadyWaited => "protocol.already_waited",
+        }
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ControlError>();
+};
 
 impl From<control::Failure> for ControlError {
     fn from(failure: control::Failure) -> Self {
@@ -74,6 +93,7 @@ impl From<control::Failure> for ControlError {
 ///
 /// Each operation opens its own connection, so one controller serves any
 /// number of processes.
+#[derive(Debug)]
 pub struct Controller {
     socket_path: PathBuf,
     timeout: Duration,
@@ -84,6 +104,14 @@ impl Controller {
     /// the VMM maps to the guest control vsock port. Waits up to
     /// `timeout_ms` for the guest to start listening, and every later
     /// operation waits the same way.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Timeout`] when the guest does not answer
+    /// before the deadline. Returns [`ControlError::Io`] when the socket
+    /// operation fails. Returns [`ControlError::Protocol`] when the hello
+    /// reply is unexpected or has a different version. Returns
+    /// [`ControlError::Rejected`] when the guest refuses the hello.
     pub fn open(socket_path: &str, timeout_ms: u32) -> Result<Self, ControlError> {
         let controller = Self {
             socket_path: PathBuf::from(socket_path),
@@ -94,6 +122,13 @@ impl Controller {
     }
 
     /// Deliver `signal` to the guest's main workload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Io`] when the connection or frame fails.
+    /// Returns [`ControlError::Protocol`] when the guest reply is
+    /// unexpected. Returns [`ControlError::Rejected`] when the guest
+    /// refuses the signal.
     pub fn signal_entrypoint(&self, signal: i32) -> Result<(), ControlError> {
         let mut stream = self.connect()?;
         control::write(&mut stream, &Request::SignalEntrypoint { signal })?;
@@ -106,25 +141,36 @@ impl Controller {
         }
     }
 
-    /// Start `request` with its stdio connected to the given streams.
+    /// Start a process with its stdio connected to the given streams.
     ///
-    /// The streams are owned by the returned `Process` and relayed
-    /// while `Process::wait` runs. Pass `None` stdin for an empty one.
+    /// The streams are owned by the returned [`Process`] and relayed
+    /// while [`Process::wait`] runs. Pass `None` stdin for an empty one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Io`] when the connection or frame fails.
+    /// Returns [`ControlError::Protocol`] when the guest reply is
+    /// unexpected. Returns [`ControlError::ExecutableNotFound`] when the
+    /// guest reports a missing executable. Returns
+    /// [`ControlError::SpawnFailed`] when the guest cannot start the
+    /// process for another reason.
     pub fn exec_pipes(
         &self,
-        request: &ExecRequest,
+        request: &ExecSpec,
         stdin: Option<Box<dyn Read + Send>>,
         stdout: Box<dyn Write + Send>,
         stderr: Box<dyn Write + Send>,
     ) -> Result<Process, ControlError> {
         let mut stream = self.connect()?;
-        control::write(&mut stream, &Request::Exec(request.to_spec()))?;
+        control::write(&mut stream, &Request::Exec(request.clone()))?;
         let pid = match control::read::<Response>(&mut stream)? {
             Response::Started { pid } => pid,
             Response::Failed(failure) if failure.errno == libc::ENOENT => {
                 return Err(ControlError::ExecutableNotFound(failure.message.into()));
             }
-            Response::Failed(failure) => return Err(failure.into()),
+            Response::Failed(failure) => {
+                return Err(ControlError::SpawnFailed(failure.message.into()));
+            }
             _ => {
                 return Err(ControlError::Protocol(
                     "the guest sent an unexpected reply to the exec request".into(),
@@ -157,7 +203,7 @@ impl Controller {
                 Err(TryConnectError::Io(error)) if not_ready_yet(&error) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        return Err(ControlError::Timeout());
+                        return Err(ControlError::Timeout);
                     }
                     std::thread::sleep(remaining.min(RETRY_INTERVAL));
                 }
@@ -170,12 +216,12 @@ impl Controller {
     /// One connect attempt: AF_UNIX connect plus the Hello exchange.
     fn try_connect(&self, deadline: Instant) -> std::result::Result<Socket, TryConnectError> {
         if Instant::now() >= deadline {
-            return Err(ControlError::Timeout().into());
+            return Err(ControlError::Timeout.into());
         }
         let mut stream = connect_once(&self.socket_path, deadline).map_err(TryConnectError::Io)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(ControlError::Timeout().into());
+            return Err(ControlError::Timeout.into());
         }
         stream
             .set_read_timeout(Some(remaining))
@@ -276,6 +322,15 @@ struct Session {
     stderr: Box<dyn Write + Send>,
 }
 
+impl std::fmt::Debug for Process {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Process")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Process {
     /// Pid of the process inside the guest.
     pub fn pid(&self) -> i32 {
@@ -285,20 +340,45 @@ impl Process {
     /// Relay stdio until the process exits and return its exit code as a
     /// shell reports it (128 plus the signal number when it was killed).
     ///
-    /// `signals`, if given, delivers signal numbers as single bytes from
-    /// its [`Receiver`] while the relay runs; each byte becomes one
-    /// signal request to the guest process.
+    /// The `signals` receiver delivers one signal number per byte during
+    /// the relay. Each byte becomes one signal request to the guest
+    /// process. Pass `None` when no signal source exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from [`wait_status`](Self::wait_status).
+    pub fn wait(&mut self, signals: Option<mpsc::Receiver<u8>>) -> Result<i32, ControlError> {
+        Ok(self.wait_status(signals)?.shell_code())
+    }
+
+    /// Relay stdio until the process exits and return its exit status.
+    ///
+    /// The `signals` receiver delivers one signal number per byte during
+    /// the relay. Each byte becomes one signal request to the guest
+    /// process. Pass `None` when no signal source exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::AlreadyWaited`] when the caller waits on
+    /// the same process again. Returns [`ControlError::Disconnected`]
+    /// when the guest connection ends first. Returns
+    /// [`ControlError::Protocol`] when the guest sends an unexpected
+    /// response. Returns [`ControlError::Io`] when a relay read or write
+    /// fails.
     #[expect(
         clippy::expect_used,
         reason = "lock poisoning is fatal; resuming on poisoned state can lose the session"
     )]
-    pub fn wait(&mut self, signals: Option<mpsc::Receiver<u8>>) -> Result<i32, ControlError> {
+    pub fn wait_status(
+        &mut self,
+        signals: Option<mpsc::Receiver<u8>>,
+    ) -> Result<ExitStatus, ControlError> {
         let mut locked = self
             .session
             .lock()
             .expect("the guest control session lock is poisoned");
-        let session = locked.take().ok_or(ControlError::AlreadyWaited())?;
-        Ok(session.run(signals)?.shell_code())
+        let session = locked.take().ok_or(ControlError::AlreadyWaited)?;
+        session.run(signals)
     }
 }
 
@@ -435,7 +515,7 @@ impl Session {
             let response = match control::read::<Response>(&mut self.stream) {
                 Ok(response) => response,
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Err(ControlError::Disconnected());
+                    return Err(ControlError::Disconnected);
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -512,5 +592,80 @@ mod tests {
         }
         let other = std::io::Error::other("boom");
         assert!(!not_ready_yet(&other), "unrelated errors must stay fatal");
+    }
+
+    fn all_errors() -> Vec<ControlError> {
+        vec![
+            ControlError::Io(std::io::Error::other("test failure")),
+            ControlError::Timeout,
+            ControlError::Protocol("test protocol detail".into()),
+            ControlError::ExecutableNotFound("test missing".into()),
+            ControlError::SpawnFailed("test spawn".into()),
+            ControlError::Rejected("test rejected".into()),
+            ControlError::Disconnected,
+            ControlError::AlreadyWaited,
+        ]
+    }
+
+    #[test]
+    fn error_codes_are_unique() {
+        let errors = all_errors();
+        let codes: std::collections::BTreeSet<_> = errors.iter().map(ControlError::code).collect();
+        assert_eq!(
+            codes.len(),
+            errors.len(),
+            "each error variant needs a unique code"
+        );
+    }
+
+    #[test]
+    fn error_messages_have_no_semicolon_or_trailing_period() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_messages_are_exact() {
+        let messages: Vec<String> = all_errors().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "test failure",
+                "the guest control server did not reply before the deadline",
+                "control protocol error: test protocol detail",
+                "test missing",
+                "test spawn",
+                "test rejected",
+                "the connection to the guest control server was lost",
+                "the caller already waited for the guest process",
+            ]
+        );
+    }
+
+    #[test]
+    fn error_codes_are_exact() {
+        let codes: Vec<&str> = all_errors().iter().map(ControlError::code).collect();
+        assert_eq!(
+            codes,
+            [
+                "protocol.io",
+                "protocol.timeout",
+                "protocol.protocol",
+                "protocol.executable_not_found",
+                "protocol.spawn_failed",
+                "protocol.rejected",
+                "protocol.disconnected",
+                "protocol.already_waited",
+            ]
+        );
     }
 }

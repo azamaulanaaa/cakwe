@@ -352,7 +352,7 @@ fn apply_init<'a>(
     guest_config: &'a [u8],
     socket: &Path,
 ) -> Result<()> {
-    vsock.add_unix_port(krun_init_common::control::DEFAULT_VSOCK_PORT, socket, true);
+    vsock.add_unix_port(cakwe_protocol::DEFAULT_VSOCK_PORT, socket, true);
     overlay.add_file(INIT_PATH.as_bytes(), crate::AGENT_BINARY, 0o755, true)?;
     overlay.add_file(b"/.krun_config.json", guest_config, 0o644, true)?;
     payload.append_cmdline(KERNEL_INIT_ARG);
@@ -393,7 +393,7 @@ fn guest_config_json(
         },
     });
     json["control_server"] = serde_json::json!({
-        "vsock_port": krun_init_common::control::DEFAULT_VSOCK_PORT,
+        "vsock_port": cakwe_protocol::DEFAULT_VSOCK_PORT,
     });
     if dhcp {
         json["dhcp"] = serde_json::json!(true);
@@ -587,7 +587,7 @@ mod tests {
         );
         assert_eq!(
             value["control_server"]["vsock_port"],
-            krun_init_common::control::DEFAULT_VSOCK_PORT,
+            cakwe_protocol::DEFAULT_VSOCK_PORT,
             "control server listens on the default vsock port"
         );
         assert_eq!(value["dhcp"], true, "the virtio-net interface uses DHCP");

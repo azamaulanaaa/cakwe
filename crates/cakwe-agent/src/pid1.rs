@@ -5,7 +5,7 @@
 //! The worker supplies this binary as the init program. The worker
 //! sets `init=/init.krun` at boot.
 //!
-//! This module and the control server contain unsafe code.
+//! This module contains unsafe code.
 //! The crate lint set denies unsafe code. The inner attribute
 //! below turns that deny off for this file only. Audit scope:
 //! the stdio constructor, the environment application, the
@@ -37,7 +37,7 @@ use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use crate::mounts;
-use crate::server::Server;
+use cakwe_protocol::server::Server;
 
 /// Ensure that stdin, stdout, and stderr are open.
 ///
@@ -167,7 +167,7 @@ fn boot_and_serve() -> io::Result<i32> {
     let args = workload_args(&config.args, &command_line_args());
     let port = config
         .control_vsock_port
-        .unwrap_or(krun_init_common::control::DEFAULT_VSOCK_PORT);
+        .unwrap_or(cakwe_protocol::DEFAULT_VSOCK_PORT);
     let server = match Server::bind(port) {
         Ok(server) => Some(server),
         Err(error) => {

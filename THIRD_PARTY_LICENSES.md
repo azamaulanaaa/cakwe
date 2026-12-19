@@ -71,32 +71,25 @@ under `target/gvproxy-cache`. The pinned version is `v0.9.1` from
 build for a mapped target fails when it cannot obtain gvproxy. Docs.rs
 builds embed none.
 
-## libkrun control protocol
+## Guest control protocol
 
-`cakwe-agent` and `cakwe-vm` use a vendored copy of the
-`krun-init-common` crate. The copy lives in
-`third-party/krun-init-common/`. The copy holds the guest control
-protocol types, the host client, and the init schema types.
-`cakwe-vm` uses the protocol types and the default vsock port.
-`cakwe-agent` tests use the host client. The vendored copy
-removes the upstream `ffi` feature. The vendored copy keeps the
-`control` module on every platform. Upstream gates the module to
-Unix hosts in the 2.0.0 release. The guest server does not
-come from the library. `cakwe-agent` contains a vendored,
-adapted copy of the guest server from libkrun
-`init/init-binary/src/server.rs`. The vendored server copy drops
-the upstream rlimit support. The vendored server copy adds
-safety comments for the unsafe code. The vendored server copy
-returns an error for a poisoned writer lock. The vendored crate
-and the vendored server are licensed under **Apache-2.0**. The
-release commit is `35010041be248e17d662730b1869d249151918e2`.
-The workspace depends on the released `libkrun` 2.0.0 crate.
-Read `third-party/krun-init-common/VENDORED.md` for the sync
-procedure.
+`cakwe-agent` and `cakwe-vm` share the `cakwe-protocol` crate. The crate
+owns the control protocol types, the length-prefixed wire codec, the host
+client, and the guest control server. The whole crate, including the host
+client, is licensed under **Apache-2.0** only.
+
+The guest control server lives in `crates/cakwe-protocol/src/server.rs`,
+behind the `server` feature. That file adapts
+`init/init-binary/src/server.rs` from libkrun at commit
+`35010041be248e17d662730b1869d249151918e2`, so it stays under
+**Apache-2.0** with its upstream header. The adaptation drops the upstream
+rlimit support, adds safety comments for the unsafe code, and returns an
+error for a poisoned writer lock. The workspace depends on the released
+`libkrun` 2.0.0 crate.
 
 A release that ships `cakwe-vm`, `cakwe-core`, the `cakwe` CLI, or a
-guest disk with the agent must include the Apache-2.0 license text
-and notices for this component.
+guest disk with the agent must include the Apache-2.0 license text and
+the libkrun notice for that server file.
 
 ## cargo-deny scope
 

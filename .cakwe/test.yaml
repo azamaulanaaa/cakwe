@@ -129,6 +129,86 @@ steps:
       - name: cakwe-out-libkrunfw
         path: /work/target/libkrunfw/out
         size: 1GiB
+  - name: protocol-feature-matrix
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: |
+      set -eu
+      cargo check -p cakwe-protocol --no-default-features
+      cargo check -p cakwe-protocol --no-default-features --features client
+      cargo check -p cakwe-protocol --no-default-features --features server
+      cargo check -p cakwe-protocol --no-default-features --features client,server
+      cargo check --workspace
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
+  - name: protocol-default-test
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: cargo test -p cakwe-protocol
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
+  - name: protocol-client-test
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: cargo test -p cakwe-protocol --no-default-features --features client
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
+  - name: protocol-server-test
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: cargo test -p cakwe-protocol --no-default-features --features server
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
+  - name: protocol-source-check
+    run: '! grep -rn "krun-init-common\|bincode" Cargo.toml Cargo.lock crates'
   - name: driver-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"

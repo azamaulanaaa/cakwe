@@ -54,8 +54,8 @@
 //! Pass the control endpoint to [`VmBuilder::start`] or [`VmBuilder::build`].
 //! The builder is transport-agnostic.
 //!
-//! The host client behind [`Vm::exec`] is this crate's own client on
-//! every host. It speaks the wire protocol over `socket2` AF_UNIX
+//! The host client behind [`Vm::exec`] is the `cakwe-protocol` client on
+//! every host. It speaks the cakwe wire protocol over `socket2` AF_UNIX
 //! and is re-exported as [`Controller`]. [`ExecRequest`] is this
 //! crate's own type on every host.
 //!
@@ -147,7 +147,6 @@ pub const LIBKRUNFW_PLATFORM_STATUS: &str = match option_env!("CAKWE_LIBKRUNFW_P
 /// embeds an empty file.
 pub const AGENT_BINARY: &[u8] = include_bytes!(env!("CAKWE_AGENT_BIN"));
 
-pub(crate) mod client;
 pub(crate) mod config;
 pub(crate) mod console;
 pub(crate) mod control;
@@ -160,7 +159,7 @@ mod suspend;
 pub(crate) mod vm;
 pub(crate) mod worker;
 
-pub use client::{ControlError as ControllerError, Controller};
+pub use cakwe_protocol::client::{ControlError as ControllerError, Controller};
 pub use config::ConfigError;
 pub use config::{VmBuilder, VmConfig};
 pub use console::{Console, ConsoleOutput};

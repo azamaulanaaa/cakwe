@@ -137,7 +137,6 @@ fn try_main() -> Result<(), BuildError> {
 fn build_agent() -> Result<(), BuildError> {
     println!("cargo:rerun-if-changed=../cakwe-agent/src");
     println!("cargo:rerun-if-changed=../cakwe-agent/Cargo.toml");
-    println!("cargo:rerun-if-changed=../../third-party/krun-init-common");
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     println!("cargo:rerun-if-env-changed=CAKWE_AGENT_BIN");
     println!("cargo:rerun-if-env-changed=DOCS_RS");

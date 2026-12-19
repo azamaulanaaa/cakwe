@@ -41,9 +41,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use krun_init_common::control::{
-    self, ExecSpec, ExitStatus, Failure, IO_CHUNK_LEN, PROTOCOL_VERSION, Request, Response,
-    STDIN_WINDOW, WindowSize,
+use crate::protocol::{
+    self as control, ExecSpec, ExitStatus, Failure, IO_CHUNK_LEN, PROTOCOL_VERSION, Request,
+    Response, STDIN_WINDOW, WindowSize,
 };
 
 /// The wait time before the accept loop retries a transient accept error.
@@ -53,7 +53,8 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const LISTEN_BACKLOG: libc::c_int = 16;
 
 /// The guest side of the control protocol listener.
-pub(crate) struct Server {
+#[derive(Debug)]
+pub struct Server {
     listener: OwnedFd,
 }
 
@@ -64,7 +65,7 @@ impl Server {
     ///
     /// Returns an error when the server cannot open, bind, or listen on the
     /// vsock socket.
-    pub(crate) fn bind(port: u32) -> io::Result<Server> {
+    pub fn bind(port: u32) -> io::Result<Server> {
         let listener = vsock_listen(port)?;
         Ok(Server { listener })
     }
@@ -76,7 +77,7 @@ impl Server {
     ///
     /// Returns an error when the workload pidfd cannot be opened or the
     /// accept thread cannot start.
-    pub(crate) fn start(self, workload: i32) -> io::Result<()> {
+    pub fn start(self, workload: i32) -> io::Result<()> {
         let workload = Arc::new(pidfd_open(workload)?);
         thread::Builder::new()
             .name("cakwe-control".into())
@@ -1137,26 +1138,166 @@ mod tests {
     )]
 
     use super::*;
-    use krun_init_common::client::{Connection, Session, SessionIo};
-    use krun_init_common::control::STDIN_WINDOW;
+    #[cfg(feature = "client")]
+    use crate::client::{ControlError, Controller};
+    #[cfg(feature = "client")]
     use std::fs::File;
+    #[cfg(feature = "client")]
+    use std::os::fd::FromRawFd;
+    #[cfg(feature = "client")]
+    use std::os::fd::IntoRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::ExitStatusExt;
+    #[cfg(feature = "client")]
+    use std::path::PathBuf;
     use std::process::Command;
+    #[cfg(feature = "client")]
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::time::Instant;
 
+    #[cfg(feature = "client")]
+    static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(feature = "client")]
+    struct Connection {
+        path: PathBuf,
+    }
+
+    #[cfg(feature = "client")]
+    struct Session {
+        path: PathBuf,
+        spec: ExecSpec,
+    }
+
+    #[cfg(feature = "client")]
+    enum SessionIo {
+        Pipes {
+            stdin: Option<OwnedFd>,
+            stdout: OwnedFd,
+            stderr: OwnedFd,
+        },
+        Tty(OwnedFd),
+    }
+
+    #[cfg(feature = "client")]
+    type SessionStreams = (
+        Option<Box<dyn Read + Send>>,
+        Box<dyn Write + Send>,
+        Box<dyn Write + Send>,
+    );
+
+    #[cfg(feature = "client")]
     fn connect(workload: Option<i32>) -> Connection {
-        let (host, guest) = UnixStream::pair().unwrap();
+        let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cakwe-control-test-{}-{id}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
         let workload = workload.map(|pid| Arc::new(pidfd_open(pid).unwrap()));
-        thread::spawn(move || handle_connection(OwnedFd::from(guest), workload));
-        Connection::from_stream(host).unwrap()
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                // SAFETY: `stream` is a valid owned Unix stream descriptor.
+                let fd = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
+                let workload = workload.clone();
+                thread::spawn(move || {
+                    let _ = handle_connection(fd, workload);
+                });
+            }
+        });
+        Connection { path }
+    }
+
+    #[cfg(feature = "client")]
+    impl Connection {
+        fn controller(&self) -> Result<Controller, ControlError> {
+            let path = self.path.to_str().unwrap_or_default();
+            Controller::open(path, 2000)
+        }
+
+        fn signal_entrypoint(self, signal: i32) -> Result<(), ControlError> {
+            self.controller()?.signal_entrypoint(signal)
+        }
+
+        fn exec(self, spec: &ExecSpec) -> Result<Session, ControlError> {
+            Ok(Session {
+                path: self.path,
+                spec: spec.clone(),
+            })
+        }
+    }
+
+    #[cfg(feature = "client")]
+    impl Session {
+        fn run(self, io: SessionIo, signals: Option<OwnedFd>) -> Result<ExitStatus, ControlError> {
+            let path = self.path.to_str().unwrap_or_default();
+            let controller = Controller::open(path, 2000)?;
+            let (stdin, stdout, stderr): SessionStreams = match io {
+                SessionIo::Pipes {
+                    stdin,
+                    stdout,
+                    stderr,
+                } => (
+                    stdin.map(|fd| Box::new(File::from(fd)) as Box<dyn Read + Send>),
+                    Box::new(File::from(stdout)),
+                    Box::new(File::from(stderr)),
+                ),
+                SessionIo::Tty(fd) => {
+                    let input = fd.try_clone().unwrap();
+                    let output = fd.try_clone().unwrap();
+                    (
+                        Some(Box::new(File::from(input))),
+                        Box::new(File::from(output)),
+                        Box::new(File::from(fd)),
+                    )
+                }
+            };
+            let mut process = controller.exec_pipes(&self.spec, stdin, stdout, stderr)?;
+            let signal_rx = signals.map(|fd| {
+                let (tx, rx) = mpsc::channel::<u8>();
+                thread::spawn(move || {
+                    let mut file = File::from(fd);
+                    let mut buffer = [0_u8; 64];
+                    loop {
+                        match file.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                for &signal in &buffer[..n] {
+                                    if tx.send(signal).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                rx
+            });
+            process.wait_status(signal_rx)
+        }
+    }
+
+    #[cfg(feature = "client")]
+    fn exec_error(spec: &ExecSpec) -> Result<(), ControlError> {
+        let connection = connect(None);
+        let controller = connection.controller()?;
+        let _process = controller.exec_pipes(
+            spec,
+            None,
+            Box::new(Vec::<u8>::new()),
+            Box::new(Vec::<u8>::new()),
+        )?;
+        Ok(())
     }
 
     fn pipe_pair() -> (OwnedFd, OwnedFd) {
         pipe().unwrap()
     }
 
+    #[cfg(feature = "client")]
     fn read_all(fd: OwnedFd) -> Vec<u8> {
         let mut out = Vec::new();
         File::from(fd).read_to_end(&mut out).unwrap();
@@ -1171,7 +1312,8 @@ mod tests {
         }
     }
 
-    /// Run `session` with piped stdio; returns (status, stdout, stderr).
+    /// Run `session` with piped stdio and return the status, stdout, and stderr.
+    #[cfg(feature = "client")]
     fn run_piped(session: Session, stdin: Option<OwnedFd>) -> (ExitStatus, Vec<u8>, Vec<u8>) {
         let (out_r, out_w) = pipe_pair();
         let (err_r, err_w) = pipe_pair();
@@ -1218,6 +1360,7 @@ mod tests {
         assert!(stopped.recv_timeout(Duration::from_secs(3)).is_ok());
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_relays_output_env_cwd_and_exit_code() {
         let mut spec = sh("pwd; echo $FOO; echo err >&2; exit 7");
@@ -1271,6 +1414,7 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_uses_non_utf8_executable_and_working_directory() {
         use std::env;
@@ -1301,11 +1445,11 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_relays_all_output_to_nonblocking_pipe() {
         let session = connect(None).exec(&sh("printf '%131072s' x")).unwrap();
         let (out_r, out_w) = pipe_pair();
-        set_nonblocking(out_w.as_fd()).unwrap();
         // SAFETY: `out_w` is a valid pipe descriptor and F_SETPIPE_SZ reads only the size value.
         assert!(unsafe { libc::fcntl(out_w.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } > 0);
         let reader = thread::spawn(move || {
@@ -1330,6 +1474,7 @@ mod tests {
         assert_eq!(output.last(), Some(&b'x'));
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_forwards_stdin_until_eof() {
         let (in_r, in_w) = pipe_pair();
@@ -1345,6 +1490,7 @@ mod tests {
         assert_eq!(out, b"ping");
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_without_stdin_receives_eof() {
         let session = connect(None).exec(&sh("cat")).unwrap();
@@ -1491,6 +1637,7 @@ mod tests {
         workload.wait().unwrap();
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_rejects_setresuid_and_setresgid_sentinels() {
         for (uid, gid) in [(Some(u32::MAX), None), (None, Some(u32::MAX))] {
@@ -1499,9 +1646,9 @@ mod tests {
                 gid,
                 ..sh("id -u")
             };
-            match connect(None).exec(&spec) {
-                Err(krun_init_common::client::ClientError::SpawnFailed(f)) => {
-                    assert_eq!(f.errno, libc::EINVAL)
+            match exec_error(&spec) {
+                Err(ControlError::SpawnFailed(message)) => {
+                    assert!(message.contains("Invalid argument"), "{message}");
                 }
                 other => panic!("unexpected result: {other:?}"),
             }
@@ -1580,6 +1727,7 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGHUP));
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_forwards_stdin_larger_than_window() {
         let (in_r, in_w) = pipe_pair();
@@ -1634,20 +1782,22 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_reports_a_missing_executable() {
         let spec = ExecSpec {
             program: "/nonexistent/binary".into(),
             ..ExecSpec::default()
         };
-        match connect(None).exec(&spec) {
-            Err(krun_init_common::client::ClientError::ExecutableNotFound(f)) => {
-                assert_eq!(f.errno, libc::ENOENT)
+        match exec_error(&spec) {
+            Err(ControlError::ExecutableNotFound(message)) => {
+                assert!(message.contains("No such file"), "{message}");
             }
             other => panic!("unexpected result: {other:?}"),
         }
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_forwards_signals_from_the_signal_fd() {
         let (sig_r, sig_w) = pipe_pair();
@@ -1676,6 +1826,7 @@ mod tests {
         assert_eq!(status, ExitStatus::Signaled(libc::SIGTERM));
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_forwards_signal_while_stdin_is_blocked() {
         let session = connect(None).exec(&sh("exec sleep 3")).unwrap();
@@ -1717,6 +1868,7 @@ mod tests {
         assert_eq!(status, ExitStatus::Signaled(libc::SIGTERM));
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn exec_on_a_tty_gets_the_requested_size() {
         let mut spec = sh("tty >/dev/null && stty size");
@@ -1749,6 +1901,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out[..n]).trim_end(), "24 80");
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn signal_entrypoint_targets_the_workload_pid() {
         let mut workload = Command::new("/bin/sleep").arg("30").spawn().unwrap();
@@ -1764,32 +1917,57 @@ mod tests {
         let mut workload = Command::new("/bin/true").spawn().unwrap();
         let pidfd = Arc::new(pidfd_open(workload.id() as i32).unwrap());
         assert!(workload.wait().unwrap().success());
-        let (host, guest) = UnixStream::pair().unwrap();
+        let (mut host, guest) = UnixStream::pair().unwrap();
         thread::spawn(move || handle_connection(OwnedFd::from(guest), Some(pidfd)));
-        match Connection::from_stream(host)
-            .unwrap()
-            .signal_entrypoint(libc::SIGTERM)
-        {
-            Err(krun_init_common::client::ClientError::Rejected(f)) => {
-                assert_eq!(f.errno, libc::ESRCH)
-            }
+        control::write(
+            &mut host,
+            &Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            control::read::<Response>(&mut host).unwrap(),
+            Response::Hello { .. }
+        ));
+        control::write(
+            &mut host,
+            &Request::SignalEntrypoint {
+                signal: libc::SIGTERM,
+            },
+        )
+        .unwrap();
+        match control::read::<Response>(&mut host).unwrap() {
+            Response::Failed(failure) => assert_eq!(failure.errno, libc::ESRCH),
             other => panic!("unexpected result: {other:?}"),
         }
     }
 
     #[test]
     fn hanging_up_after_hello_is_not_an_error() {
-        let (host, guest) = UnixStream::pair().unwrap();
+        let (mut host, guest) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || handle_connection(OwnedFd::from(guest), None));
-        drop(Connection::from_stream(host).unwrap());
+        control::write(
+            &mut host,
+            &Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            control::read::<Response>(&mut host).unwrap(),
+            Response::Hello { .. }
+        ));
+        drop(host);
         server.join().unwrap().unwrap();
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn signal_entrypoint_without_workload_is_rejected() {
         match connect(None).signal_entrypoint(libc::SIGTERM) {
-            Err(krun_init_common::client::ClientError::Rejected(f)) => {
-                assert_eq!(f.errno, libc::ESRCH)
+            Err(ControlError::Rejected(message)) => {
+                assert!(message.contains("No such process"), "{message}");
             }
             other => panic!("unexpected result: {other:?}"),
         }

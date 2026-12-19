@@ -1,8 +1,8 @@
 //! A process to start in the guest.
 //!
 //! This crate owns the request type. The fields mirror the guest
-//! exec spec. The `to_spec` conversion produces the
-//! `krun-init-common` wire type for `Controller::exec_pipes`.
+//! exec spec. The `to_spec` conversion produces the cakwe-protocol wire
+//! type for `Controller::exec_pipes`.
 
 use std::sync::Arc;
 
@@ -139,21 +139,23 @@ impl ExecRequest {
 
 impl ExecRequest {
     /// Convert to the wire exec spec of the guest control protocol.
-    pub(crate) fn to_spec(&self) -> krun_init_common::control::ExecSpec {
-        krun_init_common::control::ExecSpec {
-            program: self.program.as_bytes().to_vec(),
-            args: self.args.clone(),
-            env: self.env.clone(),
-            cwd: self.cwd.as_ref().map(|dir| dir.as_bytes().to_vec()),
-            uid: self.uid,
-            gid: self.gid,
-            additional_gids: self.additional_gids.clone(),
-            umask: self.umask,
-            tty: self.tty.map(|size| krun_init_common::control::WindowSize {
-                rows: size.rows,
-                cols: size.cols,
-            }),
-        }
+    pub(crate) fn to_spec(&self) -> cakwe_protocol::ExecSpec {
+        let mut spec = cakwe_protocol::ExecSpec::default();
+        spec.program = self.program.as_bytes().to_vec();
+        spec.args = self.args.clone();
+        spec.env = self.env.clone();
+        spec.cwd = self.cwd.as_ref().map(|dir| dir.as_bytes().to_vec());
+        spec.uid = self.uid;
+        spec.gid = self.gid;
+        spec.additional_gids = self.additional_gids.clone();
+        spec.umask = self.umask;
+        spec.tty = self.tty.map(|size| {
+            let mut tty = cakwe_protocol::WindowSize::default();
+            tty.rows = size.rows;
+            tty.cols = size.cols;
+            tty
+        });
+        spec
     }
 }
 

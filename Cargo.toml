@@ -16,7 +16,6 @@ workspace = true
 
 [workspace]
 members = ["crates/*"]
-exclude = ["third-party/krun-init-common"]
 
 [workspace.dependencies]
 cakwe-ext4 = { path = "crates/cakwe-ext4" }

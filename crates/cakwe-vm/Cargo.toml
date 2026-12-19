@@ -30,11 +30,10 @@ dbg_macro = "deny"
 
 [dependencies]
 libkrun = { version = "2.0.0", features = ["blk", "net"] }
-krun-init-common = { path = "../../third-party/krun-init-common", default-features = false }
+cakwe-protocol = { path = "../cakwe-protocol", features = ["client"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-socket2 = "0.6"
 tempfile = "3"
 thiserror = "2"
 

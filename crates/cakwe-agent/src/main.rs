@@ -36,7 +36,6 @@ mod dhcp;
 mod guest_config;
 mod mounts;
 mod pid1;
-mod server;
 
 /// Mount volumes and keep a VM alive without guest tools.
 #[derive(Debug, Parser)]
@@ -1134,7 +1133,7 @@ fn idle() -> ExitCode {
 /// The default `SIGTERM` action ends the process.
 fn serve() -> ExitCode {
     write_resolv_conf();
-    let server = match crate::server::Server::bind(krun_init_common::control::DEFAULT_VSOCK_PORT) {
+    let server = match cakwe_protocol::server::Server::bind(cakwe_protocol::DEFAULT_VSOCK_PORT) {
         Ok(server) => server,
         Err(error) => {
             eprintln!(

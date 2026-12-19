@@ -1,0 +1,38 @@
+[package]
+name = "cakwe-protocol"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Guest control protocol, host client, and guest server for cakwe"
+license = "Apache-2.0"
+authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
+repository = "https://github.com/azamaulanaaa/cakwe"
+keywords = ["virtualization", "protocol"]
+categories = ["network-programming"]
+
+# A copy of the workspace lint set with one change: unsafe_code is
+# deny here, not forbid. The guest server file (src/server.rs) is the
+# only place with unsafe code. Every other module stays free of unsafe code.
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+
+[features]
+default = []
+client = ["dep:libc", "dep:socket2", "dep:thiserror"]
+server = ["dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+socket2 = { version = "0.6", optional = true }
+thiserror = { version = "2", optional = true }

@@ -635,6 +635,6 @@ CC_aarch64_unknown_linux_gnu=$PWD/tools/clang-linkers/aarch64-linux-gnu \
   - A release that ships it must include the qemu source and license for the exact version.
 - gvproxy is Apache-2.0:
   - The CLI embeds one pinned gvproxy binary for the build target.
-- The guest control protocol is Apache-2.0. The host client comes from krun-init-common in cakwe-vm. The guest server is a vendored copy in cakwe-agent.
+- `cakwe-protocol`, including the guest control protocol, the host client, and the guest server file, is Apache-2.0 only. The guest server file is an adaptation of the libkrun init server.
 - The cakwe-vm and cakwe-core libraries do not embed libkrunfw, the guest kernel, qemu, or gvproxy.
 - See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

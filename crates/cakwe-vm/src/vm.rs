@@ -151,7 +151,7 @@ pub enum WorkerError {
     Krun(#[from] KrunError),
     /// The guest control channel failed.
     #[error("the guest control channel returned an error: {0}")]
-    Control(#[from] crate::client::ControlError),
+    Control(#[from] cakwe_protocol::client::ControlError),
     /// The VM is in the wrong state for this operation.
     #[error("the VM is not in the required state: expected {expected}, found {actual}")]
     InvalidState {
@@ -206,8 +206,8 @@ impl WorkerError {
     }
 }
 
-impl From<crate::client::ControlError> for VmError {
-    fn from(error: crate::client::ControlError) -> Self {
+impl From<cakwe_protocol::client::ControlError> for VmError {
+    fn from(error: cakwe_protocol::client::ControlError) -> Self {
         Self::Worker(WorkerError::Control(error))
     }
 }
@@ -566,7 +566,8 @@ impl Vm {
                 .map_err(|error| WorkerError::Control(error.into()))?,
         ));
         let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
-        let process = self.controller.exec_pipes(request, stdin, stdout, stderr)?;
+        let spec = request.to_spec();
+        let process = self.controller.exec_pipes(&spec, stdin, stdout, stderr)?;
 
         Ok(GuestProcess {
             process,
@@ -598,7 +599,8 @@ impl Vm {
         self.ensure(VmState::Running, "running")?;
 
         let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
-        let process = self.controller.exec_pipes(request, stdin, stdout, stderr)?;
+        let spec = request.to_spec();
+        let process = self.controller.exec_pipes(&spec, stdin, stdout, stderr)?;
 
         Ok(GuestProcess {
             process,
@@ -1003,7 +1005,7 @@ fn console_stdio(output: &ConsoleOutput) -> Result<Stdio> {
 /// Signal delivery happens while [`wait`](GuestProcess::wait) is running.
 /// Clone a [`Signaler`] from another thread to deliver a signal.
 pub struct GuestProcess {
-    process: crate::client::Process,
+    process: cakwe_protocol::client::Process,
     signal_tx: std::sync::mpsc::Sender<u8>,
     signal_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<u8>>>,
     waited: bool,
@@ -1433,7 +1435,8 @@ fn start_with_controller(
             .map_err(|error| WorkerError::Control(error.into()))?,
     ));
     let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
-    let process = controller.exec_pipes(request, None, stdout, stderr)?;
+    let spec = request.to_spec();
+    let process = controller.exec_pipes(&spec, None, stdout, stderr)?;
     Ok(GuestProcess {
         process,
         signal_tx,
@@ -1451,7 +1454,8 @@ fn start_with_controller(
     stderr: Box<dyn Write + Send>,
 ) -> Result<GuestProcess> {
     let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
-    let process = controller.exec_pipes(request, None, stdout, stderr)?;
+    let spec = request.to_spec();
+    let process = controller.exec_pipes(&spec, None, stdout, stderr)?;
     Ok(GuestProcess {
         process,
         signal_tx,
