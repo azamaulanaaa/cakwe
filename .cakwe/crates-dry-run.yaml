@@ -1,0 +1,152 @@
+# Dry-run crates.io publication for every publishable cakwe crate.
+#
+# Run from the repository root:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/crates-dry-run.yaml
+#
+# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# and ca-certificates with apt, then installs mise. mise install
+# provides the toolchain. The package-lists step checks each crate
+# package. The publish-dry-run step runs `cargo publish --dry-run` in
+# publish order with a temporary workspace patch so unpublished
+# dependencies resolve locally.
+#
+# Volumes hold the large consumers. The apt cache volume persists the
+# downloaded Debian packages between runs. The mise volume mounts at
+# the default mise location and is shared by every job in this
+# directory. The payload volume holds the verified libkrunfw, qemu,
+# and gvproxy payloads between runs. The cargo cache volume holds
+# cargo build artifacts between runs.
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/root/.local/share/mise/tmp"
+  CARGO_HOME: "/root/.local/share/mise/cargo-home"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
+  CAKWE_QEMU_CACHE_DIR: "/payload/qemu-cache"
+  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy-cache"
+resources:
+  vcpus: 0
+  memory_mib: 12288
+  disk_mib: 16384
+  network: true
+data:
+  - dir: ..
+    path: /work
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise/tmp"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.7"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: install-tools
+    cmd: ["mise", "install"]
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: package-lists
+    run: |
+      set -eu
+      for crate in \
+        cakwe-clang cakwe-versions cakwe-libkrunfw \
+        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-proto cakwe-protocol \
+        cakwe-config cakwe-image cakwe-agent \
+        cakwe-disk cakwe-vm \
+        cakwe-core \
+        cakwe
+      do
+        echo "package list: $crate"
+        cargo package --list --allow-dirty -p "$crate" >/dev/null
+      done
+    timeout: "600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: publish-dry-run
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: |
+      set -eu
+      cat >/tmp/crates-patch.toml <<'EOF'
+      [patch.crates-io]
+      cakwe-clang = { path = "/work/crates/cakwe-clang" }
+      cakwe-versions = { path = "/work/crates/cakwe-versions" }
+      cakwe-libkrunfw = { path = "/work/crates/cakwe-libkrunfw" }
+      cakwe-platform = { path = "/work/crates/cakwe-platform" }
+      cakwe-progress = { path = "/work/crates/cakwe-progress" }
+      cakwe-store = { path = "/work/crates/cakwe-store" }
+      cakwe-ext4 = { path = "/work/crates/cakwe-ext4" }
+      cakwe-proto = { path = "/work/crates/cakwe-proto" }
+      cakwe-protocol = { path = "/work/crates/cakwe-protocol" }
+      cakwe-config = { path = "/work/crates/cakwe-config" }
+      cakwe-image = { path = "/work/crates/cakwe-image" }
+      cakwe-agent = { path = "/work/crates/cakwe-agent" }
+      cakwe-disk = { path = "/work/crates/cakwe-disk" }
+      cakwe-vm = { path = "/work/crates/cakwe-vm" }
+      cakwe-core = { path = "/work/crates/cakwe-core" }
+      EOF
+      for crate in \
+        cakwe-clang cakwe-versions cakwe-libkrunfw \
+        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-proto cakwe-protocol \
+        cakwe-config cakwe-image cakwe-agent \
+        cakwe-disk cakwe-vm \
+        cakwe-core \
+        cakwe
+      do
+        echo "publish dry-run: $crate"
+        cargo publish --dry-run --allow-dirty --config /tmp/crates-patch.toml -p "$crate"
+      done
+    timeout: "7200s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw/out
+        size: 1GiB
