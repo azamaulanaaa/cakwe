@@ -1,0 +1,251 @@
+# Publish every publishable cakwe crate to crates.io.
+#
+# Run from the repository root with a clean commit and a crates.io token
+# outside the repository:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/publish.yaml --env-file /tmp/opencode/crates-token.env
+#
+# The env file holds one line:
+#   CARGO_REGISTRY_TOKEN=<token>
+# Do not put the token in this file or commit the env file.
+#
+# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# and ca-certificates with apt, then installs mise. mise install
+# provides the toolchain. The release-check step requires a clean work
+# tree and a git tag on HEAD whose name matches the root Cargo.toml
+# version: v<version> or <version>. The package-lists step checks each
+# crate package. The publish step publishes in dependency order. A crate
+# version that is already in the crates.io index is skipped, so a
+# failed run can continue from the first unpublished crate. The step
+# waits for each crate version to reach the index before it publishes
+# the next dependent crate.
+#
+# Volumes hold the large consumers. The apt cache volume persists the
+# downloaded Debian packages between runs. The mise volume mounts at
+# the default mise location and is shared by every job in this
+# directory. The payload volume holds the verified libkrunfw, qemu,
+# and gvproxy payloads between runs. The cargo cache volume holds
+# cargo build artifacts between runs.
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/root/.local/share/mise/tmp"
+  CARGO_HOME: "/root/.local/share/mise/cargo-home"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
+  CAKWE_QEMU_CACHE_DIR: "/payload/qemu"
+  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy"
+resources:
+  vcpus: 0
+  memory_mib: 12288
+  disk_mib: 16384
+  network: true
+data:
+  - dir: ..
+    path: /work
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise/tmp"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.7"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: install-tools
+    cmd: ["mise", "install"]
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: release-check
+    run: |
+      set -eu
+      version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+      if [ -z "$version" ]; then
+        echo "Cargo.toml has no root package version." >&2
+        exit 1
+      fi
+      if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "the publish needs a git checkout to check the release tag." >&2
+        exit 1
+      fi
+      if [ -n "$(git status --porcelain)" ]; then
+        echo "the work tree is dirty. Commit the tree before publish." >&2
+        exit 1
+      fi
+      head_commit="$(git rev-parse HEAD)"
+      tag_name=""
+      tag_commit=""
+      for candidate in "v$version" "$version"; do
+        if git rev-parse -q --verify "refs/tags/$candidate" >/dev/null; then
+          tag_name="$candidate"
+          tag_commit="$(git rev-parse "$candidate^{commit}")"
+          break
+        fi
+      done
+      if [ -z "$tag_name" ]; then
+        echo "no git tag matches Cargo.toml version $version. Tag the commit as v$version." >&2
+        exit 1
+      fi
+      if [ "$tag_commit" != "$head_commit" ]; then
+        echo "tag $tag_name does not point to HEAD. Tag the latest commit before publish." >&2
+        exit 1
+      fi
+      echo "release tag: $tag_name at $head_commit"
+    timeout: "60s"
+  - name: package-lists
+    run: |
+      set -eu
+      for crate in \
+        cakwe-clang cakwe-versions cakwe-libkrunfw \
+        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-proto cakwe-protocol \
+        cakwe-config cakwe-image cakwe-agent \
+        cakwe-disk cakwe-vm \
+        cakwe-core \
+        cakwe
+      do
+        echo "package list: $crate"
+        cargo package --locked --list -p "$crate" >/dev/null
+      done
+    timeout: "600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: publish
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: |
+      set -eu
+      if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+        echo "CARGO_REGISTRY_TOKEN is missing. Pass it with --env-file." >&2
+        exit 1
+      fi
+      expected_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+      index_path() {
+        name="$1"
+        length=${#name}
+        if [ "$length" -eq 1 ]; then
+          echo "1/$name"
+        elif [ "$length" -eq 2 ]; then
+          echo "2/$name"
+        elif [ "$length" -eq 3 ]; then
+          first=$(echo "$name" | cut -c1)
+          echo "3/$first/$name"
+        else
+          first=$(echo "$name" | cut -c1-2)
+          second=$(echo "$name" | cut -c3-4)
+          echo "$first/$second/$name"
+        fi
+      }
+      published() {
+        crate="$1"
+        version="$2"
+        url="https://index.crates.io/$(index_path "$crate")"
+        curl -fsSL --retry 5 --retry-delay 2 "$url" 2>/dev/null \
+          | grep -F "\"vers\":\"$version\"" >/dev/null 2>&1
+      }
+      wait_for_index() {
+        crate="$1"
+        version="$2"
+        attempt=0
+        while [ "$attempt" -lt 120 ]; do
+          if published "$crate" "$version"; then
+            echo "published: $crate $version"
+            return 0
+          fi
+          attempt=$((attempt + 1))
+          sleep 5
+        done
+        echo "the crate $crate $version is not in the index yet." >&2
+        return 1
+      }
+      publish_crate() {
+        crate="$1"
+        spec="$(cargo pkgid --locked -p "$crate")"
+        version="${spec##*#}"
+        version="${version##*@}"
+        if [ "$version" != "$expected_version" ]; then
+          echo "the crate $crate version $version does not match Cargo.toml version $expected_version." >&2
+          return 1
+        fi
+        if published "$crate" "$version"; then
+          echo "skip published: $crate $version"
+          return 0
+        fi
+        attempt=0
+        while [ "$attempt" -lt 5 ]; do
+          echo "publish: $crate $version"
+          if cargo publish --locked -p "$crate"; then
+            wait_for_index "$crate" "$version"
+            return 0
+          fi
+          attempt=$((attempt + 1))
+          if published "$crate" "$version"; then
+            wait_for_index "$crate" "$version"
+            return 0
+          fi
+          sleep $((attempt * 5))
+        done
+        echo "the publish failed for $crate $version." >&2
+        return 1
+      }
+      for crate in \
+        cakwe-clang cakwe-versions cakwe-libkrunfw \
+        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-proto cakwe-protocol \
+        cakwe-config cakwe-image cakwe-agent \
+        cakwe-disk cakwe-vm \
+        cakwe-core \
+        cakwe
+      do
+        publish_crate "$crate"
+      done
+    timeout: "7200s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
+      - name: cakwe-out-libkrunfw
+        path: /work/target/libkrunfw
+        size: 1GiB
