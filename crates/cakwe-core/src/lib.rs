@@ -19,6 +19,14 @@
 //! stages are private to the crate, so the cache layout and the VM wiring are
 //! not part of the API.
 //!
+//! # Guest agent
+//!
+//! This crate does not build or embed the guest agent. The application calls
+//! [`CakweBuilder::agent_bin`] with a static guest agent file. The manager
+//! reads that file to build the agent layer at `/.cakwe/agent` and passes the
+//! same path to [`cakwe_vm::VmBuilder::agent_bin`] for every VM. The `cakwe`
+//! CLI owns the embedded agent payload and passes the extracted file path.
+//!
 //! # Resources
 //!
 //! [`Cakwe`] also exposes the resource lifecycle, and
@@ -169,7 +177,7 @@
 //! use cakwe_core::{CakweBuilder, Job, Step, StoreSource};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let builder = CakweBuilder::new();
+//! let builder = CakweBuilder::new().agent_bin("/path/to/cakwe-agent");
 //! let manager = builder.build(
 //!     StoreSource::Directory("/var/lib/cakwe/objects".into()),
 //!     "/var/lib/cakwe/cache",

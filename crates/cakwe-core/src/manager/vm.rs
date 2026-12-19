@@ -43,6 +43,8 @@ pub(crate) struct VmStart<'a> {
     pub(crate) idle: Option<&'a [String]>,
     /// Extra directories for the worker's loader search path.
     pub(crate) library_dirs: &'a [PathBuf],
+    /// The static guest agent file.
+    pub(crate) agent_bin: &'a Path,
     /// Guest network access.
     pub(crate) network: bool,
     /// The guest network proxy binary, when the caller set one.
@@ -60,6 +62,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
         console,
         idle,
         library_dirs,
+        agent_bin,
         network,
         network_proxy,
         resources,
@@ -68,6 +71,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
     let mut builder = VmBuilder::new();
     builder = builder
         .network(network)
+        .agent_bin(agent_bin)
         .vcpus(resources.vcpus)
         .memory_mib(resources.memory_mib)
         .dns_servers(guest_dns_servers())
@@ -181,7 +185,9 @@ mod tests {
     use super::*;
 
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
-        let builder = cakwe_vm::VmBuilder::new().vcpus(0);
+        let builder = cakwe_vm::VmBuilder::new()
+            .vcpus(0)
+            .agent_bin("/missing/cakwe-agent");
         builder
             .build(
                 "/missing/job.qcow2",

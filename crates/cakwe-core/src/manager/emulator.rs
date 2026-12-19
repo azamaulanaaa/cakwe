@@ -429,12 +429,15 @@ mod tests {
     fn the_injected_layer_digest_covers_the_emulator() -> crate::error::Result<()> {
         use super::super::agent::Agent;
 
-        let plain = Agent::new()?;
+        let directory = tempfile::tempdir()?;
+        let agent_path = directory.path().join("cakwe-agent");
+        std::fs::write(&agent_path, b"agent bytes")?;
+        let plain = Agent::new(&agent_path)?;
         let emulator = Emulator {
             guest_path: guest_path("aarch64"),
             bytes: b"static qemu".to_vec(),
         };
-        let injected = Agent::with_emulator(&emulator)?;
+        let injected = Agent::with_emulator(&agent_path, &emulator)?;
         assert_ne!(plain.digest(), injected.digest());
         Ok(())
     }

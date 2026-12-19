@@ -1,7 +1,7 @@
 //! Configuration for one job VM.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,9 @@ pub(crate) type Result<T> = std::result::Result<T, ConfigError>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigError {
+    /// The VM configuration has no guest agent path.
+    #[error("the VM configuration has no `agent_bin` path")]
+    MissingAgentBin,
     /// The root disk path does not name a regular file.
     #[error("the root disk `{0}` does not exist or is not a regular file")]
     MissingRootDisk(PathBuf),
@@ -63,6 +66,7 @@ impl ConfigError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::MissingAgentBin => "vm.missing_agent_bin",
             Self::MissingRootDisk(_) => "vm.missing_root_disk",
             Self::NonUtf8Path(_) => "vm.non_utf8_path",
             Self::InvalidVcpus => "vm.invalid_vcpus",
@@ -85,7 +89,8 @@ impl ConfigError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::MissingRootDisk(_) | Self::NonUtf8Path(_) => 1,
-            Self::InvalidVcpus
+            Self::MissingAgentBin
+            | Self::InvalidVcpus
             | Self::InvalidMemory
             | Self::EmptyIdle
             | Self::DiskIdEmpty
@@ -128,6 +133,9 @@ pub(crate) const MAX_SOCKET_PATH_BYTES: usize = 107;
 pub struct VmConfig {
     pub(crate) root_disk: PathBuf,
     pub(crate) control: Control,
+    /// The static guest agent file that the worker reads at VM start.
+    #[serde(default)]
+    pub(crate) agent_bin: Option<PathBuf>,
     pub(crate) vcpus: u8,
     pub(crate) memory_mib: u32,
     pub(crate) control_timeout: Duration,
@@ -214,6 +222,10 @@ impl VmConfig {
             }
         }
 
+        if self.agent_bin.is_none() {
+            return Err(ConfigError::MissingAgentBin);
+        }
+
         Ok(())
     }
 
@@ -240,6 +252,7 @@ impl VmBuilder {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            agent_bin: None,
             vcpus: DEFAULT_VCPUS,
             memory_mib: DEFAULT_MEMORY_MIB,
             control_timeout: DEFAULT_CONTROL_TIMEOUT,
@@ -297,6 +310,12 @@ impl VmConfig {
     pub fn library_dirs(&self) -> &[PathBuf] {
         &self.library_dirs
     }
+
+    /// Return the static guest agent file path.
+    #[must_use]
+    pub fn agent_bin(&self) -> Option<&Path> {
+        self.agent_bin.as_deref()
+    }
 }
 
 /// Builds a [`crate::Vm`] or its [`VmConfig`].
@@ -309,6 +328,7 @@ impl VmConfig {
 /// The `new` value starts with the default values.
 #[derive(Clone, Debug)]
 pub struct VmBuilder {
+    agent_bin: Option<PathBuf>,
     vcpus: u8,
     memory_mib: u32,
     control_timeout: Duration,
@@ -323,6 +343,17 @@ pub struct VmBuilder {
 }
 
 impl VmBuilder {
+    /// Set the static guest agent file.
+    ///
+    /// The worker reads this file at VM start and adds its bytes at
+    /// `/init.krun`. The path is required. [`VmBuilder::build`] returns
+    /// [`ConfigError::MissingAgentBin`] when the path is unset.
+    /// The default is no value. The last call wins.
+    pub fn agent_bin(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agent_bin = Some(path.into());
+        self
+    }
+
     /// Set the number of vCPUs.
     ///
     /// The default is 2. The last call wins.
@@ -444,6 +475,7 @@ impl VmBuilder {
     ///
     /// # Errors
     ///
+    /// Returns [`crate::ConfigError::MissingAgentBin`] when the agent path is unset.
     /// Returns [`crate::ConfigError::InvalidVcpus`] when the vCPU count is zero.
     /// Returns [`crate::ConfigError::InvalidMemory`] when the memory is zero.
     /// Returns [`crate::ConfigError::EmptyIdle`] when the idle command is empty.
@@ -453,6 +485,7 @@ impl VmBuilder {
     /// Returns disk id errors when an attachment id is not valid.
     pub fn build(self, root_disk: impl Into<PathBuf>, control: Control) -> Result<VmConfig> {
         let Self {
+            agent_bin,
             vcpus,
             memory_mib,
             control_timeout,
@@ -469,6 +502,7 @@ impl VmBuilder {
         let config = VmConfig {
             root_disk: root_disk.into(),
             control,
+            agent_bin,
             vcpus,
             memory_mib,
             control_timeout,
@@ -498,8 +532,23 @@ mod tests {
     use crate::console::ConsoleOutput;
 
     #[test]
+    fn the_builder_requires_an_agent_path() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let result = VmBuilder::new().build(
+            "/missing/job.qcow2",
+            Control::unix_socket("/tmp/cakwe.sock"),
+        );
+        let error = result.err().ok_or("the build must fail")?;
+        assert!(matches!(error, ConfigError::MissingAgentBin));
+        assert!(
+            error.to_string().contains("agent_bin"),
+            "the error must name agent_bin: {error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn builder_uses_the_default_values() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().build(
+        let config = VmBuilder::new().agent_bin("/missing/cakwe-agent").build(
             "/missing/job.qcow2",
             Control::unix_socket("/tmp/cakwe.sock"),
         )?;
@@ -526,24 +575,34 @@ mod tests {
             config.library_dirs().is_empty(),
             "the default holds no library directories"
         );
+        assert_eq!(
+            config.agent_bin(),
+            Some(std::path::Path::new("/missing/cakwe-agent"))
+        );
         Ok(())
     }
 
     #[test]
     fn the_builder_rejects_zero_vcpus() {
-        let result = VmBuilder::new().vcpus(0).build(
-            "/missing/job.qcow2",
-            Control::unix_socket("/tmp/cakwe.sock"),
-        );
+        let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .vcpus(0)
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            );
         assert!(matches!(result, Err(ConfigError::InvalidVcpus)));
     }
 
     #[test]
     fn the_builder_rejects_zero_memory() {
-        let result = VmBuilder::new().memory_mib(0).build(
-            "/missing/job.qcow2",
-            Control::unix_socket("/tmp/cakwe.sock"),
-        );
+        let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .memory_mib(0)
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            );
         assert!(matches!(result, Err(ConfigError::InvalidMemory)));
     }
 
@@ -554,6 +613,7 @@ mod tests {
         let second_disk = tempfile::NamedTempFile::new()?;
         let console = Console::new().stdout(ConsoleOutput::Null);
         let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .vcpus(1)
             .vcpus(4)
             .memory_mib(1024)
@@ -570,6 +630,8 @@ mod tests {
             .console(Console::new())
             .disk(DiskAttachment::new("vdb", first_disk.path()))
             .disk(DiskAttachment::new("vdc", second_disk.path()))
+            .agent_bin("/first/cakwe-agent")
+            .agent_bin("/second/cakwe-agent")
             .library_dir("/first")
             .library_dir("/second")
             .build(
@@ -596,15 +658,23 @@ mod tests {
             [PathBuf::from("/first"), PathBuf::from("/second")].as_slice(),
             "library directories accumulate in call order"
         );
+        assert_eq!(
+            config.agent_bin(),
+            Some(std::path::Path::new("/second/cakwe-agent")),
+            "the last agent path wins"
+        );
         Ok(())
     }
 
     #[test]
     fn the_builder_rejects_an_out_of_range_control_timeout() {
-        let result = VmBuilder::new().control_timeout(Duration::MAX).build(
-            "/missing/job.qcow2",
-            Control::unix_socket("/tmp/cakwe.sock"),
-        );
+        let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .control_timeout(Duration::MAX)
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            );
         assert!(
             matches!(result, Err(ConfigError::InvalidTimeout(timeout)) if timeout == Duration::MAX),
             "an out of range control timeout must fail: {result:?}"
@@ -613,7 +683,7 @@ mod tests {
 
     #[test]
     fn builder_accepts_a_control_endpoint() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().build(
+        let config = VmBuilder::new().agent_bin("/missing/cakwe-agent").build(
             "/missing/job.qcow2",
             Control::unix_socket("/tmp/cakwe.sock"),
         )?;
@@ -629,6 +699,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new()?;
         let console = Console::new().stdout(ConsoleOutput::Null);
         let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .console(console)
             .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
@@ -641,10 +712,13 @@ mod tests {
 
     #[test]
     fn includes_library_directories() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().library_dir("/tmp/cakwe-lib").build(
-            "/missing/job.qcow2",
-            Control::unix_socket("/tmp/cakwe.sock"),
-        )?;
+        let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .library_dir("/tmp/cakwe-lib")
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            )?;
         assert_eq!(config.library_dirs(), [PathBuf::from("/tmp/cakwe-lib")]);
         Ok(())
     }
@@ -654,6 +728,7 @@ mod tests {
         let root = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
         let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .disk(DiskAttachment::new("vdb", disk.path()))
             .build(root.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
@@ -667,6 +742,7 @@ mod tests {
         let root = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
         let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .disk(DiskAttachment::new("vda", disk.path()))
             .build(root.path(), Control::unix_socket("/tmp/cakwe.sock"));
 
@@ -676,7 +752,7 @@ mod tests {
 
     #[test]
     fn rejects_a_missing_root_disk() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().build(
+        let config = VmBuilder::new().agent_bin("/missing/cakwe-agent").build(
             "/missing/job.qcow2",
             Control::unix_socket("/tmp/cakwe.sock"),
         )?;
@@ -691,6 +767,7 @@ mod tests {
     fn rejects_zero_vcpus() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
         let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .vcpus(0)
             .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"));
         assert!(matches!(result, Err(ConfigError::InvalidVcpus)));
@@ -702,6 +779,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
         let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .shutdown_timeout(Duration::MAX)
             .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"));
         assert!(matches!(result, Err(ConfigError::InvalidTimeout(_))));
@@ -712,6 +790,7 @@ mod tests {
     fn rejects_an_empty_idle_command() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
         let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .idle(Vec::<String>::new())
             .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"));
         assert!(matches!(result, Err(ConfigError::EmptyIdle)));
@@ -724,6 +803,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new()?;
         let disk = tempfile::NamedTempFile::new()?;
         let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .shutdown_timeout(Duration::from_secs(3))
             .disk(DiskAttachment::new("vdb", disk.path()))
             .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
@@ -742,6 +822,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
         let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .network_proxy("/opt/gvproxy")
             .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
@@ -760,7 +841,9 @@ mod tests {
     #[test]
     fn rejects_an_overlong_control_socket_path() {
         let long = format!("/{}.sock", "x".repeat(108));
-        let result = VmBuilder::new().build("/missing/job.qcow2", Control::unix_socket(long));
+        let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .build("/missing/job.qcow2", Control::unix_socket(long));
         assert!(
             matches!(result, Err(ConfigError::InvalidControlPath(_))),
             "a 108+ byte socket path must be rejected"
@@ -772,7 +855,9 @@ mod tests {
     fn rejects_a_non_utf8_overlong_control_socket_path() {
         use std::os::unix::ffi::OsStrExt;
         let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&[0xff; 108]));
-        let result = VmBuilder::new().build("/missing/job.qcow2", Control::unix_socket(path));
+        let result = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .build("/missing/job.qcow2", Control::unix_socket(path));
         assert!(
             matches!(result, Err(ConfigError::InvalidControlPath(_))),
             "a non-UTF8 overlong socket path must be rejected"
@@ -781,7 +866,7 @@ mod tests {
 
     #[test]
     fn network_is_enabled_by_default() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().build(
+        let config = VmBuilder::new().agent_bin("/missing/cakwe-agent").build(
             "/missing/job.qcow2",
             Control::unix_socket("/tmp/cakwe.sock"),
         )?;
@@ -791,7 +876,7 @@ mod tests {
 
     #[test]
     fn network_proxy_is_unset_by_default() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().build(
+        let config = VmBuilder::new().agent_bin("/missing/cakwe-agent").build(
             "/missing/job.qcow2",
             Control::unix_socket("/tmp/cakwe.sock"),
         )?;
@@ -802,6 +887,7 @@ mod tests {
     #[test]
     fn network_proxy_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .network_proxy("/first/gvproxy")
             .network_proxy("/second/gvproxy")
             .build(
@@ -818,10 +904,14 @@ mod tests {
 
     #[test]
     fn network_last_call_wins() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().network(false).network(true).build(
-            "/missing/job.qcow2",
-            Control::unix_socket("/tmp/cakwe.sock"),
-        )?;
+        let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .network(false)
+            .network(true)
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            )?;
 
         assert!(config.network_enabled());
         Ok(())
@@ -830,10 +920,13 @@ mod tests {
     #[test]
     fn disabled_network_round_trips_through_the_worker_config()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let config = VmBuilder::new().network(false).build(
-            "/missing/job.qcow2",
-            Control::unix_socket("/tmp/cakwe.sock"),
-        )?;
+        let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
+            .network(false)
+            .build(
+                "/missing/job.qcow2",
+                Control::unix_socket("/tmp/cakwe.sock"),
+            )?;
 
         let json = serde_json::to_vec(&config)?;
         let decoded: VmConfig = serde_json::from_slice(&json)?;
@@ -851,6 +944,7 @@ mod tests {
             .map(|text| text.parse())
             .collect::<std::result::Result<_, _>>()?;
         let config = VmBuilder::new()
+            .agent_bin("/missing/cakwe-agent")
             .dns_servers(dns.iter().copied())
             .build(file.path(), Control::unix_socket("/tmp/cakwe.sock"))?;
 
@@ -871,6 +965,7 @@ mod error_tests {
 
     fn all_errors() -> Vec<ConfigError> {
         vec![
+            ConfigError::MissingAgentBin,
             ConfigError::MissingRootDisk(std::path::PathBuf::from("disk")),
             ConfigError::NonUtf8Path(std::path::PathBuf::from("path")),
             ConfigError::InvalidVcpus,
@@ -898,7 +993,7 @@ mod error_tests {
     #[test]
     fn codes_are_unique() {
         let errors = all_errors();
-        assert_eq!(errors.len(), 11);
+        assert_eq!(errors.len(), 12);
         let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
@@ -932,6 +1027,17 @@ mod error_tests {
     }
 
     #[test]
+    fn missing_agent_bin_names_the_setter() {
+        let error = ConfigError::MissingAgentBin;
+        assert_eq!(
+            error.to_string(),
+            "the VM configuration has no `agent_bin` path"
+        );
+        assert_eq!(error.code(), "vm.missing_agent_bin");
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
     fn invalid_timeout_states_the_limit() {
         let error = ConfigError::InvalidTimeout(Duration::from_millis(u64::from(u32::MAX) + 1));
         assert!(error.to_string().contains("4294967296"));
@@ -941,6 +1047,7 @@ mod error_tests {
     #[test]
     fn exit_codes_match_the_old_table() {
         let expected = [
+            (ConfigError::MissingAgentBin, 2),
             (
                 ConfigError::MissingRootDisk(std::path::PathBuf::from("disk")),
                 1,

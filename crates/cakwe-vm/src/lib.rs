@@ -3,7 +3,7 @@
 //! The crate wraps one job VM:
 //!
 //! - the root disk is a local qcow2 image
-//! - the embedded guest agent runs as PID 1
+//! - the guest agent from the application-supplied path runs as PID 1
 //! - a vsock control socket starts processes inside the guest
 //!
 //! The caller supplies the qcow2 path. Building the base disk and the job
@@ -23,6 +23,7 @@
 //! let builder = VmBuilder::new()
 //!     .vcpus(2)
 //!     .memory_mib(2048)
+//!     .agent_bin("/path/to/cakwe-agent")
 //!     .control_timeout(Duration::from_secs(30));
 //! let vm = builder.start("/work/job.qcow2", Control::unix_socket(socket))?;
 //!
@@ -120,6 +121,12 @@
 //! its loader search path. The `cakwe` CLI owns the bundled copy and passes
 //! the directory through the builder.
 //!
+//! This crate does not build or embed the guest agent. The application calls
+//! [`VmBuilder::agent_bin`] with the static guest agent file. The worker reads
+//! that file at VM start and uses its bytes as the guest init. The `cakwe`
+//! CLI owns the agent payload and passes the extracted path through the
+//! builder.
+//!
 //! # Terms
 //!
 //! - A *VM* is one virtual machine with its own guest kernel.
@@ -138,14 +145,6 @@ pub const LIBKRUNFW_PLATFORM_STATUS: &str = match option_env!("CAKWE_LIBKRUNFW_P
     Some(status) => status,
     None => "unknown",
 };
-
-/// The static guest agent binary for the build target.
-///
-/// The build script builds the agent for the GNU target of the host
-/// architecture as a static binary. Set `CAKWE_AGENT_BIN` at build time to embed a
-/// different static binary. A docs.rs build without `CAKWE_AGENT_BIN`
-/// embeds an empty file.
-pub const AGENT_BINARY: &[u8] = include_bytes!(env!("CAKWE_AGENT_BIN"));
 
 pub(crate) mod config;
 pub(crate) mod console;

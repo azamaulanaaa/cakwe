@@ -71,6 +71,14 @@ under `target/gvproxy-cache`. The pinned version is `v0.9.1` from
 build for a mapped target fails when it cannot obtain gvproxy. Docs.rs
 builds embed none.
 
+## Guest agent
+
+The `cakwe` CLI embeds the static guest agent built from the `cakwe-agent`
+package source through its `cakwe-agent` build dependency. `cakwe-agent` is
+licensed under **MIT OR Apache-2.0**. The `cakwe-vm` and `cakwe-core`
+libraries do not build or embed the guest agent. The application supplies
+the agent file through `agent_bin`.
+
 ## Guest control protocol
 
 `cakwe-agent` and `cakwe-vm` share the `cakwe-protocol` crate. The crate

@@ -152,6 +152,11 @@ fn install_panic_capture() {
 /// Build and run the VMM on the current thread.
 fn run(config: VmConfig) -> Result<()> {
     config.validate()?;
+    let agent_bin = config
+        .agent_bin
+        .as_deref()
+        .ok_or(WorkerError::Validation(crate::ConfigError::MissingAgentBin))?;
+    let agent = read_agent(agent_bin)?;
 
     // Windows worker logging. Libkrun writes log records to stderr.
     // The parent sends the worker stderr to the guest console file.
@@ -200,6 +205,7 @@ fn run(config: VmConfig) -> Result<()> {
         &mut vsock,
         &guest_config,
         socket,
+        &agent,
     )?;
 
     let mut init_fs = FsDevice::new_null("/dev/root")?;
@@ -336,11 +342,28 @@ fn add_mount_points(overlay: &mut FsOverlay<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Read the guest agent file and reject an empty file.
+///
+/// # Errors
+///
+/// Returns [`WorkerError::ReadAgent`] when the file cannot be read.
+/// Returns [`WorkerError::EmptyAgent`] when the file is empty.
+fn read_agent(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path).map_err(|source| WorkerError::ReadAgent {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if bytes.is_empty() {
+        return Err(WorkerError::EmptyAgent(path.to_path_buf()));
+    }
+    Ok(bytes)
+}
+
 /// Apply the guest init to the initial root.
 ///
 /// The function maps the control vsock port to the host socket. On
 /// a Windows host, libkrun's vsock proxy binds that socket with
-/// WinSock AF_UNIX. The function adds the embedded agent at
+/// WinSock AF_UNIX. The function adds the guest agent bytes at
 /// [`INIT_PATH`]. The function adds the guest configuration file.
 /// The function appends the init kernel argument. A Windows host
 /// also gets `loglevel=8` for the guest boot log. The default
@@ -351,9 +374,10 @@ fn apply_init<'a>(
     vsock: &mut VsockDevice,
     guest_config: &'a [u8],
     socket: &Path,
+    agent: &'a [u8],
 ) -> Result<()> {
     vsock.add_unix_port(cakwe_protocol::DEFAULT_VSOCK_PORT, socket, true);
-    overlay.add_file(INIT_PATH.as_bytes(), crate::AGENT_BINARY, 0o755, true)?;
+    overlay.add_file(INIT_PATH.as_bytes(), agent, 0o755, true)?;
     overlay.add_file(b"/.krun_config.json", guest_config, 0o644, true)?;
     payload.append_cmdline(KERNEL_INIT_ARG);
     #[cfg(windows)]
@@ -532,6 +556,31 @@ mod tests {
             let probe = format!("{directory}/probe");
             overlay.add_file(probe.as_bytes(), b"", 0o644, false)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_the_agent_file_and_rejects_missing_or_empty_files()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let agent = directory.path().join("cakwe-agent");
+        std::fs::write(&agent, b"agent bytes")?;
+        assert_eq!(read_agent(&agent)?, b"agent bytes");
+
+        let missing = directory.path().join("missing-agent");
+        let error = read_agent(&missing).err().ok_or("the read must fail")?;
+        assert!(
+            error.to_string().contains("missing-agent"),
+            "the error must name the path: {error}"
+        );
+
+        let empty = directory.path().join("empty-agent");
+        std::fs::write(&empty, [])?;
+        let error = read_agent(&empty).err().ok_or("the empty file must fail")?;
+        assert!(
+            error.to_string().contains("empty-agent"),
+            "the error must name the path: {error}"
+        );
         Ok(())
     }
 

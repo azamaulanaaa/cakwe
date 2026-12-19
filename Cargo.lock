@@ -220,6 +220,7 @@ dependencies = [
 name = "cakwe"
 version = "0.1.0"
 dependencies = [
+ "cakwe-agent",
  "cakwe-config",
  "cakwe-core",
  "cakwe-disk",

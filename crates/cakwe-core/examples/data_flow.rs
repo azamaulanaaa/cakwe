@@ -36,7 +36,9 @@ async fn run() -> anyhow::Result<()> {
         anyhow::anyhow!("the data_flow example needs a store directory and a cache directory")
     })?;
 
-    let manager = CakweBuilder::new().build(StoreSource::Directory(store.into()), cache)?;
+    let manager = CakweBuilder::new()
+        .agent_bin("/path/to/cakwe-agent")
+        .build(StoreSource::Directory(store.into()), cache)?;
 
     let image = manager.pull("alpine:3.20").await?;
 

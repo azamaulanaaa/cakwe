@@ -38,6 +38,18 @@
 //! A build for a mapped target fails when it cannot obtain gvproxy.
 //! Docs.rs builds embed none.
 //!
+//! The CLI also embeds the static guest agent.
+//! The source is selected in this order:
+//!
+//! 1. `CAKWE_AGENT_BIN` names a static guest agent binary.
+//! 2. Otherwise, on a Linux host, the build compiles the static guest agent
+//!    for the target architecture GNU triple from the `cakwe-agent` build
+//!    dependency source. The accepted guest triples are
+//!    `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
+//!
+//! A non-Linux build without `CAKWE_AGENT_BIN` fails.
+//! Docs.rs builds embed no agent payload.
+//!
 //! The pinned versions and the licenses live in `versions.toml` at
 //! the workspace root. The Rust driver reads the same file.
 //!
@@ -62,6 +74,8 @@ use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/agent_build.rs"]
+mod agent_build;
 #[path = "src/payload.rs"]
 mod payload;
 #[path = "src/source_version.rs"]
@@ -69,6 +83,9 @@ mod source_version;
 #[path = "src/versions.rs"]
 mod versions;
 
+use agent_build::{
+    AgentArch, AgentSource, AgentSourceError, detach_workspace_manifest, select_agent_source,
+};
 use versions::{Versions, read_kernel_version, read_versions_file};
 
 /// The URL prefix for the Debian qemu-user-static packages.
@@ -106,6 +123,7 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_QEMU_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_BIN");
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_CACHE_DIR");
+    println!("cargo:rerun-if-env-changed=CAKWE_AGENT_BIN");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-changed=versions.toml");
 
@@ -180,6 +198,7 @@ fn try_main() -> Result<(), BuildError> {
             payloads.push(payload);
             version_infos.push(version_info);
         }
+        payloads.push(agent_payload(&target, &out_dir)?);
     }
 
     write_payload_data(&out_dir, &payloads, &version_infos)
@@ -570,6 +589,460 @@ fn gvproxy_payload(
         license: versions.gvproxy_license.clone(),
     };
     Ok(Some((payload, version_info)))
+}
+
+/// Build the guest agent payload.
+///
+/// The file named by `CAKWE_AGENT_BIN` wins. Otherwise the build compiles the
+/// static agent from the `cakwe-agent` package source on a Linux host.
+///
+/// # Errors
+///
+/// Returns [`BuildError::AgentNeedsLinuxHost`] on a non-Linux host without
+/// `CAKWE_AGENT_BIN`.
+/// Returns [`BuildError::UnsupportedAgentTarget`] for an unsupported target
+/// architecture.
+/// Returns the build errors from [`build_agent_from_source`].
+/// Returns [`BuildError::Payload`] when the payload cannot be prepared.
+fn agent_payload(
+    target: &BuildTarget,
+    out_dir: &Path,
+) -> Result<payload::build::BuildPayload, BuildError> {
+    let explicit = env::var_os("CAKWE_AGENT_BIN").map(PathBuf::from);
+    let arch = match target.arch {
+        Some(Arch::X86_64) => Some(AgentArch::X86_64),
+        Some(Arch::Aarch64) => Some(AgentArch::Aarch64),
+        None => None,
+    };
+    let source = match select_agent_source(explicit, host_is_linux(), arch) {
+        Ok(AgentSource::File(path)) => payload::build::Source::File(path),
+        Ok(AgentSource::Build { triple }) => {
+            payload::build::Source::Bytes(build_agent_from_source(triple, out_dir)?)
+        }
+        Err(AgentSourceError::NeedsLinuxHost) => return Err(BuildError::AgentNeedsLinuxHost),
+        Err(AgentSourceError::UnsupportedTarget) => {
+            return Err(BuildError::UnsupportedAgentTarget(target.raw.to_owned()));
+        }
+    };
+    let payload =
+        payload::build::BuildPayloadBuilder::new().build("cakwe-agent", "cakwe-agent", source)?;
+    Ok(payload)
+}
+
+/// Compile the static guest agent from the `cakwe-agent` package source.
+///
+/// The nested build writes its target directory and clang wrapper under
+/// `out_dir`. A packaged `cakwe-agent` source tree is copied under `out_dir`
+/// before the build, so the build never writes into the package source
+/// directory.
+///
+/// # Errors
+///
+/// Returns the matching [`BuildError`] variant for each failure.
+fn build_agent_from_source(guest_target: &str, out_dir: &Path) -> Result<Vec<u8>, BuildError> {
+    let arch = if guest_target.starts_with("aarch64") {
+        "aarch64"
+    } else if guest_target.starts_with("x86_64") {
+        "x86_64"
+    } else {
+        return Err(BuildError::UnsupportedAgentTarget(guest_target.to_owned()));
+    };
+    let source = cakwe_agent::source_dir();
+    println!(
+        "cargo:rerun-if-changed={}",
+        source.join("Cargo.toml").display()
+    );
+    println!("cargo:rerun-if-changed={}", source.join("src").display());
+
+    let clang = resolve_tool("clang")?;
+    let ld = resolve_tool("ld.lld")?;
+    let ar = resolve_tool("llvm-ar")?;
+
+    let target_dir = out_dir.join("agent-target");
+    let wrapper = write_clang_wrapper(out_dir, arch, &clang, &ld)?;
+    let manifest = nested_agent_manifest(&source, out_dir)?;
+
+    let linker_env = format!(
+        "CARGO_TARGET_{}_LINKER",
+        guest_target.replace('-', "_").to_ascii_uppercase()
+    );
+    let cc_env = format!("CC_{}", guest_target.replace('-', "_"));
+    let cxx_env = format!("CXX_{}", guest_target.replace('-', "_"));
+    let ar_env = format!("AR_{}", guest_target.replace('-', "_"));
+    let rustflags = match env::var("RUSTFLAGS") {
+        Ok(existing) if !existing.is_empty() => {
+            format!("{existing} -C target-feature=+crt-static")
+        }
+        _ => "-C target-feature=+crt-static".to_owned(),
+    };
+
+    let status = Command::new(env::var("CARGO").map_err(|_| BuildError::MissingCargo)?)
+        .args([
+            "build",
+            "--release",
+            "--package",
+            "cakwe-agent",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .args(["--target", guest_target, "--target-dir"])
+        .arg(&target_dir)
+        .env(&linker_env, &wrapper)
+        .env(&cc_env, &wrapper)
+        .env(&cxx_env, &wrapper)
+        .env(&ar_env, &ar)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("RUSTFLAGS", rustflags)
+        .status()
+        .map_err(|source| BuildError::RunAgentBuild { source })?;
+
+    if !status.success() {
+        return Err(BuildError::AgentBuildFailed {
+            target: guest_target.to_owned(),
+        });
+    }
+
+    let built = target_dir
+        .join(guest_target)
+        .join("release")
+        .join("cakwe-agent");
+    std::fs::read(&built).map_err(|source| BuildError::ReadArtifact {
+        path: built,
+        source,
+    })
+}
+
+/// Return the manifest path for the nested agent build.
+///
+/// A workspace member keeps its own manifest path. A packaged source tree is
+/// copied under `out_dir` first, so Cargo does not write into the registry
+/// source directory. The copied manifest gets an empty `[workspace]` table so
+/// Cargo does not attach it to an ancestor workspace above `out_dir`.
+///
+/// # Errors
+///
+/// Returns [`BuildError::AgentSourceIo`] when the manifest cannot be read or
+/// written or the source tree cannot be copied.
+fn nested_agent_manifest(source: &Path, out_dir: &Path) -> Result<PathBuf, BuildError> {
+    let manifest = source.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).map_err(|error| BuildError::AgentSourceIo {
+        path: manifest.clone(),
+        source: error,
+    })?;
+    if text.contains("workspace = true") {
+        return Ok(manifest);
+    }
+    let copy = out_dir.join("agent-source");
+    if copy.exists() {
+        std::fs::remove_dir_all(&copy).map_err(|error| BuildError::AgentSourceIo {
+            path: copy.clone(),
+            source: error,
+        })?;
+    }
+    copy_directory(source, &copy)?;
+    let copied_manifest = copy.join("Cargo.toml");
+    detach_workspace_manifest(&copied_manifest).map_err(|error| BuildError::AgentSourceIo {
+        path: copied_manifest.clone(),
+        source: error,
+    })?;
+    Ok(copied_manifest)
+}
+
+/// Copy every file under `from` into `to`.
+///
+/// # Errors
+///
+/// Returns [`BuildError::AgentSourceIo`] when a directory or file operation
+/// fails.
+fn copy_directory(from: &Path, to: &Path) -> Result<(), BuildError> {
+    std::fs::create_dir_all(to).map_err(|error| BuildError::AgentSourceIo {
+        path: to.to_path_buf(),
+        source: error,
+    })?;
+    let entries = std::fs::read_dir(from).map_err(|error| BuildError::AgentSourceIo {
+        path: from.to_path_buf(),
+        source: error,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| BuildError::AgentSourceIo {
+            path: from.to_path_buf(),
+            source: error,
+        })?;
+        let path = entry.path();
+        let destination = to.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|error| BuildError::AgentSourceIo {
+                path: path.clone(),
+                source: error,
+            })?;
+        if file_type.is_dir() {
+            copy_directory(&path, &destination)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&path, &destination).map_err(|error| BuildError::AgentSourceIo {
+                path: destination,
+                source: error,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Return true when the build host is a Linux host.
+fn host_is_linux() -> bool {
+    match env::var("HOST") {
+        Ok(host) => host.contains("linux"),
+        Err(_) => cfg!(target_os = "linux"),
+    }
+}
+
+/// Return true when `tool` resolves to an executable file on PATH.
+fn tool_available(tool: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&path_var) {
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir
+        };
+        let path = candidate.join(tool);
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            if metadata.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return the apt package that provides one LLVM tool.
+fn llvm_package(tool: &str) -> &'static str {
+    match tool {
+        "clang" => "clang",
+        "ld.lld" => "lld",
+        _ => "llvm",
+    }
+}
+
+/// Resolve one LLVM tool by name.
+///
+/// An unprefixed name wins when present.
+/// A versioned name wins next, such as `clang-19` or `ld.lld-19`.
+///
+/// # Errors
+///
+/// The function returns `MissingTool` with the unprefixed name.
+/// The error names the apt package that provides the tool.
+fn resolve_tool(name: &str) -> Result<String, BuildError> {
+    let mut candidates: Vec<String> = vec![name.to_owned()];
+    for version in [19_u32, 20, 21, 18, 17] {
+        candidates.push(format!("{name}-{version}"));
+    }
+    for candidate in &candidates {
+        if tool_available(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(BuildError::MissingTool {
+        tool: name.to_owned(),
+        package: llvm_package(name).to_owned(),
+    })
+}
+
+/// Write the clang wrapper script for one guest arch into `out_dir`.
+///
+/// The wrapper invokes the resolved `clang` name.
+/// The wrapper passes the resolved LLD name with `--ld-path`.
+/// A native guest arch needs no `--target` argument.
+/// A cross guest arch uses `--target=<arch>-linux-gnu`.
+/// The cross form takes a `-B` directory from the runtime probe.
+/// The probe asks clang for the object path first.
+/// The probe then searches the known install locations.
+/// No gcc driver runs at any step.
+/// The directory holds `crtbeginS.o` and the `libgcc` archives.
+/// A conda cross install also gives a `--sysroot` argument.
+///
+/// # Errors
+///
+/// The function returns `UnsupportedAgentTarget` for an arch outside the set.
+/// The function returns `MissingTool` when a cross build lacks the runtime object.
+/// The function returns `WriteWrapper` for a write failure.
+fn write_clang_wrapper(
+    out: &Path,
+    arch: &str,
+    clang: &str,
+    ld: &str,
+) -> Result<PathBuf, BuildError> {
+    let host_arch = env::var("HOST")
+        .ok()
+        .and_then(|host| host.split('-').next().map(str::to_owned))
+        .unwrap_or_else(|| {
+            if cfg!(target_arch = "aarch64") {
+                "aarch64".to_owned()
+            } else {
+                "x86_64".to_owned()
+            }
+        });
+    let script = if arch == host_arch {
+        format!("#!/bin/sh\nexec {clang} --ld-path={ld} \"$@\"\n")
+    } else if arch == "aarch64" || arch == "x86_64" {
+        let Some((dir, sysroot)) = find_runtime_dir(clang, arch) else {
+            return Err(BuildError::MissingTool {
+                tool: "crtbeginS.o".to_owned(),
+                package: "gcc-aarch64-linux-gnu or conda:gcc_linux-aarch64".to_owned(),
+            });
+        };
+        let sysroot_arg = sysroot
+            .map(|value| format!("--sysroot=\"{value}\" "))
+            .unwrap_or_default();
+        format!(
+            "#!/bin/sh\nexec {clang} --target={arch}-linux-gnu {sysroot_arg}--ld-path={ld} -B\"{dir}\" -L\"{dir}\" \"$@\"\n"
+        )
+    } else {
+        return Err(BuildError::UnsupportedAgentTarget(arch.to_owned()));
+    };
+    let wrapper = out.join("agent-clang-linker");
+    std::fs::write(&wrapper, script).map_err(|source| BuildError::WriteWrapper {
+        path: wrapper.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&wrapper)
+            .map_err(|source| BuildError::WriteWrapper {
+                path: wrapper.clone(),
+                source,
+            })?
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, permissions).map_err(|source| {
+            BuildError::WriteWrapper {
+                path: wrapper.clone(),
+                source,
+            }
+        })?;
+    }
+    Ok(wrapper)
+}
+
+/// Find the cross runtime directory and its sysroot value, when one exists.
+///
+/// The function asks clang for the object path first.
+/// The function then searches the known install locations.
+/// No gcc driver runs at any step.
+/// The sysroot value comes from a conda cross install layout.
+fn find_runtime_dir(clang: &str, arch: &str) -> Option<(String, Option<String>)> {
+    let target_arg = format!("--target={arch}-linux-gnu");
+    if let Ok(output) = Command::new(clang)
+        .args([&target_arg, "-print-file-name=crtbeginS.o"])
+        .output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if let Some(dir) = lib_dir_from_crtbegin(&text) {
+            let path = PathBuf::from(&dir);
+            return Some((dir, sysroot_for_lib_dir(&path)));
+        }
+    }
+    for root in runtime_search_roots(clang) {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs.iter().rev() {
+            if dir.join("crtbeginS.o").is_file() {
+                let text = dir.display().to_string();
+                return Some((text.clone(), sysroot_for_lib_dir(dir)));
+            }
+        }
+    }
+    None
+}
+
+/// Return the search roots for one runtime directory probe.
+///
+/// The roots cover the Debian cross installs.
+/// The roots cover the clang install tree.
+/// The roots cover the mise conda cross installs.
+fn runtime_search_roots(clang: &str) -> Vec<PathBuf> {
+    let mut roots = vec![
+        PathBuf::from("/usr/lib/gcc-cross/aarch64-linux-gnu"),
+        PathBuf::from("/usr/lib/gcc/aarch64-linux-gnu"),
+    ];
+    if let Some(prefix) = Path::new(clang).parent().and_then(|path| path.parent()) {
+        roots.push(prefix.join("lib/gcc/aarch64-conda-linux-gnu"));
+        roots.push(prefix.join("lib/gcc/aarch64-linux-gnu"));
+        roots.push(prefix.join("lib/gcc-cross/aarch64-linux-gnu"));
+    }
+    if let Some(data_dir) = mise_data_dir() {
+        let installs = data_dir.join("installs/conda-gcc-linux-aarch64");
+        if let Ok(entries) = std::fs::read_dir(&installs) {
+            for entry in entries.flatten() {
+                roots.push(entry.path().join("lib/gcc/aarch64-conda-linux-gnu"));
+            }
+        }
+    }
+    roots
+}
+
+/// Return the mise data directory, when the process can tell it.
+fn mise_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("MISE_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    let home = env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".local/share/mise"))
+}
+
+/// Return the cross sysroot path for one library directory, when one exists.
+///
+/// The function walks the ancestors of the library directory.
+/// An ancestor that holds `aarch64-conda-linux-gnu/sysroot` gives the path.
+fn sysroot_for_lib_dir(lib_dir: &Path) -> Option<String> {
+    for ancestor in lib_dir.ancestors() {
+        let candidate = ancestor.join("aarch64-conda-linux-gnu/sysroot");
+        if candidate.is_dir() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
+/// Return the parent directory of one `crtbeginS.o` path.
+///
+/// The function returns `None` for a bare file name.
+/// The function returns `None` for a path to another file.
+fn lib_dir_from_crtbegin(text: &str) -> Option<String> {
+    let path = Path::new(text.trim());
+    if path.file_name().is_none_or(|name| name != "crtbeginS.o") {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.display().to_string())
 }
 
 /// Return the build cache directory for downloaded gvproxy binaries.
@@ -1205,6 +1678,41 @@ enum BuildError {
     MissingTarget,
     /// Cargo did not set `CARGO_MANIFEST_DIR`.
     MissingManifest,
+    /// The guest agent source build needs a Linux build host.
+    AgentNeedsLinuxHost,
+    /// The guest agent build does not support this target.
+    UnsupportedAgentTarget(String),
+    /// The nested guest agent build stopped with an error.
+    AgentBuildFailed {
+        /// The GNU target of the agent build.
+        target: String,
+    },
+    /// A required tool is not available.
+    MissingTool {
+        /// The tool name that the build needs.
+        tool: String,
+        /// The apt package that provides the tool.
+        package: String,
+    },
+    /// The clang wrapper script cannot be written.
+    WriteWrapper {
+        /// The wrapper script path.
+        path: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
+    },
+    /// The nested agent build command did not run.
+    RunAgentBuild {
+        /// The command error.
+        source: std::io::Error,
+    },
+    /// The guest agent source cannot be read or copied.
+    AgentSourceIo {
+        /// The source or copy path.
+        path: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
+    },
     /// No source build exists for this target.
     UnsupportedTarget(String),
     /// A libkrunfw file does not match the target architecture.
@@ -1381,6 +1889,43 @@ impl fmt::Display for BuildError {
                 "the libkrunfw source {origin} gave no bytes. \
                  Point CAKWE_LIBKRUNFW_BIN at an ABI 6 libkrunfw shared library for this target."
             ),
+            Self::AgentNeedsLinuxHost => formatter.write_str(
+                "the guest agent needs a Linux build host. \
+                 Run the build on a Linux host or set CAKWE_AGENT_BIN to a static agent binary.",
+            ),
+            Self::UnsupportedAgentTarget(target) => write!(
+                formatter,
+                "the guest agent build does not support `{target}`. \
+                 Build for x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu, \
+                 or set CAKWE_AGENT_BIN to a static agent binary."
+            ),
+            Self::AgentBuildFailed { target } => write!(
+                formatter,
+                "the guest agent did not build for `{target}`. \
+                 Install the target with `rustup target add {target}`, \
+                 or set CAKWE_AGENT_BIN to a static agent binary."
+            ),
+            Self::MissingTool { tool, package } => write!(
+                formatter,
+                "the guest agent build cannot find the required tool `{tool}`. \
+                 Install the `{package}` apt package or set CAKWE_AGENT_BIN to a static agent binary."
+            ),
+            Self::WriteWrapper { path, source } => write!(
+                formatter,
+                "the build cannot write the clang wrapper script at `{}`: {source}. \
+                 Check the `OUT_DIR` path and permissions.",
+                path.display()
+            ),
+            Self::RunAgentBuild { source } => write!(
+                formatter,
+                "the build cannot run the guest agent build command: {source}."
+            ),
+            Self::AgentSourceIo { path, source } => write!(
+                formatter,
+                "the build cannot prepare the guest agent source at `{}`: {source}. \
+                 Check the path and permissions.",
+                path.display()
+            ),
             Self::MissingCargo => formatter.write_str("cargo did not set `CARGO`."),
             Self::RunCargo { cargo, source } => write!(
                 formatter,
@@ -1463,6 +2008,9 @@ impl std::error::Error for BuildError {
             Self::ReadArtifact { source, .. }
             | Self::RunCargo { source, .. }
             | Self::RunDriver { source, .. }
+            | Self::WriteWrapper { source, .. }
+            | Self::RunAgentBuild { source }
+            | Self::AgentSourceIo { source, .. }
             | Self::CopyToOutputDirectory(source)
             | Self::WriteGenerated(source)
             | Self::MissingKernelVersion { source, .. } => Some(source),

@@ -38,7 +38,9 @@ async fn run() -> anyhow::Result<()> {
         )
     })?;
 
-    let manager = CakweBuilder::new().build(StoreSource::Directory(store.into()), cache)?;
+    let manager = CakweBuilder::new()
+        .agent_bin("/path/to/cakwe-agent")
+        .build(StoreSource::Directory(store.into()), cache)?;
 
     let info = manager.pull("alpine:3.20").await?;
     println!(

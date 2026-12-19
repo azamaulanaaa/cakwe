@@ -140,6 +140,21 @@ pub enum InputError {
         /// Why the file cannot be used.
         reason: String,
     },
+    /// The manager has no guest agent path.
+    #[error(
+        "the manager has no `agent_bin` path. Call `CakweBuilder::agent_bin` with the static guest agent file."
+    )]
+    MissingAgentBin,
+    /// The guest agent file is not usable.
+    #[error(
+        "the agent binary `{path}` is not valid: {reason}. Set `CakweBuilder::agent_bin` to a non-empty static guest agent file."
+    )]
+    InvalidAgent {
+        /// The host path.
+        path: String,
+        /// Why the file cannot be used.
+        reason: String,
+    },
 }
 
 /// A missing, busy, or mismatched resource.
@@ -449,6 +464,8 @@ impl InputError {
             Self::MissingEmulator { .. } => "core.missing_emulator",
             Self::InvalidAdmissionPolicy(_) => "core.invalid_admission_policy",
             Self::InvalidEmulator { .. } => "core.invalid_emulator",
+            Self::MissingAgentBin => "core.missing_agent_bin",
+            Self::InvalidAgent { .. } => "core.invalid_agent",
         }
     }
 }
@@ -639,7 +656,9 @@ mod tests {
 
     /// Build one VM error.
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
-        let builder = cakwe_vm::VmBuilder::new().vcpus(0);
+        let builder = cakwe_vm::VmBuilder::new()
+            .vcpus(0)
+            .agent_bin("/missing/cakwe-agent");
         builder
             .build(
                 "/missing/job.qcow2",
@@ -728,6 +747,12 @@ mod tests {
             InputError::InvalidAdmissionPolicy(
                 "Set `max_vcpus` to a value greater than zero.".to_owned(),
             )
+            .into(),
+            InputError::MissingAgentBin.into(),
+            InputError::InvalidAgent {
+                path: "/missing/cakwe-agent".to_owned(),
+                reason: "the file is empty".to_owned(),
+            }
             .into(),
             ResourceError::ImageNotFound(ImageId::new("0".repeat(64))).into(),
             ResourceError::VolumeNotFound(volume.clone()).into(),
@@ -877,11 +902,11 @@ mod tests {
             .iter()
             .filter(|error| matches!(error, Error::Guest(_)))
             .count();
-        assert_eq!(inputs, 16);
+        assert_eq!(inputs, 18);
         assert_eq!(resources, 12);
         assert_eq!(hosts, 13);
         assert_eq!(guests, 12);
-        assert_eq!(errors.len(), 55);
+        assert_eq!(errors.len(), 57);
         Ok(())
     }
 
@@ -1053,6 +1078,20 @@ mod tests {
             InputError::DeviceIdOverflow(26).to_string(),
             "the volume index 26 is outside the virtio block device name range. \
              Reduce the number of volumes in the job."
+        );
+        assert_eq!(
+            InputError::MissingAgentBin.to_string(),
+            "the manager has no `agent_bin` path. \
+             Call `CakweBuilder::agent_bin` with the static guest agent file."
+        );
+        assert_eq!(
+            InputError::InvalidAgent {
+                path: "/missing/cakwe-agent".to_owned(),
+                reason: "the file is empty".to_owned(),
+            }
+            .to_string(),
+            "the agent binary `/missing/cakwe-agent` is not valid: the file is empty. \
+             Set `CakweBuilder::agent_bin` to a non-empty static guest agent file."
         );
     }
 

@@ -1,0 +1,123 @@
+# Build the static guest agent binary for one Linux architecture inside a
+# guest on the cakwe server.
+#
+# Run from the repository root. TARGET_PLATFORM is optional. The default
+# is the host platform. Supported values are x86_64-unknown-linux-gnu
+# and aarch64-unknown-linux-gnu:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/agent.yaml
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/agent.yaml --env TARGET_PLATFORM=aarch64-unknown-linux-gnu
+#
+# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# and ca-certificates with apt, then installs mise. mise install
+# provides the toolchain. The build step checks TARGET_PLATFORM, then
+# builds one static cakwe-agent binary for that target.
+#
+# The output volume mounts fresh at the build step, so each run holds only
+# the uncompressed binary for TARGET_PLATFORM: /out/cakwe-agent-<target>.
+# The build does not compress the binary and does not write into the
+# repository. Do not commit the output. Export it with:
+#   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-agent ./cakwe-out-agent
+# The exported binary can supply CAKWE_AGENT_BIN for a build that does not
+# compile the agent.
+version: "1"
+image: debian:13-slim
+cwd: /work
+timeout: "600s"
+env:
+  CI: "true"
+  HOME: "/root"
+  MISE_CACHE_DIR: "/root/.local/share/mise/cache"
+  RUSTUP_HOME: "/root/.local/share/mise/rustup"
+  TMPDIR: "/root/.local/share/mise/tmp"
+  CARGO_HOME: "/root/.local/share/mise/cargo-home"
+  PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+resources:
+  vcpus: 0
+  memory_mib: 12288
+  disk_mib: 16384
+  network: true
+data:
+  - dir: ..
+    path: /work
+steps:
+  - name: bootstrap
+    cmd: ["mkdir", "-p", "/root/.local/share/mise/tmp"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: apt-update
+    cmd: ["apt-get", "update"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+  - name: apt-install
+    cmd: ["apt-get", "install", "-y", "--no-install-recommends", "curl", "git", "ca-certificates"]
+    volumes:
+      - name: debian-13-apt-cache
+        path: /var/cache/apt/archives
+        size: 2GiB
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-download
+    cmd: ["curl", "-fsSL", "https://mise.run", "-o", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: mise-install
+    env:
+      MISE_INSTALL_PATH: "/usr/local/bin/mise"
+      MISE_VERSION: "2026.12.7"
+    cmd: ["sh", "/tmp/mise-install.sh"]
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: install-tools
+    cmd: ["mise", "install"]
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+  - name: build-agent
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    run: |
+      set -eu
+      target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
+      case "$target" in
+        x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+        *) echo "TARGET_PLATFORM must be x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu." >&2; exit 1 ;;
+      esac
+      rustup target add "$target"
+      cargo build --locked --release -p cakwe-agent --target "$target"
+      cp "/cargo-cache/$target/release/cakwe-agent" "/out/cakwe-agent-$target"
+    timeout: "1800s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-agent-cargo-cache
+        path: /cargo-cache
+        size: 12GiB
+      - name: cakwe-out-agent
+        path: /out
+        size: 128MiB
+        fresh: true
+  - name: report
+    cmd: ["ls", "-lh", "/out"]
+    volumes:
+      - name: cakwe-out-agent
+        path: /out
+        size: 128MiB
+  - name: report-hash
+    run: sha256sum /out/cakwe-agent-*
+    volumes:
+      - name: cakwe-out-agent
+        path: /out
+        size: 128MiB

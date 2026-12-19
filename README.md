@@ -373,14 +373,15 @@ In file mode, the env and resource options below override the matching file valu
 
 ## Rust SDK
 
-The workspace crates are libraries too, except cakwe-agent, which is a binary embedded into cakwe-vm at build time. cakwe-core runs a job against one store and one cache:
+The workspace crates are libraries too. `cakwe-agent` builds both the guest agent binary and a library helper that returns its package source directory. The root `cakwe` CLI embeds the static guest agent as a payload. The `cakwe-vm` and `cakwe-core` libraries do not embed the agent. The application supplies the agent file through `CakweBuilder::agent_bin` or `VmBuilder::agent_bin`. cakwe-core runs a job against one store and one cache:
 
 ```rust
 use cakwe_core::{CakweBuilder, Job, RunOptions, Step, StoreSource};
 
 async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    let manager =
-        CakweBuilder::new().build(StoreSource::Directory("./store".into()), "./cache")?;
+    let manager = CakweBuilder::new()
+        .agent_bin("/path/to/cakwe-agent")
+        .build(StoreSource::Directory("./store".into()), "./cache")?;
     let job = Job::new("alpine:3.22").step(Step::sh("echo hello"));
 
     // Run with the defaults.
@@ -402,6 +403,7 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 - RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
 - The standalone builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
 - Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError in cakwe-disk, Error in cakwe-config; cakwe-image has ResolveError and PullError, and cakwe-store has DigestError and StoreError). Each type's rustdoc lists its stable code strings.
+- `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.krun`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts its embedded agent payload and passes the extracted path to both builders.
 - Debug output shows environment keys only, never values.
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.
 - with_progress returns a manager with another progress sink.
@@ -438,8 +440,10 @@ The apt package names below are Debian 13 names.
 - The checked-in wrappers in `tools/clang-linkers/` link the cross targets.
 - `.cargo/config.toml` selects the wrappers for `aarch64-unknown-linux-gnu` and `x86_64-pc-windows-gnu`.
 - The native target needs no wrapper.
-- Clang and LLD also build the guest kernel and the libkrunfw wrapper in the driver.
-- The guest agent is built by a nested static GNU build from the cakwe-vm build script with generated clang wrappers.
+- Clang and LLD also build the guest kernel, the guest agent, and the libkrunfw wrapper in the driver.
+- The guest agent is built by a nested static GNU build from the root `cakwe` build script with generated clang wrappers on a Linux host.
+- The root `cakwe` crate has a `cakwe-agent` build dependency with a version and a path. A packaged `cakwe` crate gets the `cakwe-agent` source from crates.io and builds the agent from that source.
+- The `cakwe-vm` and `cakwe-core` libraries do not build or embed the guest agent. The application passes the agent file through `agent_bin`.
 - You normally do not run the agent build yourself.
 - cargo fmt and cargo deny stay plain cargo: they do not compile or link.
 
@@ -470,10 +474,13 @@ rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 - The aarch64 library link needs no gcc driver invocation. The build locates `crtbeginS.o` and the libgcc archives from the conda cross gcc package in `mise.toml`. A clang query runs first. The known install locations give the directory when the query names no path.
 - The Windows x86_64 library link also keeps three apt packages. `mingw-w64-x86-64-dev` provides the MinGW sysroot headers and libraries. `binutils-mingw-w64-x86-64` provides `dlltool`. `gcc-mingw-w64-x86-64` provides the libgcc archives. No conda package provides that sysroot today.
 
-- The guest agent builds for the GNU target of the guest arch as a static binary.
-- The cakwe-vm build script generates its clang wrappers in the output directory.
+- The root `cakwe` build script builds the guest agent for the GNU target of the target arch as a static binary on a Linux host.
+- The build script generates its clang wrappers in the output directory and keeps the nested build artifacts under `OUT_DIR`.
 - You do not install a musl target for the agent any more.
-- Or set CAKWE_AGENT_BIN to a prebuilt static agent binary to skip the nested agent build.
+- Or set `CAKWE_AGENT_BIN` to a static agent binary to skip the nested agent build.
+- A non-Linux root build without `CAKWE_AGENT_BIN` stops with an error that names `CAKWE_AGENT_BIN` and a Linux build host.
+- A `DOCS_RS` build embeds no agent payload.
+- `.cakwe/agent.yaml` builds one uncompressed static agent binary for one accepted target, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`, into a fresh `cakwe-out-agent` volume. Export the binary and pass it through `CAKWE_AGENT_BIN` when a build must skip the source build. Do not commit the output.
 - You need Rust 1.89 or newer. No system protoc, qemu-img, or mke2fs is needed.
 
 ### Build the CLI and embed libkrunfw
@@ -499,15 +506,16 @@ cargo build --release --target x86_64-unknown-linux-gnu
 
 **Embedded payloads:**
 
-- The CLI embeds libkrunfw, the opposite architecture's qemu-user binary (for x86_64-* and aarch64-* targets; see [Foreign-architecture workloads](#foreign-architecture-workloads)), and gvproxy for the build target.
+- The CLI embeds libkrunfw, the opposite architecture's qemu-user binary (for x86_64-* and aarch64-* targets; see [Foreign-architecture workloads](#foreign-architecture-workloads)), gvproxy for the build target, and the static guest agent.
 - The build compresses each embedded payload with zstd level 19. The CLI decompresses each payload into the cache when its cached file is missing or has the wrong SHA-256.
-- Override any of them locally: CAKWE_LIBKRUNFW_BIN for libkrunfw, CAKWE_QEMU_<TARGET>_BIN or CAKWE_QEMU_DIR for qemu, CAKWE_GVPROXY_BIN for gvproxy.
-- Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
+- Override any of them locally: CAKWE_LIBKRUNFW_BIN for libkrunfw, CAKWE_QEMU_<TARGET>_BIN or CAKWE_QEMU_DIR for qemu, CAKWE_GVPROXY_BIN for gvproxy, and CAKWE_AGENT_BIN for the guest agent.
+- Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source, the guest agent is built from source through the cakwe-agent build dependency, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
+- The CLI extracts the `cakwe-agent` payload and passes the extracted path to `CakweBuilder::agent_bin` before each manager build and before each job starts.
 - Guest networking runs through gvproxy with DHCP in the guest. DNS is fixed public resolvers, isolated from your host resolver — host-only names will not resolve in the guest.
 
 - Without the kernel toolchain, set CAKWE_LIBKRUNFW_BIN to embed a prebuilt libkrunfw instead of building from source.
 - Accepted source-build triples are the rows in [Supported platforms](#supported-platforms); other Rust targets are rejected unless CAKWE_LIBKRUNFW_BIN is set.
-- Docs.rs builds embed no libkrunfw (an explicit CAKWE_LIBKRUNFW_BIN still wins there).
+- Docs.rs builds embed no libkrunfw and no guest agent (an explicit CAKWE_LIBKRUNFW_BIN still wins for libkrunfw there).
 
 ### Checks
 
@@ -517,6 +525,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --workspace   # registry and KVM boot tests are #[ignore]d; run them with --ignored (needs network/KVM)
 cargo deny check                  # advisories, bans, licenses, and sources with all features
 ```
+
+The remote checks run through `.cakwe/test.yaml`. `.cakwe/agent.yaml` builds one uncompressed static guest agent for `TARGET_PLATFORM` into the fresh `cakwe-out-agent` volume and reports its SHA-256. Export that binary and pass it through `CAKWE_AGENT_BIN` when a build must skip the agent source build. Do not commit the output.
 
 ### How it works (behind the curtain)
 
@@ -603,8 +613,10 @@ cargo build --release --target aarch64-apple-darwin
   - A fully static musl binary cannot load a shared library that way, so the VM cannot start.
 - That block is about musl for the host binary only.
 - The guest agent no longer uses musl:
-  - The cakwe-vm build script builds the guest agent for the target-arch GNU target as a static binary.
-  - The nested build uses clang wrappers that the build script generates in its output directory.
+  - On a Linux host, the root `cakwe` build script builds the guest agent for the target-arch GNU target as a static binary from the `cakwe-agent` dependency source.
+  - The nested build uses clang wrappers that the build script generates in its output directory and keeps its artifacts under `OUT_DIR`.
+  - A non-Linux root build needs `CAKWE_AGENT_BIN` with a static agent binary.
+  - `.cakwe/agent.yaml` builds one uncompressed static agent binary for one accepted target. Do not commit the output.
   - The agent never loads libkrunfw, so a static glibc binary runs in any guest image.
 - Alpine OCI images are unaffected.
 - A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
@@ -614,7 +626,7 @@ The Windows libkrunfw artifacts are not published.
 **aarch64 Linux cross-build:**
 
 - Exercised from the x86_64-unknown-linux-gnu reference host.
-- The build also triggers a nested build of the static aarch64-unknown-linux-gnu guest agent, spawned by the cakwe-vm build script.
+- The build also triggers a nested build of the static aarch64-unknown-linux-gnu guest agent, spawned by the root `cakwe` build script.
 - The build script generates the clang wrappers for that nested build itself.
 - No manual wrapper step is needed.
 - The outer build uses the checked-in wrapper through `.cargo/config.toml`:
@@ -635,6 +647,7 @@ CC_aarch64_unknown_linux_gnu=$PWD/tools/clang-linkers/aarch64-linux-gnu \
   - A release that ships it must include the qemu source and license for the exact version.
 - gvproxy is Apache-2.0:
   - The CLI embeds one pinned gvproxy binary for the build target.
+- The CLI embeds the guest agent built from the `cakwe-agent` source. `cakwe-agent` is MIT OR Apache-2.0.
 - `cakwe-protocol`, including the guest control protocol, the host client, and the guest server file, is Apache-2.0 only. The guest server file is an adaptation of the libkrun init server.
-- The cakwe-vm and cakwe-core libraries do not embed libkrunfw, the guest kernel, qemu, or gvproxy.
+- The cakwe-vm and cakwe-core libraries do not embed libkrunfw, the guest kernel, qemu, gvproxy, or the guest agent.
 - See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

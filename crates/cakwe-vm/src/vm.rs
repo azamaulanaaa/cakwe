@@ -114,6 +114,18 @@ pub enum WorkerError {
     /// The worker configuration could not be serialized or parsed.
     #[error("the VM worker configuration is not valid JSON: {0}")]
     Config(#[from] serde_json::Error),
+    /// The worker could not read the guest agent file.
+    #[error("the worker could not read the agent file at `{}`: {source}", path.display())]
+    ReadAgent {
+        /// The agent file path.
+        path: PathBuf,
+        /// The OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The guest agent file is empty.
+    #[error("the agent file at `{}` is empty", .0.display())]
+    EmptyAgent(PathBuf),
     /// The VM worker could not start.
     #[error("the VM worker could not start: {0}")]
     WorkerSpawn(#[source] std::io::Error),
@@ -174,6 +186,8 @@ impl WorkerError {
             Self::MissingWorkerConfig => "vm.missing_worker_config",
             Self::Validation(error) => error.code(),
             Self::Config(_) => "vm.config",
+            Self::ReadAgent { .. } => "vm.read_agent",
+            Self::EmptyAgent(_) => "vm.empty_agent",
             Self::WorkerSpawn(_) => "vm.worker_spawn",
             Self::SignalWrite(_) => "vm.signal_write",
             Self::InvalidSignal(_) => "vm.invalid_signal",
@@ -2027,6 +2041,11 @@ mod error_tests {
             WorkerError::MissingWorkerConfig,
             WorkerError::Validation(ConfigError::InvalidVcpus),
             WorkerError::Config(json_error()?),
+            WorkerError::ReadAgent {
+                path: std::path::PathBuf::from("/missing/cakwe-agent"),
+                source: std::io::Error::other("test failure"),
+            },
+            WorkerError::EmptyAgent(std::path::PathBuf::from("/empty/cakwe-agent")),
             WorkerError::WorkerSpawn(std::io::Error::other("test failure")),
             WorkerError::SignalWrite(std::io::Error::other("test failure")),
             WorkerError::InvalidSignal(300),
@@ -2060,7 +2079,7 @@ mod error_tests {
     #[test]
     fn worker_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
         let errors = all_worker_errors()?;
-        let expected = 17;
+        let expected = 19;
         assert_eq!(errors.len(), expected);
         let codes: BTreeSet<_> = errors.iter().map(WorkerError::code).collect();
         assert_eq!(codes.len(), errors.len());
@@ -2123,6 +2142,25 @@ mod error_tests {
             "the signal number 300 is outside the range 0 to 255"
         );
         assert_eq!(error.code(), "vm.invalid_signal");
+    }
+
+    #[test]
+    fn agent_file_errors_name_the_path() {
+        let read = WorkerError::ReadAgent {
+            path: std::path::PathBuf::from("/missing/cakwe-agent"),
+            source: std::io::Error::other("test failure"),
+        };
+        assert_eq!(read.code(), "vm.read_agent");
+        assert!(
+            read.to_string().contains("/missing/cakwe-agent"),
+            "the error must name the agent path: {read}"
+        );
+        let empty = WorkerError::EmptyAgent(std::path::PathBuf::from("/empty/cakwe-agent"));
+        assert_eq!(empty.code(), "vm.empty_agent");
+        assert!(
+            empty.to_string().contains("/empty/cakwe-agent"),
+            "the error must name the agent path: {empty}"
+        );
     }
 
     #[test]

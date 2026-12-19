@@ -1,5 +1,7 @@
 //! `cakwe` binary entry point.
 
+#[cfg(test)]
+mod agent_build;
 mod cli;
 mod convert;
 mod embedded;
@@ -361,6 +363,8 @@ fn build_cakwe_with_progress(
     if let Some(directory) = payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
         builder = builder.library_dir(directory);
     }
+    let agent_dir = payload::ensure("cakwe-agent", &cli.cache_dir())?;
+    builder = builder.agent_bin(agent_dir.join("cakwe-agent"));
     Ok(builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?)
 }
 
@@ -512,6 +516,7 @@ pub(crate) fn ensure_job_payloads(
     cache_dir: &Path,
     manager_network: bool,
 ) -> Result<()> {
+    payload::ensure("cakwe-agent", cache_dir)?;
     payload::ensure("cakwe-libkrunfw", cache_dir)?;
     if job_needs_qemu(job) {
         payload::ensure("cakwe-qemu", cache_dir)?;
@@ -575,6 +580,8 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     if let Some(directory) = payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
         builder = builder.library_dir(directory);
     }
+    let agent_dir = payload::ensure("cakwe-agent", &cli.cache_dir())?;
+    builder = builder.agent_bin(agent_dir.join("cakwe-agent"));
     let manager = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     job.resources.vcpus = convert::resolve_vcpus(job.resources.vcpus, manager.budget_vcpus())?;
     ensure_job_payloads(&job, &cli.cache_dir(), manager.network_enabled())?;
@@ -1101,6 +1108,20 @@ mod tests {
             !job_needs_network(&job, false),
             "the manager gate wins over the step"
         );
+    }
+
+    #[test]
+    fn the_embedded_agent_payload_extracts_with_the_expected_name()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let directory = crate::payload::ensure("cakwe-agent", root.path())?;
+        let file = directory.join("cakwe-agent");
+        let metadata = std::fs::metadata(&file)?;
+        assert!(
+            metadata.len() > 0,
+            "the extracted agent payload must not be empty"
+        );
+        Ok(())
     }
 
     #[test]

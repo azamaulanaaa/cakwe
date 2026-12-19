@@ -41,6 +41,7 @@ unreachable = "deny"
 dbg_macro = "deny"
 
 [build-dependencies]
+cakwe-agent = { version = "0.1.0", path = "crates/cakwe-agent" }
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 libz-sys = { version = "1", features = ["stock-zlib"] }
 lzma-rs = "0.3"

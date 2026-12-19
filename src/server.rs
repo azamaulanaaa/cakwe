@@ -106,6 +106,8 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if let Some(directory) = crate::payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
         builder = builder.library_dir(directory);
     }
+    let agent_dir = crate::payload::ensure("cakwe-agent", &cli.cache_dir())?;
+    builder = builder.agent_bin(agent_dir.join("cakwe-agent"));
     let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     let sync_manager = cakwe.clone();
     let job_cancels = Arc::new(JobCancels::new());

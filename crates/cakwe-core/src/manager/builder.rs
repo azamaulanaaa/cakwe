@@ -11,7 +11,7 @@ use object_store::local::LocalFileSystem;
 use super::Cakwe;
 use super::agent::Agent;
 use crate::admission::{AdmissionMode, AdmissionPolicy, AdmissionScheduler, pressure_blocks};
-use crate::error::{Error, HostError, Result};
+use crate::error::{Error, HostError, InputError, Result};
 use crate::job::DEFAULT_NETWORK;
 
 /// Where the object store comes from.
@@ -37,6 +37,7 @@ pub struct CakweBuilder {
     gvproxy_bin: Option<PathBuf>,
     qemu_dir: Option<PathBuf>,
     library_dirs: Vec<PathBuf>,
+    agent_bin: Option<PathBuf>,
     progress: Progress,
     admission_policy: AdmissionPolicy,
 }
@@ -50,6 +51,7 @@ impl std::fmt::Debug for CakweBuilder {
             .field("gvproxy_bin", &self.gvproxy_bin)
             .field("qemu_dir", &self.qemu_dir)
             .field("library_dirs", &self.library_dirs)
+            .field("agent_bin", &self.agent_bin)
             .field("progress", &self.progress)
             .field("admission_policy", &self.admission_policy)
             .finish()
@@ -66,6 +68,7 @@ impl CakweBuilder {
             gvproxy_bin: None,
             qemu_dir: None,
             library_dirs: Vec::new(),
+            agent_bin: None,
             progress: Progress::noop(),
             admission_policy: AdmissionPolicy::default(),
         }
@@ -137,6 +140,18 @@ impl CakweBuilder {
     /// The default holds no directories. Calls accumulate in call order.
     pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.library_dirs.push(directory.into());
+        self
+    }
+
+    /// Set the static guest agent file.
+    ///
+    /// The application owns this payload. `cakwe-core` does not build or
+    /// bundle the agent. The manager reads the file to build the agent layer
+    /// at `/.cakwe/agent`. The manager also passes the same path to the VM
+    /// worker. The file must exist and must not be empty.
+    /// The default is no value. The last call wins.
+    pub fn agent_bin(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agent_bin = Some(path.into());
         self
     }
 
@@ -236,7 +251,8 @@ impl CakweBuilder {
     /// Returns [`crate::Error`] when the admission policy is not valid.
     /// Returns [`crate::Error`] when a directory cannot be created.
     /// Returns [`crate::Error`] when the local store cannot be created.
-    /// Returns [`crate::Error`] when the agent binary cannot be prepared.
+    /// Returns [`crate::Error`] when the agent path is unset.
+    /// Returns [`crate::Error`] when the agent file cannot be read or is empty.
     pub fn build(self, source: StoreSource, cache_dir: impl Into<PathBuf>) -> Result<Cakwe> {
         let Self {
             idle,
@@ -244,11 +260,13 @@ impl CakweBuilder {
             gvproxy_bin,
             qemu_dir,
             library_dirs,
+            agent_bin,
             progress,
             admission_policy,
         } = self;
         let cache_dir = cache_dir.into();
         admission_policy.validate()?;
+        let agent_bin = agent_bin.ok_or(Error::Input(InputError::MissingAgentBin))?;
 
         let store = match source {
             StoreSource::Store(store) => store,
@@ -256,7 +274,7 @@ impl CakweBuilder {
         };
 
         std::fs::create_dir_all(&cache_dir)?;
-        let agent = Arc::new(Agent::new()?);
+        let agent = Arc::new(Agent::new(&agent_bin)?);
         let host_info = crate::host::HostInfo::probe();
         let admission = Arc::new(AdmissionScheduler::new(
             admission_policy,
@@ -273,6 +291,7 @@ impl CakweBuilder {
             gvproxy_bin,
             qemu_dir,
             library_dirs,
+            agent_bin,
             agent,
             injected: Arc::new(Mutex::new(HashMap::new())),
             progress,
