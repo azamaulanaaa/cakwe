@@ -892,9 +892,15 @@ fn relay(sock: Arc<OwnedFd>, child: Child) -> io::Result<()> {
         thread::spawn(move || host_to_guest(&sock, input, &pidfd, &writer))
     };
     let result = guest_to_host(&sock, &stdout, stderr.as_ref(), &status, &writer);
+    // Close only the write side after the exit response. A full shutdown
+    // makes the Windows vsock proxy close the host socket while the host
+    // can still send or read data. Winsock then resets the connection and
+    // the host reports WSAECONNRESET in place of the exit response. The
+    // host closes its end after it reads the exit response. The reader then
+    // sees EOF and the join returns.
     // SAFETY: `sock` is a valid descriptor, so shutdown only affects its
     // socket state.
-    unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+    unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_WR) };
     let _ = reader.join();
     result
 }
@@ -1222,6 +1228,47 @@ mod tests {
         assert_eq!(status, ExitStatus::Exited(7));
         assert_eq!(out, b"/tmp\nbar\n");
         assert_eq!(err, b"err\n");
+    }
+
+    #[test]
+    fn relay_keeps_the_read_side_open_until_the_host_closes() {
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || handle_connection(OwnedFd::from(guest), None));
+        control::write(
+            &mut host,
+            &Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            control::read::<Response>(&mut host).unwrap(),
+            Response::Hello { .. }
+        ));
+        control::write(&mut host, &Request::Exec(sh("exit 0"))).unwrap();
+        loop {
+            match control::read::<Response>(&mut host).unwrap() {
+                Response::Started { .. }
+                | Response::Stdout(_)
+                | Response::Stderr(_)
+                | Response::StdinCredit(_) => {}
+                Response::Exited(status) => {
+                    assert_eq!(status, ExitStatus::Exited(0));
+                    break;
+                }
+                response => panic!("unexpected response: {response:?}"),
+            }
+        }
+        // The host can still send data after the exit response. It closes
+        // the socket after it reads that response.
+        control::write(&mut host, &Request::StdinEof).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !server.is_finished(),
+            "the relay must keep the read side open until the host closes"
+        );
+        drop(host);
+        server.join().unwrap().unwrap();
     }
 
     #[test]
