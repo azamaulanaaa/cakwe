@@ -719,7 +719,9 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                 match stage.on_signal(kind) {
                     server::InterruptAction::Warn => {
                         tracing::warn!(
-                            "an interrupt arrived. The job continues. Press Ctrl+C again to stop it now."
+                            interrupt_window_seconds =
+                                cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs(),
+                            "an interrupt arrived. The job continues. Press Ctrl+C again within the window to stop the job now."
                         );
                     }
                     server::InterruptAction::Confirm => cancel.cancel(),
@@ -732,8 +734,9 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // Join the background volume syncs before the process exits. A
     // failed job keeps its syncs. The run error keeps priority over
     // a sync error. The wait has no deadline. The first interrupt
-    // only warns. The second interrupt cancels the saves. A
-    // terminate signal counts as an interrupt pair.
+    // only warns. A second interrupt within the confirmation window
+    // cancels the saves. A terminate signal counts as an interrupt
+    // pair.
     let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let signal_task = tokio::spawn(async move {
         loop {

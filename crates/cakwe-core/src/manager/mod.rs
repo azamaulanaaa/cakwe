@@ -138,6 +138,15 @@ impl std::fmt::Debug for Cakwe {
     }
 }
 
+/// The window in which a second interrupt confirms an active action.
+///
+/// The window starts at a warning interrupt. A second interrupt inside
+/// this window confirms the active action. The action is a server
+/// shutdown, a job cancellation, or a volume-save cancellation. An
+/// interrupt at or after this limit warns again. Change this value to
+/// change the confirmation window for every shutdown path.
+pub const INTERRUPT_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
+
 /// The grace the shutdown gives a running volume save.
 ///
 /// The shutdown waits at most this long for the running saves in
@@ -651,8 +660,9 @@ impl Cakwe {
     ///
     /// A standalone run calls the function after the run ends. The
     /// wait has no deadline. The saves run to their end. The first
-    /// interrupt only warns. The second interrupt cancels each save
-    /// that still runs. See [`Cakwe::shutdown`] for the full
+    /// interrupt only warns. A second interrupt within the
+    /// confirmation window cancels each save that still runs. See
+    /// [`Cakwe::shutdown`] for the full
     /// contract. This function replaces the grace period with the
     /// interrupt stages.
     /// # Errors

@@ -15,8 +15,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use cakwe_core::{
-    AdmissionPolicy, Cakwe as CoreCakwe, CakweBuilder, CancelToken, ImageId, Progress, RunOptions,
-    StoreSource, VolumeName,
+    AdmissionPolicy, Cakwe as CoreCakwe, CakweBuilder, CancelToken, INTERRUPT_CONFIRM_WINDOW,
+    ImageId, Progress, RunOptions, StoreSource, VolumeName,
 };
 use cakwe_progress::ProgressThrottle;
 use cakwe_proto::pb;
@@ -76,9 +76,9 @@ pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
 /// Return an error for a remote listen address with no token. Return an
 /// error for a listen address conflict with the client `--server` option.
 /// Return an error for two different server token values.
-/// The first interrupt only warns. The server continues. The
-/// confirming interrupt cancels each running job and stops the
-/// transport. A terminate signal confirms at once.
+/// The first interrupt only warns. The server continues. A second
+/// interrupt within the confirmation window cancels each running job
+/// and stops the transport. A terminate signal confirms at once.
 /// After `server_started` is logged, the function emits one shutdown
 /// event for a transport failure. The event carries the failure text.
 /// The function returns exit code 1. The caller writes no second
@@ -129,10 +129,11 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         logging::emit_server_auth_disabled(&args.listen);
     }
     // The signal watcher owns the warn-first stages. The first
-    // interrupt only warns. The server continues. The confirming
-    // interrupt cancels each running job and stops the transport.
-    // Each signal also feeds the save wait after the transport
-    // stops. A terminate signal counts as an interrupt pair.
+    // interrupt only warns. The server continues. A second interrupt
+    // within the confirmation window cancels each running job and
+    // stops the transport. Each signal also feeds the save wait after
+    // the transport stops. A terminate signal counts as an interrupt
+    // pair.
     let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let signal_job_cancels = job_cancels.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -153,7 +154,8 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
             match stage.on_signal(kind) {
                 InterruptAction::Warn => {
                     tracing::warn!(
-                        "an interrupt arrived. The server continues. Press Ctrl+C again to stop it now."
+                        interrupt_window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs(),
+                        "an interrupt arrived. The server continues. Press Ctrl+C again within the window to stop the server now."
                     );
                 }
                 InterruptAction::Confirm => {
@@ -183,10 +185,10 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     // Join the pending volume syncs before the exit. The save wait
     // counts interrupts from its own start. Drain the signals from
     // the serve phase. The wait has no deadline. The first
-    // interrupt only warns. The second interrupt cancels the
-    // saves. Each failure logs at error level in the shutdown
-    // call. A sync failure alone does not change the server exit
-    // code.
+    // interrupt only warns. A second interrupt within the
+    // confirmation window cancels the saves. Each failure logs at
+    // error level in the shutdown call. A sync failure alone does
+    // not change the server exit code.
     while interrupt_rx.try_recv().is_ok() {}
     let _sync_failure = sync_manager
         .shutdown_with_interrupts(&mut interrupt_rx)
@@ -260,29 +262,46 @@ pub(crate) enum InterruptAction {
 
 /// Track shutdown signals for one phase.
 ///
-/// The first interrupt warns. Each later interrupt confirms. A
-/// terminate signal confirms at once.
+/// The first interrupt warns. A second interrupt less than
+/// [`INTERRUPT_CONFIRM_WINDOW`] after the last warning confirms. An
+/// interrupt at or after that limit warns again and starts a new
+/// window. A terminate signal confirms at once.
 pub(crate) struct InterruptStage {
     /// The confirming signal arrived.
     confirmed: bool,
+    /// The time of the last warning interrupt.
+    warned_at: Option<Instant>,
 }
 
 impl InterruptStage {
     /// Create a stage with no signal yet.
     pub(crate) fn new() -> Self {
-        Self { confirmed: false }
+        Self {
+            confirmed: false,
+            warned_at: None,
+        }
     }
 
     /// Map one signal kind to its action.
     pub(crate) fn on_signal(&mut self, kind: ShutdownSignalKind) -> InterruptAction {
+        self.on_signal_at(kind, Instant::now())
+    }
+
+    /// Map one signal kind at an explicit time to its action.
+    fn on_signal_at(&mut self, kind: ShutdownSignalKind, now: Instant) -> InterruptAction {
         match kind {
             ShutdownSignalKind::Interrupt => {
                 if self.confirmed {
-                    InterruptAction::Confirm
-                } else {
-                    self.confirmed = true;
-                    InterruptAction::Warn
+                    return InterruptAction::Confirm;
                 }
+                if let Some(warned_at) = self.warned_at
+                    && now.saturating_duration_since(warned_at) < INTERRUPT_CONFIRM_WINDOW
+                {
+                    self.confirmed = true;
+                    return InterruptAction::Confirm;
+                }
+                self.warned_at = Some(now);
+                InterruptAction::Warn
             }
             #[cfg(unix)]
             ShutdownSignalKind::Terminate => {
@@ -2239,6 +2258,7 @@ impl CakweService for Service {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
     use cakwe_core::CancelToken;
 
@@ -2246,10 +2266,10 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     use super::{
-        AUTH_REJECTED_INTERVAL, AuthRejectionGate, InterruptAction, InterruptStage, JobCancels,
-        LiveMonitorGuard, LiveMonitors, RunJobEventStream, ShutdownSignalKind, fail, panic_detail,
-        serve_admission_policy, server_token, spawn_job_supervisor, token_matches,
-        validate_snapshot_set,
+        AUTH_REJECTED_INTERVAL, AuthRejectionGate, INTERRUPT_CONFIRM_WINDOW, InterruptAction,
+        InterruptStage, JobCancels, LiveMonitorGuard, LiveMonitors, RunJobEventStream,
+        ShutdownSignalKind, fail, panic_detail, serve_admission_policy, server_token,
+        spawn_job_supervisor, token_matches, validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -2276,22 +2296,51 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_stage_warns_on_the_first_interrupt_only() {
+    fn interrupt_stage_warns_on_the_first_interrupt_and_confirms_within_the_window() {
         let mut stage = InterruptStage::new();
+        let start = Instant::now();
         assert_eq!(
-            stage.on_signal(ShutdownSignalKind::Interrupt),
+            stage.on_signal_at(ShutdownSignalKind::Interrupt, start),
             InterruptAction::Warn,
             "the first interrupt must warn only"
         );
         assert_eq!(
-            stage.on_signal(ShutdownSignalKind::Interrupt),
+            stage.on_signal_at(
+                ShutdownSignalKind::Interrupt,
+                start + INTERRUPT_CONFIRM_WINDOW - Duration::from_millis(1)
+            ),
             InterruptAction::Confirm,
-            "the second interrupt must confirm"
+            "the second interrupt inside the window must confirm"
         );
         assert_eq!(
             stage.on_signal(ShutdownSignalKind::Interrupt),
             InterruptAction::Confirm,
             "each later interrupt must stay confirmed"
+        );
+    }
+
+    #[test]
+    fn interrupt_stage_warns_again_after_the_window_expires() {
+        let mut stage = InterruptStage::new();
+        let start = Instant::now();
+        assert_eq!(
+            stage.on_signal_at(ShutdownSignalKind::Interrupt, start),
+            InterruptAction::Warn,
+            "the first interrupt must warn only"
+        );
+        let after_window = start + INTERRUPT_CONFIRM_WINDOW;
+        assert_eq!(
+            stage.on_signal_at(ShutdownSignalKind::Interrupt, after_window),
+            InterruptAction::Warn,
+            "an interrupt at the window limit must warn again"
+        );
+        assert_eq!(
+            stage.on_signal_at(
+                ShutdownSignalKind::Interrupt,
+                after_window + INTERRUPT_CONFIRM_WINDOW - Duration::from_millis(1)
+            ),
+            InterruptAction::Confirm,
+            "a second interrupt inside the new window must confirm"
         );
     }
 

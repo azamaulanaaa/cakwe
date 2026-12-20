@@ -20,6 +20,7 @@ use cakwe_disk::{DiskCache, DiskError};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
+use super::INTERRUPT_CONFIRM_WINDOW;
 use super::volume::{VolumeLock, marker_path, remove_if_exists, write_dirty_marker};
 use crate::resource::VolumeName;
 
@@ -343,9 +344,9 @@ impl VolumeRegistry {
     /// Wait for the running syncs with interrupt control.
     ///
     /// The wait has no deadline. The saves run to their end. The
-    /// first interrupt only warns. The second interrupt cancels
-    /// each save that still runs. A closed interrupt channel
-    /// counts as no further interrupt.
+    /// first interrupt only warns. A second interrupt within the
+    /// confirmation window cancels each save that still runs. A closed
+    /// interrupt channel counts as no further interrupt.
     pub(crate) async fn join_syncs_with_interrupts(
         &self,
         interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -391,7 +392,7 @@ impl VolumeRegistry {
             }
         }
         let mut unfinished: Vec<(VolumeName, Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
-        let mut interrupt_count = 0_usize;
+        let mut warned_at: Option<std::time::Instant> = None;
         let mut grace_active = deadline.is_some();
         let mut force_cancel = false;
         for (name, cancelled, mut task) in tasks {
@@ -407,7 +408,7 @@ impl VolumeRegistry {
                         }
                         signal = recv_interrupt(&mut interrupts) => {
                             if signal {
-                                match note_interrupt(&mut interrupt_count) {
+                                match note_interrupt(&mut warned_at, std::time::Instant::now()) {
                                     InterruptEffect::Extended => grace_active = false,
                                     InterruptEffect::Force => {
                                         force_cancel = true;
@@ -422,7 +423,7 @@ impl VolumeRegistry {
                         joined = &mut task => break Some(joined),
                         signal = recv_interrupt(&mut interrupts) => {
                             if signal {
-                                match note_interrupt(&mut interrupt_count) {
+                                match note_interrupt(&mut warned_at, std::time::Instant::now()) {
                                     InterruptEffect::Extended => grace_active = false,
                                     InterruptEffect::Force => {
                                         force_cancel = true;
@@ -548,6 +549,7 @@ async fn recv_interrupt(
 }
 
 /// The effect of one interrupt during the grace join.
+#[derive(Debug, PartialEq, Eq)]
 enum InterruptEffect {
     /// Remove the grace deadline. The saves continue.
     Extended,
@@ -557,15 +559,23 @@ enum InterruptEffect {
 
 /// Record one interrupt during the grace join.
 ///
-/// The first interrupt removes the grace deadline. The second
-/// interrupt forces cancellation.
-fn note_interrupt(count: &mut usize) -> InterruptEffect {
-    *count += 1;
-    if *count > 1 {
+/// The first interrupt removes the grace deadline. A second interrupt
+/// less than [`INTERRUPT_CONFIRM_WINDOW`] after the last warning forces
+/// cancellation. An interrupt at or after that limit warns again and
+/// starts a new window.
+fn note_interrupt(
+    warned_at: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> InterruptEffect {
+    if let Some(first) = *warned_at
+        && now.saturating_duration_since(first) < INTERRUPT_CONFIRM_WINDOW
+    {
         return InterruptEffect::Force;
     }
+    *warned_at = Some(now);
     tracing::warn!(
-        "an interrupt arrived while volume saves run. The saves continue with no deadline. Another interrupt exits now."
+        interrupt_window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs(),
+        "an interrupt arrived while volume saves run. The saves continue with no deadline. A second interrupt inside the window cancels the saves now."
     );
     InterruptEffect::Extended
 }
@@ -589,6 +599,50 @@ mod tests {
         let file = std::fs::File::create(&path)?;
         file.set_len(bytes)?;
         Ok(path)
+    }
+
+    #[test]
+    fn note_interrupt_confirms_within_the_window() {
+        let start = std::time::Instant::now();
+        let mut warned_at = None;
+        assert_eq!(
+            note_interrupt(&mut warned_at, start),
+            InterruptEffect::Extended,
+            "the first interrupt must only warn"
+        );
+        assert_eq!(
+            note_interrupt(
+                &mut warned_at,
+                start + INTERRUPT_CONFIRM_WINDOW - Duration::from_millis(1)
+            ),
+            InterruptEffect::Force,
+            "the second interrupt inside the window must force cancellation"
+        );
+    }
+
+    #[test]
+    fn note_interrupt_warns_again_after_the_window_expires() {
+        let start = std::time::Instant::now();
+        let mut warned_at = None;
+        assert_eq!(
+            note_interrupt(&mut warned_at, start),
+            InterruptEffect::Extended,
+            "the first interrupt must only warn"
+        );
+        let after_window = start + INTERRUPT_CONFIRM_WINDOW;
+        assert_eq!(
+            note_interrupt(&mut warned_at, after_window),
+            InterruptEffect::Extended,
+            "an interrupt at the window limit must warn again"
+        );
+        assert_eq!(
+            note_interrupt(
+                &mut warned_at,
+                after_window + INTERRUPT_CONFIRM_WINDOW - Duration::from_millis(1)
+            ),
+            InterruptEffect::Force,
+            "a second interrupt inside the new window must force cancellation"
+        );
     }
 
     #[test]
