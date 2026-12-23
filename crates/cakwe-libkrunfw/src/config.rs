@@ -26,7 +26,7 @@ use crate::bundle_format::BundleFormat;
 use crate::kernel_config::{Change, SymbolState};
 use crate::target::Target;
 use cakwe_clang::fsutil::{FsError, read_file_limited};
-use cakwe_versions::{Versions, VersionsError};
+use cakwe_versions::{License, LicenseError, Licenses, Versions, VersionsError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -76,6 +76,9 @@ pub enum ConfigError {
         /// The dotted name of the missing value.
         name: String,
     },
+    /// The pin file holds a license expression that is not valid.
+    #[error(transparent)]
+    InvalidLicense(#[from] LicenseError),
     /// A file system error of a config or pin file read.
     #[error(transparent)]
     Fs(#[from] FsError),
@@ -88,6 +91,7 @@ impl ConfigError {
             Self::InvalidConfig { .. } => "InvalidConfig",
             Self::InvalidVersionLine { .. } => "InvalidVersionLine",
             Self::MissingVersionValue { .. } => "MissingVersionValue",
+            Self::InvalidLicense(_) => "InvalidLicense",
             Self::Fs(error) => error.name(),
         }
     }
@@ -310,7 +314,7 @@ pub struct ExpectedConfig {
 ///
 /// The type holds only the `[libkrunfw]` and `[kernel]` values this crate uses.
 /// The generic parser keeps every other section and key for other consumers.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Pins {
     /// The libkrunfw reference value.
@@ -318,13 +322,27 @@ pub struct Pins {
     /// The libkrunfw commit value.
     pub libkrunfw_commit: String,
     /// The libkrunfw license value.
-    pub libkrunfw_license: String,
+    pub libkrunfw_license: Licenses,
     /// The guest kernel commit value.
     pub kernel_commit: String,
     /// The guest kernel archive SHA-256 value.
     pub kernel_sha256: String,
     /// The guest kernel license value.
-    pub kernel_license: String,
+    pub kernel_license: Licenses,
+}
+
+impl Default for Pins {
+    fn default() -> Self {
+        // Serde uses this default for the skipped field before the loader replaces it.
+        Self {
+            libkrunfw_ref: String::new(),
+            libkrunfw_commit: String::new(),
+            libkrunfw_license: Licenses::from(License::Other(String::new())),
+            kernel_commit: String::new(),
+            kernel_sha256: String::new(),
+            kernel_license: Licenses::from(License::Other(String::new())),
+        }
+    }
 }
 
 impl Pins {
@@ -336,14 +354,17 @@ impl Pins {
     ///
     /// The function returns `MissingVersionValue` when a required value is
     /// absent.
+    /// The function returns `InvalidLicense` when a license value is empty.
     fn from_versions(versions: &Versions, path: &Path) -> Result<Self, ConfigError> {
         Ok(Self {
             libkrunfw_ref: require_pin(versions, path, "libkrunfw", "ref")?,
             libkrunfw_commit: require_pin(versions, path, "libkrunfw", "commit")?,
-            libkrunfw_license: require_pin(versions, path, "libkrunfw", "license")?,
+            libkrunfw_license: require_pin(versions, path, "libkrunfw", "license")?
+                .parse::<Licenses>()?,
             kernel_commit: require_pin(versions, path, "kernel", "commit")?,
             kernel_sha256: require_pin(versions, path, "kernel", "sha256")?,
-            kernel_license: require_pin(versions, path, "kernel", "license")?,
+            kernel_license: require_pin(versions, path, "kernel", "license")?
+                .parse::<Licenses>()?,
         })
     }
 }
@@ -604,7 +625,9 @@ mod tests {
     use crate::bundle_format::BundleFormat;
     use crate::target::Target;
     use cakwe_clang::fsutil::FsError;
-    use cakwe_versions::{VersionsError, parse_versions_text};
+    use cakwe_versions::{
+        License, LicenseError, LicenseExpression, Licenses, VersionsError, parse_versions_text,
+    };
     use std::path::{Path, PathBuf};
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -1014,7 +1037,11 @@ mod tests {
         assert_eq!(config.pins.libkrunfw_ref, "v6.0.0");
         assert_eq!(config.pins.kernel_sha256.len(), 64);
         assert!(!config.pins.kernel_commit.is_empty());
-        assert_eq!(config.pins.kernel_license, "GPL-2.0-only");
+        assert_eq!(config.pins.kernel_license.raw(), "GPL-2.0-only");
+        assert_eq!(
+            config.pins.kernel_license.expression(),
+            &LicenseExpression::License(License::Gpl2Only)
+        );
         Ok(())
     }
 
@@ -1093,13 +1120,21 @@ license = "GPL-2.0-only"
             pins.libkrunfw_commit,
             "0197bbc420fdeed30831065ee83bc7450e23db03"
         );
-        assert_eq!(pins.libkrunfw_license, "LGPL-2.1-only");
+        assert_eq!(pins.libkrunfw_license.raw(), "LGPL-2.1-only");
+        assert_eq!(
+            pins.libkrunfw_license.expression(),
+            &LicenseExpression::License(License::Lgpl21Only)
+        );
         assert_eq!(
             pins.kernel_commit,
             "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
         );
         assert_eq!(pins.kernel_sha256.len(), 64);
-        assert_eq!(pins.kernel_license, "GPL-2.0-only");
+        assert_eq!(pins.kernel_license.raw(), "GPL-2.0-only");
+        assert_eq!(
+            pins.kernel_license.expression(),
+            &LicenseExpression::License(License::Gpl2Only)
+        );
         Ok(())
     }
 
@@ -1109,7 +1144,31 @@ license = "GPL-2.0-only"
         let path = temp_pin_file("extra", &text)?;
         let pins = read_versions_file(&path)?;
         assert_eq!(pins.libkrunfw_ref, "v6.0.0");
-        assert_eq!(pins.kernel_license, "GPL-2.0-only");
+        assert_eq!(pins.kernel_license.raw(), "GPL-2.0-only");
+        assert_eq!(pins.kernel_license, "GPL-2.0-only".parse::<Licenses>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn read_versions_file_rejects_an_empty_license_pin() -> TestResult<()> {
+        let text = MINIMAL_PINS.replace("license = \"GPL-2.0-only\"", "license = \"   \"");
+        assert_ne!(
+            text, MINIMAL_PINS,
+            "the empty license case must change the text"
+        );
+        let path = temp_pin_file("empty-license", &text)?;
+        let error = read_versions_file(&path)
+            .err()
+            .ok_or("an empty license pin must fail")?;
+        assert!(matches!(
+            error,
+            ConfigError::InvalidLicense(LicenseError::EmptyLicense)
+        ));
+        assert_eq!(error.name(), "InvalidLicense");
+        assert_eq!(
+            error.to_string(),
+            "the license expression is empty. Write at least one license identifier."
+        );
         Ok(())
     }
 
@@ -1211,6 +1270,7 @@ license = "GPL-2.0-only"
             ConfigError::MissingVersionValue {
                 name: "kernel.sha256".to_owned(),
             },
+            ConfigError::InvalidLicense(LicenseError::EmptyLicense),
             ConfigError::Fs(FsError::ReadFile {
                 path: PathBuf::from("/tmp/input"),
                 source: test_io_error(),
@@ -1278,6 +1338,16 @@ license = "GPL-2.0-only"
             error.to_string(),
             "`versions.toml` line `2` is not a valid assignment. \
              Write the line as a section header or a quoted `key = \"value\"` assignment."
+        );
+    }
+
+    #[test]
+    fn invalid_license_message_matches_the_license_text() {
+        let error = ConfigError::InvalidLicense(LicenseError::EmptyLicense);
+        assert_eq!(error.name(), "InvalidLicense");
+        assert_eq!(
+            error.to_string(),
+            "the license expression is empty. Write at least one license identifier."
         );
     }
 }

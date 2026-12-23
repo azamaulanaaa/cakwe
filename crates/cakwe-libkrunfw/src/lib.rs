@@ -32,8 +32,11 @@
 //! - `error` holds the top-level error type.
 //!
 //! The sibling `cakwe-clang` crate provides clang, linker, and downloader
-//! helpers. This crate owns the libkrunfw build policy. This module stitches
+//! helpers. The sibling `cakwe-versions` crate provides the pin parser, the
+//! descriptive license model, and the embedded prebuild container.
+//! This crate owns the libkrunfw build policy. This module stitches
 //! plain values from the merged config into those helpers and the stages.
+//! The public API re-exports each `cakwe-versions` type that it names.
 
 pub(crate) mod bundle;
 pub(crate) mod config;
@@ -61,7 +64,11 @@ pub use bundle::{
 };
 pub use cakwe_clang::MAX_DOWNLOAD_BYTES as MAX_BUNDLE_INPUT_BYTES;
 pub use cakwe_clang::fsutil::{FsError, read_file_limited, sha256_hex};
+pub use cakwe_versions::{License, LicenseError, LicenseExpression, Licenses};
 pub use cli::Args;
+
+#[cfg(feature = "embedded-kernel")]
+pub use cakwe_versions::{EmbeddedPayloadError, PayloadMetadata};
 pub use config::{Config, ConfigError, Pins, Status};
 pub use error::DriverError;
 pub use kernel::KernelError;

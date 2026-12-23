@@ -42,10 +42,10 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/main.rs` | Binary entry point. Prints one diagnostic line per known error. |
 | `src/lib.rs` | Orchestration. Parses options and calls the builder. |
 | `src/target.rs` | Target tags and config file stems. |
-| `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the pins from `versions.toml`. |
+| `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the typed pins from `versions.toml`. |
 | `versions.toml` | Packaged pins for default builds. It holds only the `[libkrunfw]` and `[kernel]` sections this crate uses. |
 | `build.rs` | Optional embedded kernel build when the `embedded-kernel` feature is enabled. |
-| `src/embedded.rs` | Embedded kernel payload type and extraction API behind the `embedded-kernel` feature. |
+| `src/embedded.rs` | Embedded kernel payload wrapper over the `cakwe-versions` embedded prebuild container behind the `embedded-kernel` feature. |
 | `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
 | `src/bundle_format.rs` | Shared bundle format type used by the config parser and build script. |
 | `../cakwe-clang/src/clang.rs` | Helper clang builder and LLVM tool resolution. The target defaults to the host target. |
@@ -105,6 +105,13 @@ Enable the `embedded-kernel` feature to build the pinned guest kernel in
 cargo build -p cakwe-libkrunfw --features embedded-kernel
 ```
 
+The feature enables the `cakwe-versions` `embedded-prebuild` feature.
+The build stores the kernel image in an `EmbeddedPayload` container from
+`cakwe-versions`.
+The container keeps metadata with the image bytes: the pinned kernel commit
+version, the image SHA-256 value, and the parsed license expression.
+The build writes the payload and its manifest under `OUT_DIR`.
+
 The feature needs clang, LLD, the LLVM tools, `make`, `git`, `tar`, and
 network access. The build script runs Kbuild with explicit flags and clears
 host environment variables except `PATH`, `PKG_CONFIG_PATH`, and
@@ -116,8 +123,14 @@ Without the variable, the build reads the packaged `versions.toml` in this
 crate. The build fails when neither file exists. The build never fetches
 newer pins from the network.
 
-`EmbeddedKernel::extract_to(path)` verifies the embedded SHA-256 and writes
-the kernel image through a temporary file.
+`EmbeddedKernel::try_new()` reads the generated manifest and creates the
+payload handle. When the manifest marks the payload as unavailable, the
+handle holds no payload. `metadata()` returns the payload metadata, and
+`version()` returns the pinned kernel commit version. The `sha256()` accessor
+returns the manifest SHA-256 value. `EmbeddedKernel::extract_to(path)`
+delegates verification and extraction to `EmbeddedPayload`. The container
+verifies the embedded SHA-256 value and writes the kernel image through a
+temporary file.
 
 A `DOCS_RS` build skips Kbuild and embeds no bytes. `is_available()` returns
 false in that build.
@@ -132,6 +145,7 @@ The merged loader also reads the pins in the resolved pin file.
 The `cakwe-versions` crate is a generic section and key pin parser.
 It stores every section and every key and requires none of them.
 `cakwe-libkrunfw` requires only its own `[libkrunfw]` and `[kernel]` pins.
+The license pins parse through `Licenses` in `cakwe-versions`.
 The packaged `versions.toml` has only those two sections.
 `cakwe-libkrunfw` ignores each unrelated section and key in a pin file.
 The driver reads `CAKWE_LIBKRUNFW_VERSIONS` or the packaged `versions.toml`

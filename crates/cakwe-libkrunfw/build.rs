@@ -154,7 +154,7 @@ fn run() -> Result<(), BuildError> {
     emit_directives();
     if env::var_os("DOCS_RS").is_some() {
         write_atomic(&out_dir.join("kernel-payload.bin"), b"")?;
-        write_manifest(&out_dir, false, "")?;
+        write_manifest(&out_dir, false, "", "", "")?;
         return Ok(());
     }
 
@@ -287,7 +287,13 @@ fn run() -> Result<(), BuildError> {
                 .unwrap_or_default(),
         });
     }
-    write_manifest(&out_dir, true, &actual_sha)?;
+    write_manifest(
+        &out_dir,
+        true,
+        &config.pins.kernel_commit,
+        &actual_sha,
+        config.pins.kernel_license.raw(),
+    )?;
     Ok(())
 }
 
@@ -345,10 +351,18 @@ fn resolve_versions_path(manifest_dir: &Path) -> Result<PathBuf, BuildError> {
 }
 
 /// Write the generated manifest for the embedded payload.
-fn write_manifest(out_dir: &Path, available: bool, sha256: &str) -> Result<(), BuildError> {
+fn write_manifest(
+    out_dir: &Path,
+    available: bool,
+    version: &str,
+    sha256: &str,
+    license: &str,
+) -> Result<(), BuildError> {
     let text = format!(
         "pub(super) const AVAILABLE: bool = {available};\n\
-         pub(super) const SHA256: &str = {sha256:?};\n"
+         pub(super) const VERSION: &str = {version:?};\n\
+         pub(super) const SHA256: &str = {sha256:?};\n\
+         pub(super) const LICENSE: &str = {license:?};\n"
     );
     write_atomic(&out_dir.join("kernel_payload.rs"), text.as_bytes())?;
     Ok(())

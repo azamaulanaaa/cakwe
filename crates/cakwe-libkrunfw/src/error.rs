@@ -96,6 +96,7 @@ mod tests {
     use cakwe_clang::ExecError;
     use cakwe_clang::LinkerError;
     use cakwe_clang::fsutil::FsError;
+    use cakwe_versions::LicenseError;
 
     use std::path::PathBuf;
 
@@ -186,6 +187,7 @@ mod tests {
             DriverError::Config(ConfigError::MissingVersionValue {
                 name: "kernel.sha256".to_owned(),
             }),
+            DriverError::Config(ConfigError::InvalidLicense(LicenseError::EmptyLicense)),
             DriverError::KernelConfig(KernelConfigError::ConfigSymbolMissing {
                 symbol: "KVM".to_owned(),
             }),
@@ -219,10 +221,10 @@ mod tests {
     #[test]
     fn all_errors_cover_every_leaf_variant() {
         // Clang 3 + Kernel 2 + Cli 3 + Downloader 6 + Exec 2 + Fs 5 +
-        // Config 3 + KernelConfig 3 + Linker 2 + Bundle 10 = 39 leaf
+        // Config 4 + KernelConfig 3 + Linker 2 + Bundle 10 = 40 leaf
         // variants. The wrapper variants of Clang, Downloader, Config,
         // KernelConfig, and Linker delegate to these leaves and add none.
-        assert_eq!(all_errors().len(), 39);
+        assert_eq!(all_errors().len(), 40);
     }
 
     #[test]
@@ -405,6 +407,16 @@ mod tests {
             error.to_string(),
             "`versions.toml` has no `kernel.sha256` value. \
              Add the `kernel.sha256` value to the file."
+        );
+    }
+
+    #[test]
+    fn invalid_license_message_matches_the_license_text() {
+        let error = DriverError::Config(ConfigError::InvalidLicense(LicenseError::EmptyLicense));
+        assert_eq!(error.name(), "InvalidLicense");
+        assert_eq!(
+            error.to_string(),
+            "the license expression is empty. Write at least one license identifier."
         );
     }
 }

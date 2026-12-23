@@ -2,13 +2,16 @@
 //!
 //! The `embedded-kernel` feature builds the pinned guest kernel and embeds it.
 //! The build script writes the payload manifest and bytes under `OUT_DIR`.
-//! [`EmbeddedKernel::extract_to`] writes a verified copy atomically.
-//! Errors in this module state one problem only.
-//! Messages start in lowercase and carry no trailing period.
+//! [`EmbeddedKernel`] wraps one `cakwe_versions::EmbeddedPayload` container.
+//! The container pairs the payload bytes with the kernel commit version,
+//! the image SHA-256 value, and the parsed license expression.
+//! [`EmbeddedKernel::extract_to`] delegates verification and extraction to the
+//! container and writes a verified copy atomically.
+//! A wrapped `cakwe-versions` error keeps its text and code.
+//! A wrapped `cakwe-versions` message can end with a period.
 
-use std::io::Write;
+use cakwe_versions::{EmbeddedPayload, Licenses, PayloadMetadata};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 mod manifest {
     include!(concat!(env!("OUT_DIR"), "/kernel_payload.rs"));
@@ -17,80 +20,37 @@ mod manifest {
 /// The embedded kernel image bytes.
 const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel-payload.bin"));
 
-/// The Unix mode for an extracted kernel image file.
-#[cfg(unix)]
-const PAYLOAD_FILE_MODE: u32 = 0o644;
-
 /// One error of the embedded kernel payload.
+///
+/// A message states one problem only.
+/// The `PayloadUnavailable` message starts in lowercase and carries no
+/// trailing period.
+/// A wrapped `cakwe-versions` error keeps its own text and code.
+/// A wrapped `cakwe-versions` message can end with a period.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EmbeddedKernelError {
     /// The build skipped the embedded kernel payload.
     #[error("the embedded kernel payload is not available in this build")]
     PayloadUnavailable,
-    /// The embedded kernel payload holds no bytes.
-    #[error("the embedded kernel payload holds no bytes")]
-    EmptyPayload,
-    /// The embedded kernel payload does not match its manifest hash.
-    #[error("the embedded kernel payload sha256 is `{actual}` but the manifest pins `{expected}`")]
-    ChecksumMismatch {
-        /// The SHA-256 of the embedded bytes.
-        actual: String,
-        /// The SHA-256 in the embedded manifest.
-        expected: String,
-    },
-    /// The payload cannot create the output parent directory.
-    #[error("the embedded kernel payload cannot create the directory `{path}`: {source}")]
-    CreateDirectory {
-        /// The directory that the payload cannot create.
-        path: PathBuf,
-        /// The OS error.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The payload cannot write the temporary payload file.
-    #[error("the embedded kernel payload cannot write `{path}`: {source}")]
-    WriteFile {
-        /// The file that the payload cannot write.
-        path: PathBuf,
-        /// The OS error.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The payload cannot set the output file permissions.
-    #[error("the embedded kernel payload cannot set permissions on `{path}`: {source}")]
-    SetPermissions {
-        /// The file whose permissions failed.
-        path: PathBuf,
-        /// The OS error.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The payload cannot move the temporary payload file into place.
-    #[error("the embedded kernel payload cannot rename `{from}` to `{to}`: {source}")]
-    RenameFile {
-        /// The temporary file path.
-        from: PathBuf,
-        /// The final output path.
-        to: PathBuf,
-        /// The OS error.
-        #[source]
-        source: std::io::Error,
-    },
+    /// The embedded kernel license metadata is not valid.
+    #[error(transparent)]
+    License(#[from] cakwe_versions::LicenseError),
+    /// The embedded payload container failed.
+    #[error(transparent)]
+    Payload(#[from] cakwe_versions::EmbeddedPayloadError),
 }
 
 impl EmbeddedKernelError {
     /// Return the stable error code.
+    ///
+    /// A wrapped `cakwe-versions` error keeps its own code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::PayloadUnavailable => "libkrunfw.payload_unavailable",
-            Self::EmptyPayload => "libkrunfw.empty_payload",
-            Self::ChecksumMismatch { .. } => "libkrunfw.checksum_mismatch",
-            Self::CreateDirectory { .. } => "libkrunfw.create_directory",
-            Self::WriteFile { .. } => "libkrunfw.write_file",
-            Self::SetPermissions { .. } => "libkrunfw.set_permissions",
-            Self::RenameFile { .. } => "libkrunfw.rename_file",
+            Self::License(error) => error.code(),
+            Self::Payload(error) => error.code(),
         }
     }
 }
@@ -104,20 +64,36 @@ const _: () = {
 ///
 /// The payload exists when the build ran the `embedded-kernel` feature.
 /// A `DOCS_RS` build keeps the API and embeds no bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EmbeddedKernel;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedKernel {
+    payload: Option<EmbeddedPayload>,
+}
 
 impl EmbeddedKernel {
-    /// Create the embedded kernel payload handle.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
+    /// Create the embedded kernel payload handle from the build manifest.
+    ///
+    /// The function returns a handle with no payload when the build skipped
+    /// the embedded kernel payload.
+    ///
+    /// # Errors
+    ///
+    /// The function returns `License` when the manifest license text is
+    /// empty.
+    pub fn try_new() -> Result<Self, EmbeddedKernelError> {
+        if !manifest::AVAILABLE {
+            return Ok(Self { payload: None });
+        }
+        let licenses: Licenses = manifest::LICENSE.parse()?;
+        let metadata = PayloadMetadata::new(manifest::VERSION, manifest::SHA256, licenses);
+        Ok(Self {
+            payload: Some(EmbeddedPayload::new(metadata, PAYLOAD)),
+        })
     }
 
     /// Return true when the build embedded the kernel bytes.
     #[must_use]
     pub fn is_available(&self) -> bool {
-        manifest::AVAILABLE
+        self.payload.is_some()
     }
 
     /// Return the embedded kernel image bytes.
@@ -128,6 +104,22 @@ impl EmbeddedKernel {
         PAYLOAD
     }
 
+    /// Return the payload metadata from the embedded container.
+    ///
+    /// The function returns `None` when the build embedded no payload.
+    #[must_use]
+    pub fn metadata(&self) -> Option<&PayloadMetadata> {
+        self.payload.as_ref().map(|payload| payload.metadata())
+    }
+
+    /// Return the kernel commit version from the embedded container.
+    ///
+    /// The function returns `None` when the build embedded no payload.
+    #[must_use]
+    pub fn version(&self) -> Option<&str> {
+        self.payload.as_ref().map(|payload| payload.version())
+    }
+
     /// Return the SHA-256 value from the embedded manifest.
     ///
     /// The text is empty when the build embedded no payload.
@@ -136,149 +128,54 @@ impl EmbeddedKernel {
         manifest::SHA256
     }
 
+    /// Verify the embedded kernel bytes against the manifest SHA-256 value.
+    ///
+    /// # Errors
+    ///
+    /// The function returns `PayloadUnavailable` when the build skipped the
+    /// embedded kernel payload.
+    /// The function returns `Payload` when the container rejects empty bytes
+    /// or a SHA-256 mismatch.
+    pub fn verify(&self) -> Result<(), EmbeddedKernelError> {
+        let Some(payload) = &self.payload else {
+            return Err(EmbeddedKernelError::PayloadUnavailable);
+        };
+        payload.verify().map_err(EmbeddedKernelError::from)
+    }
+
     /// Extract the verified kernel image to `path`.
     ///
-    /// The function writes a temporary file in the target directory.
-    /// The function sets the file mode before the rename.
+    /// The function delegates verification and extraction to
+    /// [`EmbeddedPayload::extract_to`].
+    /// The container writes a temporary file in the target directory.
+    /// The container sets the file mode before the rename.
     /// The function returns the final path.
     ///
     /// # Errors
     ///
-    /// The function returns `PayloadUnavailable` when the build skipped
-    /// the payload.
-    /// The function returns `EmptyPayload` for empty embedded bytes.
-    /// The function returns `ChecksumMismatch` when the bytes do not match
-    /// the embedded manifest.
-    /// The function returns the file system error of the first failed step.
+    /// The function returns `PayloadUnavailable` when the build skipped the
+    /// embedded kernel payload.
+    /// The function returns `Payload` when the container verification or the
+    /// first file system step fails.
     pub fn extract_to(&self, path: impl AsRef<Path>) -> Result<PathBuf, EmbeddedKernelError> {
-        extract_payload(
-            PAYLOAD,
-            manifest::SHA256,
-            manifest::AVAILABLE,
-            path.as_ref(),
-        )
+        let Some(payload) = &self.payload else {
+            return Err(EmbeddedKernelError::PayloadUnavailable);
+        };
+        payload.extract_to(path).map_err(EmbeddedKernelError::from)
     }
-}
-
-/// Extract one payload slice through a verified temporary file.
-fn extract_payload(
-    bytes: &[u8],
-    expected_sha256: &str,
-    available: bool,
-    target: &Path,
-) -> Result<PathBuf, EmbeddedKernelError> {
-    if !available {
-        return Err(EmbeddedKernelError::PayloadUnavailable);
-    }
-    if bytes.is_empty() {
-        return Err(EmbeddedKernelError::EmptyPayload);
-    }
-    let actual = cakwe_clang::sha256_hex(bytes);
-    if actual != expected_sha256 {
-        return Err(EmbeddedKernelError::ChecksumMismatch {
-            actual,
-            expected: expected_sha256.to_owned(),
-        });
-    }
-    if let Some(parent) = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent).map_err(|source| EmbeddedKernelError::CreateDirectory {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("kernel");
-    let (temporary, file) = create_temporary_file(target, file_name)?;
-    if let Err(error) = write_and_publish(file, &temporary, target, bytes) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(target.to_path_buf())
-}
-
-/// Create one unique temporary file beside `target`.
-fn create_temporary_file(
-    target: &Path,
-    file_name: &str,
-) -> Result<(PathBuf, std::fs::File), EmbeddedKernelError> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let process = std::process::id();
-    loop {
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let temporary = target.with_file_name(format!(".{file_name}.tmp-{process}-{serial}"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(source) => {
-                return Err(EmbeddedKernelError::WriteFile {
-                    path: temporary,
-                    source,
-                });
-            }
-        }
-    }
-}
-
-/// Write, sync, chmod, and rename one temporary payload file.
-fn write_and_publish(
-    mut file: std::fs::File,
-    temporary: &Path,
-    target: &Path,
-    bytes: &[u8],
-) -> Result<(), EmbeddedKernelError> {
-    file.write_all(bytes)
-        .map_err(|source| EmbeddedKernelError::WriteFile {
-            path: temporary.to_path_buf(),
-            source,
-        })?;
-    file.sync_all()
-        .map_err(|source| EmbeddedKernelError::WriteFile {
-            path: temporary.to_path_buf(),
-            source,
-        })?;
-    drop(file);
-    set_payload_permissions(temporary)?;
-    std::fs::rename(temporary, target).map_err(|source| EmbeddedKernelError::RenameFile {
-        from: temporary.to_path_buf(),
-        to: target.to_path_buf(),
-        source,
-    })
-}
-
-/// Set the payload file mode on Unix.
-#[cfg(unix)]
-fn set_payload_permissions(path: &Path) -> Result<(), EmbeddedKernelError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PAYLOAD_FILE_MODE)).map_err(
-        |source| EmbeddedKernelError::SetPermissions {
-            path: path.to_path_buf(),
-            source,
-        },
-    )
-}
-
-/// Keep the default file mode on non-Unix hosts.
-#[cfg(not(unix))]
-fn set_payload_permissions(_path: &Path) -> Result<(), EmbeddedKernelError> {
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddedKernel, EmbeddedKernelError, extract_payload};
+    use super::{EmbeddedKernel, EmbeddedKernelError, PAYLOAD, manifest};
+    use cakwe_versions::{
+        EmbeddedPayload, EmbeddedPayloadError, LicenseError, Licenses, PayloadMetadata,
+    };
     use std::path::PathBuf;
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    const KERNEL_VERSION: &str = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea";
 
     fn temp_dir(label: &str) -> TestResult<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
@@ -290,51 +187,42 @@ mod tests {
         Ok(dir)
     }
 
-    fn test_io_error() -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "test error")
+    fn abc_metadata() -> TestResult<PayloadMetadata> {
+        let licenses: Licenses = "GPL-2.0-only".parse()?;
+        Ok(PayloadMetadata::new(
+            KERNEL_VERSION,
+            cakwe_clang::sha256_hex(b"abc"),
+            licenses,
+        ))
     }
 
     fn all_errors() -> Vec<EmbeddedKernelError> {
         vec![
             EmbeddedKernelError::PayloadUnavailable,
-            EmbeddedKernelError::EmptyPayload,
-            EmbeddedKernelError::ChecksumMismatch {
-                actual: "aaaa".to_owned(),
-                expected: "bbbb".to_owned(),
-            },
-            EmbeddedKernelError::CreateDirectory {
-                path: PathBuf::from("/tmp/dir"),
-                source: test_io_error(),
-            },
-            EmbeddedKernelError::WriteFile {
-                path: PathBuf::from("/tmp/file"),
-                source: test_io_error(),
-            },
-            EmbeddedKernelError::SetPermissions {
-                path: PathBuf::from("/tmp/file"),
-                source: test_io_error(),
-            },
-            EmbeddedKernelError::RenameFile {
-                from: PathBuf::from("/tmp/file.tmp"),
-                to: PathBuf::from("/tmp/file"),
-                source: test_io_error(),
-            },
+            EmbeddedKernelError::License(LicenseError::EmptyLicense),
+            EmbeddedKernelError::Payload(EmbeddedPayloadError::EmptyPayload),
         ]
     }
 
     #[test]
     fn error_codes_are_unique_and_stable() {
         let errors = all_errors();
-        assert_eq!(errors.len(), 7);
+        assert_eq!(errors.len(), 3);
         let mut codes: Vec<&str> = errors.iter().map(EmbeddedKernelError::code).collect();
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), errors.len());
-        assert!(codes.contains(&"libkrunfw.checksum_mismatch"));
+        for expected in [
+            "libkrunfw.payload_unavailable",
+            "versions.empty_license",
+            "versions.empty_payload",
+        ] {
+            assert!(codes.contains(&expected), "missing code {expected}");
+        }
     }
 
     #[test]
-    fn error_messages_hold_no_semicolon_or_trailing_period() {
+    fn error_messages_hold_no_semicolon() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
@@ -342,90 +230,191 @@ mod tests {
                 "the message for {} holds a semicolon: {message}",
                 error.code()
             );
-            assert!(
-                !message.ends_with('.'),
-                "the message for {} ends with a period: {message}",
-                error.code()
-            );
         }
     }
 
     #[test]
-    fn checksum_mismatch_message_names_both_hashes() {
-        let error = EmbeddedKernelError::ChecksumMismatch {
-            actual: "aaaa".to_owned(),
-            expected: "bbbb".to_owned(),
-        };
+    fn unavailable_message_is_exact() {
+        let error = EmbeddedKernelError::PayloadUnavailable;
+        assert_eq!(error.code(), "libkrunfw.payload_unavailable");
         assert_eq!(
             error.to_string(),
-            "the embedded kernel payload sha256 is `aaaa` but the manifest pins `bbbb`"
+            "the embedded kernel payload is not available in this build"
         );
     }
 
     #[test]
-    fn extract_writes_verified_bytes_with_the_payload_mode() -> TestResult<()> {
-        let dir = temp_dir("extract")?;
-        let target = dir.join("nested/kernel-image");
-        let bytes = b"kernel bytes";
-        let sha = cakwe_clang::sha256_hex(bytes);
-        let written = extract_payload(bytes, &sha, true, &target)?;
-        assert_eq!(written, target);
-        assert_eq!(std::fs::read(&target)?, bytes);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o644);
+    fn wrapped_errors_keep_their_text_and_code() {
+        let license = EmbeddedKernelError::License(LicenseError::EmptyLicense);
+        assert_eq!(license.code(), "versions.empty_license");
+        assert_eq!(
+            license.to_string(),
+            "the license expression is empty. Write at least one license identifier."
+        );
+
+        let payload = EmbeddedKernelError::Payload(EmbeddedPayloadError::EmptyPayload);
+        assert_eq!(payload.code(), "versions.empty_payload");
+        assert_eq!(payload.to_string(), "the embedded payload holds no bytes");
+    }
+
+    #[test]
+    fn wrapped_errors_delegate_their_source() {
+        use std::error::Error;
+
+        let license = EmbeddedKernelError::License(LicenseError::EmptyLicense);
+        assert!(LicenseError::EmptyLicense.source().is_none());
+        assert!(license.source().is_none());
+
+        let make_error = || std::io::Error::new(std::io::ErrorKind::NotFound, "test error");
+        let inner = EmbeddedPayloadError::WriteFile {
+            path: PathBuf::from("/tmp/payload"),
+            source: make_error(),
+        };
+        let wrapped = EmbeddedKernelError::Payload(EmbeddedPayloadError::WriteFile {
+            path: PathBuf::from("/tmp/payload"),
+            source: make_error(),
+        });
+        assert!(
+            inner.source().is_some(),
+            "the inner payload error must expose its source"
+        );
+        assert_eq!(
+            wrapped.source().map(ToString::to_string),
+            inner.source().map(ToString::to_string)
+        );
+        assert_eq!(wrapped.to_string(), inner.to_string());
+    }
+
+    #[test]
+    fn try_new_matches_the_build_manifest() -> TestResult<()> {
+        let kernel = EmbeddedKernel::try_new()?;
+        assert_eq!(kernel.is_available(), manifest::AVAILABLE);
+        if manifest::AVAILABLE {
+            let metadata = kernel
+                .metadata()
+                .ok_or("an available payload must hold metadata")?;
+            assert_eq!(metadata.version(), manifest::VERSION);
+            assert_eq!(metadata.sha256(), manifest::SHA256);
+            assert_eq!(metadata.licenses().raw(), manifest::LICENSE);
+            assert_eq!(kernel.version(), Some(manifest::VERSION));
+            assert_eq!(kernel.sha256(), manifest::SHA256);
+            assert_eq!(kernel.bytes(), PAYLOAD);
+            kernel.verify()?;
+        } else {
+            assert!(kernel.metadata().is_none());
+            assert_eq!(kernel.version(), None);
+            assert_eq!(kernel.sha256(), manifest::SHA256);
+            assert_eq!(kernel.sha256(), "");
+            let dir = temp_dir("manifest-unavailable")?;
+            let target = dir.join("kernel-image");
+            let verify = kernel
+                .verify()
+                .err()
+                .ok_or("an unavailable payload must fail verification")?;
+            assert!(matches!(verify, EmbeddedKernelError::PayloadUnavailable));
+            let extract = kernel
+                .extract_to(&target)
+                .err()
+                .ok_or("an unavailable payload must fail extraction")?;
+            assert!(matches!(extract, EmbeddedKernelError::PayloadUnavailable));
+            assert!(!target.exists());
         }
         Ok(())
     }
 
     #[test]
-    fn extract_replaces_an_existing_target() -> TestResult<()> {
-        let dir = temp_dir("replace")?;
-        let target = dir.join("kernel-image");
-        std::fs::write(&target, b"old bytes")?;
-        let bytes = b"new bytes";
-        let sha = cakwe_clang::sha256_hex(bytes);
-        extract_payload(bytes, &sha, true, &target)?;
-        assert_eq!(std::fs::read(&target)?, bytes);
-        Ok(())
-    }
-
-    #[test]
-    fn extract_rejects_a_checksum_mismatch_without_writing() -> TestResult<()> {
-        let dir = temp_dir("mismatch")?;
-        let target = dir.join("kernel-image");
-        let error = extract_payload(b"bytes", "wrong", true, &target)
-            .err()
-            .ok_or("a checksum mismatch must fail")?;
-        assert!(matches!(
-            error,
-            EmbeddedKernelError::ChecksumMismatch { .. }
-        ));
-        assert!(!target.exists());
-        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn extract_reports_an_unavailable_payload() -> TestResult<()> {
+    fn unavailable_kernel_reports_payload_unavailable() -> TestResult<()> {
+        let kernel = EmbeddedKernel { payload: None };
+        assert!(!kernel.is_available());
+        assert!(kernel.metadata().is_none());
+        assert_eq!(kernel.version(), None);
         let dir = temp_dir("unavailable")?;
-        let target = dir.join("kernel-image");
-        let error = extract_payload(b"bytes", "sha", false, &target)
+        let target = dir.join("nested/kernel-image");
+        let error = kernel
+            .verify()
             .err()
-            .ok_or("an unavailable payload must fail")?;
+            .ok_or("an unavailable payload must fail verification")?;
+        assert!(matches!(error, EmbeddedKernelError::PayloadUnavailable));
+        let error = kernel
+            .extract_to(&target)
+            .err()
+            .ok_or("an unavailable payload must fail extraction")?;
         assert!(matches!(error, EmbeddedKernelError::PayloadUnavailable));
         assert!(!target.exists());
         Ok(())
     }
 
     #[test]
-    fn payload_new_matches_the_unit_value() {
-        assert_eq!(EmbeddedKernel::new(), EmbeddedKernel);
-        assert_eq!(
-            EmbeddedKernel::new().is_available(),
-            !EmbeddedKernel::new().bytes().is_empty()
-        );
+    fn direct_payload_exposes_metadata_version_and_bytes() -> TestResult<()> {
+        let metadata = abc_metadata()?;
+        let kernel = EmbeddedKernel {
+            payload: Some(EmbeddedPayload::new(metadata.clone(), b"abc")),
+        };
+        assert!(kernel.is_available());
+        let exposed = kernel
+            .metadata()
+            .ok_or("a direct payload must expose metadata")?;
+        assert_eq!(exposed, &metadata);
+        assert_eq!(exposed.version(), KERNEL_VERSION);
+        assert_eq!(exposed.sha256(), cakwe_clang::sha256_hex(b"abc"));
+        assert_eq!(exposed.licenses().raw(), "GPL-2.0-only");
+        assert_eq!(kernel.version(), Some(KERNEL_VERSION));
+        assert_eq!(kernel.bytes(), PAYLOAD);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_payload_verify_delegates_to_the_container() -> TestResult<()> {
+        let valid = EmbeddedKernel {
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"abc")),
+        };
+        valid.verify()?;
+
+        let wrong = EmbeddedKernel {
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"wrong")),
+        };
+        let error = wrong
+            .verify()
+            .err()
+            .ok_or("a checksum mismatch must fail")?;
+        assert!(matches!(
+            error,
+            EmbeddedKernelError::Payload(EmbeddedPayloadError::ChecksumMismatch { .. })
+        ));
+        assert_eq!(error.code(), "versions.checksum_mismatch");
+        Ok(())
+    }
+
+    #[test]
+    fn extract_to_delegates_to_the_payload_container() -> TestResult<()> {
+        let dir = temp_dir("extract")?;
+        let target = dir.join("nested/kernel-image");
+        let kernel = EmbeddedKernel {
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"abc")),
+        };
+        let written = kernel.extract_to(&target)?;
+        assert_eq!(written, target);
+        assert_eq!(std::fs::read(&target)?, b"abc");
+        Ok(())
+    }
+
+    #[test]
+    fn extract_to_rejects_a_checksum_mismatch_without_writing() -> TestResult<()> {
+        let dir = temp_dir("mismatch")?;
+        let target = dir.join("kernel-image");
+        let kernel = EmbeddedKernel {
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"wrong")),
+        };
+        let error = kernel
+            .extract_to(&target)
+            .err()
+            .ok_or("a checksum mismatch must fail")?;
+        assert!(matches!(
+            error,
+            EmbeddedKernelError::Payload(EmbeddedPayloadError::ChecksumMismatch { .. })
+        ));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+        Ok(())
     }
 }
