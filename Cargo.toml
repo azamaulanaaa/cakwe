@@ -91,7 +91,7 @@ cakwe-disk.workspace = true
 cakwe-progress.workspace = true
 cakwe-platform.workspace = true
 cakwe-proto.workspace = true
-cakwe-versions = { workspace = true, features = ["embedded-prebuild", "embedded-prebuild-zstd"] }
+cakwe-versions = { workspace = true, features = ["embedded-prebuild"] }
 cakwe-vm.workspace = true
 indicatif = "0.18"
 strip-ansi-escapes = "0.2"

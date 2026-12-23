@@ -45,7 +45,7 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the typed pins from `versions.toml`. |
 | `versions.toml` | Packaged pins for default builds. It holds only the `[libkrunfw]` and `[kernel]` sections this crate uses. |
 | `build.rs` | Optional embedded kernel build when the `embedded-kernel` feature is enabled. |
-| `src/embedded.rs` | Embedded kernel payload wrapper over the `cakwe-versions` embedded prebuild container behind the `embedded-kernel` feature. |
+| `src/embedded.rs` | Embedded kernel payload wrapper over the zstd-compressed `cakwe-versions` embedded prebuild container behind the `embedded-kernel` feature. |
 | `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
 | `src/bundle_format.rs` | Shared bundle format type used by the config parser and build script. |
 | `../cakwe-clang/src/clang.rs` | Helper clang builder and LLVM tool resolution. The target defaults to the host target. |
@@ -105,12 +105,16 @@ Enable the `embedded-kernel` feature to build the pinned guest kernel in
 cargo build -p cakwe-libkrunfw --features embedded-kernel
 ```
 
-The feature enables the `cakwe-versions` `embedded-prebuild` feature.
-The build stores the kernel image in an `EmbeddedPayload` container from
-`cakwe-versions`.
-The container keeps metadata with the image bytes: the pinned kernel commit
-version, the image SHA-256 value, and the parsed license expression.
-The build writes the payload and its manifest under `OUT_DIR`.
+The feature enables the single `cakwe-versions` `embedded-prebuild` feature.
+The build stores the zstd-compressed kernel image in an `EmbeddedPayload`
+container from `cakwe-versions`.
+The container keeps metadata with the compressed image bytes: the pinned
+kernel commit version, the logical image SHA-256 value, and the parsed license
+expression.
+The manifest SHA-256 value and the container metadata SHA-256 value are the
+hashes of the logical raw kernel image, not the compressed bytes.
+The build compresses the raw kernel image with zstd level 19 and writes the
+payload and its manifest under `OUT_DIR`.
 
 The feature needs clang, LLD, the LLVM tools, `make`, `git`, `tar`, and
 network access. The build script runs Kbuild with explicit flags and clears
@@ -127,10 +131,11 @@ newer pins from the network.
 payload handle. When the manifest marks the payload as unavailable, the
 handle holds no payload. `metadata()` returns the payload metadata, and
 `version()` returns the pinned kernel commit version. The `sha256()` accessor
-returns the manifest SHA-256 value. `EmbeddedKernel::extract_to(path)`
-delegates verification and extraction to `EmbeddedPayload`. The container
-verifies the embedded SHA-256 value and writes the kernel image through a
-temporary file.
+returns the logical raw kernel image SHA-256 value. `bytes()` returns the
+stored zstd-compressed bytes. `EmbeddedKernel::extract_to(path)` delegates
+verification and extraction to `EmbeddedPayload`. The container verifies the
+logical SHA-256 value with decompression and writes the raw kernel image
+through a temporary file.
 
 A `DOCS_RS` build skips Kbuild and embeds no bytes. `is_available()` returns
 false in that build.

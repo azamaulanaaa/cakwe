@@ -22,9 +22,8 @@
 //! Dependents enforce the policy they require.
 //!
 //! The `embedded-prebuild` feature adds the embedded prebuilt payload container.
-//! The container keeps payload metadata and bytes paired.
+//! The container keeps payload metadata and zstd-compressed bytes paired.
 //! The container verifies the payload SHA-256 value before extraction.
-//! The additive `embedded-prebuild-zstd` feature adds zstd-compressed payloads.
 //! The metadata SHA-256 value covers the logical decompressed payload bytes.
 
 use std::collections::BTreeMap;

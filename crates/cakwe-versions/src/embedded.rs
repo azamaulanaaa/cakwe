@@ -1,18 +1,15 @@
 //! Embedded prebuilt payload metadata and verified extraction.
 //!
-//! The container keeps payload metadata and the payload bytes paired.
-//! The container stores plain bytes or zstd-compressed bytes.
-//! The `embedded-prebuild-zstd` feature adds zstd-compressed payloads.
+//! The container keeps payload metadata and zstd-compressed payload bytes paired.
+//! The `embedded-prebuild` feature enables this module and its zstd dependency.
 //! Extraction verifies the SHA-256 value of the logical bytes before any file write.
-//! The logical bytes are the stored bytes for a plain payload.
-//! The logical bytes are the decompressed bytes for a zstd payload.
+//! The logical bytes are the decompressed bytes.
 //! Extraction writes a temporary file beside the target and renames it.
 //! The rename replaces an existing target file on Unix and Windows.
 //! Errors in this module state one problem only.
 //! Messages start in lowercase and carry no trailing period.
 
 use std::fmt;
-#[cfg(feature = "embedded-prebuild-zstd")]
 use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -27,7 +24,6 @@ use crate::Licenses;
 const PAYLOAD_FILE_MODE: u32 = 0o644;
 
 /// The buffer size for one zstd decompression read, in bytes.
-#[cfg(feature = "embedded-prebuild-zstd")]
 const DECOMPRESS_BUFFER_SIZE: usize = 64 * 1024;
 
 /// The lowercase hex digits for SHA-256 output.
@@ -75,42 +71,22 @@ impl PayloadMetadata {
     }
 }
 
-/// The stored bytes of one embedded payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PayloadBytes {
-    /// The plain payload bytes.
-    Plain(&'static [u8]),
-    /// The zstd-compressed payload bytes.
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    Zstd(&'static [u8]),
-}
-
-/// One embedded prebuilt payload with paired metadata and bytes.
+/// One embedded prebuilt payload with paired metadata and zstd-compressed bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddedPayload {
     metadata: PayloadMetadata,
-    bytes: PayloadBytes,
+    compressed: &'static [u8],
 }
 
 impl EmbeddedPayload {
-    /// Create an embedded payload from its metadata and static bytes.
-    #[must_use]
-    pub fn new(metadata: PayloadMetadata, bytes: &'static [u8]) -> Self {
-        Self {
-            metadata,
-            bytes: PayloadBytes::Plain(bytes),
-        }
-    }
-
-    /// Create an embedded payload from its metadata and static zstd bytes.
+    /// Create an embedded payload from its metadata and zstd-compressed bytes.
     ///
-    /// The metadata SHA-256 value is the hash of the decompressed bytes.
-    #[cfg(feature = "embedded-prebuild-zstd")]
+    /// The metadata SHA-256 value is the hash of the logical decompressed bytes.
     #[must_use]
-    pub fn new_zstd(metadata: PayloadMetadata, compressed: &'static [u8]) -> Self {
+    pub fn new(metadata: PayloadMetadata, compressed: &'static [u8]) -> Self {
         Self {
             metadata,
-            bytes: PayloadBytes::Zstd(compressed),
+            compressed,
         }
     }
 
@@ -120,16 +96,13 @@ impl EmbeddedPayload {
         &self.metadata
     }
 
-    /// Return the stored embedded payload bytes.
+    /// Return the stored zstd-compressed payload bytes.
     ///
-    /// The bytes are zstd-compressed when the payload uses zstd.
+    /// The function returns the compressed bytes unchanged.
+    /// [`EmbeddedPayload::extract_to`] writes the decompressed bytes.
     #[must_use]
     pub fn bytes(&self) -> &'static [u8] {
-        match self.bytes {
-            PayloadBytes::Plain(bytes) => bytes,
-            #[cfg(feature = "embedded-prebuild-zstd")]
-            PayloadBytes::Zstd(bytes) => bytes,
-        }
+        self.compressed
     }
 
     /// Return the payload version text from the metadata.
@@ -140,29 +113,24 @@ impl EmbeddedPayload {
 
     /// Verify the logical payload bytes against the metadata SHA-256 value.
     ///
-    /// For a plain payload the logical bytes are the stored bytes.
-    /// For a zstd payload the logical bytes are the decompressed bytes.
+    /// The function decompresses the stored zstd bytes and hashes the result.
     ///
     /// # Errors
     ///
     /// The function returns [`EmbeddedPayloadError::EmptyPayload`] when the
     /// stored bytes or the decompressed bytes are empty.
-    /// The function returns [`EmbeddedPayloadError::Decompress`] when a zstd
-    /// payload cannot be decompressed.
+    /// The function returns [`EmbeddedPayloadError::Decompress`] when the
+    /// compressed payload cannot be decompressed.
     /// The function returns [`EmbeddedPayloadError::ChecksumMismatch`] when
     /// the logical byte hash differs from the metadata value.
     pub fn verify(&self) -> Result<(), EmbeddedPayloadError> {
-        match self.bytes {
-            PayloadBytes::Plain(bytes) => verify_plain(bytes, &self.metadata),
-            #[cfg(feature = "embedded-prebuild-zstd")]
-            PayloadBytes::Zstd(compressed) => verify_zstd(compressed, &self.metadata),
-        }
+        verify_compressed(self.compressed, &self.metadata)
     }
 
     /// Extract the verified logical payload bytes to `path`.
     ///
     /// The function calls [`EmbeddedPayload::verify`] before any file write.
-    /// For a zstd payload the function writes the decompressed bytes.
+    /// The function writes the decompressed bytes.
     /// The function creates the target parent directory when it is absent.
     /// The function writes a unique temporary file beside the target.
     /// The function sets the file mode to `0o644` on Unix.
@@ -177,7 +145,7 @@ impl EmbeddedPayload {
     /// The function returns [`EmbeddedPayloadError::EmptyPayload`],
     /// [`EmbeddedPayloadError::Decompress`], or
     /// [`EmbeddedPayloadError::ChecksumMismatch`] when verification fails.
-    /// The function returns [`EmbeddedPayloadError::Decompress`] when a zstd
+    /// The function returns [`EmbeddedPayloadError::Decompress`] when the
     /// payload cannot be decompressed during extraction.
     /// The function returns [`EmbeddedPayloadError::CreateDirectory`] when the
     /// parent directory cannot be created.
@@ -206,13 +174,7 @@ impl EmbeddedPayload {
             .and_then(|name| name.to_str())
             .unwrap_or("payload");
         let (temporary, file) = create_temporary_file(target, file_name)?;
-        let result = match self.bytes {
-            PayloadBytes::Plain(bytes) => write_and_publish(file, &temporary, target, bytes),
-            #[cfg(feature = "embedded-prebuild-zstd")]
-            PayloadBytes::Zstd(compressed) => {
-                write_and_publish_zstd(file, &temporary, target, compressed)
-            }
-        };
+        let result = write_and_publish_decompressed(file, &temporary, target, self.compressed);
         if let Err(error) = result {
             let _ = std::fs::remove_file(&temporary);
             return Err(error);
@@ -221,17 +183,11 @@ impl EmbeddedPayload {
     }
 }
 
-/// Verify the plain payload bytes against the metadata SHA-256 value.
-fn verify_plain(bytes: &[u8], metadata: &PayloadMetadata) -> Result<(), EmbeddedPayloadError> {
-    if bytes.is_empty() {
-        return Err(EmbeddedPayloadError::EmptyPayload);
-    }
-    compare_sha256(sha256_hex(bytes), metadata)
-}
-
-/// Verify the decompressed zstd payload bytes against the metadata SHA-256 value.
-#[cfg(feature = "embedded-prebuild-zstd")]
-fn verify_zstd(compressed: &[u8], metadata: &PayloadMetadata) -> Result<(), EmbeddedPayloadError> {
+/// Verify the decompressed payload bytes against the metadata SHA-256 value.
+fn verify_compressed(
+    compressed: &[u8],
+    metadata: &PayloadMetadata,
+) -> Result<(), EmbeddedPayloadError> {
     if compressed.is_empty() {
         return Err(EmbeddedPayloadError::EmptyPayload);
     }
@@ -270,6 +226,7 @@ fn compare_sha256(actual: String, metadata: &PayloadMetadata) -> Result<(), Embe
 }
 
 /// Return the lowercase hex SHA-256 text of `bytes`.
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex_text(&digest)
@@ -312,35 +269,8 @@ fn create_temporary_file(
     }
 }
 
-/// Write, sync, set permissions, and rename one temporary payload file.
-fn write_and_publish(
-    mut file: std::fs::File,
-    temporary: &Path,
-    target: &Path,
-    bytes: &[u8],
-) -> Result<(), EmbeddedPayloadError> {
-    file.write_all(bytes)
-        .map_err(|source| EmbeddedPayloadError::WriteFile {
-            path: temporary.to_path_buf(),
-            source,
-        })?;
-    file.sync_all()
-        .map_err(|source| EmbeddedPayloadError::WriteFile {
-            path: temporary.to_path_buf(),
-            source,
-        })?;
-    drop(file);
-    set_payload_permissions(temporary)?;
-    std::fs::rename(temporary, target).map_err(|source| EmbeddedPayloadError::RenameFile {
-        from: temporary.to_path_buf(),
-        to: target.to_path_buf(),
-        source,
-    })
-}
-
 /// Decompress, sync, set permissions, and rename one temporary payload file.
-#[cfg(feature = "embedded-prebuild-zstd")]
-fn write_and_publish_zstd(
+fn write_and_publish_decompressed(
     mut file: std::fs::File,
     temporary: &Path,
     target: &Path,
@@ -527,6 +457,9 @@ mod tests {
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+    /// The zstd compression level for test payloads.
+    const TEST_COMPRESSION_LEVEL: i32 = 3;
+
     fn temp_dir(label: &str) -> TestResult<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
             "cakwe-versions-embedded-{label}-{}",
@@ -547,6 +480,25 @@ mod tests {
     fn abc_metadata(version: &str) -> TestResult<PayloadMetadata> {
         let licenses: Licenses = "MIT OR Apache-2.0".parse()?;
         Ok(PayloadMetadata::new(version, ABC_SHA256, licenses))
+    }
+
+    fn compress(bytes: &[u8]) -> TestResult<&'static [u8]> {
+        let compressed = zstd::bulk::compress(bytes, TEST_COMPRESSION_LEVEL)?;
+        Ok(Box::leak(compressed.into_boxed_slice()))
+    }
+
+    fn compressed_payload(metadata: PayloadMetadata, bytes: &[u8]) -> TestResult<EmbeddedPayload> {
+        Ok(EmbeddedPayload::new(metadata, compress(bytes)?))
+    }
+
+    fn abc_payload(version: &str, bytes: &[u8]) -> TestResult<EmbeddedPayload> {
+        compressed_payload(abc_metadata(version)?, bytes)
+    }
+
+    fn logical_payload(version: &str, bytes: &[u8]) -> TestResult<EmbeddedPayload> {
+        let licenses: Licenses = "MIT OR Apache-2.0".parse()?;
+        let metadata = PayloadMetadata::new(version, sha256_hex(bytes), licenses);
+        compressed_payload(metadata, bytes)
     }
 
     fn all_errors() -> Vec<EmbeddedPayloadError> {
@@ -660,15 +612,19 @@ mod tests {
     }
 
     #[test]
-    fn verify_accepts_matching_bytes() -> TestResult<()> {
-        let payload = EmbeddedPayload::new(abc_metadata("1.0.0")?, b"abc");
+    fn verify_accepts_compressed_bytes_against_logical_sha256() -> TestResult<()> {
+        let stored = compress(b"abc")?;
+        let payload = EmbeddedPayload::new(abc_metadata("1.0.0")?, stored);
+        assert_eq!(payload.metadata().sha256(), ABC_SHA256);
+        assert_eq!(payload.bytes(), stored);
+        assert_ne!(payload.bytes(), b"abc".as_slice());
         payload.verify()?;
         Ok(())
     }
 
     #[test]
-    fn verify_reports_a_checksum_mismatch() -> TestResult<()> {
-        let payload = EmbeddedPayload::new(abc_metadata("1.0.0")?, b"wrong");
+    fn verify_reports_a_logical_checksum_mismatch() -> TestResult<()> {
+        let payload = abc_payload("1.0.0", b"wrong")?;
         let error = payload
             .verify()
             .err()
@@ -689,9 +645,24 @@ mod tests {
     }
 
     #[test]
-    fn verify_rejects_empty_bytes() -> TestResult<()> {
+    fn verify_rejects_empty_compressed_bytes() -> TestResult<()> {
         let payload = EmbeddedPayload::new(abc_metadata("1.0.0")?, b"");
-        let error = payload.verify().err().ok_or("empty bytes must fail")?;
+        let error = payload
+            .verify()
+            .err()
+            .ok_or("empty compressed bytes must fail")?;
+        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
+        assert_eq!(error.to_string(), "the embedded payload holds no bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn verify_rejects_empty_logical_bytes() -> TestResult<()> {
+        let payload = abc_payload("1.0.0", b"")?;
+        let error = payload
+            .verify()
+            .err()
+            .ok_or("empty logical bytes must fail")?;
         assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
         assert_eq!(error.to_string(), "the embedded payload holds no bytes");
         Ok(())
@@ -701,10 +672,30 @@ mod tests {
     fn extract_writes_verified_bytes_and_creates_parent_directories() -> TestResult<()> {
         let dir = temp_dir("extract")?;
         let target = dir.join("nested/deeper/payload");
-        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, b"abc");
+        let payload = abc_payload("1.2.3", b"abc")?;
+        assert_ne!(payload.bytes(), b"abc".as_slice());
         let written = payload.extract_to(&target)?;
         assert_eq!(written, target);
         assert_eq!(std::fs::read(&target)?, b"abc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extract_streams_a_large_compressed_payload_with_mode() -> TestResult<()> {
+        let dir = temp_dir("stream-extract")?;
+        let target = dir.join("nested/deeper/payload");
+        let bytes: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let payload = logical_payload("1.2.3", &bytes)?;
+        assert_ne!(payload.bytes(), bytes.as_slice());
+        let written = payload.extract_to(&target)?;
+        assert_eq!(written, target);
+        assert_eq!(std::fs::read(&target)?, bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -719,7 +710,7 @@ mod tests {
         let dir = temp_dir("replace")?;
         let target = dir.join("payload");
         std::fs::write(&target, b"old bytes")?;
-        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, b"abc");
+        let payload = abc_payload("1.2.3", b"abc")?;
         payload.extract_to(&target)?;
         assert_eq!(std::fs::read(&target)?, b"abc");
         Ok(())
@@ -729,7 +720,7 @@ mod tests {
     fn extract_rejects_a_checksum_mismatch_without_writing() -> TestResult<()> {
         let dir = temp_dir("mismatch")?;
         let target = dir.join("payload");
-        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, b"wrong");
+        let payload = abc_payload("1.2.3", b"wrong")?;
         let error = payload
             .extract_to(&target)
             .err()
@@ -744,14 +735,29 @@ mod tests {
     }
 
     #[test]
-    fn extract_rejects_empty_bytes_without_writing() -> TestResult<()> {
-        let dir = temp_dir("empty")?;
+    fn extract_rejects_empty_compressed_bytes_without_writing() -> TestResult<()> {
+        let dir = temp_dir("empty-compressed")?;
         let target = dir.join("payload");
         let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, b"");
         let error = payload
             .extract_to(&target)
             .err()
-            .ok_or("empty bytes must fail")?;
+            .ok_or("empty compressed bytes must fail extraction")?;
+        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn extract_rejects_empty_logical_bytes_without_writing() -> TestResult<()> {
+        let dir = temp_dir("empty-logical")?;
+        let target = dir.join("payload");
+        let payload = abc_payload("1.2.3", b"")?;
+        let error = payload
+            .extract_to(&target)
+            .err()
+            .ok_or("empty logical bytes must fail extraction")?;
         assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
@@ -763,7 +769,7 @@ mod tests {
         let dir = temp_dir("cleanup")?;
         let target = dir.join("payload");
         std::fs::create_dir(&target)?;
-        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, b"abc");
+        let payload = abc_payload("1.2.3", b"abc")?;
         let error = payload
             .extract_to(&target)
             .err()
@@ -780,105 +786,11 @@ mod tests {
     }
 
     #[test]
-    fn embedded_payload_keeps_metadata_and_version_paired() -> TestResult<()> {
-        let licenses: Licenses = "GPL-2.0-only WITH Classpath-exception-2.0".parse()?;
-        let metadata = PayloadMetadata::new("6.0.0", ABC_SHA256, licenses.clone());
-        assert_eq!(metadata.version(), "6.0.0");
-        assert_eq!(metadata.sha256(), ABC_SHA256);
-        assert_eq!(metadata.licenses(), &licenses);
-        let payload = EmbeddedPayload::new(metadata.clone(), b"abc");
-        assert_eq!(payload.metadata(), &metadata);
-        assert_eq!(payload.version(), "6.0.0");
-        assert_eq!(payload.version(), payload.metadata().version());
-        assert_eq!(payload.bytes(), b"abc".as_slice());
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    fn zstd_compress(bytes: &[u8]) -> TestResult<Vec<u8>> {
-        Ok(zstd::bulk::compress(bytes, 3)?)
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    fn zstd_payload(version: &str, bytes: &[u8]) -> TestResult<EmbeddedPayload> {
-        let compressed: &'static [u8] = Box::leak(zstd_compress(bytes)?.into_boxed_slice());
-        let licenses: Licenses = "MIT OR Apache-2.0".parse()?;
-        let metadata = PayloadMetadata::new(version, sha256_hex(bytes), licenses);
-        Ok(EmbeddedPayload::new_zstd(metadata, compressed))
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_verify_accepts_compressed_bytes_against_logical_sha256() -> TestResult<()> {
-        let payload = zstd_payload("1.0.0", b"abc")?;
-        assert_eq!(payload.metadata().sha256(), ABC_SHA256);
-        assert_ne!(payload.bytes(), b"abc".as_slice());
-        payload.verify()?;
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_verify_reports_a_logical_checksum_mismatch() -> TestResult<()> {
-        let compressed: &'static [u8] = Box::leak(zstd_compress(b"wrong")?.into_boxed_slice());
-        let payload = EmbeddedPayload::new_zstd(abc_metadata("1.0.0")?, compressed);
-        let error = payload
-            .verify()
-            .err()
-            .ok_or("a checksum mismatch must fail")?;
-        assert!(matches!(
-            error,
-            EmbeddedPayloadError::ChecksumMismatch { .. }
-        ));
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "the embedded payload sha256 is `{}` but the metadata pins `{}`",
-                sha256_hex(b"wrong"),
-                ABC_SHA256
-            )
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_extract_writes_uncompressed_bytes_with_mode() -> TestResult<()> {
-        let dir = temp_dir("zstd-extract")?;
-        let target = dir.join("nested/deeper/payload");
-        let bytes: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
-        let payload = zstd_payload("1.2.3", &bytes)?;
-        let written = payload.extract_to(&target)?;
-        assert_eq!(written, target);
-        assert_eq!(std::fs::read(&target)?, bytes);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o644);
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_extract_replaces_an_existing_target() -> TestResult<()> {
-        let dir = temp_dir("zstd-replace")?;
-        let target = dir.join("payload");
-        std::fs::write(&target, b"old bytes")?;
-        let payload = zstd_payload("1.2.3", b"abc")?;
-        payload.extract_to(&target)?;
-        assert_eq!(std::fs::read(&target)?, b"abc");
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_rejects_bad_and_truncated_compressed_bytes() -> TestResult<()> {
-        let dir = temp_dir("zstd-invalid")?;
+    fn rejects_invalid_and_truncated_compressed_bytes() -> TestResult<()> {
+        let dir = temp_dir("invalid")?;
         let target = dir.join("payload");
         let invalid: &'static [u8] = b"not zstd";
-        let payload = EmbeddedPayload::new_zstd(abc_metadata("1.2.3")?, invalid);
+        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, invalid);
         let error = payload.verify().err().ok_or("bad bytes must fail")?;
         assert!(
             matches!(error, EmbeddedPayloadError::Decompress { .. }),
@@ -895,13 +807,13 @@ mod tests {
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
 
-        let compressed = zstd_compress(b"abc")?;
+        let compressed = zstd::bulk::compress(b"abc", TEST_COMPRESSION_LEVEL)?;
         let truncated: &'static [u8] = Box::leak(
             compressed[..compressed.len() / 2]
                 .to_vec()
                 .into_boxed_slice(),
         );
-        let payload = EmbeddedPayload::new_zstd(abc_metadata("1.2.3")?, truncated);
+        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, truncated);
         let error = payload.verify().err().ok_or("truncated bytes must fail")?;
         assert!(
             matches!(error, EmbeddedPayloadError::Decompress { .. }),
@@ -920,98 +832,23 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "embedded-prebuild-zstd")]
     #[test]
-    fn zstd_rejects_empty_compressed_and_empty_logical_bytes() -> TestResult<()> {
-        let dir = temp_dir("zstd-empty")?;
-        let target = dir.join("payload");
-        let empty_stored = EmbeddedPayload::new_zstd(abc_metadata("1.2.3")?, b"");
-        let error = empty_stored
-            .verify()
-            .err()
-            .ok_or("empty compressed bytes must fail")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
-        let error = empty_stored
-            .extract_to(&target)
-            .err()
-            .ok_or("empty compressed bytes must fail extraction")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
-        assert!(!target.exists());
-        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
-
-        let empty_logical: &'static [u8] = Box::leak(zstd_compress(b"")?.into_boxed_slice());
-        let payload = EmbeddedPayload::new_zstd(abc_metadata("1.2.3")?, empty_logical);
-        let error = payload
-            .verify()
-            .err()
-            .ok_or("empty logical bytes must fail")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
-        let error = payload
-            .extract_to(&target)
-            .err()
-            .ok_or("empty logical bytes must fail extraction")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
-        assert!(!target.exists());
-        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_extract_checksum_mismatch_cleans_temp_and_does_not_publish() -> TestResult<()> {
-        let dir = temp_dir("zstd-mismatch")?;
-        let target = dir.join("payload");
-        let compressed: &'static [u8] = Box::leak(zstd_compress(b"wrong")?.into_boxed_slice());
-        let payload = EmbeddedPayload::new_zstd(abc_metadata("1.2.3")?, compressed);
-        let error = payload
-            .extract_to(&target)
-            .err()
-            .ok_or("a checksum mismatch must fail")?;
-        assert!(matches!(
-            error,
-            EmbeddedPayloadError::ChecksumMismatch { .. }
-        ));
-        assert!(!target.exists());
-        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_extract_removes_the_temporary_file_after_a_rename_failure() -> TestResult<()> {
-        let dir = temp_dir("zstd-cleanup")?;
-        let target = dir.join("payload");
-        std::fs::create_dir(&target)?;
-        let payload = zstd_payload("1.2.3", b"abc")?;
-        let error = payload
-            .extract_to(&target)
-            .err()
-            .ok_or("a rename over a directory must fail")?;
-        assert!(
-            matches!(error, EmbeddedPayloadError::RenameFile { .. }),
-            "error: {error}"
-        );
-        let entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<_, _>>()?;
-        assert_eq!(entries, vec![target]);
-        Ok(())
-    }
-
-    #[cfg(feature = "embedded-prebuild-zstd")]
-    #[test]
-    fn zstd_embedded_payload_keeps_metadata_and_version_paired() -> TestResult<()> {
-        let compressed = zstd_compress(b"abc")?;
+    fn embedded_payload_keeps_metadata_and_version_paired() -> TestResult<()> {
+        let stored = compress(b"abc")?;
         let licenses: Licenses = "GPL-2.0-only WITH Classpath-exception-2.0".parse()?;
         let metadata = PayloadMetadata::new("6.0.0", ABC_SHA256, licenses.clone());
-        let stored: &'static [u8] = Box::leak(compressed.clone().into_boxed_slice());
-        let payload = EmbeddedPayload::new_zstd(metadata.clone(), stored);
+        assert_eq!(metadata.version(), "6.0.0");
+        assert_eq!(metadata.sha256(), ABC_SHA256);
+        assert_eq!(metadata.licenses(), &licenses);
+        let payload = EmbeddedPayload::new(metadata.clone(), stored);
         assert_eq!(payload.metadata(), &metadata);
         assert_eq!(payload.version(), "6.0.0");
         assert_eq!(payload.version(), payload.metadata().version());
         assert_eq!(payload.metadata().sha256(), ABC_SHA256);
         assert_eq!(payload.metadata().licenses(), &licenses);
-        assert_eq!(payload.bytes(), compressed.as_slice());
+        assert_eq!(payload.bytes(), stored);
+        assert_ne!(payload.bytes(), b"abc".as_slice());
+        payload.verify()?;
         Ok(())
     }
 }

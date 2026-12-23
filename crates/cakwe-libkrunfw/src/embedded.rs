@@ -1,12 +1,16 @@
 //! Embedded Linux kernel payload and extraction.
 //!
 //! The `embedded-kernel` feature builds the pinned guest kernel and embeds it.
-//! The build script writes the payload manifest and bytes under `OUT_DIR`.
+//! The feature enables the single `cakwe-versions` `embedded-prebuild` feature.
+//! The build script writes the payload manifest and zstd-compressed bytes under
+//! `OUT_DIR`.
 //! [`EmbeddedKernel`] wraps one `cakwe_versions::EmbeddedPayload` container.
-//! The container pairs the payload bytes with the kernel commit version,
-//! the image SHA-256 value, and the parsed license expression.
+//! The container pairs the zstd-compressed payload bytes with the kernel commit
+//! version, the logical image SHA-256 value, and the parsed license expression.
+//! The metadata SHA-256 value is the hash of the logical raw kernel image.
+//! [`EmbeddedKernel::bytes`] returns the stored zstd-compressed bytes.
 //! [`EmbeddedKernel::extract_to`] delegates verification and extraction to the
-//! container and writes a verified copy atomically.
+//! container and writes a verified raw kernel image atomically.
 //! A wrapped `cakwe-versions` error keeps its text and code.
 //! A wrapped `cakwe-versions` message can end with a period.
 
@@ -17,7 +21,7 @@ mod manifest {
     include!(concat!(env!("OUT_DIR"), "/kernel_payload.rs"));
 }
 
-/// The embedded kernel image bytes.
+/// The embedded kernel image bytes in zstd-compressed storage.
 const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel-payload.bin"));
 
 /// One error of the embedded kernel payload.
@@ -96,8 +100,10 @@ impl EmbeddedKernel {
         self.payload.is_some()
     }
 
-    /// Return the embedded kernel image bytes.
+    /// Return the embedded kernel image bytes in zstd-compressed storage.
     ///
+    /// The slice holds zstd-compressed bytes.
+    /// [`EmbeddedKernel::extract_to`] writes the logical raw kernel image.
     /// The slice is empty when the build embedded no payload.
     #[must_use]
     pub fn bytes(&self) -> &'static [u8] {
@@ -120,7 +126,8 @@ impl EmbeddedKernel {
         self.payload.as_ref().map(|payload| payload.version())
     }
 
-    /// Return the SHA-256 value from the embedded manifest.
+    /// Return the SHA-256 value of the logical raw kernel image from the
+    /// embedded manifest.
     ///
     /// The text is empty when the build embedded no payload.
     #[must_use]
@@ -130,12 +137,15 @@ impl EmbeddedKernel {
 
     /// Verify the embedded kernel bytes against the manifest SHA-256 value.
     ///
+    /// The function decompresses the stored bytes and hashes the logical raw
+    /// kernel image.
+    ///
     /// # Errors
     ///
     /// The function returns `PayloadUnavailable` when the build skipped the
     /// embedded kernel payload.
-    /// The function returns `Payload` when the container rejects empty bytes
-    /// or a SHA-256 mismatch.
+    /// The function returns `Payload` when the container rejects empty bytes,
+    /// invalid compressed bytes, or a SHA-256 mismatch.
     pub fn verify(&self) -> Result<(), EmbeddedKernelError> {
         let Some(payload) = &self.payload else {
             return Err(EmbeddedKernelError::PayloadUnavailable);
@@ -143,13 +153,15 @@ impl EmbeddedKernel {
         payload.verify().map_err(EmbeddedKernelError::from)
     }
 
-    /// Extract the verified kernel image to `path`.
+    /// Extract the verified raw kernel image to `path`.
     ///
     /// The function delegates verification and extraction to
     /// [`EmbeddedPayload::extract_to`].
-    /// The container writes a temporary file in the target directory.
+    /// The container decompresses the stored bytes into a temporary file in
+    /// the target directory.
     /// The container sets the file mode before the rename.
     /// The function returns the final path.
+    /// The written file holds the logical raw kernel image.
     ///
     /// # Errors
     ///
@@ -177,6 +189,9 @@ mod tests {
 
     const KERNEL_VERSION: &str = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea";
 
+    /// The zstd compression level for test payloads.
+    const TEST_COMPRESSION_LEVEL: i32 = 3;
+
     fn temp_dir(label: &str) -> TestResult<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
             "cakwe-libkrunfw-embedded-{label}-{}",
@@ -194,6 +209,11 @@ mod tests {
             cakwe_clang::sha256_hex(b"abc"),
             licenses,
         ))
+    }
+
+    fn compress(bytes: &[u8]) -> TestResult<&'static [u8]> {
+        let compressed = zstd::bulk::compress(bytes, TEST_COMPRESSION_LEVEL)?;
+        Ok(Box::leak(compressed.into_boxed_slice()))
     }
 
     fn all_errors() -> Vec<EmbeddedKernelError> {
@@ -345,10 +365,14 @@ mod tests {
     }
 
     #[test]
-    fn direct_payload_exposes_metadata_version_and_bytes() -> TestResult<()> {
+    fn direct_payload_exposes_metadata_version_and_compressed_bytes() -> TestResult<()> {
         let metadata = abc_metadata()?;
+        let stored = compress(b"abc")?;
+        assert_ne!(stored, b"abc".as_slice());
+        let container = EmbeddedPayload::new(metadata.clone(), stored);
+        assert_eq!(container.bytes(), stored);
         let kernel = EmbeddedKernel {
-            payload: Some(EmbeddedPayload::new(metadata.clone(), b"abc")),
+            payload: Some(container),
         };
         assert!(kernel.is_available());
         let exposed = kernel
@@ -366,12 +390,12 @@ mod tests {
     #[test]
     fn direct_payload_verify_delegates_to_the_container() -> TestResult<()> {
         let valid = EmbeddedKernel {
-            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"abc")),
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, compress(b"abc")?)),
         };
         valid.verify()?;
 
         let wrong = EmbeddedKernel {
-            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"wrong")),
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, compress(b"wrong")?)),
         };
         let error = wrong
             .verify()
@@ -386,11 +410,30 @@ mod tests {
     }
 
     #[test]
+    fn direct_payload_rejects_invalid_compressed_bytes() -> TestResult<()> {
+        let kernel = EmbeddedKernel {
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"not zstd")),
+        };
+        let error = kernel
+            .verify()
+            .err()
+            .ok_or("invalid compressed bytes must fail")?;
+        assert!(matches!(
+            error,
+            EmbeddedKernelError::Payload(EmbeddedPayloadError::Decompress { .. })
+        ));
+        assert_eq!(error.code(), "versions.decompress");
+        Ok(())
+    }
+
+    #[test]
     fn extract_to_delegates_to_the_payload_container() -> TestResult<()> {
         let dir = temp_dir("extract")?;
         let target = dir.join("nested/kernel-image");
+        let stored = compress(b"abc")?;
+        assert_ne!(stored, b"abc".as_slice());
         let kernel = EmbeddedKernel {
-            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"abc")),
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, stored)),
         };
         let written = kernel.extract_to(&target)?;
         assert_eq!(written, target);
@@ -403,7 +446,7 @@ mod tests {
         let dir = temp_dir("mismatch")?;
         let target = dir.join("kernel-image");
         let kernel = EmbeddedKernel {
-            payload: Some(EmbeddedPayload::new(abc_metadata()?, b"wrong")),
+            payload: Some(EmbeddedPayload::new(abc_metadata()?, compress(b"wrong")?)),
         };
         let error = kernel
             .extract_to(&target)

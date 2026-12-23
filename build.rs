@@ -352,6 +352,8 @@ fn try_main() -> Result<(), BuildError> {
 /// or verified.
 /// Returns [`BuildError::EmbeddedKernelUnavailable`] when the build embeds no
 /// kernel payload.
+/// Returns [`BuildError::EmbeddedKernelDecompress`] when the embedded
+/// compressed payload cannot be decompressed.
 /// Returns [`BuildError::Payload`] when the payload cannot be compressed.
 #[cfg(feature = "embedded-kernel")]
 fn embedded_kernel_payload() -> Result<(EmbeddedPayloadBuild, VersionInfo), BuildError> {
@@ -366,10 +368,12 @@ fn embedded_kernel_payload() -> Result<(EmbeddedPayloadBuild, VersionInfo), Buil
     let version = metadata.version().to_owned();
     let sha256 = metadata.sha256();
     let license = metadata.licenses().clone();
+    let kernel_bytes =
+        zstd::stream::decode_all(kernel.bytes()).map_err(BuildError::EmbeddedKernelDecompress)?;
     let payload = payload::build::BuildPayloadBuilder::new().build(
         "cakwe-kernel",
         "kernel-image",
-        payload::build::Source::Bytes(kernel.bytes().to_vec()),
+        payload::build::Source::Bytes(kernel_bytes),
     )?;
     let record = EmbeddedPayloadBuild {
         payload,
@@ -2015,6 +2019,9 @@ enum BuildError {
     /// The embedded kernel payload cannot be loaded or verified.
     #[cfg(feature = "embedded-kernel")]
     EmbeddedKernel(cakwe_libkrunfw::EmbeddedKernelError),
+    /// The embedded kernel payload cannot be decompressed.
+    #[cfg(feature = "embedded-kernel")]
+    EmbeddedKernelDecompress(std::io::Error),
     /// The embedded-kernel feature is enabled but the build has no kernel payload.
     #[cfg(feature = "embedded-kernel")]
     EmbeddedKernelUnavailable,
@@ -2213,6 +2220,11 @@ impl fmt::Display for BuildError {
             #[cfg(feature = "embedded-kernel")]
             Self::EmbeddedKernel(error) => write!(formatter, "{error}"),
             #[cfg(feature = "embedded-kernel")]
+            Self::EmbeddedKernelDecompress(source) => write!(
+                formatter,
+                "the embedded kernel payload cannot be decompressed: {source}."
+            ),
+            #[cfg(feature = "embedded-kernel")]
             Self::EmbeddedKernelUnavailable => formatter.write_str(
                 "the build has no embedded kernel payload for the `embedded-kernel` feature. \
                  Build the CLI with the `embedded-kernel` feature outside a docs build.",
@@ -2236,6 +2248,8 @@ impl std::error::Error for BuildError {
             Self::InvalidLicense(error) => Some(error),
             #[cfg(feature = "embedded-kernel")]
             Self::EmbeddedKernel(error) => Some(error),
+            #[cfg(feature = "embedded-kernel")]
+            Self::EmbeddedKernelDecompress(source) => Some(source),
             _ => None,
         }
     }

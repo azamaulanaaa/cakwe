@@ -37,7 +37,7 @@ impl EmbeddedPayload {
         Self {
             cache,
             file_name,
-            payload: cakwe_versions::EmbeddedPayload::new_zstd(metadata, compressed),
+            payload: cakwe_versions::EmbeddedPayload::new(metadata, compressed),
         }
     }
 

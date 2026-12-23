@@ -33,6 +33,9 @@ use target::{KERNEL_DIR, KERNEL_TARBALL, Target};
 /// The largest kernel seed config file the build script reads, in bytes.
 const MAX_SEED_CONFIG_BYTES: u64 = 1 << 20;
 
+/// The zstd compression level for the embedded kernel payload.
+const PAYLOAD_COMPRESSION_LEVEL: i32 = 19;
+
 /// The libkrunfw repository URL for the pinned seed config checkout.
 const LIBKRUNFW_URL: &str = "https://github.com/containers/libkrunfw";
 /// The environment variable that names an explicit pin file.
@@ -114,6 +117,14 @@ enum BuildError {
         actual: String,
         /// The pinned SHA-256 value.
         expected: String,
+    },
+    /// The built kernel image cannot be compressed.
+    #[error("the kernel image `{path}` cannot be compressed: {source}")]
+    CompressKernelImage {
+        /// The kernel image path.
+        path: PathBuf,
+        /// The zstd error.
+        source: std::io::Error,
     },
     /// The merged config failed.
     #[error(transparent)]
@@ -263,12 +274,7 @@ fn run() -> Result<(), BuildError> {
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(BuildError::EmptyKernelImage { path: built_image });
     }
-    let payload_path = out_dir.join("kernel-payload.bin");
-    std::fs::copy(&built_image, &payload_path).map_err(|source| FsError::WriteFile {
-        path: payload_path.clone(),
-        source,
-    })?;
-    let actual_sha = sha256_file_hex(&payload_path)?;
+    let actual_sha = sha256_file_hex(&built_image)?;
     if let Some(warning) = kernel_build::expected_kernel_image_warning(
         &actual_sha,
         config.expected.kernel_image_sha256.as_deref(),
@@ -287,6 +293,18 @@ fn run() -> Result<(), BuildError> {
                 .unwrap_or_default(),
         });
     }
+    let raw_image = std::fs::read(&built_image).map_err(|source| FsError::ReadFile {
+        path: built_image.clone(),
+        source,
+    })?;
+    let compressed =
+        zstd::bulk::compress(&raw_image, PAYLOAD_COMPRESSION_LEVEL).map_err(|source| {
+            BuildError::CompressKernelImage {
+                path: built_image.clone(),
+                source,
+            }
+        })?;
+    write_atomic(&out_dir.join("kernel-payload.bin"), &compressed)?;
     write_manifest(
         &out_dir,
         true,
