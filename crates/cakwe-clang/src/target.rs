@@ -1,9 +1,9 @@
-//! Build targets for the clang toolkit.
+//! Build targets for the cakwe-clang helper.
 //!
 //! One target pairs one architecture with one operating system.
 //! The clang triple renders from the pair.
 //! The host target reads the compile time host.
-//! Callers parse triples from a build specification or a command line.
+//! Callers parse triples from target text.
 
 /// One target architecture.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-//! Linker access for the clang toolkit.
+//! Linker access for the cakwe-clang helper.
 //!
 //! The linker builder holds the clang value and the link settings.
 //! The builder defaults the target to the clang target.
@@ -773,10 +773,8 @@ mod tests {
 
     #[test]
     fn find_runtime_dir_reads_the_version_directories() -> TestResult<()> {
-        let root = std::env::temp_dir().join(format!(
-            "cakwe-clang-rs-linker-runtime-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("cakwe-clang-linker-runtime-{}", std::process::id()));
         let version = root.join("14");
         std::fs::create_dir_all(&version)?;
         std::fs::write(version.join("crtbeginS.o"), b"")?;
@@ -791,10 +789,8 @@ mod tests {
 
     #[test]
     fn sysroot_for_lib_dir_reads_the_conda_sysroot() -> TestResult<()> {
-        let prefix = std::env::temp_dir().join(format!(
-            "cakwe-clang-rs-linker-sysroot-{}",
-            std::process::id()
-        ));
+        let prefix =
+            std::env::temp_dir().join(format!("cakwe-clang-linker-sysroot-{}", std::process::id()));
         let sysroot = prefix.join("aarch64-conda-linux-gnu/sysroot");
         std::fs::create_dir_all(&sysroot)?;
         let lib_dir = prefix.join("lib/gcc/aarch64-conda-linux-gnu/16");

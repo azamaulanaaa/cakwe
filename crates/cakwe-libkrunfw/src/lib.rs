@@ -23,7 +23,7 @@
 //! - `target` holds the libkrunfw target tags.
 //! - `config` holds the merged target config and the shared pins.
 //! - `bundle` holds the kernel bundle builder and the bundle stage.
-//! - `abi_link` holds the libkrunfw link wrapper over the toolkit linker.
+//! - `abi_link` holds the libkrunfw link wrapper over the `cakwe-clang` linker.
 //! - `builder` holds the build orchestration.
 //! - `kernel` holds the kernel stage.
 //! - `kernel_config` holds the kernel `.config` editor.
@@ -31,9 +31,9 @@
 //! - `fsutil` holds the stage stamp helpers.
 //! - `error` holds the top-level error type.
 //!
-//! The agnostic clang, linker, and downloader builders live in the
-//! sibling `cakwe-clang` toolkit crate. This module stitches plain values
-//! from the merged config into the toolkit builders and the stages.
+//! The sibling `cakwe-clang` crate provides clang, linker, and downloader
+//! helpers. This crate owns the libkrunfw build policy. This module stitches
+//! plain values from the merged config into those helpers and the stages.
 
 pub(crate) mod bundle;
 pub(crate) mod config;

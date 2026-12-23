@@ -660,7 +660,7 @@ CC_aarch64_unknown_linux_gnu=$PWD/tools/clang-linkers/aarch64-linux-gnu \
 ## License
 
 - This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
-- The libkrunfw library, the `cakwe-libkrunfw` Rust build driver, and the `cakwe-clang` build toolkit are LGPL-2.1-only.
+- The libkrunfw library, the `cakwe-libkrunfw` Rust build driver, and the `cakwe-clang` toolchain helper are LGPL-2.1-only.
 - The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only.
 - qemu-user is in the GPL-2.0 family:
   - The CLI embeds one qemu-user binary for the opposite architecture.

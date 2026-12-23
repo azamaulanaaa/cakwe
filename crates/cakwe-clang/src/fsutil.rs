@@ -1,10 +1,10 @@
-//! File system and cache stamp helpers for the clang toolkit.
+//! File system and cache stamp helpers for the cakwe-clang helper.
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// One file system error of the clang toolkit.
+/// One file system error of the cakwe-clang helper.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
     /// The build cannot read a file.
@@ -247,7 +247,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     })
 }
 
-/// Return the toolkit files that run process execution.
+/// Return the helper crate files that run process execution.
 ///
 /// The paths are relative to this crate root.
 /// Consumers hash these files into their own cache stamps.
@@ -256,37 +256,37 @@ pub fn exec_stamp_inputs() -> &'static [&'static str] {
     &["src/exec.rs"]
 }
 
-/// Return the toolkit files that fetch downloads.
+/// Return the helper crate files that fetch downloads.
 #[must_use]
 pub fn downloader_stamp_inputs() -> &'static [&'static str] {
     &["src/downloader.rs"]
 }
 
-/// Return the toolkit files that resolve the clang program.
+/// Return the helper crate files that resolve the clang program.
 #[must_use]
 pub fn clang_stamp_inputs() -> &'static [&'static str] {
     &["src/clang.rs"]
 }
 
-/// Return the toolkit files that define build targets.
+/// Return the helper crate files that define build targets.
 #[must_use]
 pub fn target_stamp_inputs() -> &'static [&'static str] {
     &["src/target.rs"]
 }
 
-/// Return the toolkit files that link outputs.
+/// Return the helper crate files that link outputs.
 #[must_use]
 pub fn linker_stamp_inputs() -> &'static [&'static str] {
     &["src/linker.rs"]
 }
 
-/// Return the toolkit files that perform file system helpers.
+/// Return the helper crate files that perform file system helpers.
 #[must_use]
 pub fn fsutil_stamp_inputs() -> &'static [&'static str] {
     &["src/fsutil.rs"]
 }
 
-/// Return every toolkit stamp input file.
+/// Return every helper stamp input file.
 ///
 /// The list concatenates each per-concern list in a fixed order.
 #[must_use]
@@ -314,7 +314,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> TestResult<PathBuf> {
         let dir =
-            std::env::temp_dir().join(format!("clang-rs-fsutil-{label}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("cakwe-clang-fsutil-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)

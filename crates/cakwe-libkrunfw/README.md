@@ -14,11 +14,13 @@ Run the driver by hand from the workspace root:
 cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64
 ```
 
-The driver uses the agnostic `cakwe-clang` toolkit in `crates/cakwe-clang/`.
-The toolkit owns the clang builder, the linker builder, the downloader
-builder, and the TOML build specification runner.
-This driver is one consumer of the toolkit. It adds the kernel stage,
-the kernel bundler, the ABI wrapper, and the `.config` editor.
+The driver uses the sibling `cakwe-clang` crate as its toolchain helper.
+The helper resolves clang, LLD, and LLVM tools.
+It also runs commands, fetches verified downloads, hashes files, and links
+the ABI wrapper.
+The driver crate owns the libkrunfw build policy: the libkrun and Linux
+pins, the kernel configs, Kbuild invocation, config verification,
+the kernel bundle, and the ABI link wrapper.
 Only Kbuild (`make`, `/bin/sh`, `bc`, `bison`, `flex`, `perl`),
 `git`, and `tar` remain external beside the LLVM tools.
 Source downloads run in process through `ureq`.
@@ -41,20 +43,20 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/lib.rs` | Orchestration. Parses options and calls the builder. |
 | `src/target.rs` | Target tags and config file stems. |
 | `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the shared pins from `versions.toml` at the workspace root. |
-| `../cakwe-clang/src/clang.rs` | Toolkit clang builder and LLVM tool resolution. The target defaults to the host target. |
+| `../cakwe-clang/src/clang.rs` | Helper clang builder and LLVM tool resolution. The target defaults to the host target. |
 | `src/cli.rs` | Clap options, checks, and spec output. |
 | `src/builder.rs` | Build orchestration. Holds the merged config. Runs the stages. |
 | `src/kernel.rs` | Kernel stage. Prepares the tree. Runs Kbuild. |
-| `src/abi_link.rs` | Link wrapper. Copies `abi.c`. Links the library through the toolkit linker. |
-| `../cakwe-clang/src/linker.rs` | Toolkit linker builder. Computes the per-target link flags. |
+| `src/abi_link.rs` | Link wrapper. Copies `abi.c`. Links the library through the helper linker. |
+| `../cakwe-clang/src/linker.rs` | Helper linker builder. Computes the per-target link flags. |
 | `config/*.toml` | One config file per target. See the config section below. |
-| `../cakwe-clang/src/downloader.rs` | Toolkit downloader builder. Pinned git checkout and kernel tarball over `ureq`. |
+| `../cakwe-clang/src/downloader.rs` | Helper downloader builder. Pinned git checkout and kernel tarball over `ureq`. |
 | `src/kernel_config.rs` | Kernel `.config` editor. |
 | `src/bundle.rs` | Bundler builder and bundle stage. Checks the stamp. Writes `blob.bin` and `meta.h`. |
 | `abi.c` | libkrunfw ABI 6 wrapper. Linked with clang. |
-| `../cakwe-clang/src/exec.rs` | Toolkit process and output helpers. |
-| `src/fsutil.rs` | Stage stamp helpers. Generic file helpers live in `../cakwe-clang/src/fsutil.rs`. |
-| `../cakwe-clang/` | The agnostic clang toolkit crate. See its README. |
+| `../cakwe-clang/src/exec.rs` | Helper process and output helpers. |
+| `src/fsutil.rs` | Stage stamp helpers. Shared file helpers live in `../cakwe-clang/src/fsutil.rs`. |
+| `../cakwe-clang/` | The clang, LLD, and LLVM toolchain helper crate. See its README. |
 | `src/error.rs` | Error codes and messages. |
 | `examples/bundle.rs` | Bundle one image from the command line. The example exists for golden byte checks. |
 
@@ -138,7 +140,7 @@ The old code reapplied only the arch quirks at this point.
 The x86_64 kernel image hash is unchanged by the wider apply.
 `bundle.format` is `elf` or `raw`.
 `link.target` is a stamp and print value.
-Clang triple mapping stays in code in `src/target.rs` and the toolkit linker.
+Clang triple mapping stays in code in `src/target.rs` and the helper linker.
 `link.soname` is optional.
 The linker adds a soname argument only when `soname` is set.
 
@@ -242,7 +244,7 @@ with `CAKWE_LIBKRUNFW_BIN`.
 
 There is one stamp per stage: kernel, bundle, and library.
 Each stage stamp hashes only the files that stage consumes.
-Toolkit files live under the sibling `cakwe-clang` crate.
+Helper files live under the sibling `cakwe-clang` crate.
 (`src/kernel.rs`, `src/kernel_config.rs`, `src/config.rs`,
 `../cakwe-clang/src/exec.rs`, `../cakwe-clang/src/downloader.rs`,
 `../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `src/target.rs`,

@@ -19,7 +19,7 @@ The libkrunfw shared library and the Rust build driver in
 
 The root `cakwe` crate depends on the driver crate
 `cakwe-libkrunfw` as a build dependency. The driver crate depends
-on the `cakwe-clang` build toolkit in `crates/cakwe-clang/`, which is also
+on the `cakwe-clang` toolchain helper in `crates/cakwe-clang/`, which is also
 licensed under **LGPL-2.1-only**. Cargo publishes both crates before
 `cakwe`.
 

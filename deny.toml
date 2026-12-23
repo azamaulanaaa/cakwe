@@ -45,7 +45,7 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
-# The `cakwe-libkrunfw` build driver and its `cakwe-clang` toolkit are
+# The `cakwe-libkrunfw` build driver and its `cakwe-clang` toolchain helper are
 # build-time crates with LGPL-2.1-only terms. Limit the exception to those
 # two crates.
 exceptions = [

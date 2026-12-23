@@ -265,12 +265,10 @@ dependencies = [
 name = "cakwe-clang"
 version = "0.1.0"
 dependencies = [
- "clap",
  "serde",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
- "toml",
  "ureq",
 ]
 

@@ -1,4 +1,4 @@
-//! Process and output helpers for the clang toolkit.
+//! Process and output helpers for the cakwe-clang helper.
 //!
 //! The helpers run one command with captured or logged output.
 //! Bounded runs enforce a timeout and a capture cap.
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn print_tail_prints_the_last_lines() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!(
-            "cakwe-clang-rs-exec-{label}-{}",
+            "cakwe-clang-exec-{label}-{}",
             std::process::id(),
             label = "tail"
         ));
@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn read_tail_seeks_to_the_last_window() -> Result<(), Box<dyn std::error::Error>> {
         let dir =
-            std::env::temp_dir().join(format!("cakwe-clang-rs-exec-window-{}", std::process::id()));
+            std::env::temp_dir().join(format!("cakwe-clang-exec-window-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let path: PathBuf = dir.join("log");
         std::fs::write(&path, "aaa\nbbb\nccc\nddd\n")?;

@@ -1,7 +1,7 @@
 //! Library link stage for the libkrunfw driver.
 //!
 //! The stage copies the ABI wrapper next to `blob.bin` and `meta.h`.
-//! The stage links the library through the clang toolkit linker.
+//! The stage links the library through the `cakwe-clang` linker.
 //! The libkrunfw compile arguments stay in this module.
 
 use crate::config::LinkConfig;

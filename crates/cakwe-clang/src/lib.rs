@@ -1,11 +1,14 @@
-//! Build C and C++ code with clang from a TOML specification.
+//! Internal clang, LLD, and LLVM toolchain helpers for cakwe.
 //!
-//! The toolkit resolves one clang program for one target.
-//! The toolkit downloads verified dependencies.
-//! The toolkit compiles sources and links one output.
-//! One TOML specification file drives one build.
+//! This crate resolves target metadata and LLVM tools.
+//! It runs commands, fetches verified downloads, and hashes files and inputs.
+//! It links small C wrappers through clang and LLD.
 //!
-//! Start from the host defaults:
+//! This crate is not a generic C or C++ build system.
+//! It does not own kernel configs, Kbuild, or bundling.
+//! Callers such as `cakwe-libkrunfw` own the build policy.
+//!
+//! Resolve one clang program and link one shared library:
 //!
 //! ```text
 //! let clang = ClangBuilder::new().build()?;
@@ -17,19 +20,12 @@
 //! let output = linker.link(Path::new("out"))?;
 //! ```
 //!
-//! Or run one specification file end to end:
-//!
-//! ```text
-//! clang-rs build --spec build.toml --out-dir out
-//! ```
-//!
 //! Module layout:
 //!
 //! - `target` holds the architecture, operating system, and target pair.
-//! - `clang` holds the clang builder and the LLVM tool resolution.
-//! - `linker` holds the link builder.
+//! - `clang` holds the clang builder and LLVM tool resolution.
+//! - `linker` holds the small C link builder.
 //! - `downloader` holds the verified download builder.
-//! - `spec` holds the TOML build specification and its runner.
 //! - `exec` holds the process helpers.
 //! - `fsutil` holds the file system and stamp helpers.
 
@@ -38,7 +34,6 @@ pub mod downloader;
 pub mod exec;
 pub mod fsutil;
 pub mod linker;
-pub mod spec;
 pub mod target;
 
 pub use clang::{Clang, ClangBuilder, ClangError, LlvmTools, check_tool, normalized_tool_version};
@@ -56,5 +51,4 @@ pub use fsutil::{
     target_stamp_inputs, write_atomic, write_stamp_atomic,
 };
 pub use linker::{LinkKind, Linker, LinkerBuilder, LinkerError, RuntimeDir, runtime_dir};
-pub use spec::{BuildSection, BuildSpec, Dependency, SpecDetail, SpecError, SpecKind};
 pub use target::{Arch, Os, Target};

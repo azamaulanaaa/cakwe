@@ -1,4 +1,4 @@
-//! Clang access for the clang toolkit.
+//! Clang access for the cakwe-clang helper.
 //!
 //! The clang builder resolves the clang program.
 //! The builder defaults the target to the build host target.

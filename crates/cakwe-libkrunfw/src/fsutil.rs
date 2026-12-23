@@ -1,7 +1,7 @@
 //! Stage stamp helpers for the libkrunfw driver.
 //!
 //! This module owns the per-stage stamp inputs and hashing only.
-//! Generic file helpers live in the clang toolkit `fsutil` module.
+//! Shared file helpers live in the `cakwe-clang` `fsutil` module.
 //! Driver code imports those helpers from `cakwe_clang` directly.
 
 use sha2::{Digest, Sha256};
@@ -20,10 +20,10 @@ fn hex(digest: &[u8]) -> String {
     text
 }
 
-/// Map toolkit stamp inputs to driver-relative paths.
+/// Map helper stamp inputs to driver-relative paths.
 ///
-/// The toolkit lists paths relative to the toolkit crate root.
-/// The driver directory sits next to the toolkit crate under `crates/`.
+/// The helper crate lists paths relative to its crate root.
+/// The driver directory sits next to the helper crate under `crates/`.
 fn toolkit_inputs(list: &[&str]) -> Vec<String> {
     list.iter()
         .map(|relative| format!("../cakwe-clang/{relative}"))
@@ -54,7 +54,7 @@ impl Stage {
     /// Return the files that the stage consumes, in hash order.
     ///
     /// The paths are relative to the driver directory.
-    /// Toolkit files come from the toolkit stamp input lists.
+    /// Helper files come from the helper stamp input lists.
     /// Each crate owns its own list. A rename stays in its own crate.
     fn inputs(self) -> Vec<String> {
         match self {
@@ -89,7 +89,7 @@ impl Stage {
                 inputs
             }
             // The linked library depends on the ABI wrapper, the
-            // link wrapper and the toolkit linker, the merged
+            // link wrapper and the helper linker, the merged
             // config, the process helpers that run clang, the
             // clang resolution, and the stamp helpers.
             Self::Lib => {
@@ -214,7 +214,7 @@ mod tests {
 
     /// Write one stamp input file with `bytes` under `driver`.
     ///
-    /// The relative path may cross into the sibling toolkit crate.
+    /// The relative path may cross into the sibling helper crate.
     fn write_input(driver: &Path, relative: &str, bytes: &[u8]) -> TestResult<()> {
         let path = driver.join(relative);
         if let Some(parent) = path.parent() {

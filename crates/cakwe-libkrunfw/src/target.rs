@@ -112,7 +112,7 @@ impl Target {
         }
     }
 
-    /// Return the equivalent clang toolkit target.
+    /// Return the equivalent `cakwe-clang` target.
     #[must_use]
     pub fn clang_target(self) -> cakwe_clang::Target {
         match self {

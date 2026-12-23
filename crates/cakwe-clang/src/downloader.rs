@@ -1,4 +1,4 @@
-//! Source downloads for the clang toolkit.
+//! Source downloads for the cakwe-clang helper.
 //!
 //! The downloader builder holds the download timing values.
 //! The builder defaults the connect timeout to 30 seconds.
@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn ensure_tarball_accepts_a_matching_cache() -> TestResult<()> {
-        let dir = std::env::temp_dir().join(format!("clang-rs-download-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cakwe-clang-download-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("tarballs"))?;
         let tarball = dir.join("tarballs/payload.tar.gz");
         std::fs::write(&tarball, b"fake tarball")?;
@@ -640,8 +640,10 @@ mod tests {
 
     #[test]
     fn ensure_tarball_rejects_a_checksum_mismatch_download() -> TestResult<()> {
-        let dir =
-            std::env::temp_dir().join(format!("clang-rs-download-mismatch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "cakwe-clang-download-mismatch-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir)?;
         let fixture: PathBuf = dir.join("fixture.tar.gz");
         std::fs::write(&fixture, b"fixture bytes")?;
@@ -671,7 +673,7 @@ mod tests {
     #[test]
     fn ensure_tarball_rejects_a_wrong_download() -> TestResult<()> {
         let dir =
-            std::env::temp_dir().join(format!("clang-rs-download-wrong-{}", std::process::id()));
+            std::env::temp_dir().join(format!("cakwe-clang-download-wrong-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let tarball: PathBuf = dir.join("payload.tar.gz");
         // A request against an invalid url fails before any checksum.
