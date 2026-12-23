@@ -88,12 +88,120 @@ mod source_version;
 use agent_build::{
     AgentArch, AgentSource, AgentSourceError, detach_workspace_manifest, select_agent_source,
 };
-use cakwe_versions::{Versions, read_kernel_version, read_versions_file};
+use cakwe_versions::{Versions, read_versions_file};
 
 /// The URL prefix for the Debian qemu-user-static packages.
 const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
 /// The URL prefix for the gvproxy release binaries.
 const GVPROXY_URL_PREFIX: &str = "https://github.com/containers/gvisor-tap-vsock/releases/download";
+
+/// The pinned payload values that this build script uses.
+struct Pins {
+    /// The libkrunfw reference value.
+    libkrunfw_ref: String,
+    /// The libkrunfw commit value.
+    libkrunfw_commit: String,
+    /// The libkrunfw license value.
+    libkrunfw_license: String,
+    /// The guest kernel archive SHA-256 value.
+    kernel_sha256: String,
+    /// The guest kernel license value.
+    kernel_license: String,
+    /// The qemu-user version value.
+    qemu_version: String,
+    /// The qemu-user amd64 package SHA-256 value.
+    qemu_amd64_sha256: String,
+    /// The qemu-user arm64 package SHA-256 value.
+    qemu_arm64_sha256: String,
+    /// The qemu-user license value.
+    qemu_license: String,
+    /// The gvproxy version value.
+    gvproxy_version: String,
+    /// The gvproxy linux amd64 SHA-256 value.
+    gvproxy_linux_amd64_sha256: String,
+    /// The gvproxy linux arm64 SHA-256 value.
+    gvproxy_linux_arm64_sha256: String,
+    /// The gvproxy darwin SHA-256 value.
+    gvproxy_darwin_sha256: String,
+    /// The gvproxy windows amd64 SHA-256 value.
+    gvproxy_windows_amd64_sha256: String,
+    /// The gvproxy windows arm64 SHA-256 value.
+    gvproxy_windows_arm64_sha256: String,
+    /// The gvproxy license value.
+    gvproxy_license: String,
+}
+
+impl Pins {
+    /// Read the pin file and load the values that this build script uses.
+    ///
+    /// # Errors
+    ///
+    /// The function returns the pin parser error when a required value is
+    /// absent or the file cannot be read.
+    fn load(path: &Path) -> Result<Self, BuildError> {
+        let versions = read_versions_file(path)?;
+        Self::from_versions(&versions)
+    }
+
+    /// Build the typed pins from one parsed pin file.
+    ///
+    /// # Errors
+    ///
+    /// The function returns `MissingVersionValue` when a required value is
+    /// absent.
+    fn from_versions(versions: &Versions) -> Result<Self, BuildError> {
+        Ok(Self {
+            libkrunfw_ref: versions.require("libkrunfw", "ref")?.to_owned(),
+            libkrunfw_commit: versions.require("libkrunfw", "commit")?.to_owned(),
+            libkrunfw_license: versions.require("libkrunfw", "license")?.to_owned(),
+            kernel_sha256: versions.require("kernel", "sha256")?.to_owned(),
+            kernel_license: versions.require("kernel", "license")?.to_owned(),
+            qemu_version: versions.require("qemu", "version")?.to_owned(),
+            qemu_amd64_sha256: versions.require("qemu", "amd64_sha256")?.to_owned(),
+            qemu_arm64_sha256: versions.require("qemu", "arm64_sha256")?.to_owned(),
+            qemu_license: versions.require("qemu", "license")?.to_owned(),
+            gvproxy_version: versions.require("gvproxy", "version")?.to_owned(),
+            gvproxy_linux_amd64_sha256: versions
+                .require("gvproxy", "linux_amd64_sha256")?
+                .to_owned(),
+            gvproxy_linux_arm64_sha256: versions
+                .require("gvproxy", "linux_arm64_sha256")?
+                .to_owned(),
+            gvproxy_darwin_sha256: versions.require("gvproxy", "darwin_sha256")?.to_owned(),
+            gvproxy_windows_amd64_sha256: versions
+                .require("gvproxy", "windows_amd64_sha256")?
+                .to_owned(),
+            gvproxy_windows_arm64_sha256: versions
+                .require("gvproxy", "windows_arm64_sha256")?
+                .to_owned(),
+            gvproxy_license: versions.require("gvproxy", "license")?.to_owned(),
+        })
+    }
+}
+
+/// Read the guest kernel version from the driver output file.
+///
+/// # Errors
+///
+/// The function returns `MissingKernelVersion` when the file is missing or empty.
+fn read_kernel_version(path: &Path) -> Result<String, BuildError> {
+    let text =
+        std::fs::read_to_string(path).map_err(|source| BuildError::MissingKernelVersion {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let version = text.trim().to_owned();
+    if version.is_empty() {
+        return Err(BuildError::MissingKernelVersion {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the kernel version file is empty",
+            ),
+        });
+    }
+    Ok(version)
+}
 
 fn main() {
     if let Err(error) = try_main() {
@@ -131,7 +239,7 @@ fn try_main() -> Result<(), BuildError> {
 
     emit_source_version(&manifest);
 
-    let versions = read_versions_file(&manifest.join("versions.toml"))?;
+    let pins = Pins::load(&manifest.join("versions.toml"))?;
 
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
@@ -151,26 +259,23 @@ fn try_main() -> Result<(), BuildError> {
                     provenance: Provenance::Explicit {
                         detail: format!("sha256 {}", short_sha256(&data)),
                     },
-                    license: versions.libkrunfw_license.clone(),
+                    license: pins.libkrunfw_license.clone(),
                 });
             }
             Source::Build { out, .. } => {
-                let version = versions
+                let version = pins
                     .libkrunfw_ref
                     .strip_prefix('v')
-                    .unwrap_or(&versions.libkrunfw_ref)
+                    .unwrap_or(&pins.libkrunfw_ref)
                     .to_owned();
                 version_infos.push(VersionInfo {
                     kind: EmbeddedKind::Libkrunfw,
                     target: None,
                     provenance: Provenance::Pinned {
-                        detail: Some(format!(
-                            "commit {}",
-                            prefix_text(&versions.libkrunfw_commit, 7)
-                        )),
+                        detail: Some(format!("commit {}", prefix_text(&pins.libkrunfw_commit, 7))),
                         version,
                     },
-                    license: versions.libkrunfw_license.clone(),
+                    license: pins.libkrunfw_license.clone(),
                 });
                 let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
                 version_infos.push(VersionInfo {
@@ -179,11 +284,11 @@ fn try_main() -> Result<(), BuildError> {
                     provenance: Provenance::Pinned {
                         detail: Some(format!(
                             "guest, sha256 {}",
-                            prefix_text(&versions.kernel_sha256, 12)
+                            prefix_text(&pins.kernel_sha256, 12)
                         )),
                         version: kernel_version,
                     },
-                    license: versions.kernel_license.clone(),
+                    license: pins.kernel_license.clone(),
                 });
             }
         }
@@ -192,14 +297,11 @@ fn try_main() -> Result<(), BuildError> {
             libkrunfw_file_name(&target),
             payload::build::Source::Bytes(data),
         )?);
-        if let Some((payload, version_info)) =
-            qemu_payload(&target, &manifest, &out_dir, &versions)?
-        {
+        if let Some((payload, version_info)) = qemu_payload(&target, &manifest, &out_dir, &pins)? {
             payloads.push(payload);
             version_infos.push(version_info);
         }
-        if let Some((payload, version_info)) =
-            gvproxy_payload(&target, &manifest, &out_dir, &versions)?
+        if let Some((payload, version_info)) = gvproxy_payload(&target, &manifest, &out_dir, &pins)?
         {
             payloads.push(payload);
             version_infos.push(version_info);
@@ -453,7 +555,7 @@ fn qemu_payload(
     target: &BuildTarget,
     manifest: &Path,
     out_dir: &Path,
-    versions: &Versions,
+    pins: &Pins,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
     let Some(qemu_target) = target.opposite_arch() else {
         return Ok(None);
@@ -463,10 +565,10 @@ fn qemu_payload(
     let source = match &explicit {
         Some(path) => payload::build::Source::File(path.clone()),
         None => {
-            let package = qemu_package(target, versions);
+            let package = qemu_package(target, pins);
             let deb_name = format!(
                 "qemu-user-static_{}_{}.deb",
-                versions.qemu_version, package.arch
+                pins.qemu_version, package.arch
             );
             let url = format!("{QEMU_URL_PREFIX}/{deb_name}");
             payload::build::Source::Deb {
@@ -488,11 +590,11 @@ fn qemu_payload(
                 detail: format!("sha256 {}", short_sha256(&payload.bytes)),
             },
             None => Provenance::Pinned {
-                version: versions.qemu_version.clone(),
+                version: pins.qemu_version.clone(),
                 detail: None,
             },
         },
-        license: versions.qemu_license.clone(),
+        license: pins.qemu_license.clone(),
     };
     Ok(Some((payload, version_info)))
 }
@@ -508,18 +610,18 @@ struct GvproxyAsset<'a> {
 }
 
 /// Return the gvproxy release binary for `target`, if one exists.
-fn gvproxy_asset<'a>(target: &BuildTarget, versions: &'a Versions) -> Option<GvproxyAsset<'a>> {
+fn gvproxy_asset<'a>(target: &BuildTarget, pins: &'a Pins) -> Option<GvproxyAsset<'a>> {
     let arch = target.arch?;
     if target.os == TargetOs::Windows {
         return Some(match arch {
             Arch::X86_64 => GvproxyAsset {
                 asset: "gvproxy-windows.exe",
-                sha256: &versions.gvproxy_windows_amd64_sha256,
+                sha256: &pins.gvproxy_windows_amd64_sha256,
                 file_name: "gvproxy.exe",
             },
             Arch::Aarch64 => GvproxyAsset {
                 asset: "gvproxy-windows-arm64.exe",
-                sha256: &versions.gvproxy_windows_arm64_sha256,
+                sha256: &pins.gvproxy_windows_arm64_sha256,
                 file_name: "gvproxy.exe",
             },
         });
@@ -527,19 +629,19 @@ fn gvproxy_asset<'a>(target: &BuildTarget, versions: &'a Versions) -> Option<Gvp
     if target.os == TargetOs::Apple {
         return Some(GvproxyAsset {
             asset: "gvproxy-darwin",
-            sha256: &versions.gvproxy_darwin_sha256,
+            sha256: &pins.gvproxy_darwin_sha256,
             file_name: "gvproxy",
         });
     }
     Some(match arch {
         Arch::X86_64 => GvproxyAsset {
             asset: "gvproxy-linux-amd64",
-            sha256: &versions.gvproxy_linux_amd64_sha256,
+            sha256: &pins.gvproxy_linux_amd64_sha256,
             file_name: "gvproxy",
         },
         Arch::Aarch64 => GvproxyAsset {
             asset: "gvproxy-linux-arm64",
-            sha256: &versions.gvproxy_linux_arm64_sha256,
+            sha256: &pins.gvproxy_linux_arm64_sha256,
             file_name: "gvproxy",
         },
     })
@@ -559,9 +661,9 @@ fn gvproxy_payload(
     target: &BuildTarget,
     manifest: &Path,
     out_dir: &Path,
-    versions: &Versions,
+    pins: &Pins,
 ) -> Result<Option<(payload::build::BuildPayload, VersionInfo)>, BuildError> {
-    let Some(asset) = gvproxy_asset(target, versions) else {
+    let Some(asset) = gvproxy_asset(target, pins) else {
         return Ok(None);
     };
     let explicit = env::var_os("CAKWE_GVPROXY_BIN").map(PathBuf::from);
@@ -570,7 +672,7 @@ fn gvproxy_payload(
         None => {
             let url = format!(
                 "{GVPROXY_URL_PREFIX}/v{}/{}",
-                versions.gvproxy_version, asset.asset
+                pins.gvproxy_version, asset.asset
             );
             payload::build::Source::Download {
                 url,
@@ -590,11 +692,11 @@ fn gvproxy_payload(
                 detail: format!("sha256 {}", short_sha256(&payload.bytes)),
             },
             None => Provenance::Pinned {
-                version: versions.gvproxy_version.clone(),
+                version: pins.gvproxy_version.clone(),
                 detail: Some(asset.asset.to_owned()),
             },
         },
-        license: versions.gvproxy_license.clone(),
+        license: pins.gvproxy_license.clone(),
     };
     Ok(Some((payload, version_info)))
 }
@@ -1180,16 +1282,16 @@ struct QemuPackage<'a> {
 }
 
 /// Return the Debian package for the build target.
-fn qemu_package<'a>(target: &BuildTarget, versions: &'a Versions) -> QemuPackage<'a> {
+fn qemu_package<'a>(target: &BuildTarget, pins: &'a Pins) -> QemuPackage<'a> {
     if target.arch == Some(Arch::X86_64) {
         QemuPackage {
             arch: "amd64",
-            sha256: &versions.qemu_amd64_sha256,
+            sha256: &pins.qemu_amd64_sha256,
         }
     } else {
         QemuPackage {
             arch: "arm64",
-            sha256: &versions.qemu_arm64_sha256,
+            sha256: &pins.qemu_arm64_sha256,
         }
     }
 }
@@ -1796,9 +1898,6 @@ impl From<cakwe_versions::VersionsError> for BuildError {
             cakwe_versions::VersionsError::Read { path, source } => {
                 Self::ReadArtifact { path, source }
             }
-            cakwe_versions::VersionsError::MissingKernelVersion { path, source } => {
-                Self::MissingKernelVersion { path, source }
-            }
             _ => Self::UnknownVersionsError,
         }
     }
@@ -1957,9 +2056,12 @@ impl fmt::Display for BuildError {
                 "the shared pin parser returned an unknown error. \
                  Update `cakwe` and `cakwe-versions` together.",
             ),
-            Self::MissingKernelVersion { path, source } => {
-                cakwe_versions::write_missing_kernel_message(formatter, path, source)
-            }
+            Self::MissingKernelVersion { path, source } => write!(
+                formatter,
+                "the libkrunfw source build did not write `{}`: {source}. \
+                 Run the Rust driver build again.",
+                path.display()
+            ),
         }
     }
 }

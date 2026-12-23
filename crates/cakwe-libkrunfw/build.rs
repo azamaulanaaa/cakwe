@@ -185,17 +185,17 @@ fn run() -> Result<(), BuildError> {
     ensure_checkout(
         &libkrunfw_dir,
         LIBKRUNFW_URL,
-        &config.versions.libkrunfw_ref,
-        &config.versions.libkrunfw_commit,
+        &config.pins.libkrunfw_ref,
+        &config.pins.libkrunfw_commit,
         &kbuild_env,
     )?;
 
     let tarball = src_dir.join(KERNEL_TARBALL);
     let kernel_url = format!(
         "https://github.com/libkrun/linux/archive/{}.tar.gz",
-        config.versions.kernel_commit
+        config.pins.kernel_commit
     );
-    downloader.ensure_tarball(&tarball, &kernel_url, &config.versions.kernel_sha256)?;
+    downloader.ensure_tarball(&tarball, &kernel_url, &config.pins.kernel_sha256)?;
 
     let kernel_dir = src_dir.join(KERNEL_DIR);
     if path_exists(&kernel_dir) {
@@ -218,7 +218,7 @@ fn run() -> Result<(), BuildError> {
         ],
         &env_refs,
     )?;
-    let archive_dir = src_dir.join(format!("linux-{}", config.versions.kernel_commit));
+    let archive_dir = src_dir.join(format!("linux-{}", config.pins.kernel_commit));
     if archive_dir != kernel_dir {
         std::fs::rename(&archive_dir, &kernel_dir).map_err(|source| FsError::WriteFile {
             path: kernel_dir.clone(),

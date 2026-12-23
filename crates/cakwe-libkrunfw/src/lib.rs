@@ -21,7 +21,7 @@
 //! Module layout:
 //!
 //! - `target` holds the libkrunfw target tags.
-//! - `config` holds the merged target config and the shared pins.
+//! - `config` holds the merged target config and the typed pins.
 //! - `bundle` holds the kernel bundle builder and the bundle stage.
 //! - `abi_link` holds the libkrunfw link wrapper over the `cakwe-clang` linker.
 //! - `builder` holds the build orchestration.
@@ -62,7 +62,7 @@ pub use bundle::{
 pub use cakwe_clang::MAX_DOWNLOAD_BYTES as MAX_BUNDLE_INPUT_BYTES;
 pub use cakwe_clang::fsutil::{FsError, read_file_limited, sha256_hex};
 pub use cli::Args;
-pub use config::{Config, ConfigError, Status, Versions};
+pub use config::{Config, ConfigError, Pins, Status};
 pub use error::DriverError;
 pub use kernel::KernelError;
 pub use target::Target;
@@ -121,7 +121,7 @@ pub fn driver_dir() -> PathBuf {
 
 /// Run the driver with parsed command line options.
 ///
-/// The function loads the merged target config and the shared pins.
+/// The function loads the merged target config and the pins.
 /// The function prints the target status warning.
 /// The function stops after the spec print when `--print-spec` is set.
 /// The function installs a named prebuilt library and stops.

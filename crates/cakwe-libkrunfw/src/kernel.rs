@@ -154,13 +154,10 @@ impl<'a> KernelBuilder<'a> {
         let tarball = self.paths.src.join(KERNEL_TARBALL);
         let kernel_url = format!(
             "https://github.com/libkrun/linux/archive/{}.tar.gz",
-            self.config.versions.kernel_commit
+            self.config.pins.kernel_commit
         );
-        self.downloader.ensure_tarball(
-            &tarball,
-            &kernel_url,
-            &self.config.versions.kernel_sha256,
-        )?;
+        self.downloader
+            .ensure_tarball(&tarball, &kernel_url, &self.config.pins.kernel_sha256)?;
 
         let kernel_dir = self.paths.src.join(KERNEL_DIR);
         self.prepare_kernel_tree()?;
@@ -256,7 +253,7 @@ impl<'a> KernelBuilder<'a> {
         let archive_dir = self
             .paths
             .src
-            .join(format!("linux-{}", self.config.versions.kernel_commit));
+            .join(format!("linux-{}", self.config.pins.kernel_commit));
         if archive_dir != kernel_dir {
             std::fs::rename(&archive_dir, &kernel_dir).map_err(|source| FsError::WriteFile {
                 path: kernel_dir.clone(),

@@ -8,7 +8,7 @@
 use crate::abi_link::{lib_stamp_parts, link_libkrunfw};
 use crate::bundle::BundlerBuilder;
 use crate::cli::{CliError, print_built_library, print_cached_kernel, print_cached_library};
-use crate::config::{Config, KernelConfig, Versions};
+use crate::config::{Config, KernelConfig, Pins};
 use crate::error::DriverError;
 use crate::fsutil::{Stage, stage_stamp};
 use crate::kernel::KernelBuilder;
@@ -224,8 +224,8 @@ impl Driver {
         self.downloader.ensure_git_checkout(
             &self.paths.src,
             "https://github.com/containers/libkrunfw",
-            &self.config.versions.libkrunfw_ref,
-            &self.config.versions.libkrunfw_commit,
+            &self.config.pins.libkrunfw_ref,
+            &self.config.pins.libkrunfw_commit,
             kind,
         )?;
 
@@ -248,7 +248,7 @@ impl Driver {
             Stage::Kernel,
             &kernel_stamp_parts(
                 &config_hash,
-                &self.config.versions,
+                &self.config.pins,
                 self.target,
                 &self.config.kernel,
                 self.clang.version(),
@@ -351,7 +351,7 @@ impl Driver {
 /// No part holds the bundle, link, or expected section.
 fn kernel_stamp_parts(
     config_hash: &str,
-    versions: &Versions,
+    pins: &Pins,
     target: Target,
     kernel: &KernelConfig,
     clang_version: &str,
@@ -359,9 +359,9 @@ fn kernel_stamp_parts(
 ) -> Result<Vec<String>, DriverError> {
     Ok(vec![
         config_hash.to_owned(),
-        versions.kernel_sha256.clone(),
-        versions.kernel_commit.clone(),
-        versions.libkrunfw_commit.clone(),
+        pins.kernel_sha256.clone(),
+        pins.kernel_commit.clone(),
+        pins.libkrunfw_commit.clone(),
         target.name().to_owned(),
         String::from_utf8_lossy(&kernel.canonical_bytes()?).into_owned(),
         clang_version.to_owned(),
@@ -469,7 +469,7 @@ mod tests {
     use crate::abi_link::lib_stamp_parts;
     use crate::bundle::{BundlerBuilder, bundle_stamp_parts};
     use crate::cli::CliError;
-    use crate::config::{Config, Versions, load_config};
+    use crate::config::{Config, Pins, load_config};
     use crate::error::DriverError;
     use crate::target::Target;
     use cakwe_clang::fsutil::write_stamp_atomic;
@@ -486,12 +486,13 @@ mod tests {
         }
     }
 
-    fn test_versions() -> Versions {
-        let mut versions = Versions::default();
-        versions.kernel_sha256 = "kernel-sha".to_owned();
-        versions.kernel_commit = "kernel-commit".to_owned();
-        versions.libkrunfw_commit = "libkrunfw-commit".to_owned();
-        versions
+    fn test_pins() -> Pins {
+        Pins {
+            kernel_sha256: "kernel-sha".to_owned(),
+            kernel_commit: "kernel-commit".to_owned(),
+            libkrunfw_commit: "libkrunfw-commit".to_owned(),
+            ..Pins::default()
+        }
     }
 
     fn linux_config() -> TestResult<Config> {
@@ -506,7 +507,7 @@ mod tests {
     fn kernel_parts(config: &Config) -> Result<Vec<String>, DriverError> {
         kernel_stamp_parts(
             "config-hash",
-            &test_versions(),
+            &test_pins(),
             Target::X86_64_Linux,
             &config.kernel,
             "19.1.7",

@@ -42,8 +42,8 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/main.rs` | Binary entry point. Prints one diagnostic line per known error. |
 | `src/lib.rs` | Orchestration. Parses options and calls the builder. |
 | `src/target.rs` | Target tags and config file stems. |
-| `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the shared pins from `versions.toml`. |
-| `versions.toml` | Packaged pins for default builds. |
+| `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the pins from `versions.toml`. |
+| `versions.toml` | Packaged pins for default builds. It holds only the `[libkrunfw]` and `[kernel]` sections this crate uses. |
 | `build.rs` | Optional embedded kernel build when the `embedded-kernel` feature is enabled. |
 | `src/embedded.rs` | Embedded kernel payload type and extraction API behind the `embedded-kernel` feature. |
 | `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
@@ -128,7 +128,12 @@ One TOML file per target lives in `config/`.
 The files are `linux-x86_64.toml`, `linux-aarch64.toml`,
 `windows-x86_64.toml`, `windows-aarch64.toml`, and `macos-aarch64.toml`.
 The driver parses the file for the requested target at runtime.
-The merged loader also reads the shared pins in the resolved pin file.
+The merged loader also reads the pins in the resolved pin file.
+The `cakwe-versions` crate is a generic section and key pin parser.
+It stores every section and every key and requires none of them.
+`cakwe-libkrunfw` requires only its own `[libkrunfw]` and `[kernel]` pins.
+The packaged `versions.toml` has only those two sections.
+`cakwe-libkrunfw` ignores each unrelated section and key in a pin file.
 The driver reads `CAKWE_LIBKRUNFW_VERSIONS` or the packaged `versions.toml`
 when the build script resolves the pins. One `Config` value holds both
 inputs.

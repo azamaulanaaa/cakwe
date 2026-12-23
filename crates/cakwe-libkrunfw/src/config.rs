@@ -5,7 +5,7 @@
 //! The loader reads one file for the requested target.
 //! The file holds the driver, kernel, bundle, and link settings.
 //! The loader also reads the shared pin file at the given pin path.
-//! The pin values land in [`Config::versions`].
+//! The pin values land in [`Config::pins`].
 //! The clang, linker, bundler, and downloader modules read no config.
 //! The stitch code passes plain values from this config to each module.
 //!
@@ -16,16 +16,17 @@
 //! The library stage also hashes the earlier stage stamps.
 //! A kernel change cascades into the bundle output and the library.
 //!
-//! The pin file has one shared parser.
+//! The pin file has one generic parser.
 //! The parser lives in the `cakwe-versions` crate.
 //! The root build script, the root binary tests, and this module
 //! use that crate. The defect texts live there only.
+//! This module requires only the `[libkrunfw]` and `[kernel]` pins it uses.
 
 use crate::bundle_format::BundleFormat;
 use crate::kernel_config::{Change, SymbolState};
 use crate::target::Target;
 use cakwe_clang::fsutil::{FsError, read_file_limited};
-use cakwe_versions::VersionsError;
+use cakwe_versions::{Versions, VersionsError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -305,6 +306,65 @@ pub struct ExpectedConfig {
     pub lld_version: Option<String>,
 }
 
+/// The pins that this crate reads from the pin file.
+///
+/// The type holds only the `[libkrunfw]` and `[kernel]` values this crate uses.
+/// The generic parser keeps every other section and key for other consumers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Pins {
+    /// The libkrunfw reference value.
+    pub libkrunfw_ref: String,
+    /// The libkrunfw commit value.
+    pub libkrunfw_commit: String,
+    /// The libkrunfw license value.
+    pub libkrunfw_license: String,
+    /// The guest kernel commit value.
+    pub kernel_commit: String,
+    /// The guest kernel archive SHA-256 value.
+    pub kernel_sha256: String,
+    /// The guest kernel license value.
+    pub kernel_license: String,
+}
+
+impl Pins {
+    /// Build the typed pins from one parsed pin file.
+    ///
+    /// The function requires the six pin values this crate uses.
+    ///
+    /// # Errors
+    ///
+    /// The function returns `MissingVersionValue` when a required value is
+    /// absent.
+    fn from_versions(versions: &Versions, path: &Path) -> Result<Self, ConfigError> {
+        Ok(Self {
+            libkrunfw_ref: require_pin(versions, path, "libkrunfw", "ref")?,
+            libkrunfw_commit: require_pin(versions, path, "libkrunfw", "commit")?,
+            libkrunfw_license: require_pin(versions, path, "libkrunfw", "license")?,
+            kernel_commit: require_pin(versions, path, "kernel", "commit")?,
+            kernel_sha256: require_pin(versions, path, "kernel", "sha256")?,
+            kernel_license: require_pin(versions, path, "kernel", "license")?,
+        })
+    }
+}
+
+/// Return one required pin value from the parsed pin file.
+///
+/// # Errors
+///
+/// The function returns the mapped pin error when the value is absent.
+fn require_pin(
+    versions: &Versions,
+    path: &Path,
+    section: &str,
+    key: &str,
+) -> Result<String, ConfigError> {
+    versions
+        .require(section, key)
+        .map(str::to_owned)
+        .map_err(|error| pin_error(error, path))
+}
+
 /// The parsed config snapshot of one target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -333,13 +393,13 @@ pub struct Config {
     /// The section is excluded from the whole-snapshot canonical bytes.
     #[serde(default, skip_serializing)]
     pub expected: ExpectedConfig,
-    /// The shared pins from the root pin file.
+    /// The pinned values from the pin file.
     ///
     /// The merged loader fills this field after the target parse.
     /// The field stays out of the target file text.
     /// The kernel stamp hashes the kernel pins by name.
     #[serde(skip)]
-    pub versions: Versions,
+    pub pins: Pins,
 }
 
 impl Config {
@@ -478,7 +538,7 @@ fn validate_plain_file_name(value: &str, path: &Path) -> Result<(), ConfigError>
 ///
 /// The function reads the target file under `driver`.
 /// The function reads the pin file at `versions_path`.
-/// The function stores the pins in the config versions field.
+/// The function stores the pins in the config pins field.
 ///
 /// # Errors
 ///
@@ -490,37 +550,42 @@ pub fn load_config(
     target: Target,
 ) -> Result<Config, ConfigError> {
     let mut config = read_config(&config_path(driver, target))?;
-    config.versions = read_versions_file(versions_path)?;
+    config.pins = read_versions_file(versions_path)?;
     Ok(config)
 }
 
-pub use cakwe_versions::{Versions, parse_versions_text};
-
-/// Read and parse the shared pin file at `path` with the size limit.
+/// Read and parse the pin file at `path` with the size limit.
+///
+/// The function requires only the pins this crate uses.
 ///
 /// # Errors
 ///
 /// The function returns `Fs` when the read fails or the file is not UTF-8.
 /// The function returns `InvalidVersionLine` for a line outside the subset.
-/// The function returns `MissingVersionValue` for an empty required value.
-pub fn read_versions_file(path: &Path) -> Result<Versions, ConfigError> {
+/// The function returns `MissingVersionValue` for an empty or absent
+/// required value.
+pub fn read_versions_file(path: &Path) -> Result<Pins, ConfigError> {
     let data = read_file_limited(path, MAX_VERSIONS_BYTES)?;
     let text = String::from_utf8(data).map_err(|source| FsError::ReadFile {
         path: path.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
     })?;
-    parse_versions_text(&text).map_err(|error| match error {
+    let versions =
+        cakwe_versions::parse_versions_text(&text).map_err(|error| pin_error(error, path))?;
+    Pins::from_versions(&versions, path)
+}
+
+/// Map one pin parser error to a config error.
+fn pin_error(error: VersionsError, path: &Path) -> ConfigError {
+    match error {
         VersionsError::InvalidVersionLine { line } => ConfigError::InvalidVersionLine { line },
         VersionsError::MissingVersionValue { name } => ConfigError::MissingVersionValue { name },
         VersionsError::Read { path, source } => ConfigError::Fs(FsError::ReadFile { path, source }),
-        VersionsError::MissingKernelVersion { path, source } => {
-            ConfigError::Fs(FsError::ReadFile { path, source })
-        }
         _ => ConfigError::InvalidConfig {
             path: path.to_path_buf(),
             detail: "unknown shared pin error".to_owned(),
         },
-    })
+    }
 }
 
 /// Build one invalid-config error for `path` and `source`.
@@ -534,13 +599,12 @@ fn invalid(path: &Path, source: &str) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, ConfigError, Status, load_config, parse_config, parse_versions_text, read_config,
-        read_versions_file,
+        Config, ConfigError, Status, load_config, parse_config, read_config, read_versions_file,
     };
     use crate::bundle_format::BundleFormat;
     use crate::target::Target;
     use cakwe_clang::fsutil::FsError;
-    use cakwe_versions::VersionsError;
+    use cakwe_versions::{VersionsError, parse_versions_text};
     use std::path::{Path, PathBuf};
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -551,6 +615,18 @@ mod tests {
 
     fn versions_path() -> PathBuf {
         driver_dir().join("tests/data/versions.toml")
+    }
+
+    fn temp_pin_file(label: &str, text: &str) -> TestResult<PathBuf> {
+        let dir = std::env::temp_dir().join(format!(
+            "cakwe-libkrunfw-driver-pins-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("versions.toml");
+        std::fs::write(&path, text)?;
+        Ok(path)
     }
 
     fn load(target: Target) -> TestResult<Config> {
@@ -935,10 +1011,10 @@ mod tests {
     #[test]
     fn merged_config_carries_the_workspace_pins() -> TestResult<()> {
         let config = load(Target::X86_64_Linux)?;
-        assert_eq!(config.versions.libkrunfw_ref, "v6.0.0");
-        assert_eq!(config.versions.kernel_sha256.len(), 64);
-        assert!(!config.versions.kernel_commit.is_empty());
-        assert_eq!(config.versions.kernel_license, "GPL-2.0-only");
+        assert_eq!(config.pins.libkrunfw_ref, "v6.0.0");
+        assert_eq!(config.pins.kernel_sha256.len(), 64);
+        assert!(!config.pins.kernel_commit.is_empty());
+        assert_eq!(config.pins.kernel_license, "GPL-2.0-only");
         Ok(())
     }
 
@@ -965,35 +1041,76 @@ windows_arm64_sha256 = "cda8091bc4698510af3b094eb9c88bec100f2018b326140e2efab31d
 license = "Apache-2.0"
 "#;
 
+    const MINIMAL_PINS: &str = r#"[libkrunfw]
+ref = "v6.0.0"
+commit = "0197bbc420fdeed30831065ee83bc7450e23db03"
+license = "LGPL-2.1-only"
+[kernel]
+commit = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
+sha256 = "3d87857ee9cb95bd621ee4a9f67486ecbf9eb13531cbf3ce1666bc56b420e74a"
+license = "GPL-2.0-only"
+"#;
+
     #[test]
     fn parse_versions_text_accepts_a_valid_file() -> TestResult<()> {
         let versions = parse_versions_text(VALID_PINS)?;
-        assert_eq!(versions.libkrunfw_ref, "v6.0.0");
+        assert_eq!(versions.get("libkrunfw", "ref"), Some("v6.0.0"));
         assert_eq!(
-            versions.libkrunfw_commit,
+            versions.require("libkrunfw", "commit")?,
             "0197bbc420fdeed30831065ee83bc7450e23db03"
         );
         assert_eq!(
-            versions.kernel_commit,
-            "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
+            versions.get("kernel", "commit"),
+            Some("7da3f420c2531f5e6ef2d81e4a9ba65112c2feea")
         );
-        assert_eq!(versions.qemu_license, "GPL-2.0 family");
-        assert_eq!(versions.gvproxy_version, "0.9.1");
+        assert_eq!(versions.get("qemu", "license"), Some("GPL-2.0 family"));
+        assert_eq!(versions.get("gvproxy", "version"), Some("0.9.1"));
         Ok(())
     }
 
     #[test]
-    fn parse_versions_text_rejects_a_missing_key() {
-        let result = parse_versions_text("[libkrunfw]\nref = \"v6.0.0\"\n");
+    fn read_versions_file_rejects_a_missing_required_key() -> TestResult<()> {
+        let path = temp_pin_file("missing-commit", "[libkrunfw]\nref = \"v6.0.0\"\n")?;
+        let result = read_versions_file(&path);
         assert!(result.is_err(), "a missing key must fail");
         if let Err(error) = result {
-            assert!(matches!(error, VersionsError::MissingVersionValue { .. }));
+            assert!(matches!(error, ConfigError::MissingVersionValue { .. }));
             assert_eq!(
                 error.to_string(),
                 "`versions.toml` has no `libkrunfw.commit` value. \
                  Add the `libkrunfw.commit` value to the file."
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn read_versions_file_accepts_a_minimal_pin_file() -> TestResult<()> {
+        let path = temp_pin_file("minimal", MINIMAL_PINS)?;
+        let pins = read_versions_file(&path)?;
+        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
+        assert_eq!(
+            pins.libkrunfw_commit,
+            "0197bbc420fdeed30831065ee83bc7450e23db03"
+        );
+        assert_eq!(pins.libkrunfw_license, "LGPL-2.1-only");
+        assert_eq!(
+            pins.kernel_commit,
+            "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
+        );
+        assert_eq!(pins.kernel_sha256.len(), 64);
+        assert_eq!(pins.kernel_license, "GPL-2.0-only");
+        Ok(())
+    }
+
+    #[test]
+    fn read_versions_file_ignores_unrelated_sections_and_keys() -> TestResult<()> {
+        let text = format!("{VALID_PINS}[unknown]\nfoo = \"bar\"\n");
+        let path = temp_pin_file("extra", &text)?;
+        let pins = read_versions_file(&path)?;
+        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
+        assert_eq!(pins.kernel_license, "GPL-2.0-only");
+        Ok(())
     }
 
     #[test]
@@ -1011,18 +1128,18 @@ license = "Apache-2.0"
     }
 
     #[test]
-    fn parse_versions_text_ignores_an_unknown_section() -> TestResult<()> {
+    fn parse_versions_text_stores_an_unknown_section() -> TestResult<()> {
         let text = format!("{VALID_PINS}[unknown]\nfoo = \"bar\"\n");
         let versions = parse_versions_text(&text)?;
-        assert_eq!(versions.libkrunfw_ref, "v6.0.0");
+        assert_eq!(versions.get("unknown", "foo"), Some("bar"));
         Ok(())
     }
 
     #[test]
-    fn parse_versions_text_ignores_an_unknown_key() -> TestResult<()> {
+    fn parse_versions_text_stores_an_unknown_key() -> TestResult<()> {
         let text = VALID_PINS.replace("ref = \"v6.0.0\"", "ref = \"v6.0.0\"\nextra = \"x\"");
         let versions = parse_versions_text(&text)?;
-        assert_eq!(versions.libkrunfw_ref, "v6.0.0");
+        assert_eq!(versions.get("libkrunfw", "extra"), Some("x"));
         Ok(())
     }
 
@@ -1030,7 +1147,7 @@ license = "Apache-2.0"
     fn parse_versions_text_keeps_the_last_duplicate_value() -> TestResult<()> {
         let text = VALID_PINS.replace("ref = \"v6.0.0\"", "ref = \"v1.0.0\"\nref = \"v6.0.0\"");
         let versions = parse_versions_text(&text)?;
-        assert_eq!(versions.libkrunfw_ref, "v6.0.0");
+        assert_eq!(versions.get("libkrunfw", "ref"), Some("v6.0.0"));
         Ok(())
     }
 
@@ -1048,24 +1165,18 @@ license = "Apache-2.0"
 
     #[test]
     fn read_versions_file_reads_a_valid_file() -> TestResult<()> {
-        let dir = std::env::temp_dir().join(format!(
-            "cakwe-libkrunfw-driver-pins-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
-        let path: PathBuf = dir.join("versions.toml");
-        std::fs::write(&path, VALID_PINS)?;
-        let versions = read_versions_file(&path)?;
-        assert_eq!(versions.libkrunfw_ref, "v6.0.0");
+        let path = temp_pin_file("valid", VALID_PINS)?;
+        let pins = read_versions_file(&path)?;
+        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
         Ok(())
     }
 
     #[test]
     fn packaged_versions_file_reads_the_pins() -> TestResult<()> {
         let path = driver_dir().join("versions.toml");
-        let versions = read_versions_file(&path)?;
-        assert_eq!(versions.libkrunfw_ref, "v6.0.0");
-        assert!(!versions.kernel_sha256.is_empty());
+        let pins = read_versions_file(&path)?;
+        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
+        assert!(!pins.kernel_sha256.is_empty());
         Ok(())
     }
 
