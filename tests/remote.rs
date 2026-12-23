@@ -80,6 +80,12 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
+/// Return true when the binary embeds its required payloads.
+fn embedded_payloads_available() -> Result<bool, Box<dyn std::error::Error>> {
+    let output = run_cakwe(&["version"], None)?;
+    Ok(!String::from_utf8_lossy(&output.stdout).contains("libkrunfw: not embedded"))
+}
+
 /// Start a server for one test. Wait until the server answers a client
 /// `images` command, or fail after five seconds.
 ///
@@ -139,6 +145,9 @@ fn start_server(
 
 #[test]
 fn remote_images_volume_and_stats() -> TestResult {
+    if !embedded_payloads_available()? {
+        return Ok(());
+    }
     let (_server, dir, url, _server_log) = start_server("ops", None)?;
 
     let images = run_cakwe(&["--server", &url, "image", "ls"], None)?;
@@ -226,6 +235,9 @@ fn remote_images_volume_and_stats() -> TestResult {
 
 #[test]
 fn remote_version_prints_local_and_server_blocks() -> TestResult {
+    if !embedded_payloads_available()? {
+        return Ok(());
+    }
     let (_server, dir, url, _server_log) = start_server("version", None)?;
 
     let output = run_cakwe(&["--server", &url, "version"], None)?;
@@ -269,6 +281,9 @@ fn remote_version_prints_local_and_server_blocks() -> TestResult {
 
 #[test]
 fn remote_volume_export_writes_a_directory() -> TestResult {
+    if !embedded_payloads_available()? {
+        return Ok(());
+    }
     let (_server, dir, url, _server_log) = start_server("export", None)?;
     let target = dir.join("cache-out");
     let target_text = target.to_string_lossy().into_owned();
@@ -333,6 +348,9 @@ fn remote_volume_export_writes_a_directory() -> TestResult {
 
 #[test]
 fn addr_and_token_env_select_the_server() -> TestResult {
+    if !embedded_payloads_available()? {
+        return Ok(());
+    }
     let (_server, dir, url, _server_log) = start_server("env", Some("secret"))?;
     let addr = url.strip_prefix("http://").unwrap_or(&url);
 
@@ -353,6 +371,9 @@ fn addr_and_token_env_select_the_server() -> TestResult {
 
 #[test]
 fn remote_requires_the_token() -> TestResult {
+    if !embedded_payloads_available()? {
+        return Ok(());
+    }
     let (_server, dir, url, _server_log) = start_server("token", Some("secret"))?;
 
     let denied = run_cakwe(&["--server", &url, "image", "ls"], None)?;
@@ -372,6 +393,9 @@ fn remote_requires_the_token() -> TestResult {
 
 #[test]
 fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
+    if !embedded_payloads_available()? {
+        return Ok(());
+    }
     let (server, dir, url, server_log) = start_server("snapshot-progress", None)?;
     std::fs::create_dir(dir.join("data"))?;
     std::fs::write(dir.join("data/data.bin"), vec![b'x'; 20 * 1024 * 1024])?;

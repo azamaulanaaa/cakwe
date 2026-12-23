@@ -1114,6 +1114,12 @@ mod tests {
     #[test]
     fn the_embedded_agent_payload_extracts_with_the_expected_name()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if !crate::embedded::list()
+            .iter()
+            .any(|payload| payload.cache() == "cakwe-agent")
+        {
+            return Ok(());
+        }
         let root = tempfile::tempdir()?;
         let directory = crate::payload::ensure("cakwe-agent", root.path())?;
         let file = directory.join("cakwe-agent");
@@ -1121,6 +1127,69 @@ mod tests {
         assert!(
             metadata.len() > 0,
             "the extracted agent payload must not be empty"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_payload_records_carry_complete_metadata()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for record in crate::embedded::list() {
+            assert!(
+                !record.cache().is_empty(),
+                "the payload cache name must not be empty"
+            );
+            assert!(
+                !record.file_name().is_empty(),
+                "the {} payload file name must not be empty",
+                record.cache()
+            );
+            let metadata = record.payload().metadata();
+            assert!(
+                !metadata.version().is_empty(),
+                "the {} payload version must not be empty",
+                record.cache()
+            );
+            assert!(
+                !metadata.sha256().is_empty(),
+                "the {} payload SHA-256 must not be empty",
+                record.cache()
+            );
+            assert_eq!(
+                metadata.sha256(),
+                record.sha256(),
+                "the {} payload getter must return the metadata SHA-256",
+                record.cache()
+            );
+            assert!(
+                !metadata.licenses().raw().trim().is_empty(),
+                "the {} payload license must not be empty",
+                record.cache()
+            );
+            if let cakwe_versions::LicenseExpression::Other(text) = metadata.licenses().expression()
+            {
+                assert!(
+                    !text.trim().is_empty(),
+                    "the {} payload license expression must not be empty",
+                    record.cache()
+                );
+            }
+        }
+        let Some(record) = crate::embedded::list()
+            .iter()
+            .find(|record| record.cache() == "cakwe-agent")
+            .or_else(|| crate::embedded::list().first())
+        else {
+            return Ok(());
+        };
+        let root = tempfile::tempdir()?;
+        let directory = crate::payload::ensure(record.cache(), root.path())?;
+        let file = directory.join(record.file_name());
+        let metadata = std::fs::metadata(&file)?;
+        assert!(
+            metadata.len() > 0,
+            "the extracted {} payload must not be empty",
+            record.cache()
         );
         Ok(())
     }

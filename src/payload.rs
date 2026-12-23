@@ -1,11 +1,14 @@
 //! Payload helpers shared by the build script and the CLI.
 //!
 //! The build side resolves bytes from an explicit file, a direct download, or
-//! a file inside a Debian package. The build side compresses each payload with
-//! zstd at level 19. The runtime side decompresses embedded bytes to a
-//! predefined directory under the cache directory. The runtime side hashes
-//! each extracted file against the embedded SHA-256 before use. The build
-//! side uses a builder.
+//! a file inside a Debian package. The build side compresses each payload
+//! with zstd at level 19. Every embedded payload uses the `cakwe-versions`
+//! embedded prebuild container, which pairs version, SHA-256, and license
+//! metadata with zstd-compressed bytes. The runtime side extracts each
+//! payload into a versioned cache directory and preserves the cache layout,
+//! quarantine, permission, and version-pruning behavior. The runtime side
+//! hashes each extracted file against the embedded SHA-256 before use. The
+//! build side uses a builder.
 #![allow(unexpected_cfgs)]
 
 /// Build-time payload support.
@@ -559,9 +562,6 @@ mod runtime {
     /// The grace period before an old version directory is deleted.
     const VERSION_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-    /// The buffer size for one payload copy, in bytes.
-    const COPY_BUFFER_SIZE: usize = 64 * 1024;
-
     /// The hash prefix length in the mismatch warning.
     const HASH_PREFIX_LEN: usize = 12;
 
@@ -579,7 +579,7 @@ mod runtime {
     fn record(cache: &str) -> Option<&'static crate::embedded::EmbeddedPayload> {
         crate::embedded::list()
             .iter()
-            .find(|embedded| embedded.cache == cache)
+            .find(|embedded| embedded.cache() == cache)
     }
 
     /// Return the payload directory for `cache` under `cache_dir`.
@@ -597,6 +597,7 @@ mod runtime {
     /// The function returns the payload directory. A file with the wrong
     /// content warns on standard error and moves to a `.bk` file beside
     /// it. The function writes the decompressed embedded bytes in its place.
+    /// The payload uses the embedded prebuild container for extraction.
     /// A build with no such payload returns the directory without a write.
     ///
     /// # Errors
@@ -609,14 +610,7 @@ mod runtime {
         let Some(record) = record(cache) else {
             return Ok(version_payload_dir(cache_dir, VERSION));
         };
-        ensure_record(
-            cache_dir,
-            VERSION,
-            record.cache,
-            record.file_name,
-            record.compressed,
-            record.sha256,
-        )
+        ensure_payload(cache_dir, VERSION, record)
     }
 
     /// An error from preparing an embedded payload.
@@ -667,30 +661,32 @@ mod runtime {
         }
     }
 
-    /// Decompress `compressed` as `file_name` under the version payload directory.
+    /// Extract one embedded payload under the version payload directory.
     ///
-    /// The function verifies an existing file against `sha256` on every
-    /// call. A long-lived server therefore pays one streaming hash per
+    /// The function verifies an existing file against the record SHA-256 on
+    /// every call. A long-lived server therefore pays one streaming hash per
     /// payload per job. The stronger check replaces the once-per-process
-    /// minimum. A mismatch warns on the logging pipeline, moves the bad
-    /// file to `{file_name}.bk`, and extracts again. The function touches
-    /// the version marker at most once per process and prunes old version
-    /// directories.
+    /// minimum. A mismatch warns on the logging pipeline, moves the bad file
+    /// to `{file_name}.bk`, and extracts again. The function touches the
+    /// version marker at most once per process and prunes old version
+    /// directories. The embedded container verifies the logical bytes and
+    /// writes a temporary file beside the target before the rename.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Decompress`] when the embedded bytes cannot be decompressed.
+    /// Returns [`Error::Decompress`] when the embedded payload cannot be decompressed.
     /// Returns [`Error::Io`] when a directory or file operation fails.
     /// Returns [`Error::HashMismatch`] when repeated extraction still
     /// leaves the wrong content.
-    pub(super) fn ensure_record(
+    pub(super) fn ensure_payload(
         cache_dir: &Path,
         version: &str,
-        cache: &'static str,
-        file_name: &str,
-        compressed: &[u8],
-        sha256: &str,
+        record: &crate::embedded::EmbeddedPayload,
     ) -> Result<PathBuf, Error> {
+        let cache = record.cache();
+        let file_name = record.file_name();
+        let payload = record.payload();
+        let sha256 = record.sha256();
         let root = payload_root(cache_dir);
         let version_dir = root.join(version);
         let directory = version_dir.join("payload");
@@ -719,7 +715,9 @@ mod runtime {
                 Ok(None) => {}
                 Err(source) => return Err(map_io(source)),
             }
-            extract_fresh(cache, &directory, &target, compressed)?;
+            payload
+                .extract_to(&target)
+                .map_err(|error| map_embedded_error(cache, error))?;
         }
 
         match hash_file(&target) {
@@ -739,6 +737,42 @@ mod runtime {
                 ),
             }),
             Err(source) => Err(map_io(source)),
+        }
+    }
+
+    /// Map one embedded payload container error to a runtime payload error.
+    fn map_embedded_error(
+        cache: &'static str,
+        error: cakwe_versions::EmbeddedPayloadError,
+    ) -> Error {
+        match error {
+            cakwe_versions::EmbeddedPayloadError::ChecksumMismatch { actual, expected } => {
+                Error::HashMismatch {
+                    cache,
+                    expected,
+                    actual,
+                }
+            }
+            cakwe_versions::EmbeddedPayloadError::Decompress { source } => {
+                Error::Decompress { cache, source }
+            }
+            cakwe_versions::EmbeddedPayloadError::CreateDirectory { source, .. }
+            | cakwe_versions::EmbeddedPayloadError::WriteFile { source, .. }
+            | cakwe_versions::EmbeddedPayloadError::SetPermissions { source, .. }
+            | cakwe_versions::EmbeddedPayloadError::RenameFile { source, .. } => {
+                Error::Io { cache, source }
+            }
+            cakwe_versions::EmbeddedPayloadError::EmptyPayload => Error::Decompress {
+                cache,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the embedded payload holds no bytes",
+                ),
+            },
+            other => Error::Io {
+                cache,
+                source: std::io::Error::other(other),
+            },
         }
     }
 
@@ -770,68 +804,6 @@ mod runtime {
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(source),
         }
-    }
-
-    /// Decompress `compressed` to `target` through a unique temporary file in `directory`.
-    ///
-    /// A concurrent process can publish the same file first. The function
-    /// then drops the temporary file. The caller re-checks the target.
-    fn extract_fresh(
-        cache: &'static str,
-        directory: &Path,
-        target: &Path,
-        compressed: &[u8],
-    ) -> Result<(), Error> {
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temporary = directory.join(format!(
-            ".tmp-{}-{serial}-{}",
-            std::process::id(),
-            target
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("payload")
-        ));
-        if let Err(error) = write_decompressed(&temporary, compressed, cache) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error);
-        }
-        match std::fs::rename(&temporary, target) {
-            Ok(()) => Ok(()),
-            Err(source) => {
-                let _ = std::fs::remove_file(&temporary);
-                if target.is_file() {
-                    Ok(())
-                } else {
-                    Err(Error::Io { cache, source })
-                }
-            }
-        }
-    }
-
-    /// Decompress `compressed` into a new file at `path`.
-    fn write_decompressed(
-        path: &Path,
-        compressed: &[u8],
-        cache: &'static str,
-    ) -> Result<(), Error> {
-        use std::io::{Read as _, Write as _};
-
-        let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
-            .map_err(|source| Error::Decompress { cache, source })?;
-        let mut file = std::fs::File::create(path).map_err(|source| Error::Io { cache, source })?;
-        let mut buffer = [0_u8; COPY_BUFFER_SIZE];
-        loop {
-            let count = decoder
-                .read(&mut buffer)
-                .map_err(|source| Error::Decompress { cache, source })?;
-            if count == 0 {
-                break;
-            }
-            file.write_all(&buffer[..count])
-                .map_err(|source| Error::Io { cache, source })?;
-        }
-        Ok(())
     }
 
     /// Move the bad file at `target` to `{file_name}.bk` in the same directory.
@@ -990,26 +962,26 @@ mod runtime {
         let Some(directory) = first_loader_directory() else {
             return Ok(());
         };
-        let path = directory.join(record.file_name);
+        let path = directory.join(record.file_name());
         let actual = hash_file(&path).map_err(|source| Error::Io {
-            cache: record.cache,
+            cache: record.cache(),
             source,
         })?;
         let Some(actual) = actual else {
             return Err(Error::Io {
-                cache: record.cache,
+                cache: record.cache(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     "the libkrunfw payload file is missing",
                 ),
             });
         };
-        if actual == record.sha256 {
+        if actual == record.sha256() {
             Ok(())
         } else {
             Err(Error::HashMismatch {
-                cache: record.cache,
-                expected: record.sha256.to_owned(),
+                cache: record.cache(),
+                expected: record.sha256().to_owned(),
                 actual,
             })
         }
@@ -1067,7 +1039,7 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, SystemTime};
 
-    use super::runtime::{Error, ensure_record, prune_versions};
+    use super::runtime::{Error, ensure_payload, prune_versions};
 
     /// The fast zstd level for test payloads.
     const TEST_COMPRESSION_LEVEL: i32 = 3;
@@ -1092,22 +1064,179 @@ mod tests {
             .collect()
     }
 
-    /// Decompress `bytes` for `version` under `cache_dir`. Return the payload directory.
+    /// Build one embedded test payload from already-compressed bytes.
+    fn embedded_with(
+        cache: &'static str,
+        file_name: &'static str,
+        compressed: &[u8],
+        checksum: &str,
+    ) -> Result<crate::embedded::EmbeddedPayload, Box<dyn std::error::Error>> {
+        let compressed: &'static [u8] = Box::leak(compressed.to_vec().into_boxed_slice());
+        let licenses: cakwe_versions::Licenses = "GPL-2.0-only".parse()?;
+        Ok(crate::embedded::EmbeddedPayload::new(
+            cache, file_name, "1.2.3", checksum, licenses, compressed,
+        ))
+    }
+
+    /// Build one embedded test payload with the checksum of its bytes.
+    fn embedded_payload(
+        cache: &'static str,
+        file_name: &'static str,
+        bytes: &[u8],
+    ) -> Result<crate::embedded::EmbeddedPayload, Box<dyn std::error::Error>> {
+        embedded_with(cache, file_name, &compress(bytes)?, &sha256(bytes))
+    }
+
+    /// Extract `bytes` for `version` under `cache_dir`. Return the payload directory.
     fn ensure_fake(
         cache_dir: &Path,
         version: &str,
         bytes: &[u8],
     ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-        let compressed = compress(bytes)?;
-        let directory = ensure_record(
-            cache_dir,
-            version,
-            "cakwe-payload-test",
-            "payload.bin",
-            &compressed,
-            &sha256(bytes),
-        )?;
+        let embedded = embedded_payload("cakwe-payload-test", "payload.bin", bytes)?;
+        Ok(ensure_payload(cache_dir, version, &embedded)?)
+    }
+
+    /// Build one embedded qemu payload with an explicit metadata checksum.
+    fn embedded_qemu_with_checksum(
+        bytes: &[u8],
+        checksum: &str,
+    ) -> Result<crate::embedded::EmbeddedPayload, Box<dyn std::error::Error>> {
+        embedded_with(
+            "cakwe-qemu",
+            "qemu-aarch64-static",
+            &compress(bytes)?,
+            checksum,
+        )
+    }
+
+    /// Extract one embedded qemu test payload for `version` under `cache_dir`.
+    fn ensure_embedded_fake(
+        cache_dir: &Path,
+        version: &str,
+        bytes: &[u8],
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let embedded = embedded_qemu_with_checksum(bytes, &sha256(bytes))?;
+        let directory = ensure_payload(cache_dir, version, &embedded)?;
         Ok(directory)
+    }
+
+    #[test]
+    fn ensure_embedded_payload_extracts_and_sets_layout() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let bytes = large_payload();
+
+        let directory = ensure_embedded_fake(&cache_dir, "1.2.3", &bytes)?;
+
+        assert_eq!(
+            directory,
+            cache_dir.join("cakwe").join("1.2.3").join("payload")
+        );
+        let target = directory.join("qemu-aarch64-static");
+        assert_eq!(std::fs::read(&target)?, bytes);
+        assert!(
+            cache_dir.join("cakwe/1.2.3/.last-used").is_file(),
+            "extraction must create the version marker"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for path in [
+                cache_dir.join("cakwe"),
+                cache_dir.join("cakwe/1.2.3"),
+                directory.clone(),
+            ] {
+                let mode = std::fs::metadata(&path)?.permissions().mode();
+                assert_eq!(
+                    mode & 0o777,
+                    0o700,
+                    "the directory must be owner-only: {path:?}"
+                );
+            }
+            let file_mode = std::fs::metadata(&target)?.permissions().mode();
+            assert_ne!(
+                file_mode & 0o111,
+                0,
+                "the extracted payload must be executable"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_embedded_payload_replaces_a_corrupt_same_length_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        let bytes: &[u8] = b"fake payload";
+        let directory = ensure_embedded_fake(&cache_dir, "1.2.3", bytes)?;
+        let target = directory.join("qemu-aarch64-static");
+        std::fs::write(&target, b"Fake payload")?;
+
+        let again = ensure_embedded_fake(&cache_dir, "1.2.3", bytes)?;
+
+        assert_eq!(again, directory);
+        assert_eq!(std::fs::read(&target)?, bytes);
+        assert_eq!(
+            std::fs::read(directory.join("qemu-aarch64-static.bk"))?,
+            b"Fake payload",
+            "the bad file must stay as the .bk copy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_embedded_payload_maps_container_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+
+        let bad = embedded_with(
+            "cakwe-qemu",
+            "qemu-aarch64-static",
+            b"not zstd",
+            &sha256(b"abc"),
+        )?;
+        let error = ensure_payload(&cache_dir, "1.2.3", &bad)
+            .err()
+            .ok_or("invalid compressed bytes must fail")?;
+        assert!(
+            matches!(error, Error::Decompress { .. }),
+            "unexpected error: {error}"
+        );
+
+        let mismatch = embedded_qemu_with_checksum(b"wrong", &sha256(b"abc"))?;
+        let error = ensure_payload(&cache_dir, "1.2.3", &mismatch)
+            .err()
+            .ok_or("a checksum mismatch must fail")?;
+        assert!(
+            matches!(error, Error::HashMismatch { .. }),
+            "unexpected error: {error}"
+        );
+
+        let empty = embedded_with("cakwe-qemu", "qemu-aarch64-static", b"", &sha256(b"abc"))?;
+        let error = ensure_payload(&cache_dir, "1.2.3", &empty)
+            .err()
+            .ok_or("an empty payload must fail")?;
+        match error {
+            Error::Decompress { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(source.to_string(), "the embedded payload holds no bytes");
+            }
+            other => return Err(format!("unexpected error: {other}").into()),
+        }
+        let directory = cache_dir.join("cakwe/1.2.3/payload");
+        let entries: Vec<_> = std::fs::read_dir(&directory)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "failed extractions must leave no file: {entries:?}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1200,14 +1329,8 @@ mod tests {
         let truncated = &compressed[..compressed.len() / 2];
         let digest = sha256(&bytes);
 
-        let result = ensure_record(
-            &cache_dir,
-            "1.2.3",
-            "cakwe-payload-test",
-            "payload.bin",
-            truncated,
-            &digest,
-        );
+        let embedded = embedded_with("cakwe-payload-test", "payload.bin", truncated, &digest)?;
+        let result = ensure_payload(&cache_dir, "1.2.3", &embedded);
 
         assert!(
             matches!(result, Err(Error::Decompress { .. })),
@@ -1235,14 +1358,8 @@ mod tests {
         let cache_dir = root.path().join("cache");
         let digest = sha256(b"fake payload");
 
-        let result = ensure_record(
-            &cache_dir,
-            "1.2.3",
-            "cakwe-payload-test",
-            "payload.bin",
-            b"not zstd",
-            &digest,
-        );
+        let embedded = embedded_with("cakwe-payload-test", "payload.bin", b"not zstd", &digest)?;
+        let result = ensure_payload(&cache_dir, "1.2.3", &embedded);
 
         assert!(
             matches!(result, Err(Error::Decompress { .. })),
@@ -1319,24 +1436,27 @@ mod tests {
         let cache_dir = root.path().join("cache");
         let bytes: &[u8] = b"shared payload bytes";
         let digest = sha256(bytes);
-        let compressed = zstd::bulk::compress(bytes, TEST_COMPRESSION_LEVEL)?;
+        let compressed: &'static [u8] =
+            Box::leak(zstd::bulk::compress(bytes, TEST_COMPRESSION_LEVEL)?.into_boxed_slice());
+        let records: Vec<_> = (0..2)
+            .map(|_| -> Result<_, Box<dyn std::error::Error>> {
+                let licenses: cakwe_versions::Licenses = "GPL-2.0-only".parse()?;
+                Ok(crate::embedded::EmbeddedPayload::new(
+                    "cakwe-payload-test",
+                    "payload.bin",
+                    "1.2.3",
+                    &digest,
+                    licenses,
+                    compressed,
+                ))
+            })
+            .collect::<Result<_, _>>()?;
 
         let results: Vec<Result<std::path::PathBuf, Error>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for _index in 0..2 {
+            for record in &records {
                 let cache_dir = &cache_dir;
-                let digest = &digest;
-                let compressed = &compressed;
-                handles.push(scope.spawn(move || {
-                    ensure_record(
-                        cache_dir,
-                        "1.2.3",
-                        "cakwe-payload-test",
-                        "payload.bin",
-                        compressed,
-                        digest,
-                    )
-                }));
+                handles.push(scope.spawn(move || ensure_payload(cache_dir, "1.2.3", record)));
             }
             handles
                 .into_iter()

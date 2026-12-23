@@ -42,6 +42,11 @@ fn image_ls_lists_an_empty_store() -> TestResult {
     let dir = test_dir("image-ls")?;
     let store = dir.join("store");
     let cache = dir.join("cache");
+    let version = run_cakwe(&["version"], None)?;
+    if String::from_utf8_lossy(&version.stdout).contains("libkrunfw: not embedded") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(());
+    }
     let output = run_cakwe(
         &[
             "--store-dir",

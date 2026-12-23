@@ -53,6 +53,12 @@
 //! The pinned versions and the licenses live in `versions.toml` at
 //! the workspace root. The Rust driver reads the same file.
 //!
+//! Every embedded CLI payload uses the `cakwe-versions` embedded prebuild
+//! container. The container pairs version, SHA-256, and license metadata
+//! with zstd-compressed payload bytes. The build writes the payload list
+//! into `payload_data.rs` and writes one payload binary per record. The
+//! agent metadata comes from the `cakwe-agent` package version and license.
+//!
 //! The build sets `CAKWE_VERSION` for the binary crate.
 //! A publish build checks the value `1` or `true` in `CAKWE_PUBLISH`.
 //! A publish build holds the plain package version.
@@ -88,7 +94,7 @@ mod source_version;
 use agent_build::{
     AgentArch, AgentSource, AgentSourceError, detach_workspace_manifest, select_agent_source,
 };
-use cakwe_versions::{Versions, read_versions_file};
+use cakwe_versions::{LicenseError, Licenses, Versions, read_versions_file};
 
 /// The URL prefix for the Debian qemu-user-static packages.
 const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
@@ -102,11 +108,11 @@ struct Pins {
     /// The libkrunfw commit value.
     libkrunfw_commit: String,
     /// The libkrunfw license value.
-    libkrunfw_license: String,
+    libkrunfw_license: Licenses,
     /// The guest kernel archive SHA-256 value.
     kernel_sha256: String,
     /// The guest kernel license value.
-    kernel_license: String,
+    kernel_license: Licenses,
     /// The qemu-user version value.
     qemu_version: String,
     /// The qemu-user amd64 package SHA-256 value.
@@ -114,7 +120,7 @@ struct Pins {
     /// The qemu-user arm64 package SHA-256 value.
     qemu_arm64_sha256: String,
     /// The qemu-user license value.
-    qemu_license: String,
+    qemu_license: Licenses,
     /// The gvproxy version value.
     gvproxy_version: String,
     /// The gvproxy linux amd64 SHA-256 value.
@@ -128,7 +134,7 @@ struct Pins {
     /// The gvproxy windows arm64 SHA-256 value.
     gvproxy_windows_arm64_sha256: String,
     /// The gvproxy license value.
-    gvproxy_license: String,
+    gvproxy_license: Licenses,
 }
 
 impl Pins {
@@ -148,18 +154,21 @@ impl Pins {
     /// # Errors
     ///
     /// The function returns `MissingVersionValue` when a required value is
-    /// absent.
+    /// absent. The function returns `InvalidLicense` when a license pin is
+    /// empty.
     fn from_versions(versions: &Versions) -> Result<Self, BuildError> {
         Ok(Self {
             libkrunfw_ref: versions.require("libkrunfw", "ref")?.to_owned(),
             libkrunfw_commit: versions.require("libkrunfw", "commit")?.to_owned(),
-            libkrunfw_license: versions.require("libkrunfw", "license")?.to_owned(),
+            libkrunfw_license: versions
+                .require("libkrunfw", "license")?
+                .parse::<Licenses>()?,
             kernel_sha256: versions.require("kernel", "sha256")?.to_owned(),
-            kernel_license: versions.require("kernel", "license")?.to_owned(),
+            kernel_license: versions.require("kernel", "license")?.parse::<Licenses>()?,
             qemu_version: versions.require("qemu", "version")?.to_owned(),
             qemu_amd64_sha256: versions.require("qemu", "amd64_sha256")?.to_owned(),
             qemu_arm64_sha256: versions.require("qemu", "arm64_sha256")?.to_owned(),
-            qemu_license: versions.require("qemu", "license")?.to_owned(),
+            qemu_license: versions.require("qemu", "license")?.parse::<Licenses>()?,
             gvproxy_version: versions.require("gvproxy", "version")?.to_owned(),
             gvproxy_linux_amd64_sha256: versions
                 .require("gvproxy", "linux_amd64_sha256")?
@@ -174,7 +183,9 @@ impl Pins {
             gvproxy_windows_arm64_sha256: versions
                 .require("gvproxy", "windows_arm64_sha256")?
                 .to_owned(),
-            gvproxy_license: versions.require("gvproxy", "license")?.to_owned(),
+            gvproxy_license: versions
+                .require("gvproxy", "license")?
+                .parse::<Licenses>()?,
         })
     }
 }
@@ -243,7 +254,7 @@ fn try_main() -> Result<(), BuildError> {
 
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
-    let mut payloads = Vec::new();
+    let mut payloads: Vec<EmbeddedPayloadBuild> = Vec::new();
     let mut version_infos: Vec<VersionInfo> = Vec::new();
     if !docs_build {
         let source = Source::from_env(&target, &manifest, &out_dir)?;
@@ -251,24 +262,22 @@ fn try_main() -> Result<(), BuildError> {
         if data.is_empty() {
             return Err(BuildError::EmptyArtifact(source.origin().to_owned()));
         }
-        match &source {
-            Source::Explicit(_) => {
-                version_infos.push(VersionInfo {
-                    kind: EmbeddedKind::Libkrunfw,
-                    target: None,
-                    provenance: Provenance::Explicit {
-                        detail: format!("sha256 {}", short_sha256(&data)),
-                    },
-                    license: pins.libkrunfw_license.clone(),
-                });
-            }
-            Source::Build { out, .. } => {
+        let version_info = match &source {
+            Source::Explicit(_) => VersionInfo {
+                kind: EmbeddedKind::Libkrunfw,
+                target: None,
+                provenance: Provenance::Explicit {
+                    detail: format!("sha256 {}", short_sha256(&data)),
+                },
+                license: pins.libkrunfw_license.clone(),
+            },
+            Source::Build { .. } => {
                 let version = pins
                     .libkrunfw_ref
                     .strip_prefix('v')
                     .unwrap_or(&pins.libkrunfw_ref)
                     .to_owned();
-                version_infos.push(VersionInfo {
+                VersionInfo {
                     kind: EmbeddedKind::Libkrunfw,
                     target: None,
                     provenance: Provenance::Pinned {
@@ -276,34 +285,38 @@ fn try_main() -> Result<(), BuildError> {
                         version,
                     },
                     license: pins.libkrunfw_license.clone(),
-                });
-                let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
-                version_infos.push(VersionInfo {
-                    kind: EmbeddedKind::Kernel,
-                    target: None,
-                    provenance: Provenance::Pinned {
-                        detail: Some(format!(
-                            "guest, sha256 {}",
-                            prefix_text(&pins.kernel_sha256, 12)
-                        )),
-                        version: kernel_version,
-                    },
-                    license: pins.kernel_license.clone(),
-                });
+                }
             }
-        }
-        payloads.push(payload::build::BuildPayloadBuilder::new().build(
+        };
+        let payload = payload::build::BuildPayloadBuilder::new().build(
             "cakwe-libkrunfw",
             libkrunfw_file_name(&target),
             payload::build::Source::Bytes(data),
-        )?);
+        )?;
+        payloads.push(embedded_payload_build(payload, &version_info));
+        version_infos.push(version_info);
+        if let Source::Build { out, .. } = &source {
+            let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
+            version_infos.push(VersionInfo {
+                kind: EmbeddedKind::Kernel,
+                target: None,
+                provenance: Provenance::Pinned {
+                    detail: Some(format!(
+                        "guest, sha256 {}",
+                        prefix_text(&pins.kernel_sha256, 12)
+                    )),
+                    version: kernel_version,
+                },
+                license: pins.kernel_license.clone(),
+            });
+        }
         if let Some((payload, version_info)) = qemu_payload(&target, &manifest, &out_dir, &pins)? {
-            payloads.push(payload);
+            payloads.push(embedded_payload_build(payload, &version_info));
             version_infos.push(version_info);
         }
         if let Some((payload, version_info)) = gvproxy_payload(&target, &manifest, &out_dir, &pins)?
         {
-            payloads.push(payload);
+            payloads.push(embedded_payload_build(payload, &version_info));
             version_infos.push(version_info);
         }
         payloads.push(agent_payload(&target, &out_dir)?);
@@ -335,6 +348,7 @@ enum EmbeddedKind {
 }
 
 /// The source of one embedded payload.
+#[derive(Clone)]
 enum Provenance {
     /// The build pinned the payload version.
     Pinned {
@@ -351,6 +365,7 @@ enum Provenance {
 }
 
 /// The version record for one embedded payload.
+#[derive(Clone)]
 struct VersionInfo {
     /// The payload kind.
     kind: EmbeddedKind,
@@ -358,8 +373,30 @@ struct VersionInfo {
     target: Option<String>,
     /// The payload source.
     provenance: Provenance,
-    /// The license text for the payload kind.
-    license: String,
+    /// The license metadata for the payload kind.
+    license: Licenses,
+}
+
+/// One embedded payload with its container metadata.
+struct EmbeddedPayloadBuild {
+    /// The prepared payload bytes.
+    payload: payload::build::BuildPayload,
+    /// The version text for the container metadata.
+    metadata_version: String,
+    /// The license metadata for the container metadata.
+    licenses: Licenses,
+}
+
+/// Pair one prepared payload with the metadata from its version record.
+fn embedded_payload_build(
+    payload: payload::build::BuildPayload,
+    version_info: &VersionInfo,
+) -> EmbeddedPayloadBuild {
+    EmbeddedPayloadBuild {
+        payload,
+        metadata_version: provenance_version_text(&version_info.provenance),
+        licenses: version_info.license.clone(),
+    }
 }
 
 /// Return the first `count` characters of `text`.
@@ -493,26 +530,42 @@ fn check_git_source(manifest_dir: &Path) -> Option<GitSource> {
 
 /// Write the embedded payload data and the generated manifest.
 ///
+/// The function writes one payload binary and one container record for each
+/// embedded payload. The function writes `versions_data.rs` from `versions`.
+///
 /// # Errors
 ///
 /// Each write failure returns `CopyToOutputDirectory` or `WriteGenerated`.
 fn write_payload_data(
     out_dir: &Path,
-    payloads: &[payload::build::BuildPayload],
+    payloads: &[EmbeddedPayloadBuild],
     versions: &[VersionInfo],
 ) -> Result<(), BuildError> {
-    let mut body = String::from("pub(crate) static EMBEDDED_PAYLOADS: &[EmbeddedPayload] = &[\n");
-    for (index, payload) in payloads.iter().enumerate() {
+    let mut body = String::new();
+    if payloads.is_empty() {
+        body.push_str("#[allow(clippy::redundant_closure)]\n");
+    }
+    body.push_str(
+        "pub(crate) static EMBEDDED_PAYLOADS: std::sync::LazyLock<Vec<EmbeddedPayload>> =
+    std::sync::LazyLock::new(|| vec![
+",
+    );
+    for (index, record) in payloads.iter().enumerate() {
         let file = format!("payload-{index}.bin");
-        std::fs::write(out_dir.join(&file), &payload.compressed)
+        std::fs::write(out_dir.join(&file), &record.payload.compressed)
             .map_err(BuildError::CopyToOutputDirectory)?;
         let _ = writeln!(
             body,
-            "    EmbeddedPayload {{ cache: \"{}\", file_name: \"{}\", sha256: \"{}\", compressed: include_bytes!(\"{}\") }},",
-            payload.cache, payload.file_name, payload.sha256, file
+            "        EmbeddedPayload::new({:?}, {:?}, {:?}, {:?}, parse_licenses({:?}), include_bytes!({:?})),",
+            record.payload.cache,
+            record.payload.file_name,
+            record.metadata_version,
+            record.payload.sha256,
+            record.licenses.raw(),
+            file,
         );
     }
-    body.push_str("];\n");
+    body.push_str("    ]);\n");
     std::fs::write(out_dir.join("payload_data.rs"), body).map_err(BuildError::WriteGenerated)?;
 
     let mut versions_body =
@@ -535,12 +588,21 @@ fn write_payload_data(
         let _ = writeln!(
             versions_body,
             "    EmbeddedVersionInfo {{ kind: EmbeddedKind::{kind}, target: {:?}, license: {:?}, provenance: {provenance} }},",
-            version.target, version.license
+            version.target,
+            version.license.raw()
         );
     }
     versions_body.push_str("];\n");
     std::fs::write(out_dir.join("versions_data.rs"), versions_body)
         .map_err(BuildError::WriteGenerated)
+}
+
+/// Return the payload version text for one provenance value.
+fn provenance_version_text(provenance: &Provenance) -> String {
+    match provenance {
+        Provenance::Pinned { version, .. } => version.clone(),
+        Provenance::Explicit { detail } => detail.clone(),
+    }
 }
 
 /// Build the qemu payload for the opposite architecture.
@@ -704,7 +766,9 @@ fn gvproxy_payload(
 /// Build the guest agent payload.
 ///
 /// The file named by `CAKWE_AGENT_BIN` wins. Otherwise the build compiles the
-/// static agent from the `cakwe-agent` package source on a Linux host.
+/// static agent from the `cakwe-agent` package source on a Linux host. The
+/// agent container metadata version and licenses come from the `cakwe-agent`
+/// package metadata.
 ///
 /// # Errors
 ///
@@ -712,12 +776,11 @@ fn gvproxy_payload(
 /// `CAKWE_AGENT_BIN`.
 /// Returns [`BuildError::UnsupportedAgentTarget`] for an unsupported target
 /// architecture.
+/// Returns [`BuildError::InvalidLicense`] when the package license text is
+/// invalid.
 /// Returns the build errors from [`build_agent_from_source`].
 /// Returns [`BuildError::Payload`] when the payload cannot be prepared.
-fn agent_payload(
-    target: &BuildTarget,
-    out_dir: &Path,
-) -> Result<payload::build::BuildPayload, BuildError> {
+fn agent_payload(target: &BuildTarget, out_dir: &Path) -> Result<EmbeddedPayloadBuild, BuildError> {
     let explicit = env::var_os("CAKWE_AGENT_BIN").map(PathBuf::from);
     let arch = match target.arch {
         Some(Arch::X86_64) => Some(AgentArch::X86_64),
@@ -736,7 +799,12 @@ fn agent_payload(
     };
     let payload =
         payload::build::BuildPayloadBuilder::new().build("cakwe-agent", "cakwe-agent", source)?;
-    Ok(payload)
+    let licenses = cakwe_agent::package_license().parse::<Licenses>()?;
+    Ok(EmbeddedPayloadBuild {
+        payload,
+        metadata_version: cakwe_agent::package_version().to_owned(),
+        licenses,
+    })
 }
 
 /// Compile the static guest agent from the `cakwe-agent` package source.
@@ -1869,6 +1937,8 @@ enum BuildError {
     MissingVersionValue(String),
     /// One line in the shared pin file is outside the subset.
     InvalidVersionLine(usize),
+    /// One license pin is invalid.
+    InvalidLicense(LicenseError),
     /// The shared pin parser returned an error variant this build does not know.
     UnknownVersionsError,
     /// The Rust driver build wrote no kernel version.
@@ -1883,6 +1953,12 @@ enum BuildError {
 impl From<payload::build::BuildError> for BuildError {
     fn from(error: payload::build::BuildError) -> Self {
         Self::Payload(Box::new(error))
+    }
+}
+
+impl From<LicenseError> for BuildError {
+    fn from(error: LicenseError) -> Self {
+        Self::InvalidLicense(error)
     }
 }
 
@@ -2052,6 +2128,7 @@ impl fmt::Display for BuildError {
             Self::InvalidVersionLine(line) => {
                 cakwe_versions::write_invalid_line_message(formatter, *line)
             }
+            Self::InvalidLicense(error) => write!(formatter, "{error}"),
             Self::UnknownVersionsError => formatter.write_str(
                 "the shared pin parser returned an unknown error. \
                  Update `cakwe` and `cakwe-versions` together.",
@@ -2074,9 +2151,10 @@ impl std::error::Error for BuildError {
             | Self::WriteGenerated(source)
             | Self::WriteWrapper { source, .. }
             | Self::RunAgentBuild { source }
-            | Self::AgentSourceIo { source, .. }
-            | Self::MissingKernelVersion { source, .. } => Some(source),
+            | Self::AgentSourceIo { source, .. } => Some(source),
+            Self::MissingKernelVersion { source, .. } => Some(source),
             Self::Payload(error) => Some(error.as_ref()),
+            Self::InvalidLicense(error) => Some(error),
             _ => None,
         }
     }

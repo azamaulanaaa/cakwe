@@ -507,12 +507,11 @@ cargo build --release --target x86_64-unknown-linux-gnu
 **Embedded payloads:**
 
 - The CLI embeds libkrunfw, the opposite architecture's qemu-user binary (for x86_64-* and aarch64-* targets; see [Foreign-architecture workloads](#foreign-architecture-workloads)), gvproxy for the build target, and the static guest agent.
-- The build compresses each embedded payload with zstd level 19. The CLI decompresses each payload into the cache when its cached file is missing or has the wrong SHA-256.
+- The build compresses each embedded payload with zstd level 19. Every embedded CLI payload (libkrunfw, qemu, gvproxy, and the guest agent) uses the `cakwe-versions` `EmbeddedPayload` container with paired version, SHA-256, and license metadata and zstd compression. The agent metadata comes from the `cakwe-agent` package version and license. The CLI keeps its versioned cache layout, owner-only directories, and quarantine behavior. It checks each extracted file against the embedded SHA-256, moves a mismatched file to `.bk`, extracts again, and prunes stale version directories.
 - Override any of them locally: CAKWE_LIBKRUNFW_BIN for libkrunfw, CAKWE_QEMU_<TARGET>_BIN or CAKWE_QEMU_DIR for qemu, CAKWE_GVPROXY_BIN for gvproxy, and CAKWE_AGENT_BIN for the guest agent.
 - Without overrides, the build obtains the pinned payloads (versions.toml): qemu and gvproxy are downloaded, libkrunfw is built from source through the cakwe-libkrunfw build dependency, the guest agent is built from source through the cakwe-agent build dependency, and the build fails if it cannot obtain a download. The first libkrunfw source build takes several minutes and is cached after that; set FORCE=1 to rebuild.
 - The CLI extracts the `cakwe-agent` payload and passes the extracted path to `CakweBuilder::agent_bin` when it builds a manager. Before each job starts, it ensures the embedded payloads, including the agent, are extracted and match their hashes.
 - Guest networking runs through gvproxy with DHCP in the guest. DNS is fixed public resolvers, isolated from your host resolver — host-only names will not resolve in the guest.
-
 - Without the kernel toolchain, set `CAKWE_LIBKRUNFW_BIN` to embed a prebuilt libkrunfw instead of building from source. The guest agent still needs clang, LLD, and `llvm-ar` unless `CAKWE_AGENT_BIN` supplies a prebuilt agent.
 - Accepted source-build triples are the rows in [Supported platforms](#supported-platforms); other Rust targets are rejected unless `CAKWE_LIBKRUNFW_BIN` is set.
 - Docs.rs builds without `CAKWE_LIBKRUNFW_BIN` embed no payloads. Setting `CAKWE_LIBKRUNFW_BIN` takes the normal build path, so the build also embeds qemu-user, gvproxy, and the guest agent.
