@@ -1132,6 +1132,27 @@ mod tests {
     }
 
     #[test]
+    fn the_embedded_kernel_payload_extracts_with_the_expected_name()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let Some(record) = crate::embedded::list()
+            .iter()
+            .find(|payload| payload.cache() == "cakwe-kernel")
+        else {
+            return Ok(());
+        };
+        assert_eq!(record.file_name(), "kernel-image");
+        let root = tempfile::tempdir()?;
+        let directory = crate::payload::ensure("cakwe-kernel", root.path())?;
+        let file = directory.join("kernel-image");
+        let metadata = std::fs::metadata(&file)?;
+        assert!(
+            metadata.len() > 0,
+            "the extracted kernel payload must not be empty"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn embedded_payload_records_carry_complete_metadata()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         for record in crate::embedded::list() {
@@ -1178,6 +1199,11 @@ mod tests {
         let Some(record) = crate::embedded::list()
             .iter()
             .find(|record| record.cache() == "cakwe-agent")
+            .or_else(|| {
+                crate::embedded::list()
+                    .iter()
+                    .find(|record| record.cache() == "cakwe-kernel")
+            })
             .or_else(|| crate::embedded::list().first())
         else {
             return Ok(());

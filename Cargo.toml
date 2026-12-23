@@ -26,6 +26,10 @@ exclude = [
 [lints]
 workspace = true
 
+[features]
+default = []
+embedded-kernel = ["cakwe-libkrunfw/embedded-kernel"]
+
 [workspace]
 members = ["crates/*"]
 

@@ -68,6 +68,13 @@
 //! The `-V` flag prints the plain package version always.
 //! The `version` command and the server print `CAKWE_VERSION`.
 //!
+//! The optional `embedded-kernel` CLI feature enables the
+//! `cakwe-libkrunfw/embedded-kernel` feature. The build then uses
+//! `cakwe_libkrunfw::EmbeddedKernel` to embed the pinned guest kernel as the
+//! `cakwe-kernel` payload with the file name `kernel-image`. The embedded
+//! metadata gives the kernel version record. The build skips the embedded
+//! kernel payload on a docs build. The feature is off by default.
+//!
 //! The driver crate is a build dependency. Use target-specific flags such as
 //! `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for cross builds. A global `RUSTFLAGS`
 //! value also applies to this host build dependency.
@@ -110,8 +117,10 @@ struct Pins {
     /// The libkrunfw license value.
     libkrunfw_license: Licenses,
     /// The guest kernel archive SHA-256 value.
+    #[cfg(not(feature = "embedded-kernel"))]
     kernel_sha256: String,
     /// The guest kernel license value.
+    #[cfg(not(feature = "embedded-kernel"))]
     kernel_license: Licenses,
     /// The qemu-user version value.
     qemu_version: String,
@@ -163,7 +172,9 @@ impl Pins {
             libkrunfw_license: versions
                 .require("libkrunfw", "license")?
                 .parse::<Licenses>()?,
+            #[cfg(not(feature = "embedded-kernel"))]
             kernel_sha256: versions.require("kernel", "sha256")?.to_owned(),
+            #[cfg(not(feature = "embedded-kernel"))]
             kernel_license: versions.require("kernel", "license")?.parse::<Licenses>()?,
             qemu_version: versions.require("qemu", "version")?.to_owned(),
             qemu_amd64_sha256: versions.require("qemu", "amd64_sha256")?.to_owned(),
@@ -195,6 +206,7 @@ impl Pins {
 /// # Errors
 ///
 /// The function returns `MissingKernelVersion` when the file is missing or empty.
+#[cfg(not(feature = "embedded-kernel"))]
 fn read_kernel_version(path: &Path) -> Result<String, BuildError> {
     let text =
         std::fs::read_to_string(path).map_err(|source| BuildError::MissingKernelVersion {
@@ -295,6 +307,13 @@ fn try_main() -> Result<(), BuildError> {
         )?;
         payloads.push(embedded_payload_build(payload, &version_info));
         version_infos.push(version_info);
+        #[cfg(feature = "embedded-kernel")]
+        {
+            let (record, version_info) = embedded_kernel_payload()?;
+            payloads.push(record);
+            version_infos.push(version_info);
+        }
+        #[cfg(not(feature = "embedded-kernel"))]
         if let Source::Build { out, .. } = &source {
             let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
             version_infos.push(VersionInfo {
@@ -323,6 +342,50 @@ fn try_main() -> Result<(), BuildError> {
     }
 
     write_payload_data(&out_dir, &payloads, &version_infos)
+}
+
+/// Build the embedded guest kernel payload and its version record.
+///
+/// # Errors
+///
+/// Returns [`BuildError::EmbeddedKernel`] when the payload cannot be loaded
+/// or verified.
+/// Returns [`BuildError::EmbeddedKernelUnavailable`] when the build embeds no
+/// kernel payload.
+/// Returns [`BuildError::Payload`] when the payload cannot be compressed.
+#[cfg(feature = "embedded-kernel")]
+fn embedded_kernel_payload() -> Result<(EmbeddedPayloadBuild, VersionInfo), BuildError> {
+    let kernel = cakwe_libkrunfw::EmbeddedKernel::try_new().map_err(BuildError::EmbeddedKernel)?;
+    if !kernel.is_available() {
+        return Err(BuildError::EmbeddedKernelUnavailable);
+    }
+    kernel.verify().map_err(BuildError::EmbeddedKernel)?;
+    let metadata = kernel
+        .metadata()
+        .ok_or(BuildError::EmbeddedKernelUnavailable)?;
+    let version = metadata.version().to_owned();
+    let sha256 = metadata.sha256();
+    let license = metadata.licenses().clone();
+    let payload = payload::build::BuildPayloadBuilder::new().build(
+        "cakwe-kernel",
+        "kernel-image",
+        payload::build::Source::Bytes(kernel.bytes().to_vec()),
+    )?;
+    let record = EmbeddedPayloadBuild {
+        payload,
+        metadata_version: version.clone(),
+        licenses: license.clone(),
+    };
+    let version_info = VersionInfo {
+        kind: EmbeddedKind::Kernel,
+        target: None,
+        provenance: Provenance::Pinned {
+            version,
+            detail: Some(format!("guest, sha256 {}", prefix_text(sha256, 12))),
+        },
+        license,
+    };
+    Ok((record, version_info))
 }
 
 /// Return the libkrunfw file name for the target.
@@ -1942,12 +2005,19 @@ enum BuildError {
     /// The shared pin parser returned an error variant this build does not know.
     UnknownVersionsError,
     /// The Rust driver build wrote no kernel version.
+    #[cfg(not(feature = "embedded-kernel"))]
     MissingKernelVersion {
         /// The kernel version file.
         path: PathBuf,
         /// The OS error.
         source: std::io::Error,
     },
+    /// The embedded kernel payload cannot be loaded or verified.
+    #[cfg(feature = "embedded-kernel")]
+    EmbeddedKernel(cakwe_libkrunfw::EmbeddedKernelError),
+    /// The embedded-kernel feature is enabled but the build has no kernel payload.
+    #[cfg(feature = "embedded-kernel")]
+    EmbeddedKernelUnavailable,
 }
 
 impl From<payload::build::BuildError> for BuildError {
@@ -2133,11 +2203,19 @@ impl fmt::Display for BuildError {
                 "the shared pin parser returned an unknown error. \
                  Update `cakwe` and `cakwe-versions` together.",
             ),
+            #[cfg(not(feature = "embedded-kernel"))]
             Self::MissingKernelVersion { path, source } => write!(
                 formatter,
                 "the libkrunfw source build did not write `{}`: {source}. \
                  Run the Rust driver build again.",
                 path.display()
+            ),
+            #[cfg(feature = "embedded-kernel")]
+            Self::EmbeddedKernel(error) => write!(formatter, "{error}"),
+            #[cfg(feature = "embedded-kernel")]
+            Self::EmbeddedKernelUnavailable => formatter.write_str(
+                "the build has no embedded kernel payload for the `embedded-kernel` feature. \
+                 Build the CLI with the `embedded-kernel` feature outside a docs build.",
             ),
         }
     }
@@ -2152,9 +2230,12 @@ impl std::error::Error for BuildError {
             | Self::WriteWrapper { source, .. }
             | Self::RunAgentBuild { source }
             | Self::AgentSourceIo { source, .. } => Some(source),
+            #[cfg(not(feature = "embedded-kernel"))]
             Self::MissingKernelVersion { source, .. } => Some(source),
             Self::Payload(error) => Some(error.as_ref()),
             Self::InvalidLicense(error) => Some(error),
+            #[cfg(feature = "embedded-kernel")]
+            Self::EmbeddedKernel(error) => Some(error),
             _ => None,
         }
     }

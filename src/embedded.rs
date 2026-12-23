@@ -5,6 +5,8 @@
 //! zstd-compressed payload bytes. The build writes the payload list into
 //! `payload_data.rs` and one binary file for each payload record.
 //! A docs build embeds no payload unless an explicit source is set.
+//! A build with the `embedded-kernel` CLI feature adds the `cakwe-kernel`
+//! payload to the same list.
 
 /// One payload embedded in the CLI binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
