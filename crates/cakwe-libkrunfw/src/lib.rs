@@ -41,11 +41,19 @@ pub(crate) mod target;
 
 pub(crate) mod abi_link;
 pub(crate) mod builder;
+pub(crate) mod bundle_format;
 pub(crate) mod cli;
 pub(crate) mod error;
 pub(crate) mod fsutil;
 pub(crate) mod kernel;
+pub(crate) mod kernel_build;
 pub(crate) mod kernel_config;
+
+#[cfg(feature = "embedded-kernel")]
+mod embedded;
+
+#[cfg(feature = "embedded-kernel")]
+pub use embedded::{EmbeddedKernel, EmbeddedKernelError};
 
 pub use builder::Rebuild;
 pub use bundle::{

@@ -12,6 +12,7 @@
 //! Windows guests use 4 KiB pages.
 
 use crate::builder::Rebuild;
+pub use crate::bundle_format::BundleFormat;
 use crate::cli::{print_bundled, print_cached_bundle};
 use crate::fsutil::{Stage, stage_stamp};
 use crate::target::Target;
@@ -20,42 +21,8 @@ use cakwe_clang::fsutil::{
     FsError, path_exists, read_file_limited, sha256_file_hex, stamp_first_line_matches,
     stamp_second_line_matches, write_atomic, write_stamp_atomic,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
-
-/// The kernel bundle format.
-///
-/// The config `format` values are `elf` and `raw`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BundleFormat {
-    /// An ELF64 x86_64 `vmlinux` file.
-    #[default]
-    Elf,
-    /// A raw arm64 `Image` file.
-    Raw,
-}
-
-impl BundleFormat {
-    /// Return the stable format name.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Elf => "elf",
-            Self::Raw => "raw",
-        }
-    }
-
-    /// Read one format name.
-    ///
-    /// The function returns `None` for a name outside the subset.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "elf" => Some(Self::Elf),
-            "raw" => Some(Self::Raw),
-            _ => None,
-        }
-    }
-}
 
 /// One error of the kernel bundler.
 #[derive(Debug, thiserror::Error)]

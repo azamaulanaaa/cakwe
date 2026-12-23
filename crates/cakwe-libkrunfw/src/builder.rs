@@ -12,6 +12,8 @@ use crate::config::{Config, KernelConfig, Versions};
 use crate::error::DriverError;
 use crate::fsutil::{Stage, stage_stamp};
 use crate::kernel::KernelBuilder;
+pub(crate) use crate::kernel_build::DEFAULT_JOBS;
+use crate::kernel_build::default_jobs;
 use crate::target::Target;
 use cakwe_clang::clang::check_tool;
 use cakwe_clang::fsutil::{
@@ -36,17 +38,6 @@ pub struct Paths {
     pub driver: PathBuf,
     /// The output directory of the target.
     pub out: PathBuf,
-}
-
-/// The fallback parallel job count when the CPU count is unavailable.
-pub(crate) const DEFAULT_JOBS: usize = 4;
-
-/// Return the default parallel job count.
-///
-/// The count is the CPU count.
-/// The count is 4 when the CPU count is not available.
-fn default_jobs() -> usize {
-    std::thread::available_parallelism().map_or(DEFAULT_JOBS, |count| count.get())
 }
 
 /// Whether a build reuses stage caches or rebuilds every stage.

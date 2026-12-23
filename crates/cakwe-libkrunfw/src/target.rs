@@ -10,6 +10,10 @@ pub const KERNEL_DIR: &str = "linux-kernel";
 pub const KERNEL_TARBALL: &str = "tarballs/kernel.tar.gz";
 /// The fixed build timestamp that Kbuild embeds in the kernel.
 pub const KBUILD_TIMESTAMP: &str = "Wed Nov 25 03:57:23 PM CET 2026";
+/// The fixed build user that Kbuild embeds in the kernel.
+pub const KBUILD_BUILD_USER: &str = "root";
+/// The fixed build host that Kbuild embeds in the kernel.
+pub const KBUILD_BUILD_HOST: &str = "libkrunfw";
 
 /// One libkrunfw build target.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

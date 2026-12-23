@@ -21,7 +21,7 @@
 //! The root build script, the root binary tests, and this module
 //! use that crate. The defect texts live there only.
 
-use crate::bundle::BundleFormat;
+use crate::bundle_format::BundleFormat;
 use crate::kernel_config::{Change, SymbolState};
 use crate::target::Target;
 use cakwe_clang::fsutil::{FsError, read_file_limited};
@@ -537,7 +537,7 @@ mod tests {
         Config, ConfigError, Status, load_config, parse_config, parse_versions_text, read_config,
         read_versions_file,
     };
-    use crate::bundle::BundleFormat;
+    use crate::bundle_format::BundleFormat;
     use crate::target::Target;
     use cakwe_clang::fsutil::FsError;
     use cakwe_versions::VersionsError;

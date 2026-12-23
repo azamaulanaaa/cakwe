@@ -14,6 +14,10 @@ categories = ["development-tools::build-utils"]
 name = "cakwe-libkrunfw-driver"
 path = "src/main.rs"
 
+[features]
+default = []
+embedded-kernel = []
+
 [dependencies]
 clap = { version = "4", default-features = false, features = [
     "std",
@@ -27,6 +31,14 @@ cakwe-versions.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+thiserror = "2"
+toml = "1"
+
+[build-dependencies]
+cakwe-clang.workspace = true
+cakwe-versions.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "2"
 toml = "1"
 

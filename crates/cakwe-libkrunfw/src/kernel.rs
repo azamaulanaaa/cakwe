@@ -9,15 +9,13 @@
 use crate::builder::{Paths, create_dir_all};
 use crate::config::Config;
 use crate::error::DriverError;
+use crate::kernel_build::{self, expected_kernel_image_warning};
 use crate::kernel_config as kernel_editor;
-use crate::target::{KBUILD_TIMESTAMP, KERNEL_DIR, KERNEL_TARBALL};
+use crate::target::{KERNEL_DIR, KERNEL_TARBALL};
 use cakwe_clang::fsutil::{
     FsError, path_exists, read_file_limited, sha256_file_hex, write_atomic, write_stamp_atomic,
 };
-use cakwe_clang::{
-    Clang, ClangError, Downloader, DownloaderError, LlvmTools, check_tool, run,
-    run_logged_env_cleared,
-};
+use cakwe_clang::{Clang, Downloader, DownloaderError, LlvmTools, run};
 use std::path::{Path, PathBuf};
 
 /// The read limit for small text inputs, in bytes.
@@ -151,7 +149,7 @@ impl<'a> KernelBuilder<'a> {
     ///
     /// The function returns the error of the first failed step.
     pub fn build_kernel(&self, kernel_stamp: &str) -> Result<String, DriverError> {
-        require_build_tools()?;
+        kernel_build::require_build_tools()?;
 
         let tarball = self.paths.src.join(KERNEL_TARBALL);
         let kernel_url = format!(
@@ -167,58 +165,23 @@ impl<'a> KernelBuilder<'a> {
         let kernel_dir = self.paths.src.join(KERNEL_DIR);
         self.prepare_kernel_tree()?;
 
-        let make_args: Vec<String> = vec![
-            "make".to_owned(),
-            "-C".to_owned(),
-            kernel_dir.display().to_string(),
-            format!("ARCH={}", self.config.kernel.arch),
-            "LLVM=1".to_owned(),
-            format!("CROSS_COMPILE={}", self.config.kernel.cross_compile),
-            format!("-j{}", self.jobs),
-            format!("CC={}", self.clang.program().display()),
-            format!("HOSTCC={}", self.clang.program().display()),
-            format!("LD={}", self.tools.ld()),
-            format!("AR={}", self.tools.ar()),
-            format!("NM={}", self.tools.nm()),
-            format!("OBJCOPY={}", self.tools.objcopy()),
-            format!("OBJDUMP={}", self.tools.objdump()),
-            format!("READELF={}", self.tools.readelf()),
-            format!("STRIP={}", self.tools.strip()),
-            format!("KBUILD_BUILD_TIMESTAMP={KBUILD_TIMESTAMP}"),
-            "KBUILD_BUILD_USER=root".to_owned(),
-            "KBUILD_BUILD_HOST=libkrunfw".to_owned(),
-        ];
-        fn arg_refs(args: &[String]) -> Vec<&str> {
-            args.iter().map(String::as_str).collect()
-        }
+        let settings = kernel_build::KbuildSettings {
+            arch: &self.config.kernel.arch,
+            cross_compile: &self.config.kernel.cross_compile,
+            jobs: self.jobs,
+            clang_program: self.clang.program(),
+            tools: self.tools,
+        };
+        let make_args = kernel_build::make_args(&settings, &kernel_dir);
 
         // Kbuild runs with a cleared host environment. Host variables must
         // not leak into the kernel build as hidden inputs. Only PATH,
-        // PKG_CONFIG_PATH, and LD_LIBRARY_PATH cross. Tool names still
-        // resolve. The libelf probe still resolves. Built host tools
-        // still load the conda libelf library at run time. The mise
-        // environment sets the last two variables.
-        let mut kbuild_env: Vec<(String, String)> = Vec::new();
-        if let Some(path) = std::env::var_os("PATH") {
-            kbuild_env.push(("PATH".to_owned(), path.to_string_lossy().into_owned()));
-        }
-        if let Some(path) = std::env::var_os("PKG_CONFIG_PATH").filter(|path| !path.is_empty()) {
-            let value = path.to_string_lossy().into_owned();
-            kbuild_env.push(("PKG_CONFIG_PATH".to_owned(), value));
-        }
-        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH").filter(|path| !path.is_empty()) {
-            let value = path.to_string_lossy().into_owned();
-            kbuild_env.push(("LD_LIBRARY_PATH".to_owned(), value));
-        }
-        let kbuild_env_refs: Vec<(&str, &str)> = kbuild_env
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
+        // PKG_CONFIG_PATH, and LD_LIBRARY_PATH cross.
+        let kbuild_env = kernel_build::environment();
 
         let olddef_log = self.paths.out.join("olddefconfig.log");
-        let mut olddef_args = make_args.clone();
-        olddef_args.push("olddefconfig".to_owned());
-        run_logged_env_cleared(&arg_refs(&olddef_args), &olddef_log, &kbuild_env_refs)?;
+        let olddef_args = kernel_build::olddefconfig_args(&settings, &kernel_dir);
+        kernel_build::run_build_step(&olddef_args, &olddef_log, &kbuild_env)?;
 
         // olddefconfig can reselect a disabled symbol.
         // Apply every kernel change again after configuration.
@@ -226,7 +189,7 @@ impl<'a> KernelBuilder<'a> {
         kernel_editor::apply(&dot_config, &self.config.kernel.changes())?;
 
         let build_log = self.paths.out.join("kernel-build.log");
-        run_logged_env_cleared(&arg_refs(&make_args), &build_log, &kbuild_env_refs)?;
+        kernel_build::run_build_step(&make_args, &build_log, &kbuild_env)?;
 
         // syncconfig can drop symbols that do not exist or lack dependencies.
         // Verify the final auto.conf before bundling a wrong kernel.
@@ -311,68 +274,6 @@ impl<'a> KernelBuilder<'a> {
     }
 }
 
-/// Return the expected-hash warning for one kernel image hash.
-///
-/// The function returns `None` with no expected hash.
-/// The function returns `None` for a hash match.
-/// The function returns one warning text for a hash mismatch.
-///
-/// The warning states the actual hash and the expected hash.
-/// The warning states whether the toolchain changed.
-/// A toolchain change is a benign upgrade candidate.
-/// An unchanged toolchain with a drifted hash is a stamp escape.
-/// The warning states the fix in each case.
-/// The caller passes normalized actual and expected tool versions.
-/// Each normalized version is the extracted `X.Y.Z` text.
-pub fn expected_kernel_image_warning(
-    actual: &str,
-    expected: Option<&str>,
-    expected_clang_version: Option<&str>,
-    expected_lld_version: Option<&str>,
-    actual_clang_version: &str,
-    actual_lld_version: &str,
-) -> Option<String> {
-    let expected = expected?;
-    if expected == actual {
-        return None;
-    }
-    let clang_changed = expected_clang_version.is_some_and(|want| want != actual_clang_version);
-    let lld_changed = expected_lld_version.is_some_and(|want| want != actual_lld_version);
-    let mut warning = format!(
-        "Warning: the kernel image hash `{actual}` does not match the expected hash `{expected}`. "
-    );
-    if clang_changed || lld_changed {
-        warning.push_str("The toolchain changed. ");
-        if let Some(want) = expected_clang_version {
-            warning.push_str(&format!(
-                "The expected clang version is `{want}`. \
-                 The actual clang version is `{actual_clang_version}`. "
-            ));
-        }
-        if let Some(want) = expected_lld_version {
-            warning.push_str(&format!(
-                "The expected LLD version is `{want}`. \
-                 The actual LLD version is `{actual_lld_version}`. "
-            ));
-        }
-        warning.push_str(
-            "Review the new toolchain output. \
-             If the change is intentional, update [expected] kernel_image_sha256, clang_version, and lld_version \
-             in the target config file after you review the change.",
-        );
-    } else {
-        warning.push_str(
-            "The toolchain is unchanged. \
-             Something escaped the cache stamp. \
-             A tool, source, or config input changed without a stamp change. \
-             Review the change. \
-             If the change is intentional, set [expected] kernel_image_sha256 to the actual hash \
-             in the target config file.",
-        );
-    }
-    Some(warning)
-}
-
 /// Keep the kernel version file on a cache hit.
 ///
 /// The function returns at once when the file holds a version.
@@ -402,21 +303,6 @@ fn ensure_kernel_version(paths: &Paths, version_path: &Path) -> Result<(), Drive
     let utsrelease = kernel_dir.join("include/generated/utsrelease.h");
     let version = read_kernel_version(&utsrelease)?;
     write_kernel_version(version_path, &version)?;
-    Ok(())
-}
-
-/// Require the host build tools that Kbuild needs beside the LLVM tools.
-///
-/// The binutils operations Kbuild needs come from the LLVM tool set.
-/// Only the host-side build tools are checked here.
-///
-/// # Errors
-///
-/// The function returns `MissingTool` for the first missing tool.
-fn require_build_tools() -> Result<(), ClangError> {
-    for tool in ["make", "tar", "bc", "bison", "flex", "perl"] {
-        check_tool(tool)?;
-    }
     Ok(())
 }
 

@@ -65,6 +65,7 @@ impl Stage {
             Self::Kernel => {
                 let mut inputs = vec![
                     "src/kernel.rs".to_owned(),
+                    "src/kernel_build.rs".to_owned(),
                     "src/kernel_config.rs".to_owned(),
                     "src/config.rs".to_owned(),
                 ];
@@ -82,7 +83,11 @@ impl Stage {
             // The bundler code, the merged config, the stamp
             // helpers, and the orchestration that drives both.
             Self::Bundle => {
-                let mut inputs = vec!["src/bundle.rs".to_owned(), "src/config.rs".to_owned()];
+                let mut inputs = vec![
+                    "src/bundle.rs".to_owned(),
+                    "src/bundle_format.rs".to_owned(),
+                    "src/config.rs".to_owned(),
+                ];
                 inputs.extend(toolkit_inputs(cakwe_clang::fsutil::fsutil_stamp_inputs()));
                 inputs.push("src/fsutil.rs".to_owned());
                 inputs.push("src/builder.rs".to_owned());
@@ -96,6 +101,7 @@ impl Stage {
                 let mut inputs = vec!["abi.c".to_owned(), "src/abi_link.rs".to_owned()];
                 inputs.extend(toolkit_inputs(cakwe_clang::fsutil::linker_stamp_inputs()));
                 inputs.push("src/config.rs".to_owned());
+                inputs.push("src/kernel_build.rs".to_owned());
                 inputs.extend(toolkit_inputs(cakwe_clang::fsutil::fsutil_stamp_inputs()));
                 inputs.push("src/fsutil.rs".to_owned());
                 inputs.extend(toolkit_inputs(cakwe_clang::fsutil::exec_stamp_inputs()));
@@ -278,6 +284,7 @@ mod tests {
         let kernel = Stage::Kernel.inputs();
         for expected in [
             "src/kernel.rs",
+            "src/kernel_build.rs",
             "src/kernel_config.rs",
             "src/config.rs",
             "../cakwe-clang/src/exec.rs",
@@ -296,6 +303,7 @@ mod tests {
         let bundle = Stage::Bundle.inputs();
         for expected in [
             "src/bundle.rs",
+            "src/bundle_format.rs",
             "src/config.rs",
             "../cakwe-clang/src/fsutil.rs",
             "src/fsutil.rs",
@@ -312,6 +320,7 @@ mod tests {
             "src/abi_link.rs",
             "../cakwe-clang/src/linker.rs",
             "src/config.rs",
+            "src/kernel_build.rs",
             "../cakwe-clang/src/fsutil.rs",
             "src/fsutil.rs",
             "../cakwe-clang/src/exec.rs",
