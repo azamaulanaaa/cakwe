@@ -1,4 +1,4 @@
-//! The generic pin file parser.
+//! Generic pin parsing, descriptive licenses, and embedded prebuilt payloads.
 //!
 //! The parser reads a pin file with sections and quoted key assignments.
 //! The root build script and the `cakwe-libkrunfw` crate read the same file.
@@ -14,10 +14,30 @@
 //! The parser keeps the last value for a duplicate key.
 //! The parser rejects a line outside this subset.
 //! The parser rejects an empty quoted value.
+//!
+//! License data is descriptive only.
+//! This crate parses SPDX license identifiers and expressions.
+//! This crate preserves unknown identifiers and malformed expressions as raw text.
+//! This crate does not enforce a license policy.
+//! Dependents enforce the policy they require.
+//!
+//! The `embedded-prebuild` feature adds the embedded prebuilt payload container.
+//! The container keeps payload metadata and bytes paired.
+//! The container verifies the payload SHA-256 value before extraction.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+mod license;
+
+pub use license::{License, LicenseError, LicenseExpression, Licenses};
+
+#[cfg(feature = "embedded-prebuild")]
+mod embedded;
+
+#[cfg(feature = "embedded-prebuild")]
+pub use embedded::{EmbeddedPayload, EmbeddedPayloadError, PayloadMetadata};
 
 /// The pin values from a shared pin file.
 ///

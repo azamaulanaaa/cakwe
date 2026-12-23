@@ -3,14 +3,19 @@ name = "cakwe-versions"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Parses generic section and key pin files for cakwe's embedded payload pins"
+description = "Parses generic section and key pin files, describes license metadata, and embeds prebuilt payloads"
 license = "MIT OR Apache-2.0"
 authors = ["Aza Maulana <azamaulanaaa@gmail.com>"]
 repository = "https://github.com/azamaulanaaa/cakwe"
 keywords = ["versions", "pins"]
 categories = ["parser-implementations"]
 
+[features]
+default = []
+embedded-prebuild = ["dep:sha2"]
+
 [lints]
 workspace = true
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
