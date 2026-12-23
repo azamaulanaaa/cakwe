@@ -1,6 +1,6 @@
 [package]
 name = "cakwe-store"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Provides an object store that addresses objects by SHA-256 digest, plus named mutable objects over a caller-chosen backend"

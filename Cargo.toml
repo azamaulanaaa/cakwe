@@ -1,6 +1,6 @@
 [package]
 name = "cakwe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Fast, ephemeral CI jobs and one-off commands in lightweight VMs, from the OCI images you already use — with persistent build caches, clean directory snapshots, and a built-in job server"
@@ -34,20 +34,20 @@ embedded-kernel = ["cakwe-libkrunfw/embedded-kernel"]
 members = ["crates/*"]
 
 [workspace.dependencies]
-cakwe-clang = { version = "0.1.0", path = "crates/cakwe-clang" }
-cakwe-config = { version = "0.1.0", path = "crates/cakwe-config" }
-cakwe-core = { version = "0.1.0", path = "crates/cakwe-core" }
-cakwe-disk = { version = "0.1.0", path = "crates/cakwe-disk" }
-cakwe-ext4 = { version = "0.1.0", path = "crates/cakwe-ext4" }
-cakwe-image = { version = "0.1.0", path = "crates/cakwe-image" }
-cakwe-libkrunfw = { version = "0.1.0", path = "crates/cakwe-libkrunfw" }
-cakwe-platform = { version = "0.1.0", path = "crates/cakwe-platform" }
-cakwe-progress = { version = "0.1.0", path = "crates/cakwe-progress" }
-cakwe-proto = { version = "0.1.0", path = "crates/cakwe-proto" }
-cakwe-protocol = { version = "0.1.0", path = "crates/cakwe-protocol" }
-cakwe-store = { version = "0.1.0", path = "crates/cakwe-store" }
-cakwe-versions = { version = "0.1.0", path = "crates/cakwe-versions" }
-cakwe-vm = { version = "0.1.0", path = "crates/cakwe-vm" }
+cakwe-clang = { version = "0.2.0", path = "crates/cakwe-clang" }
+cakwe-config = { version = "0.2.0", path = "crates/cakwe-config" }
+cakwe-core = { version = "0.2.0", path = "crates/cakwe-core" }
+cakwe-disk = { version = "0.2.0", path = "crates/cakwe-disk" }
+cakwe-ext4 = { version = "0.2.0", path = "crates/cakwe-ext4" }
+cakwe-image = { version = "0.2.0", path = "crates/cakwe-image" }
+cakwe-libkrunfw = { version = "0.2.0", path = "crates/cakwe-libkrunfw" }
+cakwe-platform = { version = "0.2.0", path = "crates/cakwe-platform" }
+cakwe-progress = { version = "0.2.0", path = "crates/cakwe-progress" }
+cakwe-proto = { version = "0.2.0", path = "crates/cakwe-proto" }
+cakwe-protocol = { version = "0.2.0", path = "crates/cakwe-protocol" }
+cakwe-store = { version = "0.2.0", path = "crates/cakwe-store" }
+cakwe-versions = { version = "0.2.0", path = "crates/cakwe-versions" }
+cakwe-vm = { version = "0.2.0", path = "crates/cakwe-vm" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -64,7 +64,7 @@ unreachable = "deny"
 dbg_macro = "deny"
 
 [build-dependencies]
-cakwe-agent = { version = "0.1.0", path = "crates/cakwe-agent" }
+cakwe-agent = { version = "0.2.0", path = "crates/cakwe-agent" }
 cakwe-libkrunfw.workspace = true
 cakwe-versions.workspace = true
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }

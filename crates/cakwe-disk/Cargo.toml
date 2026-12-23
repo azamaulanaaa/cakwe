@@ -1,6 +1,6 @@
 [package]
 name = "cakwe-disk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Builds bootable root filesystems in qcow2 format from OCI layers in pure Rust, plus job overlays, cache disks, directory snapshots, and volume export"
