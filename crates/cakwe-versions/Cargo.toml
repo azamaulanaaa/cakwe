@@ -13,9 +13,11 @@ categories = ["parser-implementations"]
 [features]
 default = []
 embedded-prebuild = ["dep:sha2"]
+embedded-prebuild-zstd = ["embedded-prebuild", "dep:zstd"]
 
 [lints]
 workspace = true
 
 [dependencies]
 sha2 = { version = "0.10", optional = true }
+zstd = { version = "0.14", optional = true }
