@@ -10,11 +10,11 @@
 //! the guest control server answers. No platform state stops the build.
 //! Every non-tested state warns and proceeds.
 //!
-//! libkrunfw itself is not built or embedded here. The `cakwe` CLI owns the
-//! libkrunfw build and embedding. This crate loads the system library by
+//! libkrunfw itself is not built or bundled here. The `cakwe` CLI owns the
+//! libkrunfw build and bundling. This crate loads the system library by
 //! soname, or a directory that the application sets at runtime.
 //!
-//! The guest agent is not built or embedded here. The application supplies
+//! The guest agent is not built or bundled here. The application supplies
 //! the static agent file through `cakwe_vm::VmBuilder::agent_bin`.
 
 use std::env;

@@ -77,7 +77,7 @@
 //! - `export_skipped_warning`: `skipped`.
 //! - `payload_hash_warning`: `payload`, `expected`, `actual`, and
 //!   `file_name`. The client renders the warning line to standard
-//!   error. The caller replaces the bad file with the embedded copy.
+//!   error. The caller replaces the bad file with the bundled copy.
 //! - `empty_notice`: `subject` and `text`. The client renders the
 //!   text `[cakwe] subject: text` to standard error. A list command
 //!   emits the event for an empty list. The stats command emits
@@ -683,7 +683,7 @@ pub(crate) fn emit_export_skipped_warning(parent: Option<&Span>, skipped: u64) {
 
 /// Emit the warning for a payload file with the wrong hash.
 ///
-/// The caller replaces the file with the embedded copy. The bad file
+/// The caller replaces the file with the bundled copy. The bad file
 /// stays as a `.bk` copy beside it.
 pub(crate) fn emit_payload_hash_warning(
     payload: &str,
@@ -1977,7 +1977,7 @@ where
             }
             "payload_hash_warning" => {
                 self.renderer.print_line(&format!(
-                    "[cakwe] warning: the {} payload file failed its hash check (expected {}, found {}). The embedded copy replaces it. The bad file stays as {}.bk.",
+                    "[cakwe] warning: the {} payload file failed its hash check (expected {}, found {}). The bundled copy replaces it. The bad file stays as {}.bk.",
                     fields.text("payload"),
                     fields.text("expected"),
                     fields.text("actual"),
@@ -2408,7 +2408,7 @@ mod tests {
                 "[cakwe] error: cli.missing_image: the run command has no image",
                 "[cakwe] error: vm.krun: the worker stopped",
                 "[cakwe] warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
-                "[cakwe] warning: the cakwe-libkrunfw payload file failed its hash check (expected aaaa00000000, found bbbb11111111). The embedded copy replaces it. The bad file stays as payload.bin.bk.",
+                "[cakwe] warning: the cakwe-libkrunfw payload file failed its hash check (expected aaaa00000000, found bbbb11111111). The bundled copy replaces it. The bad file stays as payload.bin.bk.",
             ]
         );
     }

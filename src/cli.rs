@@ -29,8 +29,8 @@ pub(crate) struct Cli {
     ///
     /// The directory must contain `qemu-<target>-static` files. The
     /// environment variable `CAKWE_QEMU_DIR` sets the same value. The default
-    /// is the qemu binary embedded in this CLI, then the directory next to the
-    /// executable.
+    /// is the qemu binary bundled by the `bundle-qemu` feature when present,
+    /// then the directory next to the executable.
     #[arg(long = "qemu-dir", env = "CAKWE_QEMU_DIR", value_name = "DIR")]
     pub(crate) qemu_dir: Option<PathBuf>,
 
@@ -126,8 +126,9 @@ pub(crate) enum Command {
     /// connect with `--server`.
     Serve(ServeArgs),
 
-    /// Print the embedded payload versions for this binary.
+    /// Print the bundled payload versions for this binary.
     ///
+    /// A payload with no bundled record prints as not bundled.
     /// With a server, the command also prints the server versions.
     Version,
 
@@ -341,7 +342,7 @@ pub(crate) struct RunArgs {
     /// Run the image of another platform, for example `linux/arm64`.
     ///
     /// The guest kernel stays native. The image content and the step programs
-    /// run under qemu-user. The CLI embeds qemu for the opposite architecture.
+    /// run under qemu-user. The CLI bundles qemu for the opposite architecture.
     /// Set `CAKWE_QEMU_BIN`, or install `qemu-<arch>-static`, for another
     /// architecture.
     #[arg(long = "platform", value_name = "OS/ARCH")]
@@ -514,8 +515,9 @@ impl Cli {
 
     /// Return the qemu directory.
     ///
-    /// An explicit directory wins. Then the embedded qemu directory. Then the
-    /// directory next to the executable.
+    /// An explicit directory wins. Then the bundled qemu directory when the
+    /// `bundle-qemu` feature bundles one. Then the directory next to the
+    /// executable.
     pub(crate) fn qemu_dir(&self) -> Option<PathBuf> {
         self.qemu_dir
             .clone()
@@ -525,8 +527,9 @@ impl Cli {
 
     /// Return the guest network proxy binary.
     ///
-    /// The file named by `CAKWE_GVPROXY_BIN` wins. The embedded proxy
-    /// file is next. A proxy file next to the executable is last.
+    /// The file named by `CAKWE_GVPROXY_BIN` wins. The bundled proxy
+    /// directory is next when the `bundle-gvproxy` feature bundles one.
+    /// A non-empty proxy file next to the executable is last.
     /// The VM supervisor falls back to the environment and `PATH`
     /// itself. `None` is not an error here.
     pub(crate) fn gvproxy_bin(&self) -> Option<PathBuf> {
@@ -538,7 +541,7 @@ impl Cli {
         }
         let executable = std::env::current_exe().ok()?;
         let candidate = executable.parent()?.join(gvproxy_file_name());
-        candidate.is_file().then_some(candidate)
+        crate::payload_paths::is_non_empty_file(&candidate).then_some(candidate)
     }
 }
 

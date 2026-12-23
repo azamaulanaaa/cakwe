@@ -102,7 +102,7 @@ impl<'a> KernelBuilder<'a> {
     ///
     /// The function returns `ChecksumMismatch` for a
     /// mismatch. The fail-closed check stops the build instead of
-    /// embedding a kernel that escaped the expected pin.
+    /// bundling a kernel that escaped the expected pin.
     pub fn check_expected_kernel_image(&self, actual: &str) -> Result<(), DriverError> {
         let warning = expected_kernel_image_warning(
             actual,

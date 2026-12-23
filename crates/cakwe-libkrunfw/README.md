@@ -44,8 +44,8 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/target.rs` | Target tags and config file stems. |
 | `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the typed pins from `versions.toml`. |
 | `versions.toml` | Packaged pins for default builds. It holds only the `[libkrunfw]` and `[kernel]` sections this crate uses. |
-| `build.rs` | Optional embedded kernel build when the `embedded-kernel` feature is enabled. |
-| `src/embedded.rs` | Embedded kernel payload wrapper over the zstd-compressed `cakwe-versions` embedded prebuild container behind the `embedded-kernel` feature. |
+| `build.rs` | Optional bundled kernel build when the `bundle-kernel` feature is enabled. |
+| `src/bundle.rs` | Bundled kernel payload wrapper over the zstd-compressed `cakwe-versions` bundled prebuild container behind the `bundle-kernel` feature. |
 | `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
 | `src/bundle_format.rs` | Shared bundle format type used by the config parser and build script. |
 | `../cakwe-clang/src/clang.rs` | Helper clang builder and LLVM tool resolution. The target defaults to the host target. |
@@ -57,7 +57,7 @@ They provide the objects that clang passes to LLD with `-B`.
 | `config/*.toml` | One config file per target. See the config section below. |
 | `../cakwe-clang/src/downloader.rs` | Helper downloader builder. Pinned git checkout and kernel tarball over `ureq`. |
 | `src/kernel_config.rs` | Kernel `.config` editor. |
-| `src/bundle.rs` | Bundler builder and bundle stage. Checks the stamp. Writes `blob.bin` and `meta.h`. |
+| `src/kernel_bundle.rs` | Bundler builder and bundle stage. Checks the stamp. Writes `blob.bin` and `meta.h`. |
 | `abi.c` | libkrunfw ABI 6 wrapper. Linked with clang. |
 | `../cakwe-clang/src/exec.rs` | Helper process and output helpers. |
 | `src/fsutil.rs` | Stage stamp helpers. Shared file helpers live in `../cakwe-clang/src/fsutil.rs`. |
@@ -96,17 +96,17 @@ The remaining inputs come from the environment: `JOBS`, `FORCE`,
 `LIBKRUNFW_DIR`, `CAKWE_LIBKRUNFW_BIN`, `CAKWE_LIBKRUNFW_CACHE`, and
 `CAKWE_LIBKRUNFW_VERSIONS`.
 
-## Optional embedded kernel feature
+## Optional bundled kernel feature
 
-Enable the `embedded-kernel` feature to build the pinned guest kernel in
-`build.rs` and embed its bytes in this library:
+Enable the `bundle-kernel` feature to build the pinned guest kernel in
+`build.rs` and bundle its bytes in this library:
 
 ```sh
-cargo build -p cakwe-libkrunfw --features embedded-kernel
+cargo build -p cakwe-libkrunfw --features bundle-kernel
 ```
 
-The feature enables the single `cakwe-versions` `embedded-prebuild` feature.
-The build stores the zstd-compressed kernel image in an `EmbeddedPayload`
+The feature enables the single `cakwe-versions` `bundle-prebuild` feature.
+The build stores the zstd-compressed kernel image in a `BundledPayload`
 container from `cakwe-versions`.
 The container keeps metadata with the compressed image bytes: the pinned
 kernel commit version, the logical image SHA-256 value, and the parsed license
@@ -127,17 +127,17 @@ Without the variable, the build reads the packaged `versions.toml` in this
 crate. The build fails when neither file exists. The build never fetches
 newer pins from the network.
 
-`EmbeddedKernel::try_new()` reads the generated manifest and creates the
+`BundledKernel::try_new()` reads the generated manifest and creates the
 payload handle. When the manifest marks the payload as unavailable, the
 handle holds no payload. `metadata()` returns the payload metadata, and
 `version()` returns the pinned kernel commit version. The `sha256()` accessor
 returns the logical raw kernel image SHA-256 value. `bytes()` returns the
-stored zstd-compressed bytes. `EmbeddedKernel::extract_to(path)` delegates
-verification and extraction to `EmbeddedPayload`. The container verifies the
+stored zstd-compressed bytes. `BundledKernel::extract_to(path)` delegates
+verification and extraction to `BundledPayload`. The container verifies the
 logical SHA-256 value with decompression and writes the raw kernel image
 through a temporary file.
 
-A `DOCS_RS` build skips Kbuild and embeds no bytes. `is_available()` returns
+A `DOCS_RS` build skips Kbuild and bundles no bytes. `is_available()` returns
 false in that build.
 
 ## Config
@@ -219,7 +219,7 @@ Filling the section changes no stamp.
 Filling the section triggers no rebuild.
 
 A hash mismatch prints a warning and fails the build with `ChecksumMismatch`,
-so a kernel that escaped the pin is not embedded.
+so a kernel that escaped the pin is not bundled.
 The warning states the toolchain state.
 A changed toolchain version points to a benign upgrade candidate.
 An unchanged toolchain with a drifted hash means a tool, source, or
@@ -295,7 +295,7 @@ The driver fails before any fetch on another host with
 `MacosBuildNeedsMacosHost`.
 A Linux host has no macOS SDK for the dylib link.
 Cross-building a macOS library from Linux is not supported.
-Build the root CLI for macOS on a Mac, or embed a prebuilt library
+Build the root CLI for macOS on a Mac, or bundle a prebuilt library
 with `CAKWE_LIBKRUNFW_BIN`.
 
 ## Caching
@@ -307,7 +307,7 @@ Helper files live under the sibling `cakwe-clang` crate.
 `../cakwe-clang/src/exec.rs`, `../cakwe-clang/src/downloader.rs`,
 `../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `src/target.rs`,
 `../cakwe-clang/src/clang.rs`, and `src/builder.rs` for the kernel;
-`src/bundle.rs`, `src/config.rs`, `../cakwe-clang/src/fsutil.rs`,
+`src/kernel_bundle.rs`, `src/config.rs`, `../cakwe-clang/src/fsutil.rs`,
 `src/fsutil.rs`, and `src/builder.rs` for the bundle;
 `abi.c`, `src/abi_link.rs`, `../cakwe-clang/src/linker.rs`, `src/config.rs`,
 `../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `../cakwe-clang/src/exec.rs`,
@@ -346,7 +346,7 @@ the stamps.
 Its path and dirty state do not invalidate anything.
 The pins in `versions.toml` (the libkrunfw commit, kernel commit, and
 kernel SHA-256) enter the kernel stamp. The root workspace build passes the
-root `versions.toml`. The optional embedded build reads
+root `versions.toml`. The optional bundled build reads
 `CAKWE_LIBKRUNFW_VERSIONS` or the packaged crate `versions.toml`.
 
 The driver directory is explicit in every stamp.
@@ -380,7 +380,7 @@ The bundled guest kernel is **GPL-2.0-only**.
 This library stores the kernel image but does not execute code from it,
 so the library is not a derivative work of the kernel.
 
-The Rust bundler in `src/bundle.rs` and the C wrapper in `abi.c`
+The Rust bundler in `src/kernel_bundle.rs` and the C wrapper in `abi.c`
 are ports of the libkrunfw build code.
 Keep the upstream attribution and license when you change them.
 

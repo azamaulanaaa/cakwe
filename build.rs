@@ -1,21 +1,23 @@
-//! Build and embed the `cakwe` CLI payloads.
+//! Build the optional `cakwe` CLI payloads.
 //!
-//! The `cakwe-vm` and `cakwe-core` libraries do not build or embed
-//! libkrunfw or qemu. The CLI owns these third-party payloads, their notices,
-//! and their source offers.
+//! A default build bundles no payloads. Each payload has its own additive
+//! feature: `bundle-libkrunfw`, `bundle-qemu`, `bundle-gvproxy`,
+//! `bundle-agent`, and `bundle-kernel`. The build skips every payload source
+//! step for a disabled feature.
 //!
-//! The libkrunfw source is selected in this order:
+//! `bundle-libkrunfw` bundles the libkrunfw shared library. The libkrunfw
+//! source is selected in this order:
 //!
 //! 1. `CAKWE_LIBKRUNFW_BIN` names a libkrunfw shared library for the target.
 //! 2. Otherwise the build calls the published Rust driver crate
 //!    `cakwe-libkrunfw` for the target. The driver builds natively
 //!    or cross-builds from a Linux host. A macOS target builds only
 //!    natively on a macOS host.
-//! 3. Docs.rs builds embed nothing. An explicit file still wins there.
+//! 3. Docs.rs builds bundle nothing unless an explicit file is set.
 //!
-//! The CLI also embeds the static qemu-user binary for the opposite
-//! architecture: an x86_64 build embeds `qemu-aarch64-static` and an aarch64
-//! build embeds `qemu-x86_64-static`. The source is selected in this order:
+//! `bundle-qemu` bundles the static qemu-user binary for the opposite
+//! architecture: an x86_64 build bundles `qemu-aarch64-static` and an aarch64
+//! build bundles `qemu-x86_64-static`. The source is selected in this order:
 //!
 //! 1. `CAKWE_QEMU_<TARGET>_BIN`, for example `CAKWE_QEMU_AARCH64_BIN`.
 //! 2. `qemu-<target>-static` in `CAKWE_QEMU_DIR`.
@@ -23,10 +25,10 @@
 //!    `target/qemu/<target>/release`.
 //! 4. A verified download of the Debian `qemu-user-static` package.
 //!
-//! An x86_64 or aarch64 build fails when it cannot obtain qemu. Docs.rs builds
-//! embed none.
+//! An x86_64 or aarch64 build fails when it cannot obtain qemu. Docs.rs
+//! builds bundle none.
 //!
-//! The CLI also embeds the gvproxy network proxy for the build target.
+//! `bundle-gvproxy` bundles the gvproxy network proxy for the build target.
 //! The supervisor spawns it for each VM with guest network access. The
 //! source is selected in this order:
 //!
@@ -36,10 +38,10 @@
 //! 3. A verified download of the pinned gvproxy release binary.
 //!
 //! A build for a mapped target fails when it cannot obtain gvproxy.
-//! Docs.rs builds embed none.
+//! Docs.rs builds bundle none.
 //!
-//! The CLI also embeds the static guest agent.
-//! The source is selected in this order:
+//! `bundle-agent` bundles the static guest agent. The source is selected in
+//! this order:
 //!
 //! 1. `CAKWE_AGENT_BIN` names a static guest agent binary.
 //! 2. Otherwise, on a Linux host, the build compiles the static guest agent
@@ -48,12 +50,15 @@
 //!    `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
 //!
 //! A non-Linux build without `CAKWE_AGENT_BIN` fails.
-//! Docs.rs builds embed no agent payload.
+//! Docs.rs builds bundle no agent payload.
 //!
 //! The pinned versions and the licenses live in `versions.toml` at
-//! the workspace root. The Rust driver reads the same file.
+//! the workspace root. The build reads the pins only when a pinned payload
+//! feature needs them: `bundle-libkrunfw` reads libkrunfw and kernel pins,
+//! `bundle-qemu` reads qemu pins, and `bundle-gvproxy` reads gvproxy pins.
+//! `bundle-agent` and `bundle-kernel` read no root pin file.
 //!
-//! Every embedded CLI payload uses the `cakwe-versions` embedded prebuild
+//! Every bundled CLI payload uses the `cakwe-versions` bundled prebuild
 //! container. The container pairs version, SHA-256, and license metadata
 //! with zstd-compressed payload bytes. The build writes the payload list
 //! into `payload_data.rs` and writes one payload binary per record. The
@@ -68,11 +73,11 @@
 //! The `-V` flag prints the plain package version always.
 //! The `version` command and the server print `CAKWE_VERSION`.
 //!
-//! The optional `embedded-kernel` CLI feature enables the
-//! `cakwe-libkrunfw/embedded-kernel` feature. The build then uses
-//! `cakwe_libkrunfw::EmbeddedKernel` to embed the pinned guest kernel as the
-//! `cakwe-kernel` payload with the file name `kernel-image`. The embedded
-//! metadata gives the kernel version record. The build skips the embedded
+//! The optional `bundle-kernel` CLI feature enables the
+//! `cakwe-libkrunfw/bundle-kernel` feature. The build then uses
+//! `cakwe_libkrunfw::BundledKernel` to bundle the pinned guest kernel as the
+//! `cakwe-kernel` payload with the file name `kernel-image`. The bundled
+//! metadata gives the kernel version record. The build skips the bundled
 //! kernel payload on a docs build. The feature is off by default.
 //!
 //! The driver crate is a build dependency. Use target-specific flags such as
@@ -89,8 +94,10 @@
 use std::env;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "bundle-agent")]
 use std::process::Command;
 
+#[cfg(feature = "bundle-agent")]
 #[path = "src/agent_build.rs"]
 mod agent_build;
 #[path = "src/payload.rs"]
@@ -98,54 +105,92 @@ mod payload;
 #[path = "src/source_version.rs"]
 mod source_version;
 
+#[cfg(feature = "bundle-agent")]
 use agent_build::{
     AgentArch, AgentSource, AgentSourceError, detach_workspace_manifest, select_agent_source,
 };
-use cakwe_versions::{LicenseError, Licenses, Versions, read_versions_file};
+// Cargo warns when a declared build dependency is unused under the default
+// feature set. Keep both declared dependencies referenced so every feature
+// combination builds without Cargo warnings.
+use cakwe_agent as _;
+use cakwe_libkrunfw as _;
+use cakwe_versions::{LicenseError, Licenses};
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy"
+))]
+use cakwe_versions::{Versions, read_versions_file};
 
 /// The URL prefix for the Debian qemu-user-static packages.
+#[cfg(feature = "bundle-qemu")]
 const QEMU_URL_PREFIX: &str = "https://deb.debian.org/debian/pool/main/q/qemu";
 /// The URL prefix for the gvproxy release binaries.
+#[cfg(feature = "bundle-gvproxy")]
 const GVPROXY_URL_PREFIX: &str = "https://github.com/containers/gvisor-tap-vsock/releases/download";
 
 /// The pinned payload values that this build script uses.
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy"
+))]
 struct Pins {
     /// The libkrunfw reference value.
+    #[cfg(feature = "bundle-libkrunfw")]
     libkrunfw_ref: String,
     /// The libkrunfw commit value.
+    #[cfg(feature = "bundle-libkrunfw")]
     libkrunfw_commit: String,
     /// The libkrunfw license value.
+    #[cfg(feature = "bundle-libkrunfw")]
     libkrunfw_license: Licenses,
     /// The guest kernel archive SHA-256 value.
-    #[cfg(not(feature = "embedded-kernel"))]
+    #[cfg(feature = "bundle-libkrunfw")]
     kernel_sha256: String,
     /// The guest kernel license value.
-    #[cfg(not(feature = "embedded-kernel"))]
+    #[cfg(feature = "bundle-libkrunfw")]
     kernel_license: Licenses,
     /// The qemu-user version value.
+    #[cfg(feature = "bundle-qemu")]
     qemu_version: String,
     /// The qemu-user amd64 package SHA-256 value.
+    #[cfg(feature = "bundle-qemu")]
     qemu_amd64_sha256: String,
     /// The qemu-user arm64 package SHA-256 value.
+    #[cfg(feature = "bundle-qemu")]
     qemu_arm64_sha256: String,
     /// The qemu-user license value.
+    #[cfg(feature = "bundle-qemu")]
     qemu_license: Licenses,
     /// The gvproxy version value.
+    #[cfg(feature = "bundle-gvproxy")]
     gvproxy_version: String,
     /// The gvproxy linux amd64 SHA-256 value.
+    #[cfg(feature = "bundle-gvproxy")]
     gvproxy_linux_amd64_sha256: String,
     /// The gvproxy linux arm64 SHA-256 value.
+    #[cfg(feature = "bundle-gvproxy")]
     gvproxy_linux_arm64_sha256: String,
     /// The gvproxy darwin SHA-256 value.
+    #[cfg(feature = "bundle-gvproxy")]
     gvproxy_darwin_sha256: String,
     /// The gvproxy windows amd64 SHA-256 value.
+    #[cfg(feature = "bundle-gvproxy")]
     gvproxy_windows_amd64_sha256: String,
     /// The gvproxy windows arm64 SHA-256 value.
+    #[cfg(feature = "bundle-gvproxy")]
     gvproxy_windows_arm64_sha256: String,
     /// The gvproxy license value.
+    #[cfg(feature = "bundle-gvproxy")]
     gvproxy_license: Licenses,
 }
 
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy"
+))]
 impl Pins {
     /// Read the pin file and load the values that this build script uses.
     ///
@@ -160,6 +205,8 @@ impl Pins {
 
     /// Build the typed pins from one parsed pin file.
     ///
+    /// The function requires only the values for the enabled pinned features.
+    ///
     /// # Errors
     ///
     /// The function returns `MissingVersionValue` when a required value is
@@ -167,33 +214,47 @@ impl Pins {
     /// empty.
     fn from_versions(versions: &Versions) -> Result<Self, BuildError> {
         Ok(Self {
+            #[cfg(feature = "bundle-libkrunfw")]
             libkrunfw_ref: versions.require("libkrunfw", "ref")?.to_owned(),
+            #[cfg(feature = "bundle-libkrunfw")]
             libkrunfw_commit: versions.require("libkrunfw", "commit")?.to_owned(),
+            #[cfg(feature = "bundle-libkrunfw")]
             libkrunfw_license: versions
                 .require("libkrunfw", "license")?
                 .parse::<Licenses>()?,
-            #[cfg(not(feature = "embedded-kernel"))]
+            #[cfg(feature = "bundle-libkrunfw")]
             kernel_sha256: versions.require("kernel", "sha256")?.to_owned(),
-            #[cfg(not(feature = "embedded-kernel"))]
+            #[cfg(feature = "bundle-libkrunfw")]
             kernel_license: versions.require("kernel", "license")?.parse::<Licenses>()?,
+            #[cfg(feature = "bundle-qemu")]
             qemu_version: versions.require("qemu", "version")?.to_owned(),
+            #[cfg(feature = "bundle-qemu")]
             qemu_amd64_sha256: versions.require("qemu", "amd64_sha256")?.to_owned(),
+            #[cfg(feature = "bundle-qemu")]
             qemu_arm64_sha256: versions.require("qemu", "arm64_sha256")?.to_owned(),
+            #[cfg(feature = "bundle-qemu")]
             qemu_license: versions.require("qemu", "license")?.parse::<Licenses>()?,
+            #[cfg(feature = "bundle-gvproxy")]
             gvproxy_version: versions.require("gvproxy", "version")?.to_owned(),
+            #[cfg(feature = "bundle-gvproxy")]
             gvproxy_linux_amd64_sha256: versions
                 .require("gvproxy", "linux_amd64_sha256")?
                 .to_owned(),
+            #[cfg(feature = "bundle-gvproxy")]
             gvproxy_linux_arm64_sha256: versions
                 .require("gvproxy", "linux_arm64_sha256")?
                 .to_owned(),
+            #[cfg(feature = "bundle-gvproxy")]
             gvproxy_darwin_sha256: versions.require("gvproxy", "darwin_sha256")?.to_owned(),
+            #[cfg(feature = "bundle-gvproxy")]
             gvproxy_windows_amd64_sha256: versions
                 .require("gvproxy", "windows_amd64_sha256")?
                 .to_owned(),
+            #[cfg(feature = "bundle-gvproxy")]
             gvproxy_windows_arm64_sha256: versions
                 .require("gvproxy", "windows_arm64_sha256")?
                 .to_owned(),
+            #[cfg(feature = "bundle-gvproxy")]
             gvproxy_license: versions
                 .require("gvproxy", "license")?
                 .parse::<Licenses>()?,
@@ -206,7 +267,7 @@ impl Pins {
 /// # Errors
 ///
 /// The function returns `MissingKernelVersion` when the file is missing or empty.
-#[cfg(not(feature = "embedded-kernel"))]
+#[cfg(feature = "bundle-libkrunfw")]
 fn read_kernel_version(path: &Path) -> Result<String, BuildError> {
     let text =
         std::fs::read_to_string(path).map_err(|source| BuildError::MissingKernelVersion {
@@ -240,8 +301,6 @@ fn main() {
 /// Each failure returns one `BuildError` variant.
 /// Cargo prints the returned error text.
 fn try_main() -> Result<(), BuildError> {
-    let target_text = env::var("TARGET").map_err(|_| BuildError::MissingTarget)?;
-    let target = BuildTarget::parse(&target_text);
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::MissingOutputDirectory)?);
     let manifest =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
@@ -258,130 +317,181 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=CAKWE_AGENT_BIN");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
+    #[cfg(any(
+        feature = "bundle-libkrunfw",
+        feature = "bundle-qemu",
+        feature = "bundle-gvproxy"
+    ))]
     println!("cargo:rerun-if-changed=versions.toml");
 
     emit_source_version(&manifest);
 
-    let pins = Pins::load(&manifest.join("versions.toml"))?;
-
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
-    let mut payloads: Vec<EmbeddedPayloadBuild> = Vec::new();
+    #[cfg_attr(
+        not(any(
+            feature = "bundle-libkrunfw",
+            feature = "bundle-qemu",
+            feature = "bundle-gvproxy",
+            feature = "bundle-agent",
+            feature = "bundle-kernel"
+        )),
+        allow(unused_mut)
+    )]
+    let mut payloads: Vec<BundledPayloadBuild> = Vec::new();
+    #[cfg_attr(
+        not(any(
+            feature = "bundle-libkrunfw",
+            feature = "bundle-qemu",
+            feature = "bundle-gvproxy",
+            feature = "bundle-kernel"
+        )),
+        allow(unused_mut)
+    )]
     let mut version_infos: Vec<VersionInfo> = Vec::new();
     if !docs_build {
-        let source = Source::from_env(&target, &manifest, &out_dir)?;
-        let data = source.load(&target)?;
-        if data.is_empty() {
-            return Err(BuildError::EmptyArtifact(source.origin().to_owned()));
-        }
-        let version_info = match &source {
-            Source::Explicit(_) => VersionInfo {
-                kind: EmbeddedKind::Libkrunfw,
-                target: None,
-                provenance: Provenance::Explicit {
-                    detail: format!("sha256 {}", short_sha256(&data)),
-                },
-                license: pins.libkrunfw_license.clone(),
-            },
-            Source::Build { .. } => {
-                let version = pins
-                    .libkrunfw_ref
-                    .strip_prefix('v')
-                    .unwrap_or(&pins.libkrunfw_ref)
-                    .to_owned();
-                VersionInfo {
-                    kind: EmbeddedKind::Libkrunfw,
+        #[cfg(any(
+            feature = "bundle-libkrunfw",
+            feature = "bundle-qemu",
+            feature = "bundle-gvproxy",
+            feature = "bundle-agent"
+        ))]
+        let target_text = env::var("TARGET").map_err(|_| BuildError::MissingTarget)?;
+        #[cfg(any(
+            feature = "bundle-libkrunfw",
+            feature = "bundle-qemu",
+            feature = "bundle-gvproxy",
+            feature = "bundle-agent"
+        ))]
+        let target = BuildTarget::parse(&target_text);
+        #[cfg(any(
+            feature = "bundle-libkrunfw",
+            feature = "bundle-qemu",
+            feature = "bundle-gvproxy"
+        ))]
+        let pins = Pins::load(&manifest.join("versions.toml"))?;
+
+        #[cfg(feature = "bundle-libkrunfw")]
+        {
+            let source = Source::from_env(&target, &manifest, &out_dir)?;
+            let data = source.load(&target)?;
+            if data.is_empty() {
+                return Err(BuildError::EmptyArtifact(source.origin().to_owned()));
+            }
+            let version_info = match &source {
+                Source::Explicit(_) => VersionInfo {
+                    kind: BundledKind::Libkrunfw,
                     target: None,
-                    provenance: Provenance::Pinned {
-                        detail: Some(format!("commit {}", prefix_text(&pins.libkrunfw_commit, 7))),
-                        version,
+                    provenance: Provenance::Explicit {
+                        detail: format!("sha256 {}", short_sha256(&data)),
                     },
                     license: pins.libkrunfw_license.clone(),
+                },
+                Source::Build { .. } => {
+                    let version = pins
+                        .libkrunfw_ref
+                        .strip_prefix('v')
+                        .unwrap_or(&pins.libkrunfw_ref)
+                        .to_owned();
+                    VersionInfo {
+                        kind: BundledKind::Libkrunfw,
+                        target: None,
+                        provenance: Provenance::Pinned {
+                            detail: Some(format!(
+                                "commit {}",
+                                prefix_text(&pins.libkrunfw_commit, 7)
+                            )),
+                            version,
+                        },
+                        license: pins.libkrunfw_license.clone(),
+                    }
                 }
+            };
+            let payload = payload::build::BuildPayloadBuilder::new().build(
+                "cakwe-libkrunfw",
+                libkrunfw_file_name(&target),
+                payload::build::Source::Bytes(data),
+            )?;
+            payloads.push(bundled_payload_build(payload, &version_info));
+            version_infos.push(version_info);
+            if let Source::Build { out, .. } = &source {
+                let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
+                version_infos.push(VersionInfo {
+                    kind: BundledKind::Kernel,
+                    target: None,
+                    provenance: Provenance::Pinned {
+                        detail: Some(format!(
+                            "guest, sha256 {}",
+                            prefix_text(&pins.kernel_sha256, 12)
+                        )),
+                        version: kernel_version,
+                    },
+                    license: pins.kernel_license.clone(),
+                });
             }
-        };
-        let payload = payload::build::BuildPayloadBuilder::new().build(
-            "cakwe-libkrunfw",
-            libkrunfw_file_name(&target),
-            payload::build::Source::Bytes(data),
-        )?;
-        payloads.push(embedded_payload_build(payload, &version_info));
-        version_infos.push(version_info);
-        #[cfg(feature = "embedded-kernel")]
+        }
+        #[cfg(feature = "bundle-qemu")]
+        if let Some((payload, version_info)) = qemu_payload(&target, &manifest, &out_dir, &pins)? {
+            payloads.push(bundled_payload_build(payload, &version_info));
+            version_infos.push(version_info);
+        }
+        #[cfg(feature = "bundle-gvproxy")]
+        if let Some((payload, version_info)) = gvproxy_payload(&target, &manifest, &out_dir, &pins)?
         {
-            let (record, version_info) = embedded_kernel_payload()?;
+            payloads.push(bundled_payload_build(payload, &version_info));
+            version_infos.push(version_info);
+        }
+        #[cfg(feature = "bundle-agent")]
+        payloads.push(agent_payload(&target, &out_dir)?);
+        #[cfg(feature = "bundle-kernel")]
+        {
+            let (record, version_info) = bundled_kernel_payload()?;
             payloads.push(record);
             version_infos.push(version_info);
         }
-        #[cfg(not(feature = "embedded-kernel"))]
-        if let Source::Build { out, .. } = &source {
-            let kernel_version = read_kernel_version(&out.join("kernel-version.txt"))?;
-            version_infos.push(VersionInfo {
-                kind: EmbeddedKind::Kernel,
-                target: None,
-                provenance: Provenance::Pinned {
-                    detail: Some(format!(
-                        "guest, sha256 {}",
-                        prefix_text(&pins.kernel_sha256, 12)
-                    )),
-                    version: kernel_version,
-                },
-                license: pins.kernel_license.clone(),
-            });
-        }
-        if let Some((payload, version_info)) = qemu_payload(&target, &manifest, &out_dir, &pins)? {
-            payloads.push(embedded_payload_build(payload, &version_info));
-            version_infos.push(version_info);
-        }
-        if let Some((payload, version_info)) = gvproxy_payload(&target, &manifest, &out_dir, &pins)?
-        {
-            payloads.push(embedded_payload_build(payload, &version_info));
-            version_infos.push(version_info);
-        }
-        payloads.push(agent_payload(&target, &out_dir)?);
     }
 
     write_payload_data(&out_dir, &payloads, &version_infos)
 }
 
-/// Build the embedded guest kernel payload and its version record.
+/// Build the bundled guest kernel payload and its version record.
 ///
 /// # Errors
 ///
-/// Returns [`BuildError::EmbeddedKernel`] when the payload cannot be loaded
+/// Returns [`BuildError::BundledKernel`] when the payload cannot be loaded
 /// or verified.
-/// Returns [`BuildError::EmbeddedKernelUnavailable`] when the build embeds no
+/// Returns [`BuildError::BundledKernelUnavailable`] when the build bundles no
 /// kernel payload.
-/// Returns [`BuildError::EmbeddedKernelDecompress`] when the embedded
+/// Returns [`BuildError::BundledKernelDecompress`] when the bundled
 /// compressed payload cannot be decompressed.
 /// Returns [`BuildError::Payload`] when the payload cannot be compressed.
-#[cfg(feature = "embedded-kernel")]
-fn embedded_kernel_payload() -> Result<(EmbeddedPayloadBuild, VersionInfo), BuildError> {
-    let kernel = cakwe_libkrunfw::EmbeddedKernel::try_new().map_err(BuildError::EmbeddedKernel)?;
+#[cfg(feature = "bundle-kernel")]
+fn bundled_kernel_payload() -> Result<(BundledPayloadBuild, VersionInfo), BuildError> {
+    let kernel = cakwe_libkrunfw::BundledKernel::try_new().map_err(BuildError::BundledKernel)?;
     if !kernel.is_available() {
-        return Err(BuildError::EmbeddedKernelUnavailable);
+        return Err(BuildError::BundledKernelUnavailable);
     }
-    kernel.verify().map_err(BuildError::EmbeddedKernel)?;
+    kernel.verify().map_err(BuildError::BundledKernel)?;
     let metadata = kernel
         .metadata()
-        .ok_or(BuildError::EmbeddedKernelUnavailable)?;
+        .ok_or(BuildError::BundledKernelUnavailable)?;
     let version = metadata.version().to_owned();
     let sha256 = metadata.sha256();
     let license = metadata.licenses().clone();
     let kernel_bytes =
-        zstd::stream::decode_all(kernel.bytes()).map_err(BuildError::EmbeddedKernelDecompress)?;
+        zstd::stream::decode_all(kernel.bytes()).map_err(BuildError::BundledKernelDecompress)?;
     let payload = payload::build::BuildPayloadBuilder::new().build(
         "cakwe-kernel",
         "kernel-image",
         payload::build::Source::Bytes(kernel_bytes),
     )?;
-    let record = EmbeddedPayloadBuild {
+    let record = BundledPayloadBuild {
         payload,
         metadata_version: version.clone(),
         licenses: license.clone(),
     };
     let version_info = VersionInfo {
-        kind: EmbeddedKind::Kernel,
+        kind: BundledKind::Kernel,
         target: None,
         provenance: Provenance::Pinned {
             version,
@@ -393,6 +503,7 @@ fn embedded_kernel_payload() -> Result<(EmbeddedPayloadBuild, VersionInfo), Buil
 }
 
 /// Return the libkrunfw file name for the target.
+#[cfg(feature = "bundle-libkrunfw")]
 fn libkrunfw_file_name(target: &BuildTarget) -> &'static str {
     match target.os {
         TargetOs::Windows => "libkrunfw.dll",
@@ -401,23 +512,39 @@ fn libkrunfw_file_name(target: &BuildTarget) -> &'static str {
     }
 }
 
-/// The kind of one embedded payload.
+/// The kind of one bundled payload.
 #[derive(Clone, Copy)]
-enum EmbeddedKind {
+enum BundledKind {
     /// The libkrunfw shared library.
+    #[cfg_attr(not(feature = "bundle-libkrunfw"), allow(dead_code))]
     Libkrunfw,
     /// The guest kernel inside the driver-built libkrunfw.
+    #[cfg_attr(
+        not(any(feature = "bundle-libkrunfw", feature = "bundle-kernel")),
+        allow(dead_code)
+    )]
     Kernel,
     /// One qemu-user binary for the opposite architecture.
+    #[cfg_attr(not(feature = "bundle-qemu"), allow(dead_code))]
     QemuUser,
     /// The gvproxy network proxy.
+    #[cfg_attr(not(feature = "bundle-gvproxy"), allow(dead_code))]
     Gvproxy,
 }
 
-/// The source of one embedded payload.
+/// The source of one bundled payload.
 #[derive(Clone)]
 enum Provenance {
     /// The build pinned the payload version.
+    #[cfg_attr(
+        not(any(
+            feature = "bundle-libkrunfw",
+            feature = "bundle-qemu",
+            feature = "bundle-gvproxy",
+            feature = "bundle-kernel"
+        )),
+        allow(dead_code)
+    )]
     Pinned {
         /// The pinned version text.
         version: String,
@@ -425,17 +552,25 @@ enum Provenance {
         detail: Option<String>,
     },
     /// The build read the payload from an explicit file.
+    #[cfg_attr(
+        not(any(
+            feature = "bundle-libkrunfw",
+            feature = "bundle-qemu",
+            feature = "bundle-gvproxy"
+        )),
+        allow(dead_code)
+    )]
     Explicit {
         /// The explicit source detail text.
         detail: String,
     },
 }
 
-/// The version record for one embedded payload.
+/// The version record for one bundled payload.
 #[derive(Clone)]
 struct VersionInfo {
     /// The payload kind.
-    kind: EmbeddedKind,
+    kind: BundledKind,
     /// The emulated architecture for qemu-user. `None` for other kinds.
     target: Option<String>,
     /// The payload source.
@@ -444,8 +579,8 @@ struct VersionInfo {
     license: Licenses,
 }
 
-/// One embedded payload with its container metadata.
-struct EmbeddedPayloadBuild {
+/// One bundled payload with its container metadata.
+struct BundledPayloadBuild {
     /// The prepared payload bytes.
     payload: payload::build::BuildPayload,
     /// The version text for the container metadata.
@@ -455,11 +590,16 @@ struct EmbeddedPayloadBuild {
 }
 
 /// Pair one prepared payload with the metadata from its version record.
-fn embedded_payload_build(
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy"
+))]
+fn bundled_payload_build(
     payload: payload::build::BuildPayload,
     version_info: &VersionInfo,
-) -> EmbeddedPayloadBuild {
-    EmbeddedPayloadBuild {
+) -> BundledPayloadBuild {
+    BundledPayloadBuild {
         payload,
         metadata_version: provenance_version_text(&version_info.provenance),
         licenses: version_info.license.clone(),
@@ -472,6 +612,11 @@ fn prefix_text(text: &str, count: usize) -> String {
 }
 
 /// Return the first 12 hex characters of the SHA-256 of `bytes`.
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy"
+))]
 fn short_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
@@ -595,17 +740,17 @@ fn check_git_source(manifest_dir: &Path) -> Option<GitSource> {
     })
 }
 
-/// Write the embedded payload data and the generated manifest.
+/// Write the bundled payload data and the generated manifest.
 ///
 /// The function writes one payload binary and one container record for each
-/// embedded payload. The function writes `versions_data.rs` from `versions`.
+/// bundled payload. The function writes `versions_data.rs` from `versions`.
 ///
 /// # Errors
 ///
 /// Each write failure returns `CopyToOutputDirectory` or `WriteGenerated`.
 fn write_payload_data(
     out_dir: &Path,
-    payloads: &[EmbeddedPayloadBuild],
+    payloads: &[BundledPayloadBuild],
     versions: &[VersionInfo],
 ) -> Result<(), BuildError> {
     let mut body = String::new();
@@ -613,7 +758,7 @@ fn write_payload_data(
         body.push_str("#[allow(clippy::redundant_closure)]\n");
     }
     body.push_str(
-        "pub(crate) static EMBEDDED_PAYLOADS: std::sync::LazyLock<Vec<EmbeddedPayload>> =
+        "pub(crate) static BUNDLED_PAYLOADS: std::sync::LazyLock<Vec<BundledPayload>> =
     std::sync::LazyLock::new(|| vec![
 ",
     );
@@ -623,7 +768,7 @@ fn write_payload_data(
             .map_err(BuildError::CopyToOutputDirectory)?;
         let _ = writeln!(
             body,
-            "        EmbeddedPayload::new({:?}, {:?}, {:?}, {:?}, parse_licenses({:?}), include_bytes!({:?})),",
+            "        BundledPayload::new({:?}, {:?}, {:?}, {:?}, parse_licenses({:?}), include_bytes!({:?})),",
             record.payload.cache,
             record.payload.file_name,
             record.metadata_version,
@@ -636,13 +781,13 @@ fn write_payload_data(
     std::fs::write(out_dir.join("payload_data.rs"), body).map_err(BuildError::WriteGenerated)?;
 
     let mut versions_body =
-        String::from("pub(crate) static EMBEDDED_VERSIONS: &[EmbeddedVersionInfo] = &[\n");
+        String::from("pub(crate) static BUNDLED_VERSIONS: &[BundledVersionInfo] = &[\n");
     for version in versions {
         let kind = match version.kind {
-            EmbeddedKind::Libkrunfw => "Libkrunfw",
-            EmbeddedKind::Kernel => "Kernel",
-            EmbeddedKind::QemuUser => "QemuUser",
-            EmbeddedKind::Gvproxy => "Gvproxy",
+            BundledKind::Libkrunfw => "Libkrunfw",
+            BundledKind::Kernel => "Kernel",
+            BundledKind::QemuUser => "QemuUser",
+            BundledKind::Gvproxy => "Gvproxy",
         };
         let provenance = match &version.provenance {
             Provenance::Pinned { version, detail } => {
@@ -654,7 +799,7 @@ fn write_payload_data(
         };
         let _ = writeln!(
             versions_body,
-            "    EmbeddedVersionInfo {{ kind: EmbeddedKind::{kind}, target: {:?}, license: {:?}, provenance: {provenance} }},",
+            "    BundledVersionInfo {{ kind: BundledKind::{kind}, target: {:?}, license: {:?}, provenance: {provenance} }},",
             version.target,
             version.license.raw()
         );
@@ -665,6 +810,11 @@ fn write_payload_data(
 }
 
 /// Return the payload version text for one provenance value.
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy"
+))]
 fn provenance_version_text(provenance: &Provenance) -> String {
     match provenance {
         Provenance::Pinned { version, .. } => version.clone(),
@@ -680,6 +830,7 @@ fn provenance_version_text(provenance: &Provenance) -> String {
 ///
 /// Each payload failure returns `Payload`.
 /// Each binary defect returns `EmptyQemu`, `QemuArtifactMismatch`, or `QemuNotStatic`.
+#[cfg(feature = "bundle-qemu")]
 fn qemu_payload(
     target: &BuildTarget,
     manifest: &Path,
@@ -712,7 +863,7 @@ fn qemu_payload(
         .build("cakwe-qemu", file_name, source)?;
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
-        kind: EmbeddedKind::QemuUser,
+        kind: BundledKind::QemuUser,
         target: Some(qemu_target.to_owned()),
         provenance: match &explicit {
             Some(_) => Provenance::Explicit {
@@ -729,6 +880,7 @@ fn qemu_payload(
 }
 
 /// One gvproxy release binary for a build target.
+#[cfg(feature = "bundle-gvproxy")]
 struct GvproxyAsset<'a> {
     /// The release asset name.
     asset: &'static str,
@@ -739,6 +891,7 @@ struct GvproxyAsset<'a> {
 }
 
 /// Return the gvproxy release binary for `target`, if one exists.
+#[cfg(feature = "bundle-gvproxy")]
 fn gvproxy_asset<'a>(target: &BuildTarget, pins: &'a Pins) -> Option<GvproxyAsset<'a>> {
     let arch = target.arch?;
     if target.os == TargetOs::Windows {
@@ -786,6 +939,7 @@ fn gvproxy_asset<'a>(target: &BuildTarget, pins: &'a Pins) -> Option<GvproxyAsse
 ///
 /// Each payload failure returns `Payload`.
 /// Each binary defect returns `EmptyGvproxy` or `GvproxyArtifactMismatch`.
+#[cfg(feature = "bundle-gvproxy")]
 fn gvproxy_payload(
     target: &BuildTarget,
     manifest: &Path,
@@ -814,7 +968,7 @@ fn gvproxy_payload(
         .build("cakwe-gvproxy", asset.file_name, source)?;
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
-        kind: EmbeddedKind::Gvproxy,
+        kind: BundledKind::Gvproxy,
         target: None,
         provenance: match &explicit {
             Some(_) => Provenance::Explicit {
@@ -847,7 +1001,8 @@ fn gvproxy_payload(
 /// invalid.
 /// Returns the build errors from [`build_agent_from_source`].
 /// Returns [`BuildError::Payload`] when the payload cannot be prepared.
-fn agent_payload(target: &BuildTarget, out_dir: &Path) -> Result<EmbeddedPayloadBuild, BuildError> {
+#[cfg(feature = "bundle-agent")]
+fn agent_payload(target: &BuildTarget, out_dir: &Path) -> Result<BundledPayloadBuild, BuildError> {
     let explicit = env::var_os("CAKWE_AGENT_BIN").map(PathBuf::from);
     let arch = match target.arch {
         Some(Arch::X86_64) => Some(AgentArch::X86_64),
@@ -867,7 +1022,7 @@ fn agent_payload(target: &BuildTarget, out_dir: &Path) -> Result<EmbeddedPayload
     let payload =
         payload::build::BuildPayloadBuilder::new().build("cakwe-agent", "cakwe-agent", source)?;
     let licenses = cakwe_agent::package_license().parse::<Licenses>()?;
-    Ok(EmbeddedPayloadBuild {
+    Ok(BundledPayloadBuild {
         payload,
         metadata_version: cakwe_agent::package_version().to_owned(),
         licenses,
@@ -884,6 +1039,7 @@ fn agent_payload(target: &BuildTarget, out_dir: &Path) -> Result<EmbeddedPayload
 /// # Errors
 ///
 /// Returns the matching [`BuildError`] variant for each failure.
+#[cfg(feature = "bundle-agent")]
 fn build_agent_from_source(guest_target: &str, out_dir: &Path) -> Result<Vec<u8>, BuildError> {
     let arch = if guest_target.starts_with("aarch64") {
         "aarch64"
@@ -968,6 +1124,7 @@ fn build_agent_from_source(guest_target: &str, out_dir: &Path) -> Result<Vec<u8>
 ///
 /// Returns [`BuildError::AgentSourceIo`] when the manifest cannot be read or
 /// written or the source tree cannot be copied.
+#[cfg(feature = "bundle-agent")]
 fn nested_agent_manifest(source: &Path, out_dir: &Path) -> Result<PathBuf, BuildError> {
     let manifest = source.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).map_err(|error| BuildError::AgentSourceIo {
@@ -999,6 +1156,7 @@ fn nested_agent_manifest(source: &Path, out_dir: &Path) -> Result<PathBuf, Build
 ///
 /// Returns [`BuildError::AgentSourceIo`] when a directory or file operation
 /// fails.
+#[cfg(feature = "bundle-agent")]
 fn copy_directory(from: &Path, to: &Path) -> Result<(), BuildError> {
     std::fs::create_dir_all(to).map_err(|error| BuildError::AgentSourceIo {
         path: to.to_path_buf(),
@@ -1034,6 +1192,7 @@ fn copy_directory(from: &Path, to: &Path) -> Result<(), BuildError> {
 }
 
 /// Return true when the build host is a Linux host.
+#[cfg(feature = "bundle-agent")]
 fn host_is_linux() -> bool {
     match env::var("HOST") {
         Ok(host) => host.contains("linux"),
@@ -1042,6 +1201,7 @@ fn host_is_linux() -> bool {
 }
 
 /// Return true when `tool` resolves to an executable file on PATH.
+#[cfg(feature = "bundle-agent")]
 fn tool_available(tool: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
@@ -1071,6 +1231,7 @@ fn tool_available(tool: &str) -> bool {
 }
 
 /// Return the apt package that provides one LLVM tool.
+#[cfg(feature = "bundle-agent")]
 fn llvm_package(tool: &str) -> &'static str {
     match tool {
         "clang" => "clang",
@@ -1088,6 +1249,7 @@ fn llvm_package(tool: &str) -> &'static str {
 ///
 /// The function returns `MissingTool` with the unprefixed name.
 /// The error names the apt package that provides the tool.
+#[cfg(feature = "bundle-agent")]
 fn resolve_tool(name: &str) -> Result<String, BuildError> {
     let mut candidates: Vec<String> = vec![name.to_owned()];
     for version in [19_u32, 20, 21, 18, 17] {
@@ -1122,6 +1284,7 @@ fn resolve_tool(name: &str) -> Result<String, BuildError> {
 /// The function returns `UnsupportedAgentTarget` for an arch outside the set.
 /// The function returns `MissingTool` when a cross build lacks the runtime object.
 /// The function returns `WriteWrapper` for a write failure.
+#[cfg(feature = "bundle-agent")]
 fn write_clang_wrapper(
     out: &Path,
     arch: &str,
@@ -1187,6 +1350,7 @@ fn write_clang_wrapper(
 /// The function then searches the known install locations.
 /// No gcc driver runs at any step.
 /// The sysroot value comes from a conda cross install layout.
+#[cfg(feature = "bundle-agent")]
 fn find_runtime_dir(clang: &str, arch: &str) -> Option<(String, Option<String>)> {
     let target_arg = format!("--target={arch}-linux-gnu");
     if let Ok(output) = Command::new(clang)
@@ -1225,6 +1389,7 @@ fn find_runtime_dir(clang: &str, arch: &str) -> Option<(String, Option<String>)>
 /// The roots cover the Debian cross installs.
 /// The roots cover the clang install tree.
 /// The roots cover the mise conda cross installs.
+#[cfg(feature = "bundle-agent")]
 fn runtime_search_roots(clang: &str) -> Vec<PathBuf> {
     let mut roots = vec![
         PathBuf::from("/usr/lib/gcc-cross/aarch64-linux-gnu"),
@@ -1247,6 +1412,7 @@ fn runtime_search_roots(clang: &str) -> Vec<PathBuf> {
 }
 
 /// Return the mise data directory, when the process can tell it.
+#[cfg(feature = "bundle-agent")]
 fn mise_data_dir() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("MISE_DATA_DIR")
         && !dir.is_empty()
@@ -1264,6 +1430,7 @@ fn mise_data_dir() -> Option<PathBuf> {
 ///
 /// The function walks the ancestors of the library directory.
 /// An ancestor that holds `aarch64-conda-linux-gnu/sysroot` gives the path.
+#[cfg(feature = "bundle-agent")]
 fn sysroot_for_lib_dir(lib_dir: &Path) -> Option<String> {
     for ancestor in lib_dir.ancestors() {
         let candidate = ancestor.join("aarch64-conda-linux-gnu/sysroot");
@@ -1278,6 +1445,7 @@ fn sysroot_for_lib_dir(lib_dir: &Path) -> Option<String> {
 ///
 /// The function returns `None` for a bare file name.
 /// The function returns `None` for a path to another file.
+#[cfg(feature = "bundle-agent")]
 fn lib_dir_from_crtbegin(text: &str) -> Option<String> {
     let path = Path::new(text.trim());
     if path.file_name().is_none_or(|name| name != "crtbeginS.o") {
@@ -1295,6 +1463,7 @@ fn lib_dir_from_crtbegin(text: &str) -> Option<String> {
 /// A repository checkout uses `CARGO_TARGET_DIR` or `target`.
 /// A packaged crate uses `OUT_DIR`, so the build never writes into the
 /// registry source directory.
+#[cfg(any(feature = "bundle-qemu", feature = "bundle-gvproxy"))]
 fn default_cache_root(manifest: &Path, out_dir: &Path) -> PathBuf {
     if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
@@ -1309,6 +1478,7 @@ fn default_cache_root(manifest: &Path, out_dir: &Path) -> PathBuf {
 }
 
 /// Return the build cache directory for downloaded gvproxy binaries.
+#[cfg(feature = "bundle-gvproxy")]
 fn gvproxy_cache_dir(manifest: &Path, out_dir: &Path, target: &BuildTarget) -> PathBuf {
     let root = match env::var_os("CAKWE_GVPROXY_CACHE_DIR").filter(|value| !value.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -1322,6 +1492,7 @@ fn gvproxy_cache_dir(manifest: &Path, out_dir: &Path, target: &BuildTarget) -> P
 /// # Errors
 ///
 /// Each defect returns `EmptyGvproxy` or `GvproxyArtifactMismatch`.
+#[cfg(feature = "bundle-gvproxy")]
 fn validate_gvproxy_binary(
     data: &[u8],
     path: &Path,
@@ -1346,6 +1517,7 @@ fn validate_gvproxy_binary(
 ///
 /// A fat Mach-O binary holds one slice per architecture. Any matching
 /// slice counts, because the loader picks the slice for this host.
+#[cfg(feature = "bundle-gvproxy")]
 fn gvproxy_arch_matches(data: &[u8], expected: Arch) -> bool {
     if data.len() >= 8 && data[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
         let count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
@@ -1375,6 +1547,7 @@ fn gvproxy_arch_matches(data: &[u8], expected: Arch) -> bool {
 }
 
 /// Return the explicit qemu source, if the environment names one.
+#[cfg(feature = "bundle-qemu")]
 fn explicit_qemu(qemu_target: &str, file_name: &str) -> Option<PathBuf> {
     let key = format!(
         "CAKWE_QEMU_{}_BIN",
@@ -1397,6 +1570,7 @@ fn explicit_qemu(qemu_target: &str, file_name: &str) -> Option<PathBuf> {
 /// # Errors
 ///
 /// Each defect returns `EmptyQemu`, `QemuArtifactMismatch`, or `QemuNotStatic`.
+#[cfg(feature = "bundle-qemu")]
 fn validate_qemu_binary(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
     if data.is_empty() {
         return Err(BuildError::EmptyQemu(path.to_path_buf()));
@@ -1409,6 +1583,7 @@ fn validate_qemu_binary(data: &[u8], path: &Path, target: &BuildTarget) -> Resul
 }
 
 /// The Debian package that supplies the qemu binary for one build target.
+#[cfg(feature = "bundle-qemu")]
 struct QemuPackage<'a> {
     /// The Debian package architecture.
     arch: &'static str,
@@ -1417,6 +1592,7 @@ struct QemuPackage<'a> {
 }
 
 /// Return the Debian package for the build target.
+#[cfg(feature = "bundle-qemu")]
 fn qemu_package<'a>(target: &BuildTarget, pins: &'a Pins) -> QemuPackage<'a> {
     if target.arch == Some(Arch::X86_64) {
         QemuPackage {
@@ -1432,6 +1608,7 @@ fn qemu_package<'a>(target: &BuildTarget, pins: &'a Pins) -> QemuPackage<'a> {
 }
 
 /// Return the build cache directory for downloaded qemu packages.
+#[cfg(feature = "bundle-qemu")]
 fn qemu_cache_dir(manifest: &Path, out_dir: &Path, target: &BuildTarget) -> PathBuf {
     let root = match env::var_os("CAKWE_QEMU_CACHE_DIR").filter(|value| !value.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -1440,7 +1617,7 @@ fn qemu_cache_dir(manifest: &Path, out_dir: &Path, target: &BuildTarget) -> Path
     root.join(target.raw).join("release")
 }
 
-/// Validate that the embedded qemu binary has the build architecture.
+/// Validate that the bundled qemu binary has the build architecture.
 ///
 /// The binary runs in the guest kernel, so it must match the build target,
 /// not the emulated architecture in its file name.
@@ -1448,6 +1625,7 @@ fn qemu_cache_dir(manifest: &Path, out_dir: &Path, target: &BuildTarget) -> Path
 /// # Errors
 ///
 /// Each defect returns `QemuArtifactMismatch`.
+#[cfg(feature = "bundle-qemu")]
 fn validate_qemu_arch(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
     let Some(expected) = target.arch else {
         return Ok(());
@@ -1462,6 +1640,7 @@ fn validate_qemu_arch(data: &[u8], path: &Path, target: &BuildTarget) -> Result<
 }
 
 /// Return `true` when the ELF binary names a dynamic loader.
+#[cfg(feature = "bundle-qemu")]
 fn elf_has_interp(data: &[u8]) -> bool {
     if data.len() < 64 || &data[0..4] != b"\x7fELF" {
         return false;
@@ -1504,6 +1683,7 @@ fn elf_has_interp(data: &[u8]) -> bool {
 }
 
 /// Read a little-endian or big-endian 16-bit field.
+#[cfg(feature = "bundle-qemu")]
 fn read_u16(data: &[u8], offset: usize, little: bool) -> u16 {
     let value = [data[offset], data[offset + 1]];
     if little {
@@ -1514,6 +1694,7 @@ fn read_u16(data: &[u8], offset: usize, little: bool) -> u16 {
 }
 
 /// Read a little-endian or big-endian 32-bit field.
+#[cfg(feature = "bundle-qemu")]
 fn read_u32(data: &[u8], offset: usize, little: bool) -> u32 {
     let value = [
         data[offset],
@@ -1529,6 +1710,7 @@ fn read_u32(data: &[u8], offset: usize, little: bool) -> u32 {
 }
 
 /// Read a little-endian or big-endian 64-bit field.
+#[cfg(feature = "bundle-qemu")]
 fn read_u64(data: &[u8], offset: usize, little: bool) -> u64 {
     let value = [
         data[offset],
@@ -1547,7 +1729,8 @@ fn read_u64(data: &[u8], offset: usize, little: bool) -> u64 {
     }
 }
 
-/// Where the embedded libkrunfw bytes come from.
+/// Where the bundled libkrunfw bytes come from.
+#[cfg(feature = "bundle-libkrunfw")]
 enum Source {
     /// Read the file named by `CAKWE_LIBKRUNFW_BIN`.
     Explicit(PathBuf),
@@ -1564,6 +1747,7 @@ enum Source {
     },
 }
 
+#[cfg(feature = "bundle-libkrunfw")]
 impl Source {
     /// Decide the source from the environment.
     ///
@@ -1630,7 +1814,7 @@ impl Source {
             Self::Explicit(path) => {
                 // Rebuild when the artifact itself changes, not only when the
                 // variable changes. Pointing the variable at a rebuilt
-                // libkrunfw must re-embed it.
+                // libkrunfw must re-bundle it.
                 println!("cargo:rerun-if-changed={}", path.display());
                 let data = std::fs::read(path).map_err(|source| BuildError::ReadArtifact {
                     path: path.clone(),
@@ -1697,6 +1881,7 @@ impl Source {
 }
 
 /// Resolve one path against `base` when it is relative.
+#[cfg(feature = "bundle-libkrunfw")]
 fn resolve_against(base: &Path, path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
@@ -1710,6 +1895,7 @@ fn resolve_against(base: &Path, path: PathBuf) -> PathBuf {
 /// # Errors
 ///
 /// Each defect returns `MissingBuiltArtifact` or `AmbiguousBuiltArtifact`.
+#[cfg(feature = "bundle-libkrunfw")]
 fn find_installed_library(dir: &Path) -> Result<PathBuf, BuildError> {
     let entries =
         std::fs::read_dir(dir).map_err(|_| BuildError::MissingBuiltArtifact(dir.to_path_buf()))?;
@@ -1734,8 +1920,14 @@ fn find_installed_library(dir: &Path) -> Result<PathBuf, BuildError> {
     }
 }
 
-/// A target architecture that the embedded library must match.
+/// A target architecture that the bundled library must match.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy",
+    feature = "bundle-agent"
+))]
 enum Arch {
     X86_64,
     Aarch64,
@@ -1743,6 +1935,7 @@ enum Arch {
 
 /// The operating system family of one build target.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(any(feature = "bundle-libkrunfw", feature = "bundle-gvproxy"))]
 enum TargetOs {
     /// A Windows target.
     Windows,
@@ -1758,6 +1951,7 @@ enum TargetOs {
 ///
 /// The variants match the target matrix in the Rust driver.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "bundle-libkrunfw")]
 enum DriverKind {
     /// An x86_64 Linux target.
     LinuxX86_64,
@@ -1773,6 +1967,7 @@ enum DriverKind {
     Unsupported,
 }
 
+#[cfg(feature = "bundle-libkrunfw")]
 impl DriverKind {
     /// Return `true` when the driver builds this target.
     fn supported(self) -> bool {
@@ -1786,17 +1981,31 @@ impl DriverKind {
 /// fields of this value. Later code reads `raw` only for the driver
 /// argument and for error text.
 #[derive(Clone, Copy)]
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy",
+    feature = "bundle-agent"
+))]
 struct BuildTarget<'a> {
     /// The raw target triple text.
     raw: &'a str,
     /// The target architecture, when the triple names a known one.
     arch: Option<Arch>,
     /// The operating system family of the triple.
+    #[cfg(any(feature = "bundle-libkrunfw", feature = "bundle-gvproxy"))]
     os: TargetOs,
     /// The libkrunfw driver target of the triple.
+    #[cfg(feature = "bundle-libkrunfw")]
     driver: DriverKind,
 }
 
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy",
+    feature = "bundle-agent"
+))]
 impl<'a> BuildTarget<'a> {
     /// Parse one raw target triple.
     fn parse(raw: &'a str) -> Self {
@@ -1807,6 +2016,7 @@ impl<'a> BuildTarget<'a> {
         } else {
             None
         };
+        #[cfg(any(feature = "bundle-libkrunfw", feature = "bundle-gvproxy"))]
         let os = if raw.contains("windows") {
             TargetOs::Windows
         } else if raw.contains("apple") {
@@ -1816,6 +2026,7 @@ impl<'a> BuildTarget<'a> {
         } else {
             TargetOs::Other
         };
+        #[cfg(feature = "bundle-libkrunfw")]
         let driver = match raw {
             "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => DriverKind::LinuxX86_64,
             "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => DriverKind::LinuxAarch64,
@@ -1827,12 +2038,15 @@ impl<'a> BuildTarget<'a> {
         Self {
             raw,
             arch,
+            #[cfg(any(feature = "bundle-libkrunfw", feature = "bundle-gvproxy"))]
             os,
+            #[cfg(feature = "bundle-libkrunfw")]
             driver,
         }
     }
 
     /// Return the opposite architecture for qemu.
+    #[cfg(feature = "bundle-qemu")]
     fn opposite_arch(self) -> Option<&'static str> {
         match self.arch {
             Some(Arch::X86_64) => Some("aarch64"),
@@ -1845,6 +2059,11 @@ impl<'a> BuildTarget<'a> {
 /// Return the architecture of `data`.
 ///
 /// The function returns `None` for data with no known architecture.
+#[cfg(any(
+    feature = "bundle-libkrunfw",
+    feature = "bundle-qemu",
+    feature = "bundle-gvproxy"
+))]
 fn artifact_arch(data: &[u8]) -> Option<Arch> {
     if data.len() >= 20 && &data[0..4] == b"\x7fELF" && data[4] == 2 && data[5] == 1 {
         let machine = u16::from_le_bytes([data[18], data[19]]);
@@ -1881,6 +2100,7 @@ fn artifact_arch(data: &[u8]) -> Option<Arch> {
 /// # Errors
 ///
 /// Each defect returns `ArtifactMismatch`.
+#[cfg(feature = "bundle-libkrunfw")]
 fn validate_artifact(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(), BuildError> {
     let Some(expected) = target.arch else {
         return Ok(());
@@ -1900,21 +2120,32 @@ enum BuildError {
     /// Cargo did not set `OUT_DIR`.
     MissingOutputDirectory,
     /// Cargo did not set `TARGET`.
+    #[cfg(any(
+        feature = "bundle-libkrunfw",
+        feature = "bundle-qemu",
+        feature = "bundle-gvproxy",
+        feature = "bundle-agent"
+    ))]
     MissingTarget,
     /// Cargo did not set `CARGO_MANIFEST_DIR`.
     MissingManifest,
     /// Cargo did not set `CARGO`.
+    #[cfg(feature = "bundle-agent")]
     MissingCargo,
     /// The guest agent source build needs a Linux build host.
+    #[cfg(feature = "bundle-agent")]
     AgentNeedsLinuxHost,
     /// The guest agent build does not support this target.
+    #[cfg(feature = "bundle-agent")]
     UnsupportedAgentTarget(String),
     /// The nested guest agent build stopped with an error.
+    #[cfg(feature = "bundle-agent")]
     AgentBuildFailed {
         /// The GNU target of the agent build.
         target: String,
     },
     /// A required tool is not available.
+    #[cfg(feature = "bundle-agent")]
     MissingTool {
         /// The tool name that the build needs.
         tool: String,
@@ -1922,6 +2153,7 @@ enum BuildError {
         package: String,
     },
     /// The clang wrapper script cannot be written.
+    #[cfg(feature = "bundle-agent")]
     WriteWrapper {
         /// The wrapper script path.
         path: PathBuf,
@@ -1929,11 +2161,13 @@ enum BuildError {
         source: std::io::Error,
     },
     /// The nested agent build command did not run.
+    #[cfg(feature = "bundle-agent")]
     RunAgentBuild {
         /// The command error.
         source: std::io::Error,
     },
     /// The guest agent source cannot be read or copied.
+    #[cfg(feature = "bundle-agent")]
     AgentSourceIo {
         /// The source or copy path.
         path: PathBuf,
@@ -1941,8 +2175,10 @@ enum BuildError {
         source: std::io::Error,
     },
     /// No source build exists for this target.
+    #[cfg(feature = "bundle-libkrunfw")]
     UnsupportedTarget(String),
     /// A libkrunfw file does not match the target architecture.
+    #[cfg(feature = "bundle-libkrunfw")]
     ArtifactMismatch {
         /// The file that does not match.
         path: PathBuf,
@@ -1950,6 +2186,7 @@ enum BuildError {
         target: String,
     },
     /// A qemu file does not match the target architecture.
+    #[cfg(feature = "bundle-qemu")]
     QemuArtifactMismatch {
         /// The file that does not match.
         path: PathBuf,
@@ -1957,10 +2194,13 @@ enum BuildError {
         target: String,
     },
     /// The qemu file is not statically linked.
+    #[cfg(feature = "bundle-qemu")]
     QemuNotStatic(PathBuf),
     /// The selected qemu source gave no bytes.
+    #[cfg(feature = "bundle-qemu")]
     EmptyQemu(PathBuf),
     /// A gvproxy file does not match the target architecture.
+    #[cfg(feature = "bundle-gvproxy")]
     GvproxyArtifactMismatch {
         /// The file that does not match.
         path: PathBuf,
@@ -1968,6 +2208,7 @@ enum BuildError {
         target: String,
     },
     /// The selected gvproxy source gave no bytes.
+    #[cfg(feature = "bundle-gvproxy")]
     EmptyGvproxy(PathBuf),
     /// A build artifact cannot be read.
     ReadArtifact {
@@ -1977,10 +2218,12 @@ enum BuildError {
         source: std::io::Error,
     },
     /// The selected libkrunfw source gave no bytes.
+    #[cfg(feature = "bundle-libkrunfw")]
     EmptyArtifact(String),
     /// A payload source or cache failed.
     Payload(Box<payload::build::BuildError>),
     /// The driver crate exited unsuccessfully.
+    #[cfg(feature = "bundle-libkrunfw")]
     DriverRunFailed {
         /// The build target triple.
         target: String,
@@ -1988,15 +2231,17 @@ enum BuildError {
         message: String,
     },
     /// The driver build did not leave the expected library.
+    #[cfg(feature = "bundle-libkrunfw")]
     MissingBuiltArtifact(PathBuf),
     /// The driver build left more than one candidate library.
+    #[cfg(feature = "bundle-libkrunfw")]
     AmbiguousBuiltArtifact {
         /// The directory that holds the candidates.
         dir: PathBuf,
         /// Every candidate file that the build left behind.
         found: Vec<PathBuf>,
     },
-    /// The embedded copy cannot be written into `OUT_DIR`.
+    /// The bundled copy cannot be written into `OUT_DIR`.
     CopyToOutputDirectory(std::io::Error),
     /// The generated data file cannot be written.
     WriteGenerated(std::io::Error),
@@ -2009,22 +2254,22 @@ enum BuildError {
     /// The shared pin parser returned an error variant this build does not know.
     UnknownVersionsError,
     /// The Rust driver build wrote no kernel version.
-    #[cfg(not(feature = "embedded-kernel"))]
+    #[cfg(feature = "bundle-libkrunfw")]
     MissingKernelVersion {
         /// The kernel version file.
         path: PathBuf,
         /// The OS error.
         source: std::io::Error,
     },
-    /// The embedded kernel payload cannot be loaded or verified.
-    #[cfg(feature = "embedded-kernel")]
-    EmbeddedKernel(cakwe_libkrunfw::EmbeddedKernelError),
-    /// The embedded kernel payload cannot be decompressed.
-    #[cfg(feature = "embedded-kernel")]
-    EmbeddedKernelDecompress(std::io::Error),
-    /// The embedded-kernel feature is enabled but the build has no kernel payload.
-    #[cfg(feature = "embedded-kernel")]
-    EmbeddedKernelUnavailable,
+    /// The bundled kernel payload cannot be loaded or verified.
+    #[cfg(feature = "bundle-kernel")]
+    BundledKernel(cakwe_libkrunfw::BundledKernelError),
+    /// The bundled kernel payload cannot be decompressed.
+    #[cfg(feature = "bundle-kernel")]
+    BundledKernelDecompress(std::io::Error),
+    /// The bundle-kernel feature is enabled but the build has no kernel payload.
+    #[cfg(feature = "bundle-kernel")]
+    BundledKernelUnavailable,
 }
 
 impl From<payload::build::BuildError> for BuildError {
@@ -2060,81 +2305,102 @@ impl fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingOutputDirectory => formatter.write_str("cargo did not set `OUT_DIR`."),
+            #[cfg(any(
+                feature = "bundle-libkrunfw",
+                feature = "bundle-qemu",
+                feature = "bundle-gvproxy",
+                feature = "bundle-agent"
+            ))]
             Self::MissingTarget => formatter.write_str("cargo did not set `TARGET`."),
             Self::MissingManifest => formatter.write_str("cargo did not set `CARGO_MANIFEST_DIR`."),
+            #[cfg(feature = "bundle-agent")]
             Self::MissingCargo => formatter.write_str("cargo did not set `CARGO`."),
+            #[cfg(feature = "bundle-agent")]
             Self::AgentNeedsLinuxHost => formatter.write_str(
                 "the guest agent needs a Linux build host. \
                  Run the build on a Linux host or set CAKWE_AGENT_BIN to a static agent binary.",
             ),
+            #[cfg(feature = "bundle-agent")]
             Self::UnsupportedAgentTarget(target) => write!(
                 formatter,
                 "the guest agent build does not support `{target}`. \
                  Build for x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu, \
                  or set CAKWE_AGENT_BIN to a static agent binary."
             ),
+            #[cfg(feature = "bundle-agent")]
             Self::AgentBuildFailed { target } => write!(
                 formatter,
                 "the guest agent did not build for `{target}`. \
                  Install the target with `rustup target add {target}`, \
                  or set CAKWE_AGENT_BIN to a static agent binary."
             ),
+            #[cfg(feature = "bundle-agent")]
             Self::MissingTool { tool, package } => write!(
                 formatter,
                 "the guest agent build cannot find the required tool `{tool}`. \
                  Install the `{package}` apt package or set CAKWE_AGENT_BIN to a static agent binary."
             ),
+            #[cfg(feature = "bundle-agent")]
             Self::WriteWrapper { path, source } => write!(
                 formatter,
                 "the build cannot write the clang wrapper script at `{}`: {source}. \
                  Check the `OUT_DIR` path and permissions.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-agent")]
             Self::RunAgentBuild { source } => write!(
                 formatter,
                 "the build cannot run the guest agent build command: {source}."
             ),
+            #[cfg(feature = "bundle-agent")]
             Self::AgentSourceIo { path, source } => write!(
                 formatter,
                 "the build cannot prepare the guest agent source at `{}`: {source}. \
                  Check the path and permissions.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::UnsupportedTarget(target) => write!(
                 formatter,
                 "the build cannot compile libkrunfw from source for `{target}`. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library for this target."
             ),
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::ArtifactMismatch { path, target } => write!(
                 formatter,
                 "`{}` is not a libkrunfw library for `{target}`. \
                  Set CAKWE_LIBKRUNFW_BIN to a library that matches the target.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-qemu")]
             Self::QemuArtifactMismatch { path, target } => write!(
                 formatter,
                 "`{}` is not a qemu-user binary for `{target}`. \
                  Set CAKWE_QEMU_<TARGET>_BIN to a binary that matches the build target.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-qemu")]
             Self::QemuNotStatic(path) => write!(
                 formatter,
                 "`{}` has a dynamic loader. \
                  Point the qemu build variable at a statically linked qemu-user binary.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-qemu")]
             Self::EmptyQemu(path) => write!(
                 formatter,
                 "`{}` gave no bytes. Point the qemu build variable at a static \
                  qemu-user binary.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-gvproxy")]
             Self::GvproxyArtifactMismatch { path, target } => write!(
                 formatter,
                 "`{}` is not a gvproxy binary for `{target}`. \
                  Set CAKWE_GVPROXY_BIN to a binary that matches the build target.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-gvproxy")]
             Self::EmptyGvproxy(path) => write!(
                 formatter,
                 "`{}` gave no bytes. Point CAKWE_GVPROXY_BIN at a gvproxy binary.",
@@ -2148,23 +2414,27 @@ impl fmt::Display for BuildError {
                     path.display()
                 )
             }
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::EmptyArtifact(origin) => write!(
                 formatter,
                 "the libkrunfw source {origin} gave no bytes. \
                  Point CAKWE_LIBKRUNFW_BIN at an ABI 6 libkrunfw shared library for this target."
             ),
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::DriverRunFailed { target, message } => write!(
                 formatter,
                 "the libkrunfw driver for `{target}` failed: {}. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
                 message.trim_end_matches('.')
             ),
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::MissingBuiltArtifact(path) => write!(
                 formatter,
                 "the libkrunfw source build did not install a library in `{}`. \
                  Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
                 path.display()
             ),
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::AmbiguousBuiltArtifact { dir, found } => {
                 let names: Vec<String> = found
                     .iter()
@@ -2188,7 +2458,7 @@ impl fmt::Display for BuildError {
             Self::CopyToOutputDirectory(source) => {
                 write!(
                     formatter,
-                    "the build cannot copy an embedded payload into `OUT_DIR`: {source}. \
+                    "the build cannot copy a bundled payload into `OUT_DIR`: {source}. \
                      Check the `OUT_DIR` path and permissions."
                 )
             }
@@ -2210,24 +2480,24 @@ impl fmt::Display for BuildError {
                 "the shared pin parser returned an unknown error. \
                  Update `cakwe` and `cakwe-versions` together.",
             ),
-            #[cfg(not(feature = "embedded-kernel"))]
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::MissingKernelVersion { path, source } => write!(
                 formatter,
                 "the libkrunfw source build did not write `{}`: {source}. \
                  Run the Rust driver build again.",
                 path.display()
             ),
-            #[cfg(feature = "embedded-kernel")]
-            Self::EmbeddedKernel(error) => write!(formatter, "{error}"),
-            #[cfg(feature = "embedded-kernel")]
-            Self::EmbeddedKernelDecompress(source) => write!(
+            #[cfg(feature = "bundle-kernel")]
+            Self::BundledKernel(error) => write!(formatter, "{error}"),
+            #[cfg(feature = "bundle-kernel")]
+            Self::BundledKernelDecompress(source) => write!(
                 formatter,
-                "the embedded kernel payload cannot be decompressed: {source}."
+                "the bundled kernel payload cannot be decompressed: {source}."
             ),
-            #[cfg(feature = "embedded-kernel")]
-            Self::EmbeddedKernelUnavailable => formatter.write_str(
-                "the build has no embedded kernel payload for the `embedded-kernel` feature. \
-                 Build the CLI with the `embedded-kernel` feature outside a docs build.",
+            #[cfg(feature = "bundle-kernel")]
+            Self::BundledKernelUnavailable => formatter.write_str(
+                "the build has no bundled kernel payload for the `bundle-kernel` feature. \
+                 Build the CLI with the `bundle-kernel` feature outside a docs build.",
             ),
         }
     }
@@ -2238,18 +2508,19 @@ impl std::error::Error for BuildError {
         match self {
             Self::ReadArtifact { source, .. }
             | Self::CopyToOutputDirectory(source)
-            | Self::WriteGenerated(source)
-            | Self::WriteWrapper { source, .. }
+            | Self::WriteGenerated(source) => Some(source),
+            #[cfg(feature = "bundle-agent")]
+            Self::WriteWrapper { source, .. }
             | Self::RunAgentBuild { source }
             | Self::AgentSourceIo { source, .. } => Some(source),
-            #[cfg(not(feature = "embedded-kernel"))]
+            #[cfg(feature = "bundle-libkrunfw")]
             Self::MissingKernelVersion { source, .. } => Some(source),
             Self::Payload(error) => Some(error.as_ref()),
             Self::InvalidLicense(error) => Some(error),
-            #[cfg(feature = "embedded-kernel")]
-            Self::EmbeddedKernel(error) => Some(error),
-            #[cfg(feature = "embedded-kernel")]
-            Self::EmbeddedKernelDecompress(source) => Some(source),
+            #[cfg(feature = "bundle-kernel")]
+            Self::BundledKernel(error) => Some(error),
+            #[cfg(feature = "bundle-kernel")]
+            Self::BundledKernelDecompress(source) => Some(source),
             _ => None,
         }
     }

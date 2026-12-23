@@ -115,13 +115,13 @@
 //! The guest image must contain
 //! the idle command, by default `/bin/sh` and `sleep`.
 //!
-//! This crate does not build or embed libkrunfw. The host needs a compatible
+//! This crate does not build or bundle libkrunfw. The host needs a compatible
 //! libkrunfw, or the application can call [`VmBuilder::library_dir`] with a
 //! directory that holds the library. The worker then gets that directory on
 //! its loader search path. The `cakwe` CLI owns the bundled copy and passes
 //! the directory through the builder.
 //!
-//! This crate does not build or embed the guest agent. The application calls
+//! This crate does not build or bundle the guest agent. The application calls
 //! [`VmBuilder::agent_bin`] with the static guest agent file. The worker reads
 //! that file at VM start and uses its bytes as the guest init. The `cakwe`
 //! CLI owns the agent payload and passes the extracted path through the

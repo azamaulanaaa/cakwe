@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-embedded-kernel = ["cakwe-versions/embedded-prebuild"]
+bundle-kernel = ["cakwe-versions/bundle-prebuild"]
 
 [dependencies]
 clap = { version = "4", default-features = false, features = [

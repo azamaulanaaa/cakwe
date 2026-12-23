@@ -27,7 +27,7 @@ pub(crate) enum Error {
     /// The job orchestration returned an error.
     #[error(transparent)]
     Core(#[from] cakwe_core::Error),
-    /// An embedded payload could not be extracted or verified.
+    /// A bundled payload could not be extracted or verified.
     #[error(transparent)]
     Payload(#[from] crate::payload::Error),
     /// The run command has no image and no configuration file.
@@ -190,6 +190,21 @@ pub(crate) enum Error {
         "`-` is mixed with file paths. Use `-` as the only operand. Or remove the other operands."
     )]
     ConflictingConfigFiles,
+    /// No bundled or external guest agent payload is available.
+    #[error(
+        "the `cakwe-agent` payload is missing. Set `CAKWE_AGENT_BIN`, place `cakwe-agent` next to the executable, or build cakwe with the `bundle-agent` feature."
+    )]
+    MissingAgentPayload,
+    /// The configured guest agent payload path is not a non-empty file.
+    #[error(
+        "`{0}` is not a non-empty agent file. Set `CAKWE_AGENT_BIN` to a non-empty file, place `cakwe-agent` next to the executable, or build with the `bundle-agent` feature."
+    )]
+    InvalidAgentPayload(std::path::PathBuf),
+    /// The configured libkrunfw payload path is not a non-empty file.
+    #[error(
+        "`{0}` is not a non-empty libkrunfw file. Set `CAKWE_LIBKRUNFW_BIN` to a non-empty shared library or build with the `bundle-libkrunfw` feature."
+    )]
+    InvalidLibkrunfwPayload(std::path::PathBuf),
 }
 
 impl Error {
@@ -238,6 +253,9 @@ impl Error {
             Self::InsecureServerBind(_) => "cli.insecure_server_bind",
             Self::StatsNeedsServer => "cli.stats_needs_server",
             Self::ConflictingConfigFiles => "cli.conflicting_config_files",
+            Self::MissingAgentPayload => "cli.missing_agent_payload",
+            Self::InvalidAgentPayload(_) => "cli.invalid_agent_payload",
+            Self::InvalidLibkrunfwPayload(_) => "cli.invalid_libkrunfw_payload",
         }
         .to_owned()
     }
@@ -331,6 +349,9 @@ mod tests {
             Error::InsecureServerBind("0.0.0.0:50051".to_owned()),
             Error::StatsNeedsServer,
             Error::ConflictingConfigFiles,
+            Error::MissingAgentPayload,
+            Error::InvalidAgentPayload(std::path::PathBuf::from("/missing/cakwe-agent")),
+            Error::InvalidLibkrunfwPayload(std::path::PathBuf::from("/missing/libkrunfw.so.6")),
         ]
     }
 
@@ -343,9 +364,9 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         let errors = all_errors();
-        // 39 enum variants. `Platform` is sampled twice, once for each
+        // 42 enum variants. `Platform` is sampled twice, once for each
         // platform error shape. The wrap variants carry one sample each.
-        assert_eq!(errors.len(), 40);
+        assert_eq!(errors.len(), 43);
         let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
@@ -431,6 +452,30 @@ mod tests {
              Set `vcpus` to an explicit value."
         );
         assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");
+        assert_eq!(
+            Error::MissingAgentPayload.to_string(),
+            "the `cakwe-agent` payload is missing. \
+             Set `CAKWE_AGENT_BIN`, place `cakwe-agent` next to the executable, \
+             or build cakwe with the `bundle-agent` feature."
+        );
+        assert_eq!(
+            Error::InvalidAgentPayload(std::path::PathBuf::from("/missing/cakwe-agent"))
+                .to_string(),
+            "`/missing/cakwe-agent` is not a non-empty agent file. \
+             Set `CAKWE_AGENT_BIN` to a non-empty file, place `cakwe-agent` next to the executable, \
+             or build with the `bundle-agent` feature."
+        );
+        assert_eq!(
+            Error::InvalidLibkrunfwPayload(std::path::PathBuf::from("/missing/libkrunfw.so.6"))
+                .to_string(),
+            "`/missing/libkrunfw.so.6` is not a non-empty libkrunfw file. \
+             Set `CAKWE_LIBKRUNFW_BIN` to a non-empty shared library \
+             or build with the `bundle-libkrunfw` feature."
+        );
+        assert_eq!(
+            Error::MissingAgentPayload.code(),
+            "cli.missing_agent_payload"
+        );
         assert_eq!(
             Error::SnapshotSpoolWrite {
                 path: std::path::PathBuf::from("/cache/snapshot-0.tar"),

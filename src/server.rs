@@ -97,17 +97,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let mut builder = CakweBuilder::new();
     builder = builder.network(!args.no_network);
     builder = builder.admission_policy(serve_admission_policy(args));
-    if let Some(binary) = cli.gvproxy_bin() {
-        builder = builder.gvproxy_bin(binary);
-    }
-    if let Some(directory) = cli.qemu_dir() {
-        builder = builder.qemu_dir(directory);
-    }
-    if let Some(directory) = crate::payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
-        builder = builder.library_dir(directory);
-    }
-    let agent_dir = crate::payload::ensure("cakwe-agent", &cli.cache_dir())?;
-    builder = builder.agent_bin(agent_dir.join("cakwe-agent"));
+    let builder = crate::configure_cakwe_builder(builder, cli)?;
     let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     let sync_manager = cakwe.clone();
     let job_cancels = Arc::new(JobCancels::new());
@@ -809,11 +799,11 @@ pub(crate) fn validate_snapshot_set(
     Ok(())
 }
 
-/// Convert one embedded payload record to the proto record.
+/// Convert one bundled payload record to the proto record.
 ///
 /// The function is the single server boundary for the kind enum. An
 /// explicit payload sends an empty version text.
-fn embedded_to_proto(entry: &crate::version::EmbeddedVersionInfo<'_>) -> pb::EmbeddedPayloadInfo {
+fn bundled_to_proto(entry: &crate::version::BundledVersionInfo<'_>) -> pb::BundledPayloadInfo {
     let (version, detail) = match entry.provenance {
         crate::version::Provenance::Pinned { version, detail } => (
             version.to_owned(),
@@ -821,12 +811,12 @@ fn embedded_to_proto(entry: &crate::version::EmbeddedVersionInfo<'_>) -> pb::Emb
         ),
         crate::version::Provenance::Explicit { detail } => (String::new(), detail.to_owned()),
     };
-    pb::EmbeddedPayloadInfo {
+    pb::BundledPayloadInfo {
         kind: match entry.kind {
-            crate::version::EmbeddedKind::Libkrunfw => pb::EmbeddedKind::Libkrunfw as i32,
-            crate::version::EmbeddedKind::Kernel => pb::EmbeddedKind::Kernel as i32,
-            crate::version::EmbeddedKind::QemuUser => pb::EmbeddedKind::QemuUser as i32,
-            crate::version::EmbeddedKind::Gvproxy => pb::EmbeddedKind::Gvproxy as i32,
+            crate::version::BundledKind::Libkrunfw => pb::BundledKind::Libkrunfw as i32,
+            crate::version::BundledKind::Kernel => pb::BundledKind::Kernel as i32,
+            crate::version::BundledKind::QemuUser => pb::BundledKind::QemuUser as i32,
+            crate::version::BundledKind::Gvproxy => pb::BundledKind::Gvproxy as i32,
         },
         target: entry.target.map(str::to_owned).unwrap_or_default(),
         version,
@@ -866,9 +856,9 @@ impl CakweService for Service {
         let reply = pb::ServerInfoReply {
             api_version: "cakwe.v1".to_owned(),
             version: crate::version::VERSION.to_owned(),
-            embedded: crate::version::list()
+            bundled: crate::version::list()
                 .iter()
-                .map(embedded_to_proto)
+                .map(bundled_to_proto)
                 .collect(),
             platform: crate::version::format_platform(),
         };

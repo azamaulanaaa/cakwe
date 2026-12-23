@@ -80,10 +80,51 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
-/// Return true when the binary embeds its required payloads.
-fn embedded_payloads_available() -> Result<bool, Box<dyn std::error::Error>> {
-    let output = run_cakwe(&["version"], None)?;
-    Ok(!String::from_utf8_lossy(&output.stdout).contains("libkrunfw: not embedded"))
+/// Return true when the binary can resolve its required guest agent.
+fn bundled_payloads_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(probe_bundled_payloads_available)
+}
+
+/// Run one local `image ls` command to probe the guest agent resolution.
+fn probe_bundled_payloads_available() -> bool {
+    let Ok(dir) = test_dir("probe") else {
+        return false;
+    };
+    let store = dir.join("store");
+    let cache = dir.join("cache");
+    let store_text = store.to_string_lossy();
+    let cache_text = cache.to_string_lossy();
+    let available = run_cakwe(
+        &[
+            "--store-dir",
+            store_text.as_ref(),
+            "--cache-dir",
+            cache_text.as_ref(),
+            "image",
+            "ls",
+        ],
+        None,
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false);
+    let _removed = std::fs::remove_dir_all(&dir);
+    available
+}
+
+/// Return true when the binary reports at least one bundled payload version.
+fn version_payloads_available() -> bool {
+    let Ok(output) = run_cakwe(&["version"], None) else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().any(|line| {
+        (line.starts_with("libkrunfw:")
+            || line.starts_with("qemu-user:")
+            || line.starts_with("gvproxy:")
+            || line.starts_with("kernel:"))
+            && !line.ends_with("not embedded")
+    })
 }
 
 /// Start a server for one test. Wait until the server answers a client
@@ -145,7 +186,7 @@ fn start_server(
 
 #[test]
 fn remote_images_volume_and_stats() -> TestResult {
-    if !embedded_payloads_available()? {
+    if !bundled_payloads_available() {
         return Ok(());
     }
     let (_server, dir, url, _server_log) = start_server("ops", None)?;
@@ -235,7 +276,7 @@ fn remote_images_volume_and_stats() -> TestResult {
 
 #[test]
 fn remote_version_prints_local_and_server_blocks() -> TestResult {
-    if !embedded_payloads_available()? {
+    if !bundled_payloads_available() || !version_payloads_available() {
         return Ok(());
     }
     let (_server, dir, url, _server_log) = start_server("version", None)?;
@@ -281,7 +322,7 @@ fn remote_version_prints_local_and_server_blocks() -> TestResult {
 
 #[test]
 fn remote_volume_export_writes_a_directory() -> TestResult {
-    if !embedded_payloads_available()? {
+    if !bundled_payloads_available() {
         return Ok(());
     }
     let (_server, dir, url, _server_log) = start_server("export", None)?;
@@ -348,7 +389,7 @@ fn remote_volume_export_writes_a_directory() -> TestResult {
 
 #[test]
 fn addr_and_token_env_select_the_server() -> TestResult {
-    if !embedded_payloads_available()? {
+    if !bundled_payloads_available() {
         return Ok(());
     }
     let (_server, dir, url, _server_log) = start_server("env", Some("secret"))?;
@@ -371,7 +412,7 @@ fn addr_and_token_env_select_the_server() -> TestResult {
 
 #[test]
 fn remote_requires_the_token() -> TestResult {
-    if !embedded_payloads_available()? {
+    if !bundled_payloads_available() {
         return Ok(());
     }
     let (_server, dir, url, _server_log) = start_server("token", Some("secret"))?;
@@ -393,7 +434,7 @@ fn remote_requires_the_token() -> TestResult {
 
 #[test]
 fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
-    if !embedded_payloads_available()? {
+    if !bundled_payloads_available() {
         return Ok(());
     }
     let (server, dir, url, server_log) = start_server("snapshot-progress", None)?;

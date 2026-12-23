@@ -1,7 +1,7 @@
-//! Embedded prebuilt payload metadata and verified extraction.
+//! Bundled prebuilt payload metadata and verified extraction.
 //!
 //! The container keeps payload metadata and zstd-compressed payload bytes paired.
-//! The `embedded-prebuild` feature enables this module and its zstd dependency.
+//! The `bundle-prebuild` feature enables this module and its zstd dependency.
 //! Extraction verifies the SHA-256 value of the logical bytes before any file write.
 //! The logical bytes are the decompressed bytes.
 //! Extraction writes a temporary file beside the target and renames it.
@@ -29,7 +29,7 @@ const DECOMPRESS_BUFFER_SIZE: usize = 64 * 1024;
 /// The lowercase hex digits for SHA-256 output.
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-/// The metadata that describes one embedded prebuilt payload.
+/// The metadata that describes one bundled prebuilt payload.
 ///
 /// The metadata holds no source URL and no provenance fields.
 /// The metadata does not enforce a license policy.
@@ -71,15 +71,15 @@ impl PayloadMetadata {
     }
 }
 
-/// One embedded prebuilt payload with paired metadata and zstd-compressed bytes.
+/// One bundled prebuilt payload with paired metadata and zstd-compressed bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EmbeddedPayload {
+pub struct BundledPayload {
     metadata: PayloadMetadata,
     compressed: &'static [u8],
 }
 
-impl EmbeddedPayload {
-    /// Create an embedded payload from its metadata and zstd-compressed bytes.
+impl BundledPayload {
+    /// Create a bundled payload from its metadata and zstd-compressed bytes.
     ///
     /// The metadata SHA-256 value is the hash of the logical decompressed bytes.
     #[must_use]
@@ -99,7 +99,7 @@ impl EmbeddedPayload {
     /// Return the stored zstd-compressed payload bytes.
     ///
     /// The function returns the compressed bytes unchanged.
-    /// [`EmbeddedPayload::extract_to`] writes the decompressed bytes.
+    /// [`BundledPayload::extract_to`] writes the decompressed bytes.
     #[must_use]
     pub fn bytes(&self) -> &'static [u8] {
         self.compressed
@@ -117,19 +117,19 @@ impl EmbeddedPayload {
     ///
     /// # Errors
     ///
-    /// The function returns [`EmbeddedPayloadError::EmptyPayload`] when the
+    /// The function returns [`BundledPayloadError::EmptyPayload`] when the
     /// stored bytes or the decompressed bytes are empty.
-    /// The function returns [`EmbeddedPayloadError::Decompress`] when the
+    /// The function returns [`BundledPayloadError::Decompress`] when the
     /// compressed payload cannot be decompressed.
-    /// The function returns [`EmbeddedPayloadError::ChecksumMismatch`] when
+    /// The function returns [`BundledPayloadError::ChecksumMismatch`] when
     /// the logical byte hash differs from the metadata value.
-    pub fn verify(&self) -> Result<(), EmbeddedPayloadError> {
+    pub fn verify(&self) -> Result<(), BundledPayloadError> {
         verify_compressed(self.compressed, &self.metadata)
     }
 
     /// Extract the verified logical payload bytes to `path`.
     ///
-    /// The function calls [`EmbeddedPayload::verify`] before any file write.
+    /// The function calls [`BundledPayload::verify`] before any file write.
     /// The function writes the decompressed bytes.
     /// The function creates the target parent directory when it is absent.
     /// The function writes a unique temporary file beside the target.
@@ -142,20 +142,20 @@ impl EmbeddedPayload {
     ///
     /// # Errors
     ///
-    /// The function returns [`EmbeddedPayloadError::EmptyPayload`],
-    /// [`EmbeddedPayloadError::Decompress`], or
-    /// [`EmbeddedPayloadError::ChecksumMismatch`] when verification fails.
-    /// The function returns [`EmbeddedPayloadError::Decompress`] when the
+    /// The function returns [`BundledPayloadError::EmptyPayload`],
+    /// [`BundledPayloadError::Decompress`], or
+    /// [`BundledPayloadError::ChecksumMismatch`] when verification fails.
+    /// The function returns [`BundledPayloadError::Decompress`] when the
     /// payload cannot be decompressed during extraction.
-    /// The function returns [`EmbeddedPayloadError::CreateDirectory`] when the
+    /// The function returns [`BundledPayloadError::CreateDirectory`] when the
     /// parent directory cannot be created.
-    /// The function returns [`EmbeddedPayloadError::WriteFile`] when the
+    /// The function returns [`BundledPayloadError::WriteFile`] when the
     /// temporary file cannot be created, written, or synchronised.
-    /// The function returns [`EmbeddedPayloadError::SetPermissions`] when the
+    /// The function returns [`BundledPayloadError::SetPermissions`] when the
     /// Unix file mode cannot be set.
-    /// The function returns [`EmbeddedPayloadError::RenameFile`] when the
+    /// The function returns [`BundledPayloadError::RenameFile`] when the
     /// temporary file cannot replace the target.
-    pub fn extract_to(&self, path: impl AsRef<Path>) -> Result<PathBuf, EmbeddedPayloadError> {
+    pub fn extract_to(&self, path: impl AsRef<Path>) -> Result<PathBuf, BundledPayloadError> {
         self.verify()?;
         let target = path.as_ref();
         if let Some(parent) = target
@@ -163,7 +163,7 @@ impl EmbeddedPayload {
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             std::fs::create_dir_all(parent).map_err(|source| {
-                EmbeddedPayloadError::CreateDirectory {
+                BundledPayloadError::CreateDirectory {
                     path: parent.to_path_buf(),
                     source,
                 }
@@ -187,19 +187,19 @@ impl EmbeddedPayload {
 fn verify_compressed(
     compressed: &[u8],
     metadata: &PayloadMetadata,
-) -> Result<(), EmbeddedPayloadError> {
+) -> Result<(), BundledPayloadError> {
     if compressed.is_empty() {
-        return Err(EmbeddedPayloadError::EmptyPayload);
+        return Err(BundledPayloadError::EmptyPayload);
     }
     let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
-        .map_err(|source| EmbeddedPayloadError::Decompress { source })?;
+        .map_err(|source| BundledPayloadError::Decompress { source })?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; DECOMPRESS_BUFFER_SIZE];
     let mut logical_len = 0_usize;
     loop {
         let count = decoder
             .read(&mut buffer)
-            .map_err(|source| EmbeddedPayloadError::Decompress { source })?;
+            .map_err(|source| BundledPayloadError::Decompress { source })?;
         if count == 0 {
             break;
         }
@@ -207,17 +207,17 @@ fn verify_compressed(
         logical_len = logical_len.saturating_add(count);
     }
     if logical_len == 0 {
-        return Err(EmbeddedPayloadError::EmptyPayload);
+        return Err(BundledPayloadError::EmptyPayload);
     }
     let digest = hasher.finalize();
     compare_sha256(hex_text(&digest), metadata)
 }
 
 /// Compare one lowercase hex SHA-256 value with the metadata value.
-fn compare_sha256(actual: String, metadata: &PayloadMetadata) -> Result<(), EmbeddedPayloadError> {
+fn compare_sha256(actual: String, metadata: &PayloadMetadata) -> Result<(), BundledPayloadError> {
     let expected = metadata.sha256();
     if actual.as_str() != expected {
-        return Err(EmbeddedPayloadError::ChecksumMismatch {
+        return Err(BundledPayloadError::ChecksumMismatch {
             actual,
             expected: expected.to_owned(),
         });
@@ -246,7 +246,7 @@ fn hex_text(digest: &[u8]) -> String {
 fn create_temporary_file(
     target: &Path,
     file_name: &str,
-) -> Result<(PathBuf, std::fs::File), EmbeddedPayloadError> {
+) -> Result<(PathBuf, std::fs::File), BundledPayloadError> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let process = std::process::id();
     loop {
@@ -260,7 +260,7 @@ fn create_temporary_file(
             Ok(file) => return Ok((temporary, file)),
             Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(source) => {
-                return Err(EmbeddedPayloadError::WriteFile {
+                return Err(BundledPayloadError::WriteFile {
                     path: temporary,
                     source,
                 });
@@ -275,31 +275,31 @@ fn write_and_publish_decompressed(
     temporary: &Path,
     target: &Path,
     compressed: &[u8],
-) -> Result<(), EmbeddedPayloadError> {
+) -> Result<(), BundledPayloadError> {
     let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
-        .map_err(|source| EmbeddedPayloadError::Decompress { source })?;
+        .map_err(|source| BundledPayloadError::Decompress { source })?;
     let mut buffer = [0_u8; DECOMPRESS_BUFFER_SIZE];
     loop {
         let count = decoder
             .read(&mut buffer)
-            .map_err(|source| EmbeddedPayloadError::Decompress { source })?;
+            .map_err(|source| BundledPayloadError::Decompress { source })?;
         if count == 0 {
             break;
         }
         file.write_all(&buffer[..count])
-            .map_err(|source| EmbeddedPayloadError::WriteFile {
+            .map_err(|source| BundledPayloadError::WriteFile {
                 path: temporary.to_path_buf(),
                 source,
             })?;
     }
     file.sync_all()
-        .map_err(|source| EmbeddedPayloadError::WriteFile {
+        .map_err(|source| BundledPayloadError::WriteFile {
             path: temporary.to_path_buf(),
             source,
         })?;
     drop(file);
     set_payload_permissions(temporary)?;
-    std::fs::rename(temporary, target).map_err(|source| EmbeddedPayloadError::RenameFile {
+    std::fs::rename(temporary, target).map_err(|source| BundledPayloadError::RenameFile {
         from: temporary.to_path_buf(),
         to: target.to_path_buf(),
         source,
@@ -308,11 +308,11 @@ fn write_and_publish_decompressed(
 
 /// Set the payload file mode on Unix.
 #[cfg(unix)]
-fn set_payload_permissions(path: &Path) -> Result<(), EmbeddedPayloadError> {
+fn set_payload_permissions(path: &Path) -> Result<(), BundledPayloadError> {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(PAYLOAD_FILE_MODE)).map_err(
-        |source| EmbeddedPayloadError::SetPermissions {
+        |source| BundledPayloadError::SetPermissions {
             path: path.to_path_buf(),
             source,
         },
@@ -321,27 +321,27 @@ fn set_payload_permissions(path: &Path) -> Result<(), EmbeddedPayloadError> {
 
 /// Keep the default file mode on non-Unix hosts.
 #[cfg(not(unix))]
-fn set_payload_permissions(_path: &Path) -> Result<(), EmbeddedPayloadError> {
+fn set_payload_permissions(_path: &Path) -> Result<(), BundledPayloadError> {
     Ok(())
 }
 
-/// One error of the embedded prebuilt payload container.
+/// One error of the bundled prebuilt payload container.
 ///
 /// Messages state one problem only.
 /// Messages start in lowercase and carry no trailing period.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum EmbeddedPayloadError {
-    /// The embedded payload holds no bytes.
+pub enum BundledPayloadError {
+    /// The bundled payload holds no bytes.
     EmptyPayload,
-    /// The embedded payload does not match the metadata SHA-256 value.
+    /// The bundled payload does not match the metadata SHA-256 value.
     ChecksumMismatch {
-        /// The SHA-256 of the embedded bytes.
+        /// The SHA-256 of the bundled bytes.
         actual: String,
         /// The SHA-256 in the payload metadata.
         expected: String,
     },
-    /// The embedded payload cannot be decompressed.
+    /// The bundled payload cannot be decompressed.
     Decompress {
         /// The zstd or read error.
         source: std::io::Error,
@@ -378,7 +378,7 @@ pub enum EmbeddedPayloadError {
     },
 }
 
-impl EmbeddedPayloadError {
+impl BundledPayloadError {
     /// Return a stable code for this error.
     #[must_use]
     pub fn code(&self) -> &'static str {
@@ -394,36 +394,36 @@ impl EmbeddedPayloadError {
     }
 }
 
-impl fmt::Display for EmbeddedPayloadError {
+impl fmt::Display for BundledPayloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyPayload => formatter.write_str("the embedded payload holds no bytes"),
+            Self::EmptyPayload => formatter.write_str("the bundled payload holds no bytes"),
             Self::ChecksumMismatch { actual, expected } => write!(
                 formatter,
-                "the embedded payload sha256 is `{actual}` but the metadata pins `{expected}`"
+                "the bundled payload sha256 is `{actual}` but the metadata pins `{expected}`"
             ),
             Self::Decompress { source } => write!(
                 formatter,
-                "the embedded payload cannot be decompressed: {source}"
+                "the bundled payload cannot be decompressed: {source}"
             ),
             Self::CreateDirectory { path, source } => write!(
                 formatter,
-                "the embedded payload cannot create the directory `{}`: {source}",
+                "the bundled payload cannot create the directory `{}`: {source}",
                 path.display()
             ),
             Self::WriteFile { path, source } => write!(
                 formatter,
-                "the embedded payload cannot write `{}`: {source}",
+                "the bundled payload cannot write `{}`: {source}",
                 path.display()
             ),
             Self::SetPermissions { path, source } => write!(
                 formatter,
-                "the embedded payload cannot set permissions on `{}`: {source}",
+                "the bundled payload cannot set permissions on `{}`: {source}",
                 path.display()
             ),
             Self::RenameFile { from, to, source } => write!(
                 formatter,
-                "the embedded payload cannot rename `{}` to `{}`: {source}",
+                "the bundled payload cannot rename `{}` to `{}`: {source}",
                 from.display(),
                 to.display()
             ),
@@ -431,7 +431,7 @@ impl fmt::Display for EmbeddedPayloadError {
     }
 }
 
-impl std::error::Error for EmbeddedPayloadError {
+impl std::error::Error for BundledPayloadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::EmptyPayload | Self::ChecksumMismatch { .. } => None,
@@ -446,12 +446,12 @@ impl std::error::Error for EmbeddedPayloadError {
 
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
-    assert_send_sync_static::<EmbeddedPayloadError>();
+    assert_send_sync_static::<BundledPayloadError>();
 };
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddedPayload, EmbeddedPayloadError, PayloadMetadata, sha256_hex};
+    use super::{BundledPayload, BundledPayloadError, PayloadMetadata, sha256_hex};
     use crate::Licenses;
     use std::path::PathBuf;
 
@@ -462,7 +462,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> TestResult<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
-            "cakwe-versions-embedded-{label}-{}",
+            "cakwe-versions-bundled-{label}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -487,43 +487,43 @@ mod tests {
         Ok(Box::leak(compressed.into_boxed_slice()))
     }
 
-    fn compressed_payload(metadata: PayloadMetadata, bytes: &[u8]) -> TestResult<EmbeddedPayload> {
-        Ok(EmbeddedPayload::new(metadata, compress(bytes)?))
+    fn compressed_payload(metadata: PayloadMetadata, bytes: &[u8]) -> TestResult<BundledPayload> {
+        Ok(BundledPayload::new(metadata, compress(bytes)?))
     }
 
-    fn abc_payload(version: &str, bytes: &[u8]) -> TestResult<EmbeddedPayload> {
+    fn abc_payload(version: &str, bytes: &[u8]) -> TestResult<BundledPayload> {
         compressed_payload(abc_metadata(version)?, bytes)
     }
 
-    fn logical_payload(version: &str, bytes: &[u8]) -> TestResult<EmbeddedPayload> {
+    fn logical_payload(version: &str, bytes: &[u8]) -> TestResult<BundledPayload> {
         let licenses: Licenses = "MIT OR Apache-2.0".parse()?;
         let metadata = PayloadMetadata::new(version, sha256_hex(bytes), licenses);
         compressed_payload(metadata, bytes)
     }
 
-    fn all_errors() -> Vec<EmbeddedPayloadError> {
+    fn all_errors() -> Vec<BundledPayloadError> {
         vec![
-            EmbeddedPayloadError::EmptyPayload,
-            EmbeddedPayloadError::ChecksumMismatch {
+            BundledPayloadError::EmptyPayload,
+            BundledPayloadError::ChecksumMismatch {
                 actual: "aaaa".to_owned(),
                 expected: "bbbb".to_owned(),
             },
-            EmbeddedPayloadError::Decompress {
+            BundledPayloadError::Decompress {
                 source: test_io_error(),
             },
-            EmbeddedPayloadError::CreateDirectory {
+            BundledPayloadError::CreateDirectory {
                 path: PathBuf::from("/tmp/dir"),
                 source: test_io_error(),
             },
-            EmbeddedPayloadError::WriteFile {
+            BundledPayloadError::WriteFile {
                 path: PathBuf::from("/tmp/file"),
                 source: test_io_error(),
             },
-            EmbeddedPayloadError::SetPermissions {
+            BundledPayloadError::SetPermissions {
                 path: PathBuf::from("/tmp/file"),
                 source: test_io_error(),
             },
-            EmbeddedPayloadError::RenameFile {
+            BundledPayloadError::RenameFile {
                 from: PathBuf::from("/tmp/file.tmp"),
                 to: PathBuf::from("/tmp/file"),
                 source: test_io_error(),
@@ -535,7 +535,7 @@ mod tests {
     fn error_codes_are_unique() {
         let errors = all_errors();
         assert_eq!(errors.len(), 7);
-        let mut codes: Vec<&str> = errors.iter().map(EmbeddedPayloadError::code).collect();
+        let mut codes: Vec<&str> = errors.iter().map(BundledPayloadError::code).collect();
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), errors.len());
@@ -572,23 +572,23 @@ mod tests {
     #[test]
     fn empty_payload_and_checksum_messages_are_exact() {
         assert_eq!(
-            EmbeddedPayloadError::EmptyPayload.to_string(),
-            "the embedded payload holds no bytes"
+            BundledPayloadError::EmptyPayload.to_string(),
+            "the bundled payload holds no bytes"
         );
-        let mismatch = EmbeddedPayloadError::ChecksumMismatch {
+        let mismatch = BundledPayloadError::ChecksumMismatch {
             actual: "aaaa".to_owned(),
             expected: "bbbb".to_owned(),
         };
         assert_eq!(
             mismatch.to_string(),
-            "the embedded payload sha256 is `aaaa` but the metadata pins `bbbb`"
+            "the bundled payload sha256 is `aaaa` but the metadata pins `bbbb`"
         );
-        let decompress = EmbeddedPayloadError::Decompress {
+        let decompress = BundledPayloadError::Decompress {
             source: test_io_error(),
         };
         assert_eq!(
             decompress.to_string(),
-            "the embedded payload cannot be decompressed: test error"
+            "the bundled payload cannot be decompressed: test error"
         );
         assert_eq!(decompress.code(), "versions.decompress");
     }
@@ -597,9 +597,9 @@ mod tests {
     fn io_errors_expose_their_source() {
         use std::error::Error;
 
-        assert!(EmbeddedPayloadError::EmptyPayload.source().is_none());
+        assert!(BundledPayloadError::EmptyPayload.source().is_none());
         assert!(
-            EmbeddedPayloadError::ChecksumMismatch {
+            BundledPayloadError::ChecksumMismatch {
                 actual: "aaaa".to_owned(),
                 expected: "bbbb".to_owned(),
             }
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn verify_accepts_compressed_bytes_against_logical_sha256() -> TestResult<()> {
         let stored = compress(b"abc")?;
-        let payload = EmbeddedPayload::new(abc_metadata("1.0.0")?, stored);
+        let payload = BundledPayload::new(abc_metadata("1.0.0")?, stored);
         assert_eq!(payload.metadata().sha256(), ABC_SHA256);
         assert_eq!(payload.bytes(), stored);
         assert_ne!(payload.bytes(), b"abc".as_slice());
@@ -631,12 +631,12 @@ mod tests {
             .ok_or("a checksum mismatch must fail")?;
         assert!(matches!(
             error,
-            EmbeddedPayloadError::ChecksumMismatch { .. }
+            BundledPayloadError::ChecksumMismatch { .. }
         ));
         assert_eq!(
             error.to_string(),
             format!(
-                "the embedded payload sha256 is `{}` but the metadata pins `{}`",
+                "the bundled payload sha256 is `{}` but the metadata pins `{}`",
                 sha256_hex(b"wrong"),
                 ABC_SHA256
             )
@@ -646,13 +646,13 @@ mod tests {
 
     #[test]
     fn verify_rejects_empty_compressed_bytes() -> TestResult<()> {
-        let payload = EmbeddedPayload::new(abc_metadata("1.0.0")?, b"");
+        let payload = BundledPayload::new(abc_metadata("1.0.0")?, b"");
         let error = payload
             .verify()
             .err()
             .ok_or("empty compressed bytes must fail")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
-        assert_eq!(error.to_string(), "the embedded payload holds no bytes");
+        assert!(matches!(error, BundledPayloadError::EmptyPayload));
+        assert_eq!(error.to_string(), "the bundled payload holds no bytes");
         Ok(())
     }
 
@@ -663,8 +663,8 @@ mod tests {
             .verify()
             .err()
             .ok_or("empty logical bytes must fail")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
-        assert_eq!(error.to_string(), "the embedded payload holds no bytes");
+        assert!(matches!(error, BundledPayloadError::EmptyPayload));
+        assert_eq!(error.to_string(), "the bundled payload holds no bytes");
         Ok(())
     }
 
@@ -727,7 +727,7 @@ mod tests {
             .ok_or("a checksum mismatch must fail")?;
         assert!(matches!(
             error,
-            EmbeddedPayloadError::ChecksumMismatch { .. }
+            BundledPayloadError::ChecksumMismatch { .. }
         ));
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
@@ -738,12 +738,12 @@ mod tests {
     fn extract_rejects_empty_compressed_bytes_without_writing() -> TestResult<()> {
         let dir = temp_dir("empty-compressed")?;
         let target = dir.join("payload");
-        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, b"");
+        let payload = BundledPayload::new(abc_metadata("1.2.3")?, b"");
         let error = payload
             .extract_to(&target)
             .err()
             .ok_or("empty compressed bytes must fail extraction")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
+        assert!(matches!(error, BundledPayloadError::EmptyPayload));
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
         Ok(())
@@ -758,7 +758,7 @@ mod tests {
             .extract_to(&target)
             .err()
             .ok_or("empty logical bytes must fail extraction")?;
-        assert!(matches!(error, EmbeddedPayloadError::EmptyPayload));
+        assert!(matches!(error, BundledPayloadError::EmptyPayload));
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
         Ok(())
@@ -775,7 +775,7 @@ mod tests {
             .err()
             .ok_or("a rename over a directory must fail")?;
         assert!(
-            matches!(error, EmbeddedPayloadError::RenameFile { .. }),
+            matches!(error, BundledPayloadError::RenameFile { .. }),
             "error: {error}"
         );
         let entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
@@ -790,10 +790,10 @@ mod tests {
         let dir = temp_dir("invalid")?;
         let target = dir.join("payload");
         let invalid: &'static [u8] = b"not zstd";
-        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, invalid);
+        let payload = BundledPayload::new(abc_metadata("1.2.3")?, invalid);
         let error = payload.verify().err().ok_or("bad bytes must fail")?;
         assert!(
-            matches!(error, EmbeddedPayloadError::Decompress { .. }),
+            matches!(error, BundledPayloadError::Decompress { .. }),
             "error: {error}"
         );
         let error = payload
@@ -801,7 +801,7 @@ mod tests {
             .err()
             .ok_or("bad bytes must fail extraction")?;
         assert!(
-            matches!(error, EmbeddedPayloadError::Decompress { .. }),
+            matches!(error, BundledPayloadError::Decompress { .. }),
             "error: {error}"
         );
         assert!(!target.exists());
@@ -813,10 +813,10 @@ mod tests {
                 .to_vec()
                 .into_boxed_slice(),
         );
-        let payload = EmbeddedPayload::new(abc_metadata("1.2.3")?, truncated);
+        let payload = BundledPayload::new(abc_metadata("1.2.3")?, truncated);
         let error = payload.verify().err().ok_or("truncated bytes must fail")?;
         assert!(
-            matches!(error, EmbeddedPayloadError::Decompress { .. }),
+            matches!(error, BundledPayloadError::Decompress { .. }),
             "error: {error}"
         );
         let error = payload
@@ -824,7 +824,7 @@ mod tests {
             .err()
             .ok_or("truncated bytes must fail extraction")?;
         assert!(
-            matches!(error, EmbeddedPayloadError::Decompress { .. }),
+            matches!(error, BundledPayloadError::Decompress { .. }),
             "error: {error}"
         );
         assert!(!target.exists());
@@ -833,14 +833,14 @@ mod tests {
     }
 
     #[test]
-    fn embedded_payload_keeps_metadata_and_version_paired() -> TestResult<()> {
+    fn bundled_payload_keeps_metadata_and_version_paired() -> TestResult<()> {
         let stored = compress(b"abc")?;
         let licenses: Licenses = "GPL-2.0-only WITH Classpath-exception-2.0".parse()?;
         let metadata = PayloadMetadata::new("6.0.0", ABC_SHA256, licenses.clone());
         assert_eq!(metadata.version(), "6.0.0");
         assert_eq!(metadata.sha256(), ABC_SHA256);
         assert_eq!(metadata.licenses(), &licenses);
-        let payload = EmbeddedPayload::new(metadata.clone(), stored);
+        let payload = BundledPayload::new(metadata.clone(), stored);
         assert_eq!(payload.metadata(), &metadata);
         assert_eq!(payload.version(), "6.0.0");
         assert_eq!(payload.version(), payload.metadata().version());

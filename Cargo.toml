@@ -28,7 +28,11 @@ workspace = true
 
 [features]
 default = []
-embedded-kernel = ["cakwe-libkrunfw/embedded-kernel"]
+bundle-libkrunfw = []
+bundle-qemu = []
+bundle-gvproxy = []
+bundle-agent = []
+bundle-kernel = ["cakwe-libkrunfw/bundle-kernel"]
 
 [workspace]
 members = ["crates/*"]
@@ -91,7 +95,7 @@ cakwe-disk.workspace = true
 cakwe-progress.workspace = true
 cakwe-platform.workspace = true
 cakwe-proto.workspace = true
-cakwe-versions = { workspace = true, features = ["embedded-prebuild"] }
+cakwe-versions = { workspace = true, features = ["bundle-prebuild"] }
 cakwe-vm.workspace = true
 indicatif = "0.18"
 strip-ansi-escapes = "0.2"

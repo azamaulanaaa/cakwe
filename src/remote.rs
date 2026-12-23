@@ -208,17 +208,17 @@ async fn version(client: &mut Client) -> Result<i32> {
 
 /// Print the labeled server version block for one server reply.
 ///
-/// The function prints the server platform line last. An empty embedded
+/// The function prints the server platform line last. An empty bundled
 /// list prints the not reported line. The function invents no value.
 fn print_server_version(reply: &pb::ServerInfoReply) -> Result<()> {
-    let entries: Vec<crate::version::EmbeddedVersionInfo<'_>> = reply
-        .embedded
+    let entries: Vec<crate::version::BundledVersionInfo<'_>> = reply
+        .bundled
         .iter()
-        .filter_map(embedded_from_proto)
+        .filter_map(bundled_from_proto)
         .collect();
     if entries.is_empty() {
         crate::line(format!("server cakwe {}", reply.version))?;
-        crate::line("server embedded payloads: not reported (update the server)")?;
+        crate::line("server bundled payloads: not reported (update the server)")?;
     } else {
         for text in crate::version::format_server_version(&reply.version, &entries).lines() {
             crate::line(text)?;
@@ -247,15 +247,15 @@ fn server_platform_line(platform: &str) -> String {
 /// returns `None` for an unknown kind integer. The proto accessor maps an
 /// unknown integer to the unspecified kind. The caller skips an entry with
 /// no record. The function prints no guessed kind, version, or license.
-fn embedded_from_proto(
-    info: &pb::EmbeddedPayloadInfo,
-) -> Option<crate::version::EmbeddedVersionInfo<'_>> {
+fn bundled_from_proto(
+    info: &pb::BundledPayloadInfo,
+) -> Option<crate::version::BundledVersionInfo<'_>> {
     let kind = match info.kind() {
-        pb::EmbeddedKind::Libkrunfw => crate::version::EmbeddedKind::Libkrunfw,
-        pb::EmbeddedKind::Kernel => crate::version::EmbeddedKind::Kernel,
-        pb::EmbeddedKind::QemuUser => crate::version::EmbeddedKind::QemuUser,
-        pb::EmbeddedKind::Gvproxy => crate::version::EmbeddedKind::Gvproxy,
-        pb::EmbeddedKind::Unspecified => return None,
+        pb::BundledKind::Libkrunfw => crate::version::BundledKind::Libkrunfw,
+        pb::BundledKind::Kernel => crate::version::BundledKind::Kernel,
+        pb::BundledKind::QemuUser => crate::version::BundledKind::QemuUser,
+        pb::BundledKind::Gvproxy => crate::version::BundledKind::Gvproxy,
+        pb::BundledKind::Unspecified => return None,
     };
     let provenance = if info.version.is_empty() {
         crate::version::Provenance::Explicit {
@@ -267,7 +267,7 @@ fn embedded_from_proto(
             detail: (!info.detail.is_empty()).then_some(info.detail.as_str()),
         }
     };
-    Some(crate::version::EmbeddedVersionInfo {
+    Some(crate::version::BundledVersionInfo {
         kind,
         target: (!info.target.is_empty()).then_some(info.target.as_str()),
         license: &info.license,
@@ -1026,32 +1026,32 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        embedded_from_proto, endpoint_text, is_skip_error, job_request_stream,
-        server_platform_line, snapshot_label,
+        bundled_from_proto, endpoint_text, is_skip_error, job_request_stream, server_platform_line,
+        snapshot_label,
     };
     use crate::error::Error;
     use crate::logging::UiLayer;
     use crate::progress::{Mode, TerminalProgress};
 
     #[test]
-    fn embedded_from_proto_skips_unspecified_and_unknown_kinds() {
-        let unspecified = pb::EmbeddedPayloadInfo {
-            kind: pb::EmbeddedKind::Unspecified as i32,
+    fn bundled_from_proto_skips_unspecified_and_unknown_kinds() {
+        let unspecified = pb::BundledPayloadInfo {
+            kind: pb::BundledKind::Unspecified as i32,
             target: String::new(),
             version: "1.0.0".to_owned(),
             detail: String::new(),
             license: "GPL-2.0-only".to_owned(),
         };
-        assert!(embedded_from_proto(&unspecified).is_none());
+        assert!(bundled_from_proto(&unspecified).is_none());
 
-        let unknown = pb::EmbeddedPayloadInfo {
+        let unknown = pb::BundledPayloadInfo {
             kind: 99,
             target: String::new(),
             version: "1.0.0".to_owned(),
             detail: String::new(),
             license: "GPL-2.0-only".to_owned(),
         };
-        assert!(embedded_from_proto(&unknown).is_none());
+        assert!(bundled_from_proto(&unknown).is_none());
     }
 
     #[test]

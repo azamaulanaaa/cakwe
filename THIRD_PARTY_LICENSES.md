@@ -1,9 +1,9 @@
 # Third-party licenses
 
 cakwe itself is dual-licensed under MIT OR Apache-2.0. The libkrunfw build
-artifact that the `cakwe` CLI embeds has separate terms.
+artifact that the `cakwe` CLI bundles when the matching feature is enabled has separate terms.
 
-The `cakwe-vm` and `cakwe-core` libraries do not build, embed, or distribute
+The `cakwe-vm` and `cakwe-core` libraries do not build, bundle, or distribute
 libkrunfw or the guest kernel. They load libkrunfw at runtime from the system,
 or from a directory that the application sets. An SDK user can therefore ship
 an application without taking on the libkrunfw distribution.
@@ -25,7 +25,7 @@ licensed under **LGPL-2.1-only**. Cargo publishes both crates before
 
 The driver ports parts of libkrunfw's build code:
 
-- the Rust bundler in `src/bundle.rs` ports `bin2cbundle.py`
+- the Rust bundler in `src/kernel_bundle.rs` ports `bin2cbundle.py`
 - `abi.c` ports the libkrunfw C ABI wrapper
 
 Keep the upstream attribution and license when you change those files.
@@ -47,9 +47,9 @@ The pinned SHA-256 is in `versions.toml`.
 ## qemu-user
 
 qemu-user is in the **GPL-2.0 family**. The `cakwe-vm` and `cakwe-core`
-libraries do not build, embed, or bundle qemu. The `cakwe` CLI embeds one
-static qemu-user binary for the opposite architecture. An x86_64 build embeds
-`qemu-aarch64-static` and an aarch64 build embeds `qemu-x86_64-static`.
+libraries do not build or bundle qemu. With `bundle-qemu`, the `cakwe` CLI bundles one
+static qemu-user binary for the opposite architecture. An x86_64 build bundles
+`qemu-aarch64-static` and an aarch64 build bundles `qemu-x86_64-static`.
 
 The build uses `CAKWE_QEMU_<TARGET>_BIN` or `CAKWE_QEMU_DIR` when set.
 Otherwise it downloads the pinned Debian `qemu-user-static` package, verifies
@@ -57,7 +57,7 @@ its SHA-256, and caches it under `target/qemu/<triple>/release`. The pinned vers
 `7.2+dfsg-7+deb12u18+b3` from Debian bookworm. The pinned version and hashes
 are in `versions.toml`. An x86_64 or aarch64 build fails
 when it cannot obtain qemu.
-Docs.rs builds embed none.
+Docs.rs builds bundle none.
 
 A release that ships qemu must include the qemu source and license for the
 exact version. Record that version next to the release artifacts.
@@ -65,8 +65,8 @@ exact version. Record that version next to the release artifacts.
 ## gvproxy
 
 gvproxy is licensed under **Apache-2.0**. The `cakwe-vm` and `cakwe-core`
-libraries do not build, embed, or bundle gvproxy. The `cakwe` CLI embeds
-one static gvproxy binary for the build target. The supervisor spawns it
+libraries do not build or bundle gvproxy. With `bundle-gvproxy`, the `cakwe` CLI
+bundles one static gvproxy binary for the build target. The supervisor spawns it
 for each VM with guest network access.
 
 The build uses `CAKWE_GVPROXY_BIN` when it is set. Otherwise it downloads
@@ -75,14 +75,16 @@ under `target/gvproxy/<triple>/release`. The pinned version is `v0.9.1` from
 `containers/gvisor-tap-vsock`. The pinned version and hashes are in
 `versions.toml`. A
 build for a mapped target fails when it cannot obtain gvproxy. Docs.rs
-builds embed none.
+builds bundle none.
 
 ## Guest agent
 
-The `cakwe` CLI embeds the static guest agent built from the `cakwe-agent`
-package source through its `cakwe-agent` build dependency. `cakwe-agent` is
+With `bundle-agent`, the `cakwe` CLI bundles the static guest agent built from
+the `cakwe-agent` package source through its `cakwe-agent` build dependency.
+Without the feature, the CLI resolves `CAKWE_AGENT_BIN` or an
+executable-adjacent `cakwe-agent` file at runtime. `cakwe-agent` is
 licensed under **MIT OR Apache-2.0**. The `cakwe-vm` and `cakwe-core`
-libraries do not build or embed the guest agent. The application supplies
+libraries do not build or bundle the guest agent. The application supplies
 the agent file through `agent_bin`.
 
 ## Guest control protocol

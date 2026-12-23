@@ -33,13 +33,13 @@
 //!
 //! The sibling `cakwe-clang` crate provides clang, linker, and downloader
 //! helpers. The sibling `cakwe-versions` crate provides the pin parser, the
-//! descriptive license model, and the embedded prebuild container.
+//! descriptive license model, and the bundled prebuild container.
 //! This crate owns the libkrunfw build policy. This module stitches
 //! plain values from the merged config into those helpers and the stages.
 //! The public API re-exports each `cakwe-versions` type that it names.
 
-pub(crate) mod bundle;
 pub(crate) mod config;
+pub(crate) mod kernel_bundle;
 pub(crate) mod target;
 
 pub(crate) mod abi_link;
@@ -52,23 +52,23 @@ pub(crate) mod kernel;
 pub(crate) mod kernel_build;
 pub(crate) mod kernel_config;
 
-#[cfg(feature = "embedded-kernel")]
-mod embedded;
+#[cfg(feature = "bundle-kernel")]
+mod bundle;
 
-#[cfg(feature = "embedded-kernel")]
-pub use embedded::{EmbeddedKernel, EmbeddedKernelError};
+#[cfg(feature = "bundle-kernel")]
+pub use bundle::{BundledKernel, BundledKernelError};
 
 pub use builder::Rebuild;
-pub use bundle::{
-    BundleError, BundleFormat, BundleOutput, Bundler, BundlerBuilder, bundle, parse_format,
-};
 pub use cakwe_clang::MAX_DOWNLOAD_BYTES as MAX_BUNDLE_INPUT_BYTES;
 pub use cakwe_clang::fsutil::{FsError, read_file_limited, sha256_hex};
 pub use cakwe_versions::{License, LicenseError, LicenseExpression, Licenses};
 pub use cli::Args;
+pub use kernel_bundle::{
+    BundleError, BundleFormat, BundleOutput, Bundler, BundlerBuilder, bundle, parse_format,
+};
 
-#[cfg(feature = "embedded-kernel")]
-pub use cakwe_versions::{EmbeddedPayloadError, PayloadMetadata};
+#[cfg(feature = "bundle-kernel")]
+pub use cakwe_versions::{BundledPayloadError, PayloadMetadata};
 pub use config::{Config, ConfigError, Pins, Status};
 pub use error::DriverError;
 pub use kernel::KernelError;
@@ -201,7 +201,7 @@ pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
             installed.display()
         );
         println!(
-            "Set CAKWE_LIBKRUNFW_BIN={} to embed it.",
+            "Set CAKWE_LIBKRUNFW_BIN={} to bundle it.",
             installed.display()
         );
         return Ok(());

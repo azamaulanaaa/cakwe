@@ -14,10 +14,10 @@
 //! The top-level enum wraps each sub-enum in a transparent variant.
 //! The top-level `name` delegates to the sub-enum `name`.
 
-use crate::bundle::BundleError;
 use crate::cli::CliError;
 use crate::config::ConfigError;
 use crate::kernel::KernelError;
+use crate::kernel_bundle::BundleError;
 use crate::kernel_config::KernelConfigError;
 use cakwe_clang::ClangError;
 use cakwe_clang::DownloaderError;
@@ -86,10 +86,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::DriverError;
-    use crate::bundle::BundleError;
     use crate::cli::CliError;
     use crate::config::ConfigError;
     use crate::kernel::KernelError;
+    use crate::kernel_bundle::BundleError;
     use crate::kernel_config::KernelConfigError;
     use cakwe_clang::ClangError;
     use cakwe_clang::DownloaderError;

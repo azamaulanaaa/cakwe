@@ -1,8 +1,8 @@
-//! The embedded payload versions for the CLI binary.
+//! The bundled payload versions for the CLI binary.
 //!
 //! The build writes `versions_data.rs` as a list of payload kinds, targets,
-//! licenses, and provenances. The list mirrors the embedded payload list in
-//! the `embedded` module.
+//! licenses, and provenances. The list mirrors the bundled payload list in
+//! the `bundle` module.
 //!
 //! The generated record uses crate-public fields as a deliberate
 //! generated-data type. The fields cross no crate boundary.
@@ -24,9 +24,9 @@
 //! the server boundary in the `server` module. The conversion in the other
 //! direction happens at the client print boundary in the `remote` module.
 
-/// The kind of one embedded payload.
+/// The kind of one bundled payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EmbeddedKind {
+pub(crate) enum BundledKind {
     /// The libkrunfw shared library.
     Libkrunfw,
     /// The guest kernel inside the driver-built libkrunfw.
@@ -37,7 +37,7 @@ pub(crate) enum EmbeddedKind {
     Gvproxy,
 }
 
-/// The source of one embedded payload.
+/// The source of one bundled payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Provenance<'a> {
     /// The build pinned the payload version.
@@ -54,11 +54,11 @@ pub(crate) enum Provenance<'a> {
     },
 }
 
-/// The version record for one embedded payload.
+/// The version record for one bundled payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EmbeddedVersionInfo<'a> {
+pub(crate) struct BundledVersionInfo<'a> {
     /// The payload kind.
-    pub(crate) kind: EmbeddedKind,
+    pub(crate) kind: BundledKind,
     /// The emulated architecture for qemu-user. `None` for other kinds.
     pub(crate) target: Option<&'a str>,
     /// The license text for the payload kind.
@@ -78,9 +78,9 @@ include!(concat!(env!("OUT_DIR"), "/versions_data.rs"));
 /// A build with no git source holds a `+nogit` suffix.
 pub(crate) const VERSION: &str = env!("CAKWE_VERSION");
 
-/// Return every embedded payload version record.
-pub(crate) fn list() -> &'static [EmbeddedVersionInfo<'static>] {
-    EMBEDDED_VERSIONS
+/// Return every bundled payload version record.
+pub(crate) fn list() -> &'static [BundledVersionInfo<'static>] {
+    BUNDLED_VERSIONS
 }
 
 /// Return the platform text for this process.
@@ -98,7 +98,7 @@ pub(crate) fn format_platform() -> String {
 /// license text. The function has no error case.
 pub(crate) fn format_long_version(
     cakwe_version: &str,
-    entries: &[EmbeddedVersionInfo<'_>],
+    entries: &[BundledVersionInfo<'_>],
 ) -> String {
     format_block("", &format!("cakwe {cakwe_version}"), entries)
 }
@@ -110,7 +110,7 @@ pub(crate) fn format_long_version(
 /// block. The function has no error case.
 pub(crate) fn format_server_version(
     server_version: &str,
-    entries: &[EmbeddedVersionInfo<'_>],
+    entries: &[BundledVersionInfo<'_>],
 ) -> String {
     format_block("server ", &format!("cakwe {server_version}"), entries)
 }
@@ -128,21 +128,21 @@ pub(crate) fn long_version() -> String {
 ///
 /// The function prefixes each line with `prefix`. The first line is
 /// `first_line`. The function has no error case.
-fn format_block(prefix: &str, first_line: &str, entries: &[EmbeddedVersionInfo<'_>]) -> String {
+fn format_block(prefix: &str, first_line: &str, entries: &[BundledVersionInfo<'_>]) -> String {
     let mut lines: Vec<String> = vec![format!("{prefix}{first_line}")];
     let mut seen_libkrunfw = false;
     let mut seen_qemu_user = false;
     let mut seen_gvproxy = false;
     for entry in entries {
         match entry.kind {
-            EmbeddedKind::Libkrunfw => {
+            BundledKind::Libkrunfw => {
                 seen_libkrunfw = true;
                 lines.push(format!("{prefix}libkrunfw: {}", provenance_suffix(entry)));
             }
-            EmbeddedKind::Kernel => {
+            BundledKind::Kernel => {
                 lines.push(format!("{prefix}kernel: {}", provenance_suffix(entry)));
             }
-            EmbeddedKind::QemuUser => {
+            BundledKind::QemuUser => {
                 seen_qemu_user = true;
                 let arch = entry.target.unwrap_or("");
                 lines.push(format!(
@@ -150,7 +150,7 @@ fn format_block(prefix: &str, first_line: &str, entries: &[EmbeddedVersionInfo<'
                     qemu_provenance_suffix(entry)
                 ));
             }
-            EmbeddedKind::Gvproxy => {
+            BundledKind::Gvproxy => {
                 seen_gvproxy = true;
                 lines.push(format!("{prefix}gvproxy: {}", provenance_suffix(entry)));
             }
@@ -171,7 +171,7 @@ fn format_block(prefix: &str, first_line: &str, entries: &[EmbeddedVersionInfo<'
 /// Return the provenance suffix for one non-qemu entry.
 ///
 /// The suffix follows the payload name. The suffix ends with the license.
-fn provenance_suffix(entry: &EmbeddedVersionInfo<'_>) -> String {
+fn provenance_suffix(entry: &BundledVersionInfo<'_>) -> String {
     match entry.provenance {
         Provenance::Pinned { version, detail } => match detail {
             None => format!("{version}{}", license_suffix(entry.license)),
@@ -189,7 +189,7 @@ fn provenance_suffix(entry: &EmbeddedVersionInfo<'_>) -> String {
 ///
 /// The suffix follows the emulated architecture. The suffix ends with the
 /// license. A pinned entry prints no detail text.
-fn qemu_provenance_suffix(entry: &EmbeddedVersionInfo<'_>) -> String {
+fn qemu_provenance_suffix(entry: &BundledVersionInfo<'_>) -> String {
     match entry.provenance {
         Provenance::Pinned { version, .. } => {
             format!(" {version}{}", license_suffix(entry.license))
@@ -215,18 +215,18 @@ fn license_suffix(license: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmbeddedKind, EmbeddedVersionInfo, Provenance, VERSION, format_long_version, long_version,
+        BundledKind, BundledVersionInfo, Provenance, VERSION, format_long_version, long_version,
     };
 
     /// Return one pinned entry for the tests.
     fn pinned(
-        kind: EmbeddedKind,
+        kind: BundledKind,
         target: Option<&'static str>,
         version: &'static str,
         detail: Option<&'static str>,
         license: &'static str,
-    ) -> EmbeddedVersionInfo<'static> {
-        EmbeddedVersionInfo {
+    ) -> BundledVersionInfo<'static> {
+        BundledVersionInfo {
             kind,
             target,
             license,
@@ -236,12 +236,12 @@ mod tests {
 
     /// Return one explicit entry for the tests.
     fn explicit(
-        kind: EmbeddedKind,
+        kind: BundledKind,
         target: Option<&'static str>,
         detail: &'static str,
         license: &'static str,
-    ) -> EmbeddedVersionInfo<'static> {
-        EmbeddedVersionInfo {
+    ) -> BundledVersionInfo<'static> {
+        BundledVersionInfo {
             kind,
             target,
             license,
@@ -253,28 +253,28 @@ mod tests {
     fn pinned_entries_format_the_full_block() {
         let entries = [
             pinned(
-                EmbeddedKind::Libkrunfw,
+                BundledKind::Libkrunfw,
                 None,
                 "6.0.0",
                 Some("commit 0197bbc"),
                 "LGPL-2.1-only",
             ),
             pinned(
-                EmbeddedKind::Kernel,
+                BundledKind::Kernel,
                 None,
                 "7.3.6",
                 Some("guest, sha256 3d87857ee9cb"),
                 "GPL-2.0-only",
             ),
             pinned(
-                EmbeddedKind::QemuUser,
+                BundledKind::QemuUser,
                 Some("aarch64"),
                 "7.2+dfsg-7+deb12u18+b3",
                 None,
                 "GPL-2.0 family",
             ),
             pinned(
-                EmbeddedKind::Gvproxy,
+                BundledKind::Gvproxy,
                 None,
                 "0.9.1",
                 Some("gvproxy-linux-amd64"),
@@ -291,20 +291,20 @@ mod tests {
     fn explicit_libkrunfw_has_no_kernel_line() {
         let entries = [
             explicit(
-                EmbeddedKind::Libkrunfw,
+                BundledKind::Libkrunfw,
                 None,
                 "sha256 0123456789ab",
                 "LGPL-2.1-only",
             ),
             pinned(
-                EmbeddedKind::QemuUser,
+                BundledKind::QemuUser,
                 Some("aarch64"),
                 "7.2+dfsg-7+deb12u18+b3",
                 None,
                 "GPL-2.0 family",
             ),
             pinned(
-                EmbeddedKind::Gvproxy,
+                BundledKind::Gvproxy,
                 None,
                 "0.9.1",
                 Some("gvproxy-linux-amd64"),
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn explicit_qemu_line_still_carries_the_license() {
         let entries = [explicit(
-            EmbeddedKind::QemuUser,
+            BundledKind::QemuUser,
             Some("x86_64"),
             "sha256 abcdef012345",
             "GPL-2.0 family",
@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn explicit_gvproxy_line_still_carries_the_license() {
         let entries = [explicit(
-            EmbeddedKind::Gvproxy,
+            BundledKind::Gvproxy,
             None,
             "sha256 abcdef012345",
             "Apache-2.0",
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_list_has_three_not_embedded_lines_without_licenses() {
+    fn empty_list_has_three_missing_payload_lines() {
         let block = format_long_version("0.1.0", &[]);
         assert_eq!(
             block,
@@ -362,14 +362,14 @@ mod tests {
     fn multiple_qemu_entries_keep_their_order() {
         let entries = [
             pinned(
-                EmbeddedKind::QemuUser,
+                BundledKind::QemuUser,
                 Some("aarch64"),
                 "7.2+dfsg-7+deb12u18+b3",
                 None,
                 "GPL-2.0 family",
             ),
             pinned(
-                EmbeddedKind::QemuUser,
+                BundledKind::QemuUser,
                 Some("x86_64"),
                 "7.2+dfsg-7+deb12u18+b3",
                 None,

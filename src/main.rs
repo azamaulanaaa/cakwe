@@ -2,14 +2,15 @@
 
 #[cfg(test)]
 mod agent_build;
+mod bundle;
 mod cli;
 mod convert;
-mod embedded;
 mod error;
 mod logging;
 mod monitor;
 mod output;
 mod payload;
+mod payload_paths;
 mod progress;
 mod remote;
 mod server;
@@ -38,7 +39,7 @@ fn main() -> ExitCode {
         logging::init(logging::LoggingBuilder::new().mode(logging::LogMode::Client));
         // The worker must not load a libkrunfw file with the wrong
         // content. The parent checked the same file before the spawn.
-        if let Err(error) = payload::check_embedded_libkrunfw() {
+        if let Err(error) = payload::check_bundled_libkrunfw() {
             logging::emit_error("cakwe-vm", error.code(), &error.to_string());
             return ExitCode::FAILURE;
         }
@@ -352,18 +353,60 @@ fn build_cakwe_with_progress(
     let mut builder = CakweBuilder::new();
     builder = builder.network(network);
     builder = builder.progress(progress_sink);
+    let builder = configure_cakwe_builder(builder, cli)?;
+    Ok(builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?)
+}
+
+/// Add the bundled or external payload paths to one manager builder.
+///
+/// The function extracts the bundled guest agent when this build has one.
+/// The libkrunfw path needs no extraction until a job runs. A payload with no
+/// bundled record resolves an external runtime file when its command needs
+/// one.
+///
+/// # Errors
+///
+/// Returns [`Error::Payload`] when the bundled agent cannot be extracted.
+/// Returns [`Error::InvalidAgentPayload`] or [`Error::MissingAgentPayload`]
+/// when no usable guest agent file exists.
+/// Returns [`Error::InvalidLibkrunfwPayload`] when `CAKWE_LIBKRUNFW_BIN`
+/// names a missing or empty file.
+pub(crate) fn configure_cakwe_builder(
+    mut builder: CakweBuilder,
+    cli: &Cli,
+) -> Result<CakweBuilder> {
+    let cache_dir = cli.cache_dir();
     if let Some(binary) = cli.gvproxy_bin() {
         builder = builder.gvproxy_bin(binary);
     }
     if let Some(directory) = cli.qemu_dir() {
         builder = builder.qemu_dir(directory);
     }
-    if let Some(directory) = payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
+    let executable_directory = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+    let libkrunfw_environment = std::env::var_os("CAKWE_LIBKRUNFW_BIN");
+    let libkrunfw_bundled = payload::directory("cakwe-libkrunfw", &cache_dir);
+    if let Some(directory) = payload_paths::resolve_libkrunfw_library_dir(
+        libkrunfw_bundled.as_deref(),
+        libkrunfw_environment.as_deref(),
+        executable_directory.as_deref(),
+    )? {
         builder = builder.library_dir(directory);
     }
-    let agent_dir = payload::ensure("cakwe-agent", &cli.cache_dir())?;
-    builder = builder.agent_bin(agent_dir.join("cakwe-agent"));
-    Ok(builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?)
+    let agent = if payload::directory("cakwe-agent", &cache_dir).is_some() {
+        let directory = payload::ensure("cakwe-agent", &cache_dir)?;
+        directory.join("cakwe-agent")
+    } else {
+        let agent_environment = std::env::var_os("CAKWE_AGENT_BIN");
+        payload_paths::resolve_agent_binary(
+            None,
+            agent_environment.as_deref(),
+            executable_directory.as_deref(),
+        )?
+    };
+    builder = builder.agent_bin(agent);
+    Ok(builder)
 }
 
 /// Read a configuration file as YAML text. Use `-` for the standard input.
@@ -485,7 +528,7 @@ fn write_config_file(path: &Path, text: &str) -> Result<()> {
 
 /// Return `true` when `job` runs a foreign workload.
 ///
-/// A foreign workload needs the embedded qemu-user binary.
+/// A foreign workload needs the bundled qemu-user binary.
 fn job_needs_qemu(job: &cakwe_core::Job) -> bool {
     job.platform
         .as_ref()
@@ -495,17 +538,17 @@ fn job_needs_qemu(job: &cakwe_core::Job) -> bool {
 /// Return `true` when `job` can enable guest network access.
 ///
 /// The manager gate must allow network access. The job enables network
-/// access, or one step enables it. The job needs the embedded network
+/// access, or one step enables it. The job needs the bundled network
 /// proxy then.
 fn job_needs_network(job: &cakwe_core::Job, manager_network: bool) -> bool {
     manager_network && (job.network || job.steps.iter().any(|step| step.network == Some(true)))
 }
 
-/// Extract and verify the embedded payloads one job needs.
+/// Extract and verify the bundled payloads one job needs.
 ///
-/// The function extracts the libkrunfw payload for every job. The
-/// function extracts the qemu payload only for a foreign workload.
-/// The function extracts the network proxy only for a network job.
+/// The function loops over the payload records in this build. A payload with
+/// no record is a no-op. The qemu payload is needed only for a foreign
+/// workload. The network proxy is needed only for a network job.
 /// # Errors
 ///
 /// Returns [`Error::Payload`] when an extraction or a hash check fails.
@@ -514,13 +557,15 @@ pub(crate) fn ensure_job_payloads(
     cache_dir: &Path,
     manager_network: bool,
 ) -> Result<()> {
-    payload::ensure("cakwe-agent", cache_dir)?;
-    payload::ensure("cakwe-libkrunfw", cache_dir)?;
-    if job_needs_qemu(job) {
-        payload::ensure("cakwe-qemu", cache_dir)?;
-    }
-    if job_needs_network(job, manager_network) {
-        payload::ensure("cakwe-gvproxy", cache_dir)?;
+    for record in crate::bundle::list() {
+        let needed = match record.cache() {
+            "cakwe-qemu" => job_needs_qemu(job),
+            "cakwe-gvproxy" => job_needs_network(job, manager_network),
+            _ => true,
+        };
+        if needed {
+            payload::ensure(record.cache(), cache_dir)?;
+        }
     }
     Ok(())
 }
@@ -569,17 +614,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // job. The core combines the manager gate with the job state.
     let mut builder = CakweBuilder::new();
     builder = builder.progress(logging::progress_sink(Some(span.clone())));
-    if let Some(binary) = cli.gvproxy_bin() {
-        builder = builder.gvproxy_bin(binary);
-    }
-    if let Some(directory) = cli.qemu_dir() {
-        builder = builder.qemu_dir(directory);
-    }
-    if let Some(directory) = payload::directory("cakwe-libkrunfw", &cli.cache_dir()) {
-        builder = builder.library_dir(directory);
-    }
-    let agent_dir = payload::ensure("cakwe-agent", &cli.cache_dir())?;
-    builder = builder.agent_bin(agent_dir.join("cakwe-agent"));
+    let builder = configure_cakwe_builder(builder, cli)?;
     let manager = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
     job.resources.vcpus = convert::resolve_vcpus(job.resources.vcpus, manager.budget_vcpus())?;
     ensure_job_payloads(&job, &cli.cache_dir(), manager.network_enabled())?;
@@ -991,9 +1026,10 @@ mod tests {
     use std::process::ExitCode;
 
     use super::{
-        ObjectSweep, bulk_summary, exit_code, format_exported_volume_line, job_needs_network,
-        job_needs_qemu, skipped_base_disk_in_use_line, skipped_base_disk_missing_line,
-        skipped_image_line, skipped_volume_held_line, skipped_volume_missing_line, sweep_line,
+        ObjectSweep, bulk_summary, ensure_job_payloads, exit_code, format_exported_volume_line,
+        job_needs_network, job_needs_qemu, skipped_base_disk_in_use_line,
+        skipped_base_disk_missing_line, skipped_image_line, skipped_volume_held_line,
+        skipped_volume_missing_line, sweep_line,
     };
 
     #[test]
@@ -1112,9 +1148,26 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_agent_payload_extracts_with_the_expected_name()
+    fn bundled_payload_helpers_write_nothing_without_records()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        if !crate::embedded::list()
+        if !crate::bundle::list().is_empty() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let job = cakwe_core::Job::new("alpine:3.20");
+        let _directory = crate::payload::ensure("cakwe-agent", root.path())?;
+        ensure_job_payloads(&job, root.path(), true)?;
+        assert!(
+            !root.path().join("cakwe").exists(),
+            "an absent bundled record must write no cache files"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_bundled_agent_payload_extracts_with_the_expected_name()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if !crate::bundle::list()
             .iter()
             .any(|payload| payload.cache() == "cakwe-agent")
         {
@@ -1132,9 +1185,9 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_kernel_payload_extracts_with_the_expected_name()
+    fn the_bundled_kernel_payload_extracts_with_the_expected_name()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let Some(record) = crate::embedded::list()
+        let Some(record) = crate::bundle::list()
             .iter()
             .find(|payload| payload.cache() == "cakwe-kernel")
         else {
@@ -1153,9 +1206,9 @@ mod tests {
     }
 
     #[test]
-    fn embedded_payload_records_carry_complete_metadata()
+    fn bundled_payload_records_carry_complete_metadata()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        for record in crate::embedded::list() {
+        for record in crate::bundle::list() {
             assert!(
                 !record.cache().is_empty(),
                 "the payload cache name must not be empty"
@@ -1196,15 +1249,15 @@ mod tests {
                 );
             }
         }
-        let Some(record) = crate::embedded::list()
+        let Some(record) = crate::bundle::list()
             .iter()
             .find(|record| record.cache() == "cakwe-agent")
             .or_else(|| {
-                crate::embedded::list()
+                crate::bundle::list()
                     .iter()
                     .find(|record| record.cache() == "cakwe-kernel")
             })
-            .or_else(|| crate::embedded::list().first())
+            .or_else(|| crate::bundle::list().first())
         else {
             return Ok(());
         };

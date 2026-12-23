@@ -1,6 +1,6 @@
-//! Build the optional embedded guest kernel payload.
+//! Build the optional bundled guest kernel payload.
 //!
-//! The script does nothing when the `embedded-kernel` feature is off.
+//! The script does nothing when the `bundle-kernel` feature is off.
 //! With the feature on, the script builds the pinned kernel with explicit flags.
 //! The script writes the payload and its manifest under `OUT_DIR`.
 //! The script skips the build on `DOCS_RS` and writes an unavailable manifest.
@@ -33,7 +33,7 @@ use target::{KERNEL_DIR, KERNEL_TARBALL, Target};
 /// The largest kernel seed config file the build script reads, in bytes.
 const MAX_SEED_CONFIG_BYTES: u64 = 1 << 20;
 
-/// The zstd compression level for the embedded kernel payload.
+/// The zstd compression level for the bundled kernel payload.
 const PAYLOAD_COMPRESSION_LEVEL: i32 = 19;
 
 /// The libkrunfw repository URL for the pinned seed config checkout.
@@ -43,7 +43,7 @@ const VERSIONS_ENV: &str = "CAKWE_LIBKRUNFW_VERSIONS";
 /// The pin file packaged inside this crate.
 const PACKAGED_VERSIONS_FILE: &str = "versions.toml";
 
-/// One error of the embedded kernel build script.
+/// One error of the bundled kernel build script.
 #[derive(Debug, thiserror::Error)]
 enum BuildError {
     /// Cargo did not set `OUT_DIR`.
@@ -148,7 +148,7 @@ enum BuildError {
 
 /// Run the build script.
 fn main() {
-    if env::var_os("CARGO_FEATURE_EMBEDDED_KERNEL").is_none() {
+    if env::var_os("CARGO_FEATURE_BUNDLE_KERNEL").is_none() {
         return;
     }
     if let Err(error) = run() {
@@ -185,7 +185,7 @@ fn run() -> Result<(), BuildError> {
     check_tool("git")?;
     kernel_build::require_build_tools()?;
 
-    let work_dir = out_dir.join("embedded-kernel");
+    let work_dir = out_dir.join("bundle-kernel");
     let src_dir = work_dir.join("src");
     let log_dir = work_dir.join("out");
     create_dir_all(&src_dir)?;
@@ -368,7 +368,7 @@ fn resolve_versions_path(manifest_dir: &Path) -> Result<PathBuf, BuildError> {
     Ok(path)
 }
 
-/// Write the generated manifest for the embedded payload.
+/// Write the generated manifest for the bundled payload.
 fn write_manifest(
     out_dir: &Path,
     available: bool,

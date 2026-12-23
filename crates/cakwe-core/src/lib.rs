@@ -21,11 +21,11 @@
 //!
 //! # Guest agent
 //!
-//! This crate does not build or embed the guest agent. The application calls
+//! This crate does not build or bundle the guest agent. The application calls
 //! [`CakweBuilder::agent_bin`] with a static guest agent file. The manager
 //! reads that file to build the agent layer at `/.cakwe/agent` and passes the
 //! same path to [`cakwe_vm::VmBuilder::agent_bin`] for every VM. The `cakwe`
-//! CLI owns the embedded agent payload and passes the extracted file path.
+//! CLI owns the bundled agent payload and passes the extracted file path.
 //!
 //! # Resources
 //!

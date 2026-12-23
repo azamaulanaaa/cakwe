@@ -1,29 +1,30 @@
-//! The payloads embedded by the build.
+//! The payloads bundled by the build.
 //!
-//! Every embedded CLI payload uses the `cakwe-versions` embedded prebuild
-//! container. The container pairs version, SHA-256, and license metadata with
-//! zstd-compressed payload bytes. The build writes the payload list into
-//! `payload_data.rs` and one binary file for each payload record.
+//! The default build embeds no payloads. Each `bundle-*` feature adds its
+//! own payload. Every bundled CLI payload uses the `cakwe-versions` bundled
+//! prebuild container. The container pairs version, SHA-256, and license
+//! metadata with zstd-compressed payload bytes. The build writes the payload
+//! list into `payload_data.rs` and one binary file for each payload record.
 //! A docs build embeds no payload unless an explicit source is set.
-//! A build with the `embedded-kernel` CLI feature adds the `cakwe-kernel`
-//! payload to the same list.
+//! The `bundle-libkrunfw`, `bundle-qemu`, `bundle-gvproxy`, `bundle-agent`,
+//! and `bundle-kernel` CLI features add their respective payloads.
 
-/// One payload embedded in the CLI binary.
+/// One payload bundled in the CLI binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EmbeddedPayload {
+pub(crate) struct BundledPayload {
     /// The cache directory name.
     cache: &'static str,
     /// The file name on disk.
     file_name: &'static str,
     /// The payload container with metadata and zstd-compressed bytes.
-    payload: cakwe_versions::EmbeddedPayload,
+    payload: cakwe_versions::BundledPayload,
 }
 
-impl EmbeddedPayload {
-    /// Create one embedded payload with its metadata and compressed bytes.
+impl BundledPayload {
+    /// Create one bundled payload with its metadata and compressed bytes.
     #[allow(
         dead_code,
-        reason = "a docs build embeds no payloads and constructs no record"
+        reason = "a default build embeds no payloads and constructs no record"
     )]
     pub(crate) fn new(
         cache: &'static str,
@@ -37,7 +38,7 @@ impl EmbeddedPayload {
         Self {
             cache,
             file_name,
-            payload: cakwe_versions::EmbeddedPayload::new(metadata, compressed),
+            payload: cakwe_versions::BundledPayload::new(metadata, compressed),
         }
     }
 
@@ -51,8 +52,8 @@ impl EmbeddedPayload {
         self.file_name
     }
 
-    /// Return the embedded payload container.
-    pub(crate) fn payload(&self) -> &cakwe_versions::EmbeddedPayload {
+    /// Return the bundled payload container.
+    pub(crate) fn payload(&self) -> &cakwe_versions::BundledPayload {
         &self.payload
     }
 
@@ -65,7 +66,7 @@ impl EmbeddedPayload {
 /// Parse one raw license text, preserving malformed text as a raw expression.
 #[allow(
     dead_code,
-    reason = "a docs build embeds no payloads and parses no license text"
+    reason = "a default build embeds no payloads and parses no license text"
 )]
 fn parse_licenses(raw: &str) -> cakwe_versions::Licenses {
     match raw.parse::<cakwe_versions::Licenses>() {
@@ -78,7 +79,7 @@ fn parse_licenses(raw: &str) -> cakwe_versions::Licenses {
 
 include!(concat!(env!("OUT_DIR"), "/payload_data.rs"));
 
-/// Return every embedded CLI payload.
-pub(crate) fn list() -> &'static [EmbeddedPayload] {
-    EMBEDDED_PAYLOADS.as_slice()
+/// Return every bundled CLI payload.
+pub(crate) fn list() -> &'static [BundledPayload] {
+    BUNDLED_PAYLOADS.as_slice()
 }

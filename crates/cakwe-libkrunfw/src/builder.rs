@@ -6,7 +6,6 @@
 //! Each stage reads plain values from the merged config.
 
 use crate::abi_link::{lib_stamp_parts, link_libkrunfw};
-use crate::bundle::BundlerBuilder;
 use crate::cli::{CliError, print_built_library, print_cached_kernel, print_cached_library};
 use crate::config::{Config, KernelConfig, Pins};
 use crate::error::DriverError;
@@ -14,6 +13,7 @@ use crate::fsutil::{Stage, stage_stamp};
 use crate::kernel::KernelBuilder;
 pub(crate) use crate::kernel_build::DEFAULT_JOBS;
 use crate::kernel_build::default_jobs;
+use crate::kernel_bundle::BundlerBuilder;
 use crate::target::Target;
 use cakwe_clang::clang::check_tool;
 use cakwe_clang::fsutil::{
@@ -467,10 +467,10 @@ pub(crate) fn create_dir_all(path: &Path) -> Result<(), FsError> {
 mod tests {
     use super::{DriverBuilder, Paths, kernel_stamp_parts};
     use crate::abi_link::lib_stamp_parts;
-    use crate::bundle::{BundlerBuilder, bundle_stamp_parts};
     use crate::cli::CliError;
     use crate::config::{Config, Pins, load_config};
     use crate::error::DriverError;
+    use crate::kernel_bundle::{BundlerBuilder, bundle_stamp_parts};
     use crate::target::Target;
     use cakwe_clang::fsutil::write_stamp_atomic;
     use std::path::PathBuf;

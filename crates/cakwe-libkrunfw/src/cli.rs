@@ -267,7 +267,7 @@ pub fn print_cached_bundle(blob: &Path) {
 /// The second line gives the `CAKWE_LIBKRUNFW_BIN` setting for the library.
 pub fn print_cached_library(library: &Path) {
     println!("The build reuses the cached library: {}", library.display());
-    print_embed_hint(library);
+    print_bundle_hint(library);
 }
 
 /// Print the built library lines.
@@ -276,7 +276,7 @@ pub fn print_cached_library(library: &Path) {
 /// The second line gives the `CAKWE_LIBKRUNFW_BIN` setting for the library.
 pub fn print_built_library(library: &Path) {
     println!("The build made the library: {}", library.display());
-    print_embed_hint(library);
+    print_bundle_hint(library);
 }
 
 /// Print the bundled report line.
@@ -286,11 +286,14 @@ pub fn print_bundled(report_line: &str) {
     println!("bundled {report_line}");
 }
 
-/// Print the embed hint line for one library.
+/// Print the bundle hint line for one library.
 ///
 /// The line names the `CAKWE_LIBKRUNFW_BIN` setting.
-fn print_embed_hint(library: &Path) {
-    println!("Set CAKWE_LIBKRUNFW_BIN={} to embed it.", library.display());
+fn print_bundle_hint(library: &Path) {
+    println!(
+        "Set CAKWE_LIBKRUNFW_BIN={} to bundle it.",
+        library.display()
+    );
 }
 
 #[cfg(test)]

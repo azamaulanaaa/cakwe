@@ -42,11 +42,6 @@ fn image_ls_lists_an_empty_store() -> TestResult {
     let dir = test_dir("image-ls")?;
     let store = dir.join("store");
     let cache = dir.join("cache");
-    let version = run_cakwe(&["version"], None)?;
-    if String::from_utf8_lossy(&version.stdout).contains("libkrunfw: not embedded") {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Ok(());
-    }
     let output = run_cakwe(
         &[
             "--store-dir",
@@ -58,6 +53,11 @@ fn image_ls_lists_an_empty_store() -> TestResult {
         ],
         None,
     )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stderr.contains("cli.missing_agent_payload") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(output.status.success(), "stderr: {output:?}");
@@ -356,5 +356,40 @@ fn run_rejects_a_file_mode_with_a_conflicting_option() -> TestResult {
         stderr.contains("cli.conflicting_run_mode"),
         "stderr: {stderr}"
     );
+    Ok(())
+}
+
+#[test]
+fn run_without_an_agent_payload_fails_clearly() -> TestResult {
+    if cfg!(feature = "bundle-agent") || std::env::var_os("CAKWE_AGENT_BIN").is_some() {
+        return Ok(());
+    }
+    let dir = test_dir("run-missing-agent")?;
+    let store = dir.join("store");
+    let cache = dir.join("cache");
+    let output = Command::new(env!("CARGO_BIN_EXE_cakwe"))
+        .arg("--store-dir")
+        .arg(&store)
+        .arg("--cache-dir")
+        .arg(&cache)
+        .args(["run", "alpine:3.20", "true"])
+        .env_remove("CAKWE_VM_WORKER")
+        .env_remove("CAKWE_ADDR")
+        .env_remove("CAKWE_AGENT_BIN")
+        .env_remove("CAKWE_LIBKRUNFW_BIN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    let _removed = std::fs::remove_dir_all(&dir);
+
+    assert!(!output.status.success(), "the run must fail: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cli.missing_agent_payload"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("CAKWE_AGENT_BIN"), "stderr: {stderr}");
+    assert!(stderr.contains("bundle-agent"), "stderr: {stderr}");
     Ok(())
 }

@@ -25,7 +25,7 @@ ignore = []
 #
 # The libkrunfw Rust driver crate `cakwe-libkrunfw` is a build dependency
 # of the root `cakwe` crate and uses an exception for LGPL-2.1-only below.
-# The embedded libkrunfw library is LGPL-2.1-only and the guest kernel is
+# The bundled libkrunfw library is LGPL-2.1-only and the guest kernel is
 # GPL-2.0-only. Those payloads are not Cargo dependencies, so this check
 # never sees them. See THIRD_PARTY_LICENSES.md.
 allow = [
