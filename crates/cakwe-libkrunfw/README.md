@@ -42,7 +42,12 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/main.rs` | Binary entry point. Prints one diagnostic line per known error. |
 | `src/lib.rs` | Orchestration. Parses options and calls the builder. |
 | `src/target.rs` | Target tags and config file stems. |
-| `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the shared pins from `versions.toml` at the workspace root. |
+| `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the shared pins from `versions.toml`. |
+| `versions.toml` | Packaged pins for default builds. |
+| `build.rs` | Optional embedded kernel build when the `embedded-kernel` feature is enabled. |
+| `src/embedded.rs` | Embedded kernel payload type and extraction API behind the `embedded-kernel` feature. |
+| `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
+| `src/bundle_format.rs` | Shared bundle format type used by the config parser and build script. |
 | `../cakwe-clang/src/clang.rs` | Helper clang builder and LLVM tool resolution. The target defaults to the host target. |
 | `src/cli.rs` | Clap options, checks, and spec output. |
 | `src/builder.rs` | Build orchestration. Holds the merged config. Runs the stages. |
@@ -88,7 +93,34 @@ directory.
 The driver builds from source only when no usable library exists.
 Pass `--force` to rebuild from source.
 The remaining inputs come from the environment: `JOBS`, `FORCE`,
-`LIBKRUNFW_DIR`, `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
+`LIBKRUNFW_DIR`, `CAKWE_LIBKRUNFW_BIN`, `CAKWE_LIBKRUNFW_CACHE`, and
+`CAKWE_LIBKRUNFW_VERSIONS`.
+
+## Optional embedded kernel feature
+
+Enable the `embedded-kernel` feature to build the pinned guest kernel in
+`build.rs` and embed its bytes in this library:
+
+```sh
+cargo build -p cakwe-libkrunfw --features embedded-kernel
+```
+
+The feature needs clang, LLD, the LLVM tools, `make`, `git`, `tar`, and
+network access. The build script runs Kbuild with explicit flags and clears
+host environment variables except `PATH`, `PKG_CONFIG_PATH`, and
+`LD_LIBRARY_PATH`.
+
+The build reads the pin file from `CAKWE_LIBKRUNFW_VERSIONS` when the
+variable is set. A relative path resolves against the crate root.
+Without the variable, the build reads the packaged `versions.toml` in this
+crate. The build fails when neither file exists. The build never fetches
+newer pins from the network.
+
+`EmbeddedKernel::extract_to(path)` verifies the embedded SHA-256 and writes
+the kernel image through a temporary file.
+
+A `DOCS_RS` build skips Kbuild and embeds no bytes. `is_available()` returns
+false in that build.
 
 ## Config
 
@@ -96,8 +128,10 @@ One TOML file per target lives in `config/`.
 The files are `linux-x86_64.toml`, `linux-aarch64.toml`,
 `windows-x86_64.toml`, `windows-aarch64.toml`, and `macos-aarch64.toml`.
 The driver parses the file for the requested target at runtime.
-The merged loader also reads the shared pins in `versions.toml` at the
-workspace root. One `Config` value holds both inputs.
+The merged loader also reads the shared pins in the resolved pin file.
+The driver reads `CAKWE_LIBKRUNFW_VERSIONS` or the packaged `versions.toml`
+when the build script resolves the pins. One `Config` value holds both
+inputs.
 A bad file fails with `InvalidConfig`.
 Each file starts with `schema = 1`.
 The driver supports schema 1 only.
@@ -286,8 +320,10 @@ The bundle cache does not hash `meta.h`.
 The libkrunfw checkout contributes only its kernel config content to
 the stamps.
 Its path and dirty state do not invalidate anything.
-The pins in `versions.toml` at the workspace root (the libkrunfw commit,
-kernel commit, and kernel SHA-256) enter the kernel stamp.
+The pins in `versions.toml` (the libkrunfw commit, kernel commit, and
+kernel SHA-256) enter the kernel stamp. The root workspace build passes the
+root `versions.toml`. The optional embedded build reads
+`CAKWE_LIBKRUNFW_VERSIONS` or the packaged crate `versions.toml`.
 
 The driver directory is explicit in every stamp.
 It cannot accidentally walk the repository.

@@ -1061,6 +1061,15 @@ license = "Apache-2.0"
     }
 
     #[test]
+    fn packaged_versions_file_reads_the_pins() -> TestResult<()> {
+        let path = driver_dir().join("versions.toml");
+        let versions = read_versions_file(&path)?;
+        assert_eq!(versions.libkrunfw_ref, "v6.0.0");
+        assert!(!versions.kernel_sha256.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn read_versions_file_rejects_a_file_over_the_limit() -> TestResult<()> {
         let dir = std::env::temp_dir().join(format!(
             "cakwe-libkrunfw-driver-pins-big-{}",

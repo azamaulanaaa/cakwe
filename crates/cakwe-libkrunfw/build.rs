@@ -35,6 +35,10 @@ const MAX_SEED_CONFIG_BYTES: u64 = 1 << 20;
 
 /// The libkrunfw repository URL for the pinned seed config checkout.
 const LIBKRUNFW_URL: &str = "https://github.com/containers/libkrunfw";
+/// The environment variable that names an explicit pin file.
+const VERSIONS_ENV: &str = "CAKWE_LIBKRUNFW_VERSIONS";
+/// The pin file packaged inside this crate.
+const PACKAGED_VERSIONS_FILE: &str = "versions.toml";
 
 /// One error of the embedded kernel build script.
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +59,27 @@ enum BuildError {
     UnknownTarget {
         /// The Cargo target triple text.
         target: String,
+    },
+    /// The `CAKWE_LIBKRUNFW_VERSIONS` value is empty.
+    #[error("CAKWE_LIBKRUNFW_VERSIONS is empty. Set it to a pin file path or unset it.")]
+    EmptyVersionsEnvironment,
+    /// The pin file named by the environment does not exist.
+    #[error(
+        "the pin file `{path}` named by CAKWE_LIBKRUNFW_VERSIONS does not exist. \
+         Set CAKWE_LIBKRUNFW_VERSIONS to a readable pin file."
+    )]
+    MissingEnvironmentVersions {
+        /// The pin file path.
+        path: PathBuf,
+    },
+    /// The packaged pin file does not exist.
+    #[error(
+        "the packaged pin file `{path}` does not exist. \
+         Restore the packaged versions.toml or set CAKWE_LIBKRUNFW_VERSIONS."
+    )]
+    MissingPackagedVersions {
+        /// The pin file path.
+        path: PathBuf,
     },
     /// The pinned source checkout does not sit at the pinned commit.
     #[error("the pinned checkout is at `{actual}` but the pin is `{expected}`")]
@@ -137,7 +162,7 @@ fn run() -> Result<(), BuildError> {
     let target = Target::from_triple(&target_text).ok_or_else(|| BuildError::UnknownTarget {
         target: target_text.clone(),
     })?;
-    let versions_path = absolute_path(&manifest_dir.join("../../versions.toml"));
+    let versions_path = resolve_versions_path(&manifest_dir)?;
     let config_path = config::config_path(&manifest_dir, target);
     println!("cargo:rerun-if-changed={}", config_path.display());
     println!("cargo:rerun-if-changed={}", versions_path.display());
@@ -281,12 +306,42 @@ fn emit_directives() {
     for variable in [
         "DOCS_RS",
         "TARGET",
+        "CAKWE_LIBKRUNFW_VERSIONS",
         "PATH",
         "PKG_CONFIG_PATH",
         "LD_LIBRARY_PATH",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
+}
+
+/// Resolve the pin file from the environment or the packaged crate file.
+///
+/// A relative environment path resolves against `manifest_dir`.
+/// The function returns `EmptyVersionsEnvironment` for an empty value.
+/// The function returns `MissingEnvironmentVersions` for a missing named file.
+/// The function returns `MissingPackagedVersions` for a missing packaged file.
+fn resolve_versions_path(manifest_dir: &Path) -> Result<PathBuf, BuildError> {
+    if let Some(value) = env::var_os(VERSIONS_ENV) {
+        if value.is_empty() {
+            return Err(BuildError::EmptyVersionsEnvironment);
+        }
+        let path = PathBuf::from(value);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            manifest_dir.join(path)
+        };
+        if !path.is_file() {
+            return Err(BuildError::MissingEnvironmentVersions { path });
+        }
+        return Ok(path);
+    }
+    let path = manifest_dir.join(PACKAGED_VERSIONS_FILE);
+    if !path.is_file() {
+        return Err(BuildError::MissingPackagedVersions { path });
+    }
+    Ok(path)
 }
 
 /// Write the generated manifest for the embedded payload.
@@ -383,9 +438,4 @@ fn create_dir_all(path: &Path) -> Result<(), FsError> {
         path: path.to_path_buf(),
         source,
     })
-}
-
-/// Return the absolute form of `path`.
-fn absolute_path(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
