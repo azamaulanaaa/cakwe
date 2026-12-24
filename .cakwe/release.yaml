@@ -11,15 +11,20 @@
 # and ca-certificates with apt, then installs mise. A Windows target also
 # installs the MinGW packages for the Windows sysroot. mise install
 # provides the toolchain. The build step compiles TARGET_PLATFORM through
-# the mise shims on PATH.
+# the mise shims on PATH and enables bundle-libkrunfw, bundle-qemu,
+# bundle-gvproxy, and bundle-agent so the release ships the four runtime
+# payloads that earlier default builds bundled. It leaves bundle-kernel
+# disabled, matching earlier releases. This job only builds the binary;
+# a release that ships qemu must include the qemu source and license for
+# the exact pinned version.
 #
 # Volumes hold the large consumers. The apt cache volume persists the
 # downloaded Debian packages between runs. The mise volume mounts at
 # the default mise location and is shared by every job in this
-# directory. The payload volume holds the verified libkrunfw, qemu,
-# and gvproxy payloads and is reused between runs. The cargo cache
-# volume mounts fresh, so each release rebuilds cargo artifacts from
-# clean state. The output volume mounts fresh at the build step and
+# directory. The payload volume holds the cached libkrunfw, qemu, and
+# gvproxy payloads and is reused between runs. The cargo cache volume
+# mounts fresh, so each release rebuilds cargo artifacts from clean
+# state. The output volume mounts fresh at the build step and
 # holds the binary for the target after a pass. Export it under the Cargo
 # target layout, target/<triple>/release/cakwe:
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out ./target/<triple>/release
@@ -115,7 +120,7 @@ steps:
       CARGO_TARGET_DIR: "/cargo-cache"
     run: |
       target="${TARGET_PLATFORM:-$(rustc -vV | sed -n 's/^host: //p')}"
-      cargo build --locked --release -p cakwe --target "$target"
+      cargo build --locked --release -p cakwe --target "$target" --features bundle-libkrunfw,bundle-qemu,bundle-gvproxy,bundle-agent
     timeout: "7200s"
     volumes:
       - name: mise-cache

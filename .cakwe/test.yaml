@@ -6,16 +6,22 @@
 # The flow mirrors the README build flow. Bootstrap installs curl, git,
 # and ca-certificates with apt, then installs mise. mise install
 # provides the toolchain. Each check runs in its own step with the
-# mise shims on PATH. The protocol steps check each cakwe-protocol
-# feature combination and guard the tree against bincode and
-# The driver-test step runs the libkrunfw driver crate tests with all features.
+# mise shims on PATH. The clippy and test steps run the workspace with
+# --all-features, covering bundle-libkrunfw, bundle-qemu,
+# bundle-gvproxy, bundle-agent, and bundle-kernel. The root-default-check
+# step builds the default root crate with no payload features, cache
+# environment, or payload volumes. The protocol steps check each
+# cakwe-protocol feature combination and guard the tree against bincode.
+# The driver-test step runs the libkrunfw driver crate tests with all
+# features.
 #
 # Volumes hold the large consumers. The apt cache volume persists the
 # downloaded Debian packages between runs. The mise volume mounts at
 # the default mise location and is shared by every job in this
-# directory. The payload volume holds the verified libkrunfw, qemu,
-# and gvproxy payloads between runs. The cargo cache volume holds
-# cargo build artifacts between runs.
+# directory. The all-features clippy and test steps mount the payload
+# volume, which holds the cached libkrunfw, qemu, and gvproxy payloads
+# between runs, and the libkrunfw output volume. The cargo cache volume
+# holds cargo build artifacts between runs.
 version: "1"
 image: debian:13-slim
 cwd: /work
@@ -28,9 +34,6 @@ env:
   TMPDIR: "/root/.local/share/mise/tmp"
   CARGO_HOME: "/root/.local/share/mise/cargo-home"
   PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
-  CAKWE_QEMU_CACHE_DIR: "/payload/qemu"
-  CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy"
 resources:
   vcpus: 0
   memory_mib: 12288
@@ -93,6 +96,9 @@ steps:
   - name: clippy
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
+      CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
+      CAKWE_QEMU_CACHE_DIR: "/payload/qemu"
+      CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy"
     run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     timeout: "3600s"
     volumes:
@@ -114,6 +120,9 @@ steps:
   - name: test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
+      CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
+      CAKWE_QEMU_CACHE_DIR: "/payload/qemu"
+      CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy"
     run: cargo test --locked --workspace --all-features
     timeout: "3600s"
     volumes:
@@ -129,6 +138,18 @@ steps:
       - name: cakwe-out-libkrunfw
         path: /work/target/libkrunfw
         size: 1GiB
+  - name: root-default-check
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: cargo check --locked -p cakwe --no-default-features
+    timeout: "3600s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-cargo-cache
+        path: /cargo-cache
+        size: 20GiB
   - name: protocol-feature-matrix
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -144,15 +165,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-payload
-        path: /payload
-        size: 16GiB
       - name: cakwe-cargo-cache
         path: /cargo-cache
         size: 20GiB
-      - name: cakwe-out-libkrunfw
-        path: /work/target/libkrunfw
-        size: 1GiB
   - name: protocol-default-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -162,15 +177,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-payload
-        path: /payload
-        size: 16GiB
       - name: cakwe-cargo-cache
         path: /cargo-cache
         size: 20GiB
-      - name: cakwe-out-libkrunfw
-        path: /work/target/libkrunfw
-        size: 1GiB
   - name: protocol-client-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -180,15 +189,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-payload
-        path: /payload
-        size: 16GiB
       - name: cakwe-cargo-cache
         path: /cargo-cache
         size: 20GiB
-      - name: cakwe-out-libkrunfw
-        path: /work/target/libkrunfw
-        size: 1GiB
   - name: protocol-server-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -198,15 +201,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-payload
-        path: /payload
-        size: 16GiB
       - name: cakwe-cargo-cache
         path: /cargo-cache
         size: 20GiB
-      - name: cakwe-out-libkrunfw
-        path: /work/target/libkrunfw
-        size: 1GiB
   - name: protocol-source-check
     run: '! grep -rn "krun-init-common\|bincode" Cargo.toml Cargo.lock crates'
   - name: driver-test
