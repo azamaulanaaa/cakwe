@@ -145,6 +145,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 - The image name, the command, the `--run` option, and the other run options conflict with file mode.
 - resources.network works in file mode.
 - resources.vcpus, resources.memory_mib, and resources.disk_mib set the VM limits.
+- resources.vcpus: 0 uses the executing host's vCPU budget, clamped to 255. An omitted value defaults to 2. A zero `--vcpus` flag is an error.
 - disk_mib is the minimum writable upper-disk size in MiB:
   - 0 uses the rootfs base size.
   - A nonzero value rounds up to a whole 128 MiB group.
@@ -349,7 +350,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 | config check FILE | Check a configuration file and run no job (- reads stdin) |
 | config fmt [--check] FILE... | Format configuration files in place (- without --check writes formatted text to standard output; - with --check writes nothing) |
 | serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE] | Start the job server (default 127.0.0.1:50051) |
-| version | Print this binary's version and bundled payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance. A payload that is not bundled prints as not embedded. With `--server`, also print the server block. The `-V` and `--version` flags print only the plain clap version (`cakwe <version>`). The `version` command and the server block print the source-aware version. See **Version suffix** below. |
+| version | Print this binary's source-aware version, host platform, and bundled payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance. An absent libkrunfw, qemu-user, or gvproxy payload prints as not embedded. The kernel line appears only when a kernel payload is bundled. The guest agent is not listed. With `--server`, also print the server block and server platform. The `-V` and `--version` flags print only the plain clap version (`cakwe <version>`). The `version` command and the server block print the source-aware version. See **Version suffix** below. |
 | completions SHELL | Print a shell completion script for SHELL to standard output |
 
 **Options for run:**
@@ -372,7 +373,7 @@ In file mode, the env and resource options below override the matching file valu
 
 ## Rust SDK
 
-The workspace crates are libraries too. `cakwe-agent` builds both the guest agent binary and a library helper that returns its package source directory. The root `cakwe` CLI bundles the static guest agent with the `bundle-agent` feature and resolves an external agent file without it. The `cakwe-vm` and `cakwe-core` libraries do not bundle the agent. The application supplies the agent file through `CakweBuilder::agent_bin` or `VmBuilder::agent_bin`. cakwe-core runs a job against one store and one cache:
+The workspace crates are libraries too. `cakwe-agent` builds both the guest agent binary and a library helper that returns its package source directory, package version, and package license. The root `cakwe` CLI bundles the static guest agent with the `bundle-agent` feature and resolves an external agent file without it. The `cakwe-vm` and `cakwe-core` libraries do not bundle the agent. The application supplies the agent file through `CakweBuilder::agent_bin` or `VmBuilder::agent_bin`. cakwe-core runs a job against one store and one cache:
 
 ```rust
 use cakwe_core::{CakweBuilder, Job, RunOptions, Step, StoreSource};
@@ -449,7 +450,7 @@ The apt package names below are Debian 13 names.
 ### Prerequisites: mise first
 
 - A default build bundles no payloads. It needs no payload toolchain and no network access.
-- A build with `bundle-libkrunfw` and no `CAKWE_LIBKRUNFW_BIN` compiles libkrunfw and the guest kernel from source. A build with `bundle-kernel` compiles the guest kernel from source. Install the toolchain below before such a build, or the build stops because a required tool is missing.
+- A build with `bundle-libkrunfw` and no `CAKWE_LIBKRUNFW_BIN` compiles libkrunfw and the guest kernel from source. A build with `bundle-kernel` compiles the guest kernel from source. A `bundle-agent` build without `CAKWE_AGENT_BIN` compiles the guest agent from source and needs clang, `ld.lld`, `llvm-ar`, and the guest target's Rust stdlib. Install the toolchain below before such a build, or the build stops because a required tool is missing.
 - Install the bootstrap items first: `curl`, `git`, `ca-certificates`, and `mise`. Inside debian:13-slim (running as root), the bootstrap install is:
 
 ```sh
@@ -511,14 +512,14 @@ cargo build --release --features bundle-libkrunfw,bundle-qemu,bundle-gvproxy,bun
 
 - The root `cakwe` crate has `default = []`, so a default build bundles no payloads. Each payload has its own additive feature. There is no `bundle-all` feature.
 - The build compresses each bundled payload with zstd level 19. Every bundled CLI payload uses the `cakwe-versions` `BundledPayload` container from the `bundle-prebuild` dependency feature, with paired version, SHA-256, and license metadata and zstd compression. The CLI keeps its versioned cache layout, owner-only directories, and quarantine behavior. It checks each extracted file against the bundled SHA-256, moves a mismatched file to `.bk`, extracts again, and prunes stale version directories.
-- `bundle-libkrunfw` bundles libkrunfw as `cakwe-libkrunfw`. The build uses `CAKWE_LIBKRUNFW_BIN` when set. Otherwise it builds libkrunfw from source through the `cakwe-libkrunfw` build dependency and caches the build; set `FORCE=1` to rebuild. The build requires the `[libkrunfw]` ref, commit, and license pins and the `[kernel]` sha256 and license pins in `versions.toml`. Without a bundled record, runtime uses `CAKWE_LIBKRUNFW_BIN` (a non-empty file; its basename must be the host library name, and its parent directory goes on the loader search path), else an executable-adjacent `libkrunfw.so.6` on Linux, `libkrunfw.6.dylib` on macOS, or `libkrunfw.dll` on Windows, else the system loader search path.
-- `bundle-qemu` bundles the opposite-architecture qemu-user binary as `cakwe-qemu` with file name `qemu-<target>-static` for x86_64 and aarch64 targets. The build uses `CAKWE_QEMU_<TARGET>_BIN`, then `CAKWE_QEMU_DIR`, then a cached copy under `CAKWE_QEMU_CACHE_DIR` or `target/qemu/<target>/release`, else downloads the pinned package. The build requires the `[qemu]` version, amd64_sha256, arm64_sha256, and license pins in `versions.toml`. Without a bundled record, runtime uses `--qemu-dir` or `CAKWE_QEMU_DIR`, else the executable-adjacent `qemu/` directory or executable directory. `cakwe-core` then checks `CAKWE_QEMU_<TARGET>_BIN`, `CAKWE_QEMU_BIN`, the standard directories, and `PATH`.
-- `bundle-gvproxy` bundles gvproxy as `cakwe-gvproxy` with file name `gvproxy` or `gvproxy.exe`. The build uses `CAKWE_GVPROXY_BIN`, else a cached copy under `CAKWE_GVPROXY_CACHE_DIR` or `target/gvproxy/<target>/release`, else downloads the pinned release. The build requires the `[gvproxy]` version, asset SHA-256, and license pins in `versions.toml`. Without a bundled record, runtime uses `CAKWE_GVPROXY_BIN`, else an executable-adjacent `gvproxy` or `gvproxy.exe`. The VM supervisor falls back to the environment and `PATH` itself. A missing gvproxy stays optional for offline and no-network jobs.
-- `bundle-agent` bundles the static guest agent as `cakwe-agent`. The build uses `CAKWE_AGENT_BIN`, else builds the agent from the `cakwe-agent` package source on a Linux host. The metadata comes from the `cakwe-agent` package version and license, so this feature reads no root `versions.toml` pins. Without a bundled record, runtime uses `CAKWE_AGENT_BIN` when set and non-empty, else an executable-adjacent non-empty `cakwe-agent` file. If neither exists, the root CLI returns a clear error that names `cakwe-agent`, `CAKWE_AGENT_BIN`, and `bundle-agent`. The CLI passes the resolved agent path to `CakweBuilder::agent_bin`; before each job starts, it ensures every bundled payload that is present extracts and matches its hash.
-- `bundle-kernel` enables `cakwe-libkrunfw/bundle-kernel`, which enables `cakwe-versions/bundle-prebuild`. The build uses `cakwe_libkrunfw::BundledKernel` to build the pinned guest kernel and bundles the kernel image as the `cakwe-kernel` CLI payload with the file name `kernel-image`. The payload carries the kernel commit version, the image SHA-256 value, and the kernel license from the bundled metadata. This feature reads no root `versions.toml` pins. It does not bundle libkrunfw unless `bundle-libkrunfw` is also enabled.
-- The build reads `versions.toml` only when a pinned feature is enabled. `bundle-libkrunfw`, `bundle-qemu`, and `bundle-gvproxy` require only their own pin sections. `bundle-agent`, `bundle-kernel`, and a default build do not read the pin file or require any payload pins, network access, or payload toolchain.
+- `bundle-libkrunfw` bundles libkrunfw as `cakwe-libkrunfw`. The build uses `CAKWE_LIBKRUNFW_BIN` when set. Otherwise it builds libkrunfw from source through the `cakwe-libkrunfw` build dependency and caches the build; set `FORCE=1` to rebuild. The build requires the `[libkrunfw]` ref, commit, and license pins and the `[kernel]` commit, sha256, and license pins in `versions.toml`. At runtime, a bundled record wins. Without one, runtime uses `CAKWE_LIBKRUNFW_BIN` when set (it must be a non-empty file, or the command fails; its basename must be the host library name, and its parent directory goes on the loader search path), else an executable-adjacent `libkrunfw.so.6` on Linux, `libkrunfw.6.dylib` on macOS, or `libkrunfw.dll` on Windows, else the system loader search path.
+- `bundle-qemu` bundles the opposite-architecture qemu-user binary as `cakwe-qemu` with file name `qemu-<target>-static` for x86_64 and aarch64 targets. The build uses `CAKWE_QEMU_<TARGET>_BIN`, then `CAKWE_QEMU_DIR`, then a cached copy under `CAKWE_QEMU_CACHE_DIR` or the build cache (`target/qemu/<build target triple>/release`; `CARGO_TARGET_DIR` replaces `target`), else downloads the pinned package. The build requires the `[qemu]` version, amd64_sha256, arm64_sha256, and license pins in `versions.toml`. At runtime, `--qemu-dir` or `CAKWE_QEMU_DIR` wins over the bundled record; without either, a bundled record supplies the directory, else the executable-adjacent `qemu/` directory or executable directory. `cakwe-core` then checks `CAKWE_QEMU_<TARGET>_BIN`, `CAKWE_QEMU_BIN`, the standard directories, `PATH`, and the object store.
+- `bundle-gvproxy` bundles gvproxy as `cakwe-gvproxy` with file name `gvproxy` or `gvproxy.exe`. The build uses `CAKWE_GVPROXY_BIN`, else a cached copy under `CAKWE_GVPROXY_CACHE_DIR` or the build cache (`target/gvproxy/<build target triple>/release`; `CARGO_TARGET_DIR` replaces `target`), else downloads the pinned release. The build requires the `[gvproxy]` version, all five asset SHA-256 pins, and license pins in `versions.toml`. At runtime, `CAKWE_GVPROXY_BIN` wins; otherwise a bundled record supplies the extracted binary, else an executable-adjacent `gvproxy` or `gvproxy.exe` is used. The VM supervisor falls back to `CAKWE_GVPROXY_BIN` and `PATH` itself. A missing gvproxy stays optional for offline and no-network jobs.
+- `bundle-agent` bundles the static guest agent as `cakwe-agent`. The build uses `CAKWE_AGENT_BIN`, else builds the agent from the `cakwe-agent` package source on a Linux host. The metadata comes from the `cakwe-agent` package version and license, so this feature reads no root `versions.toml` pins. At runtime, a bundled record wins. Without one, runtime uses `CAKWE_AGENT_BIN` when set (it must be a non-empty file, or the command fails), else an executable-adjacent non-empty `cakwe-agent` file. If neither exists, the root CLI returns a clear error that names `cakwe-agent`, `CAKWE_AGENT_BIN`, and `bundle-agent`. The CLI extracts the bundled agent when it builds a manager and passes the resolved agent path to `CakweBuilder::agent_bin`. Before each job starts, it ensures each bundled payload the job needs is extracted and matches its hash: libkrunfw, the guest kernel, and the agent; qemu for a foreign workload; and gvproxy for a network-enabled job.
+- `bundle-kernel` enables `cakwe-libkrunfw/bundle-kernel`, which enables `cakwe-versions/bundle-prebuild`. The `cakwe-libkrunfw` build script builds the pinned guest kernel and embeds it in its bundled kernel payload. The root build loads that payload with `cakwe_libkrunfw::BundledKernel` and bundles the kernel image as the `cakwe-kernel` CLI payload with the file name `kernel-image`. The payload carries the kernel commit version, the image SHA-256 value, and the kernel license from the bundled metadata. This feature reads no root `versions.toml` pins. It does not bundle libkrunfw unless `bundle-libkrunfw` is also enabled.
+- The build reads `versions.toml` only when a pinned feature is enabled. `bundle-libkrunfw` requires `[libkrunfw]` and `[kernel]`, `bundle-qemu` requires `[qemu]`, and `bundle-gvproxy` requires `[gvproxy]`. `bundle-agent` and `bundle-kernel` read no root `versions.toml` pins. A default build needs no payload pins, payload toolchain, or network access. A `bundle-agent` build without `CAKWE_AGENT_BIN` needs clang, `ld.lld`, `llvm-ar`, and the guest target's Rust stdlib.
 - The `bundle-kernel` build needs clang, LLD, the LLVM tools, `make`, `git`, `tar`, `bc`, `bison`, `flex`, `perl`, and network access. It downloads the pinned kernel tarball and checks out the pinned libkrunfw source.
-- A `DOCS_RS` build with `CAKWE_LIBKRUNFW_BIN` unset skips every payload even when bundle features are enabled. `cakwe-libkrunfw` also skips its own `bundle-kernel` build on `DOCS_RS`. Setting `CAKWE_LIBKRUNFW_BIN` takes the normal build path, so the build also bundles the other enabled payload features.
+- A `DOCS_RS` build with `CAKWE_LIBKRUNFW_BIN` unset skips every payload even when bundle features are enabled. `cakwe-libkrunfw` also skips its own `bundle-kernel` build on `DOCS_RS`. Setting `CAKWE_LIBKRUNFW_BIN` takes the normal build path for the other enabled payloads; with `bundle-kernel` also enabled on `DOCS_RS`, the root build fails because the driver has no kernel payload.
 - Accepted source-build triples are the rows in [Supported platforms](#supported-platforms); other Rust targets are rejected unless `CAKWE_LIBKRUNFW_BIN` is set.
 - Guest networking runs through gvproxy with DHCP in the guest. DNS is fixed public resolvers, isolated from your host resolver — host-only names will not resolve in the guest.
 
@@ -538,10 +539,10 @@ each path with the matching crates.io version. Publish in dependency order:
 Use `cargo publish -p <name>` from the repository root for the workspace
 crates. Each `cakwe-vm` package carries source only and has no prebuilt agent
 files. The root `cakwe` package has all payload features off by default and
-bundles no payloads. With `bundle-libkrunfw` or `bundle-agent` enabled, the
-root `cakwe` package builds libkrunfw through its `cakwe-libkrunfw` build
-dependency and gets the `cakwe-agent` source through its versioned build
-dependency. Publish `cakwe-agent` before the root `cakwe` crate.
+bundles no payloads. With `bundle-libkrunfw` enabled, it builds libkrunfw
+through its `cakwe-libkrunfw` build dependency. With `bundle-agent` enabled,
+it gets the `cakwe-agent` source through its versioned build dependency.
+Publish `cakwe-agent` before the root `cakwe` crate.
 
 ### Checks
 
@@ -553,8 +554,9 @@ cargo test --workspace             # network and KVM boot tests are #[ignore]d; 
 cargo deny check                  # advisories, bans, licenses, and sources with all features
 ```
 
-An all-features build needs the payload toolchain and network access unless
-you provide cached payload environment variables or set `DOCS_RS=1` to skip
+An all-features build includes `bundle-kernel`, so it needs the payload
+toolchain and network access even when the other payloads come from cached
+environment variables. Set `DOCS_RS=1` with no `CAKWE_LIBKRUNFW_BIN` to skip
 the payload builds.
 
 The remote checks run through `.cakwe/test.yaml`. `.cakwe/agent.yaml` builds one uncompressed static guest agent for `TARGET_PLATFORM` into the fresh `cakwe-out-agent` volume and reports its SHA-256. Export that binary and pass it through `CAKWE_AGENT_BIN` when a build must skip the agent source build. Do not commit the output.
@@ -647,7 +649,7 @@ cargo build --release --target aarch64-apple-darwin
 - The guest agent no longer uses musl:
   - On a Linux host, the root `cakwe` build script builds the guest agent for the target-arch GNU target as a static binary from the `cakwe-agent` dependency source.
   - The nested build uses clang wrappers that the build script generates in its output directory and keeps its artifacts under `OUT_DIR`.
-  - A non-Linux root build needs `CAKWE_AGENT_BIN` with a static agent binary.
+  - A non-Linux `bundle-agent` build needs `CAKWE_AGENT_BIN` with a static agent binary.
   - `.cakwe/agent.yaml` builds one uncompressed static agent binary for one accepted target. Do not commit the output.
   - The agent never loads libkrunfw, so a static glibc binary runs in any guest image.
 - Alpine OCI images are unaffected.
@@ -658,7 +660,7 @@ The Windows libkrunfw artifacts are not published.
 **aarch64 Linux cross-build:**
 
 - Exercised from the x86_64-unknown-linux-gnu reference host.
-- The build also triggers a nested build of the static aarch64-unknown-linux-gnu guest agent, spawned by the root `cakwe` build script.
+- A `bundle-agent` build also triggers a nested build of the static aarch64-unknown-linux-gnu guest agent, spawned by the root `cakwe` build script.
 - The build script generates the clang wrappers for that nested build itself.
 - No manual wrapper step is needed.
 - The outer build uses the checked-in wrapper through `.cargo/config.toml`:
@@ -673,7 +675,7 @@ CC_aarch64_unknown_linux_gnu=$PWD/tools/clang-linkers/aarch64-linux-gnu \
 
 - This project is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
 - The libkrunfw library, the `cakwe-libkrunfw` Rust build driver, and the `cakwe-clang` toolchain helper are LGPL-2.1-only.
-- The guest kernel inside the CLI's bundled libkrunfw is GPL-2.0-only.
+- The guest kernel inside the CLI's bundled libkrunfw, and the separate `cakwe-kernel` payload bundled with `bundle-kernel`, are GPL-2.0-only.
 - qemu-user is in the GPL-2.0 family:
   - The CLI bundles one qemu-user binary for the opposite architecture when `bundle-qemu` is enabled.
   - A release that ships it must include the qemu source and license for the exact version.

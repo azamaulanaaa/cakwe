@@ -57,8 +57,9 @@ output at `/work/zig-out`, ready to export after the job. The build
 step starts both fresh each run.
 
 A small Zig quirk: the docs step builds docs twice. Zig 0.14.1 can
-open the cache directory before it exists; the first build creates
-it, so the second one passes. See
+race itself opening the cache directory, and the emitted docs copy
+races the `builtin.zig` write. The first build creates the cache
+directory, so the second one passes. See
 <https://github.com/ziglang/zig/issues/21881>.
 
 ## Get files out of the guest
@@ -77,5 +78,6 @@ program and `docs/` with the documentation.
 
 - `src/main.zig` — the program entry point.
 - `src/root.zig` — greeting helpers and their tests.
-- `build.zig` — build, test, format, and docs steps.
+- `build.zig` — build, run, test, format, and docs steps.
+- `build.zig.zon` — the Zig package manifest (minimum Zig 0.14.1, no dependencies).
 - `cakwe.yaml` — the guest job above.

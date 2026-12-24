@@ -43,7 +43,7 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/lib.rs` | Orchestration. Parses options and calls the builder. |
 | `src/target.rs` | Target tags and config file stems. |
 | `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the typed pins from `versions.toml`. |
-| `versions.toml` | Packaged pins for default builds. It holds only the `[libkrunfw]` and `[kernel]` sections this crate uses. |
+| `versions.toml` | Packaged pins for the bundled kernel build when `CAKWE_LIBKRUNFW_VERSIONS` is unset. It holds only the `[libkrunfw]` and `[kernel]` sections this crate uses. |
 | `build.rs` | Optional bundled kernel build when the `bundle-kernel` feature is enabled. |
 | `src/bundle.rs` | Bundled kernel payload wrapper over the zstd-compressed `cakwe-versions` bundled prebuild container behind the `bundle-kernel` feature. |
 | `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
@@ -93,7 +93,8 @@ directory.
 The driver builds from source only when no usable library exists.
 Pass `--force` to rebuild from source.
 The remaining inputs come from the environment: `JOBS`, `FORCE`,
-`LIBKRUNFW_DIR`, `CAKWE_LIBKRUNFW_BIN`, `CAKWE_LIBKRUNFW_CACHE`, and
+`LIBKRUNFW_DIR`, `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
+The optional bundled kernel build script also reads
 `CAKWE_LIBKRUNFW_VERSIONS`.
 
 ## Optional bundled kernel feature
@@ -116,10 +117,10 @@ hashes of the logical raw kernel image, not the compressed bytes.
 The build compresses the raw kernel image with zstd level 19 and writes the
 payload and its manifest under `OUT_DIR`.
 
-The feature needs clang, LLD, the LLVM tools, `make`, `git`, `tar`, and
-network access. The build script runs Kbuild with explicit flags and clears
-host environment variables except `PATH`, `PKG_CONFIG_PATH`, and
-`LD_LIBRARY_PATH`.
+The feature needs clang, LLD, the LLVM tools, `make`, `git`, `tar`, `bc`,
+`bison`, `flex`, `perl`, and network access. The build script runs Kbuild
+with explicit flags and clears host environment variables except `PATH`,
+`PKG_CONFIG_PATH`, and `LD_LIBRARY_PATH`.
 
 The build reads the pin file from `CAKWE_LIBKRUNFW_VERSIONS` when the
 variable is set. A relative path resolves against the crate root.
@@ -129,13 +130,16 @@ newer pins from the network.
 
 `BundledKernel::try_new()` reads the generated manifest and creates the
 payload handle. When the manifest marks the payload as unavailable, the
-handle holds no payload. `metadata()` returns the payload metadata, and
-`version()` returns the pinned kernel commit version. The `sha256()` accessor
-returns the logical raw kernel image SHA-256 value. `bytes()` returns the
-stored zstd-compressed bytes. `BundledKernel::extract_to(path)` delegates
-verification and extraction to `BundledPayload`. The container verifies the
-logical SHA-256 value with decompression and writes the raw kernel image
-through a temporary file.
+handle holds no payload. `metadata()` returns `Some` payload metadata when
+available and `None` otherwise, and `version()` returns `Some` pinned kernel
+commit version or `None`. The `sha256()` accessor returns the logical raw
+kernel image SHA-256 value, or an empty string when unavailable. `bytes()`
+returns the stored zstd-compressed bytes, or an empty slice when unavailable.
+`verify()` checks the stored bytes against the metadata. The
+`BundledKernel::extract_to(path)` method delegates verification and
+extraction to `BundledPayload`. The container verifies the logical SHA-256
+value with decompression and writes the raw kernel image through a temporary
+file.
 
 A `DOCS_RS` build skips Kbuild and bundles no bytes. `is_available()` returns
 false in that build.
@@ -153,9 +157,10 @@ It stores every section and every key and requires none of them.
 The license pins parse through `Licenses` in `cakwe-versions`.
 The packaged `versions.toml` has only those two sections.
 `cakwe-libkrunfw` ignores each unrelated section and key in a pin file.
-The driver reads `CAKWE_LIBKRUNFW_VERSIONS` or the packaged `versions.toml`
-when the build script resolves the pins. One `Config` value holds both
-inputs.
+The driver reads `<workspace>/versions.toml` by default, or the path passed
+by a library caller. The optional bundled kernel build script reads
+`CAKWE_LIBKRUNFW_VERSIONS` or the packaged `versions.toml`. One `Config`
+value holds both inputs.
 A bad file fails with `InvalidConfig`.
 Each file starts with `schema = 1`.
 The driver supports schema 1 only.
@@ -188,6 +193,8 @@ args = []
 
 `driver.out` is the default output path under the cache.
 `driver.status` is `tested`, `experimental`, `blocked`, or `unsupported`.
+`driver.blocked_reason` is optional text that a blocked target prints in
+its build warning.
 `kernel.enable` and `kernel.disable` hold symbol names without the
 `CONFIG_` prefix.
 `HEADERS_INSTALL` is in `disable` for every target.
@@ -303,17 +310,19 @@ with `CAKWE_LIBKRUNFW_BIN`.
 There is one stamp per stage: kernel, bundle, and library.
 Each stage stamp hashes only the files that stage consumes.
 Helper files live under the sibling `cakwe-clang` crate.
-(`src/kernel.rs`, `src/kernel_config.rs`, `src/config.rs`,
-`../cakwe-clang/src/exec.rs`, `../cakwe-clang/src/downloader.rs`,
-`../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `src/target.rs`,
-`../cakwe-clang/src/clang.rs`, and `src/builder.rs` for the kernel;
-`src/kernel_bundle.rs`, `src/config.rs`, `../cakwe-clang/src/fsutil.rs`,
-`src/fsutil.rs`, and `src/builder.rs` for the bundle;
+(`src/kernel.rs`, `src/kernel_build.rs`, `src/kernel_config.rs`,
+`src/config.rs`, `../cakwe-clang/src/exec.rs`,
+`../cakwe-clang/src/downloader.rs`, `../cakwe-clang/src/fsutil.rs`,
+`src/fsutil.rs`, `src/target.rs`, `../cakwe-clang/src/clang.rs`, and
+`src/builder.rs` for the kernel;
+`src/bundle.rs`, `src/bundle_format.rs`, `src/config.rs`,
+`../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, and `src/builder.rs` for
+the bundle;
 `abi.c`, `src/abi_link.rs`, `../cakwe-clang/src/linker.rs`, `src/config.rs`,
-`../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, `../cakwe-clang/src/exec.rs`,
-`src/target.rs`, `../cakwe-clang/src/target.rs`, `../cakwe-clang/src/clang.rs`,
-and `src/builder.rs` for the
-library), plus the
+`src/kernel_build.rs`, `../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`,
+`../cakwe-clang/src/exec.rs`, `src/target.rs`,
+`../cakwe-clang/src/target.rs`, `../cakwe-clang/src/clang.rs`, and
+`src/builder.rs` for the library), plus the
 inputs that stage cannot see in its own files: the kernel config
 content, the pinned versions, the target tag, the normalized clang
 and LLD versions for every arch, and the previous
@@ -369,6 +378,8 @@ MissingTool: the build cannot find the required tool `ld.lld`. Install the `lld`
 ```
 
 The line has two fields: the error name and the message.
+Command-line and configuration errors exit with code 2; driver errors exit
+with code 1.
 
 ## License
 
