@@ -39,7 +39,7 @@ derivative work of the Linux kernel.
 The kernel source is downloaded from:
 
 ```text
-https://github.com/libkrun/linux/archive/refs/heads/libkrunfw-linux-7.3.x.tar.gz
+https://github.com/libkrun/linux/archive/b950734b8c1c191ad13e7e23e46eb1ac686a20b3.tar.gz
 ```
 
 The pinned SHA-256 is in `versions.toml`.

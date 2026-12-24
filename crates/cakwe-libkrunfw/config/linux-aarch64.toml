@@ -23,6 +23,6 @@ soname = "libkrunfw.so.6"
 args = []
 
 [expected]
-kernel_image_sha256 = "2c08d53b2e2719bcf97500ad7cfc602ad68ba53091dbc08effde4c95cf3c5f58"
+kernel_image_sha256 = "5517245830dffcfc155255a0713e78c3a7cecc40ce3b49e3fc744636fb133568"
 clang_version = "19.1.7"
 lld_version = "19.1.7"

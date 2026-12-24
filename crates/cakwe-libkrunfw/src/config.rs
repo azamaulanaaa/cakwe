@@ -705,10 +705,7 @@ mod tests {
         assert_eq!(windows_amd64.driver.out, "x86_64-pc-windows-gnu/release");
         assert_eq!(windows_amd64.driver.status, Status::Tested);
         assert_eq!(windows_amd64.driver.blocked_reason, None);
-        assert_eq!(
-            windows_amd64.kernel.seed_config,
-            "config-libkrunfw-windows_x86_64"
-        );
+        assert_eq!(windows_amd64.kernel.seed_config, "config-libkrunfw_x86_64");
         assert_eq!(windows_amd64.kernel.arch, "x86_64");
         assert_eq!(windows_amd64.kernel.cross_compile, "x86_64-linux-gnu-");
         assert_eq!(windows_amd64.kernel.disable, ["HEADERS_INSTALL"]);
@@ -1234,7 +1231,7 @@ license = "GPL-2.0-only"
     fn packaged_versions_file_reads_the_pins() -> TestResult<()> {
         let path = driver_dir().join("versions.toml");
         let pins = read_versions_file(&path)?;
-        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
+        assert_eq!(pins.libkrunfw_ref, "v6.1.1");
         assert!(!pins.kernel_sha256.is_empty());
         Ok(())
     }

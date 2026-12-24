@@ -16,11 +16,11 @@ not a derivative work of the Linux kernel.
 Upstream
 --------
 
-Target matrix, kernel configuration names, kernel tarball pin, libkrunfw ref
-and commit, and the ABI contract come from libkrunfw v6.0.0:
+Target matrix, kernel configuration names, kernel tag/commit pin, libkrunfw ref
+and commit, and the ABI contract come from libkrunfw v6.1.1:
 
   https://github.com/containers/libkrunfw
-  commit 0197bbc420fdeed30831065ee83bc7450e23db03
+  commit 01b998d40d69b9386093a3d11bd75d19a988c463
 
 The Rust bundler in `src/bundle.rs` ports `bin2cbundle.py`. `abi.c`
 ports the libkrunfw C ABI wrapper. Keep the upstream license and

@@ -5,7 +5,7 @@ out = "x86_64-pc-windows-gnu/release"
 status = "tested"
 
 [kernel]
-seed_config = "config-libkrunfw-windows_x86_64"
+seed_config = "config-libkrunfw_x86_64"
 arch = "x86_64"
 cross_compile = "x86_64-linux-gnu-"
 enable = []
@@ -22,6 +22,6 @@ lib_name = "libkrunfw.dll"
 args = []
 
 [expected]
-kernel_image_sha256 = "576e6159f07a718293c1b01d36c67f4731ce5c477c308e5eb83fbde1910a0261"
+kernel_image_sha256 = "262e83f0ef43984a57e5d368ddff5f02bbd0e4d724b90c7f508a644ee307759b"
 clang_version = "19.1.7"
 lld_version = "19.1.7"
