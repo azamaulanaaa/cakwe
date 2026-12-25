@@ -291,7 +291,7 @@ async fn creates_loads_and_deletes() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn materialize_loads_a_legacy_gzip_archive() -> Result<()> {
+async fn rejects_a_legacy_gzip_archive_as_invalid_data() -> Result<()> {
     let store = Store::new(InMemory::new());
     let workdir = tempfile::tempdir()?;
     let source = workdir.path().join("legacy-source.qcow2");
@@ -300,22 +300,49 @@ async fn materialize_loads_a_legacy_gzip_archive() -> Result<()> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&bytes)?;
     let archive = encoder.finish()?;
+    assert!(
+        archive.starts_with(&[0x1f, 0x8b]),
+        "the fixture must hold a gzip archive"
+    );
 
     let cache = DiskCache::new(store.clone(), "legacy:gzip");
     store.put_named(cache.key(), archive.as_slice()).await?;
 
     let target = workdir.path().join("loaded.qcow2");
-    let loaded = cache.materialize(&target).await?;
+    std::fs::write(&target, b"keep")?;
+    let result = cache.materialize(&target).await;
     assert!(
-        loaded.loaded(),
-        "the legacy gzip object must load from the store"
+        matches!(
+            &result,
+            Err(DiskError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ),
+        "the legacy gzip object must fail with invalid data: {result:?}"
     );
-    assert_eq!(loaded.size(), MIN_IMAGE_SIZE);
     assert_eq!(
         std::fs::read(&target)?,
-        bytes,
-        "the legacy gzip object must round-trip"
+        b"keep",
+        "a rejected legacy gzip object must keep the existing target"
     );
+    assert_no_temporary_entries(workdir.path())?;
+    assert!(
+        store.has_named(cache.key()).await?,
+        "a rejected load must not delete the store object"
+    );
+
+    // `DiskCache::materialize` only rejects the legacy gzip archive. The
+    // manager owns invalidation. Model the manager step here: delete the
+    // corrupt store object, then materialize a fresh cache volume.
+    cache.delete().await?;
+    let fresh = workdir.path().join("fresh.qcow2");
+    let disk = cache.materialize(&fresh).await?;
+    assert!(
+        !disk.loaded(),
+        "the cache must create a fresh disk after the manager deletes the corrupt object"
+    );
+    assert_eq!(disk.size(), MIN_IMAGE_SIZE);
+    assert_qcow2(disk.path())?;
+    assert_no_temporary_entries(workdir.path())?;
     Ok(())
 }
 

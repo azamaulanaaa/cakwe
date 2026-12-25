@@ -129,7 +129,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 - fresh: true wipes the volume contents at mount time.
 - overlay: true mounts the volume as an overlay over the image directory instead of a plain directory.
 - A writable volume mount uses ext4 discard, so ext4 reports freed blocks to the virtual disk as discard requests.
-- When a named volume or cache saves a standalone snapshot-free qcow2 image, cakwe compacts it before zstd when the compacted file is smaller. A save reports volume compaction progress before the zstd save progress. A compaction that stops early reports that it stopped. The compacted file replaces the local working image before zstd to lower temporary disk use. Unreferenced and discarded clusters then leave the stored archive. The virtual disk size stays the same. Other qcow2 images are compressed unchanged. Legacy gzip archives still load.
+- When a named volume or cache saves a standalone snapshot-free qcow2 image, cakwe compacts it before zstd when the compacted file is smaller. A save reports volume compaction progress before the zstd save progress. A compaction that stops early reports that it stopped. The compacted file replaces the local working image before zstd to lower temporary disk use. Unreferenced and discarded clusters then leave the stored archive. The virtual disk size stays the same. Other qcow2 images are compressed unchanged. The stored archive format is zstd only. Older gzip cache archives are invalid. The manager replaces a corrupt stored volume copy with a fresh empty volume.
 - An existing volume with a different size is an error.
 - A mount path with a . or .. segment is rejected.
 

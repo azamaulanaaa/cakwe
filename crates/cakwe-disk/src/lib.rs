@@ -22,7 +22,8 @@
 //! - *qcow2* is the copy-on-write disk image format that the guest boots.
 //! - A *layer* is one compressed tar archive from an OCI image.
 //! - A *disk artifact* is the zstd-compressed qcow2 image in the store.
-//!   Legacy gzip artifacts still load by content detection.
+//!   Older gzip artifacts are invalid. [`StoredDisk::write`] returns invalid
+//!   data for them.
 //!
 //! # Example
 //!
@@ -74,8 +75,11 @@
 //! eligible standalone snapshot-free qcow2 mappings before zstd, so
 //! unreferenced and discarded clusters leave the stored archive. When the
 //! compacted file is smaller, the save replaces the local image before
-//! zstd to lower temporary disk use. Legacy gzip archives still load by
-//! content detection. Images with a backing file,
+//! zstd to lower temporary disk use. The stored archive format is zstd only.
+//! Older gzip cache archives are invalid. [`DiskCache::materialize`] returns
+//! invalid data for them and leaves the target and store unchanged. The
+//! manager replaces a corrupt stored volume copy with a fresh empty volume.
+//! Images with a backing file,
 //! snapshots, encryption, or other unsupported metadata are compressed
 //! unchanged. The virtual disk size does not change. A save with progress
 //! reports volume compact progress during eligible compaction before
@@ -186,3 +190,18 @@ pub use root::{MAX_LOWERS, RootBuilder, RootDisks, RootError, UpperDisk, create_
 pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, SizeError, plan_size};
 pub use snapshot::{SnapshotError, build_snapshot_qcow2, spool_dir, spool_dir_with_progress};
 pub use store::StoredDisk;
+
+/// Compress `bytes` as a gzip stream for legacy archive tests.
+///
+/// # Errors
+///
+/// Returns an I/O error when the gzip encoder fails.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub fn gzip_archive_for_test(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write as _;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}

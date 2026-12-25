@@ -60,8 +60,11 @@ pub(crate) fn base_key(image: &ImageId, agent: &Digest) -> String {
 ///
 /// The base is keyed by the manifest digest and the agent digest, so a tag
 /// that moves to a new digest or a new agent does not reuse the old disk. The
-/// build writes to a private file and publishes with a rename, so a concurrent
-/// job never reads a partial base.
+/// stored artifact format is zstd. The function does not inspect old content
+/// digests. An older gzip content object stays unreferenced and the content
+/// sweep removes it. A missing local base rebuilds from the layers. The build
+/// writes to a private file and publishes with a rename, so a concurrent job
+/// never reads a partial base.
 pub(crate) async fn base_disk(
     store: &Store,
     bases: &Path,

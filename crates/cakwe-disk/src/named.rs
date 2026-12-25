@@ -1,7 +1,9 @@
 //! One named zstd-compressed qcow2 object.
 //!
 //! Volumes use this storage: a named object holds a zstd archive of a
-//! qcow2 image. Legacy gzip archives still load by content detection. This
+//! qcow2 image. The archive format is zstd only. Older gzip archives are
+//! invalid and fail with invalid data. The manager treats that failure as a
+//! corrupt store copy and replaces the volume with a fresh empty volume. This
 //! module owns the common operations. A save compacts
 //! eligible standalone snapshot-free qcow2 mappings before zstd, so
 //! unreferenced and discarded clusters leave the stored archive. When the
@@ -60,9 +62,11 @@ impl NamedArchive {
 
     /// Fetch and decompress the disk into `path`.
     ///
-    /// The function accepts zstd archives and legacy gzip archives. The
-    /// archive tempdir sits in the parent directory of `path`.
-    /// The tempdir shares the filesystem of the target copy.
+    /// The function accepts a zstd archive only. An older gzip archive fails
+    /// with invalid data and leaves `path` unchanged. The manager treats that
+    /// failure as a corrupt store copy and replaces the volume with a fresh
+    /// empty volume. The archive tempdir sits in the parent directory of
+    /// `path`. The tempdir shares the filesystem of the target copy.
     ///
     /// Returns the virtual disk size, or `None` when the object is absent.
     ///
@@ -70,7 +74,8 @@ impl NamedArchive {
     ///
     /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
     /// target filesystem finds no space.
-    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails or the
+    /// archive is not valid zstd data.
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub(crate) async fn load(&self, path: &Path) -> Result<Option<u64>> {
         if !self.store.has_named(&self.key).await? {

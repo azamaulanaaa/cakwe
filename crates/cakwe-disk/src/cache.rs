@@ -155,9 +155,12 @@ impl DiskCache {
 
     /// Materialize the cache as a local qcow2 at `path`.
     ///
-    /// When the named image is present, the function restores it. Legacy gzip
-    /// archives still load. When it is absent, the function builds an empty
-    /// ext4 image, makes it qcow2, and stores it under the name.
+    /// When the named image is present, the function restores it. The stored
+    /// archive format is zstd. An older gzip archive fails with invalid data
+    /// and leaves `path` and the store object unchanged. The manager treats
+    /// that failure as a corrupt store copy and replaces it with a fresh
+    /// empty volume. When the named image is absent, the function builds an
+    /// empty ext4 image, makes it qcow2, and stores it under the name.
     /// # Errors
     ///
     /// Returns [`crate::SizeError::InvalidSize`] when the size is not a multiple of one block group.
@@ -166,6 +169,8 @@ impl DiskCache {
     /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
     /// target filesystem finds no space.
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Io`] with [`std::io::ErrorKind::InvalidData`]
+    /// when the stored archive is not valid zstd data.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
         if let Some(size) = self.disk.load(path).await? {
             return Ok(CachedDisk {

@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
-use flate2::read::GzDecoder;
 use sha2::Digest as _;
 use zstd::stream::read::Decoder as ZstdDecoder;
 use zstd::stream::write::Encoder as ZstdEncoder;
@@ -17,9 +16,10 @@ use crate::qcow2::QcowImage;
 
 /// A qcow2 disk artifact that is in the object store.
 ///
-/// The artifact is the zstd-compressed qcow2 image. Legacy gzip artifacts
-/// still load by content detection. The handle owns the store it was built
-/// into.
+/// The artifact is the zstd-compressed qcow2 image. The handle owns the
+/// store it was built into. Older gzip artifacts are invalid and [`Self::write`]
+/// returns invalid data for them. The manager replaces a corrupt named
+/// volume store copy with a fresh empty volume.
 #[derive(Clone, Debug)]
 pub struct StoredDisk {
     store: Store,
@@ -94,14 +94,14 @@ impl StoredDisk {
 
     /// Write the qcow2 image to `path`.
     ///
-    /// The function reads the artifact and decompresses it. It accepts zstd
-    /// archives and legacy gzip archives. It returns the number of bytes
-    /// written.
+    /// The function reads the artifact and decompresses the zstd archive.
+    /// It returns the number of bytes written.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::DiskNotFound`] when the artifact is not in the store.
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
-    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails or the
+    /// archive is not valid zstd.
     pub async fn write(&self, path: &Path) -> Result<u64> {
         let temporary = tempfile::tempdir()?;
         let archive = temporary.path().join("disk.qcow2.zst");
@@ -134,18 +134,6 @@ const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// The first four bytes of a zstd frame.
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
-
-/// The first two bytes of a gzip stream.
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
-
-/// The archive format of a stored disk object.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ArchiveFormat {
-    /// A zstd frame.
-    Zstd,
-    /// A legacy gzip stream.
-    Gzip,
-}
 
 /// A reader that marks errors from the underlying source.
 struct SourceReader<R> {
@@ -248,17 +236,17 @@ pub(crate) fn compress(
     ))
 }
 
-/// Decompress a zstd or legacy gzip archive and return the written size.
+/// Decompress a zstd archive and return the written size.
 ///
-/// The function detects the archive format from the leading magic bytes.
-/// It writes a temporary file next to `target` and renames it on success.
-/// A failure removes the temporary file and leaves a pre-existing file at
-/// `target` unchanged.
+/// The function accepts a zstd magic prefix only. A gzip or unknown archive
+/// fails with invalid data. The function writes a temporary file next to
+/// `target` and renames it on success. A failure removes the temporary file
+/// and leaves a pre-existing file at `target` unchanged.
 ///
 /// # Errors
 ///
 /// Returns [`crate::DiskError::Io`] when a file operation fails or the
-/// archive format is unknown or corrupt.
+/// archive is not valid data.
 pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
     let mut input = BufReader::new(File::open(source)?);
     let mut prefix = [0_u8; ZSTD_MAGIC.len()];
@@ -270,29 +258,14 @@ pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
         }
         prefix_len += read;
     }
-    let prefix = &prefix[..prefix_len];
-    let format = detect_format(prefix).ok_or_else(|| {
-        DiskError::Io(std::io::Error::new(
+    if prefix_len != ZSTD_MAGIC.len() || prefix != ZSTD_MAGIC {
+        return Err(DiskError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "the archive is not a zstd or gzip stream",
-        ))
-    })?;
+            "the archive is not a zstd stream",
+        )));
+    }
     let reader = SourceReader::new(Cursor::new(prefix.to_vec()).chain(input));
-    match format {
-        ArchiveFormat::Zstd => decode_archive(ZstdDecoder::new(reader)?, target),
-        ArchiveFormat::Gzip => decode_archive(GzDecoder::new(reader), target),
-    }
-}
-
-/// Detect the archive format from the leading bytes.
-fn detect_format(prefix: &[u8]) -> Option<ArchiveFormat> {
-    if prefix.starts_with(&ZSTD_MAGIC) {
-        Some(ArchiveFormat::Zstd)
-    } else if prefix.starts_with(&GZIP_MAGIC) {
-        Some(ArchiveFormat::Gzip)
-    } else {
-        None
-    }
+    decode_archive(ZstdDecoder::new(reader)?, target)
 }
 
 /// Decode `decoder` into a temporary file and rename it to `target`.
@@ -406,8 +379,27 @@ mod tests {
         bytes
     }
 
-    /// Assert that truncated archive bytes fail and keep the target unchanged.
-    fn assert_truncated_archive_fails(
+    /// Assert that no decompress temporary file stays in `directory`.
+    fn assert_no_decompress_temp(
+        directory: &Path,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut leftovers = Vec::new();
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".cakwe-decompress-") {
+                leftovers.push(name);
+            }
+        }
+        assert!(
+            leftovers.is_empty(),
+            "no decompress temp file may stay after a failure: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    /// Assert that invalid archive bytes fail with invalid data and keep the target.
+    fn assert_invalid_archive_fails(
         directory: &Path,
         source_name: &str,
         bytes: &[u8],
@@ -423,26 +415,14 @@ mod tests {
                 Err(crate::DiskError::Io(error))
                     if error.kind() == std::io::ErrorKind::InvalidData
             ),
-            "the truncated archive must fail with invalid data: {result:?}"
+            "the invalid archive must fail with invalid data: {result:?}"
         );
         assert_eq!(
             std::fs::read(&target)?,
             b"keep",
             "a failed decode must keep the existing target"
         );
-        let mut leftovers = Vec::new();
-        for entry in std::fs::read_dir(directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with(".cakwe-decompress-") {
-                leftovers.push(name);
-            }
-        }
-        assert!(
-            leftovers.is_empty(),
-            "no decompress temp file may stay after a failure: {leftovers:?}"
-        );
-        Ok(())
+        assert_no_decompress_temp(directory)
     }
 
     #[test]
@@ -487,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_legacy_gzip_archive_fails_and_removes_the_temp()
+    fn a_gzip_archive_is_rejected_as_invalid_data()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
@@ -495,10 +475,60 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(&test_bytes(64 * 1024))?;
-        let complete = encoder.finish()?;
-        let truncated = &complete[..complete.len() / 2];
-        assert!(truncated.starts_with(&super::GZIP_MAGIC));
-        assert_truncated_archive_fails(directory.path(), "truncated.gz", truncated)
+        let archive = encoder.finish()?;
+        assert!(
+            archive.starts_with(&[0x1f, 0x8b]),
+            "the fixture must hold a gzip stream"
+        );
+        assert_invalid_archive_fails(directory.path(), "legacy.qcow2.gz", &archive)
+    }
+
+    #[test]
+    fn short_prefixes_and_gzip_magic_are_rejected_as_invalid_data()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let cases: [(&str, &[u8]); 5] = [
+            ("empty.zst", &[]),
+            ("one.zst", &[0x28]),
+            ("two.zst", &[0x28, 0xb5]),
+            ("three.zst", &[0x28, 0xb5, 0x2f]),
+            ("gzip-magic.zst", &[0x1f, 0x8b]),
+        ];
+
+        for (source_name, bytes) in cases {
+            let directory = tempfile::tempdir()?;
+            let source = directory.path().join(source_name);
+            std::fs::write(&source, bytes)?;
+            let target = directory.path().join("disk.qcow2");
+            std::fs::write(&target, b"keep")?;
+            let result = decompress(&source, &target);
+            match result {
+                Err(crate::DiskError::Io(error)) => {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidData,
+                        "{source_name} must fail with invalid data"
+                    );
+                    assert_eq!(
+                        error.to_string(),
+                        "the archive is not a zstd stream",
+                        "{source_name} must state the zstd format requirement"
+                    );
+                }
+                other => {
+                    return Err(std::io::Error::other(format!(
+                        "{source_name} must fail with invalid data: {other:?}"
+                    ))
+                    .into());
+                }
+            }
+            assert_eq!(
+                std::fs::read(&target)?,
+                b"keep",
+                "{source_name} must keep the existing target"
+            );
+            assert_no_decompress_temp(directory.path())?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -512,7 +542,7 @@ mod tests {
         let complete = std::fs::read(&archive)?;
         let truncated = &complete[..complete.len() / 2];
         assert!(truncated.starts_with(&super::ZSTD_MAGIC));
-        assert_truncated_archive_fails(directory.path(), "truncated.zst", truncated)
+        assert_invalid_archive_fails(directory.path(), "truncated.zst", truncated)
     }
 
     #[test]
@@ -626,7 +656,7 @@ mod tests {
             &bytes[..bytes.len().min(4)]
         );
         assert!(
-            !bytes.starts_with(&super::GZIP_MAGIC),
+            !bytes.starts_with(&[0x1f, 0x8b]),
             "the archive must not start with gzip magic"
         );
         let target = directory.path().join("roundtrip.bin");
@@ -675,26 +705,45 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn legacy_gzip_archive_replaces_the_target()
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_disk_write_rejects_a_legacy_gzip_object()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use cakwe_store::{Digest, Store};
         use flate2::Compression;
         use flate2::write::GzEncoder;
+        use object_store::memory::InMemory;
 
         let directory = tempfile::tempdir()?;
-        let source = directory.path().join("legacy.qcow2.gz");
-        {
-            let mut encoder =
-                GzEncoder::new(std::fs::File::create(&source)?, Compression::default());
-            encoder.write_all(b"qcow bytes")?;
-            encoder.finish()?;
-        }
+        let store = Store::new(InMemory::new());
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"legacy qcow bytes")?;
+        let archive = encoder.finish()?;
+        let digest = Digest::hash_bytes(&archive);
+        store.put_bytes(&digest, &archive).await?;
+        let disk = super::StoredDisk {
+            store,
+            digest,
+            size: 16,
+            stored_size: archive.len() as u64,
+        };
         let target = directory.path().join("disk.qcow2");
-        std::fs::write(&target, b"old")?;
-        let size = decompress(&source, &target)?;
-        assert_eq!(size, 10);
-        assert_eq!(std::fs::read(&target)?, b"qcow bytes");
-        assert!(Path::new(&target).exists());
+        std::fs::write(&target, b"keep")?;
+
+        let result = disk.write(&target).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(crate::DiskError::Io(error))
+                    if error.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "the old gzip disk object must fail with invalid data: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target)?,
+            b"keep",
+            "a rejected disk write must keep the existing target"
+        );
         Ok(())
     }
 }

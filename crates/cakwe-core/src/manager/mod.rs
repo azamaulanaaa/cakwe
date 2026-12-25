@@ -3073,6 +3073,95 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn attach_replaces_a_legacy_gzip_store_copy_with_a_fresh_volume() -> Result<()> {
+        let fixture_store = Store::new(object_store::memory::InMemory::new());
+        let fixture_directory = tempfile::tempdir()?;
+        let fixture_path = fixture_directory.path().join("legacy.qcow2");
+        let fixture = DiskCache::new(fixture_store, "fixture")
+            .size(cakwe_disk::MIN_IMAGE_SIZE)
+            .materialize(&fixture_path)
+            .await?;
+        assert!(!fixture.loaded(), "the fixture must create a new volume");
+        let bytes = std::fs::read(fixture.path())?;
+        let archive = cakwe_disk::gzip_archive_for_test(&bytes)?;
+        assert!(
+            archive.starts_with(&[0x1f, 0x8b]),
+            "the legacy fixture must hold a gzip archive"
+        );
+
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new()
+            .agent_bin(test_agent(root.path())?)
+            .build(
+                StoreSource::Directory(root.path().join("objects")),
+                root.path().join("cache"),
+            )?;
+        let name: VolumeName = "legacy-gzip-cache".parse()?;
+        let key = DiskCache::new(manager.store.clone(), name.as_str())
+            .key()
+            .to_owned();
+        manager.store.put_named(&key, archive.as_slice()).await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        assert_eq!(
+            cakwe_disk::check_volume_image(&stable)?,
+            crate::DEFAULT_VOLUME_SIZE,
+            "a legacy gzip store copy must be replaced with a fresh volume"
+        );
+        assert!(
+            !volume::marker_path(&stable).exists(),
+            "the fresh volume must not leave a dirty marker"
+        );
+        let mut stored = Vec::new();
+        assert!(
+            manager.store.get_named(&key, &mut stored).await?,
+            "the fresh volume must be stored under the volume key"
+        );
+        assert!(
+            stored.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+            "the fresh volume store copy must use zstd"
+        );
+        assert_ne!(
+            stored, archive,
+            "the fresh zstd object must replace the legacy gzip object"
+        );
+        let volumes = stable.parent().ok_or_else(|| {
+            std::io::Error::other("the stable volume path must have a parent directory")
+        })?;
+        for entry in std::fs::read_dir(volumes)? {
+            let entry = entry?;
+            let entry_name = entry.file_name();
+            let text = entry_name.to_string_lossy();
+            assert!(
+                !text.starts_with(".cakwe-decompress-"),
+                "no decompress temp file may stay after repair: {text}"
+            );
+            assert!(
+                !text.starts_with(".tmp"),
+                "no archive tempdir may stay after repair: {text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn attach_creates_a_fresh_volume_when_the_store_copy_is_not_a_qcow2_image() -> Result<()>
     {
         let root = tempfile::tempdir()?;
