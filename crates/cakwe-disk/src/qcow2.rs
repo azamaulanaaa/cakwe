@@ -1,22 +1,47 @@
-//! Convert a raw image to qcow2.
+//! Convert a raw image to qcow2 and compact a standalone qcow2 image.
 
-use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cakwe_progress::{Progress, ProgressEvent};
 use imago::file::File as ImagoFile;
 use imago::qcow2::Qcow2;
 use imago::raw::Raw;
-use imago::{DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder};
+use imago::{
+    DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder, Mapping,
+    StorageExt,
+};
 
-/// The chunk size for the conversion.
+/// The chunk size for the conversion and compaction.
 const CHUNK: usize = 1024 * 1024;
+
+/// The qcow2 magic value.
+const QCOW2_MAGIC: u32 = 0x5146_49fb;
+
+/// The byte size of a qcow2 v2 header.
+const QCOW2_V2_HEADER_SIZE: usize = 72;
+
+/// The byte size of a qcow2 v3 base header.
+const QCOW2_V3_HEADER_SIZE: usize = 104;
+
+/// The smallest qcow2 cluster size as a bit shift.
+const QCOW2_MIN_CLUSTER_BITS: u32 = 9;
+
+/// The largest qcow2 cluster size as a bit shift.
+const QCOW2_MAX_CLUSTER_BITS: u32 = 21;
+
+/// The header extension type for the feature name table.
+const QCOW2_FEATURE_NAME_TABLE_EXTENSION: u32 = 0x6803_f857;
+
+/// The header extension type that ends the extension list.
+const QCOW2_END_EXTENSION: u32 = 0;
 
 /// A result with [`Qcow2Error`] as the error type.
 pub type Result<T> = std::result::Result<T, Qcow2Error>;
 
-/// An error from qcow2 conversion.
+/// An error from qcow2 conversion or compaction.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Qcow2Error {
@@ -54,6 +79,32 @@ impl QcowImage {
     pub fn size(&self) -> u64 {
         self.size
     }
+}
+
+/// The result of a qcow2 compaction.
+#[derive(Debug)]
+pub(crate) enum CompactOutcome {
+    /// The function wrote the compacted standalone qcow2 image to the target path.
+    Compacted(QcowImage),
+
+    /// The source is not a standalone snapshot-free qcow2 image.
+    /// The function wrote no target.
+    Unsupported,
+
+    /// The caller cancelled the operation. The function wrote no target.
+    Cancelled,
+}
+
+/// An error from qcow2 compaction.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CompactError {
+    /// The source could not be opened or read.
+    #[error("the qcow2 source failed: {0}")]
+    Source(#[source] std::io::Error),
+
+    /// The target could not be created, written, flushed, or renamed.
+    #[error("the qcow2 target failed: {0}")]
+    Target(#[source] std::io::Error),
 }
 
 /// Read the virtual size from a qcow2 image.
@@ -169,6 +220,362 @@ pub fn convert_with_progress(
     })
 }
 
+/// Read an unsigned 32-bit big-endian value at `offset`.
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let array = <[u8; 4]>::try_from(slice).ok()?;
+    Some(u32::from_be_bytes(array))
+}
+
+/// Read an unsigned 64-bit big-endian value at `offset`.
+fn read_u64_be(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    let array = <[u8; 8]>::try_from(slice).ok()?;
+    Some(u64::from_be_bytes(array))
+}
+
+/// Return `true` when one qcow2 header cluster describes a supported image.
+///
+/// A supported image is standalone and snapshot-free. It has no backing
+/// file, no external data file, no encryption, no snapshots, no feature
+/// bits, no unknown header fields, and no unknown header extensions.
+fn is_standalone_header(bytes: &[u8]) -> bool {
+    if read_u32_be(bytes, 0) != Some(QCOW2_MAGIC) {
+        return false;
+    }
+    let Some(version) = read_u32_be(bytes, 4) else {
+        return false;
+    };
+    let Some(backing_offset) = read_u64_be(bytes, 8) else {
+        return false;
+    };
+    let Some(backing_size) = read_u32_be(bytes, 16) else {
+        return false;
+    };
+    if backing_offset != 0 || backing_size != 0 {
+        return false;
+    }
+    let Some(cluster_bits) = read_u32_be(bytes, 20) else {
+        return false;
+    };
+    if !(QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits) {
+        return false;
+    }
+    let cluster_size = 1_usize << cluster_bits;
+    if bytes.len() < cluster_size {
+        return false;
+    }
+    let Some(crypt_method) = read_u32_be(bytes, 32) else {
+        return false;
+    };
+    if crypt_method != 0 {
+        return false;
+    }
+    let Some(nb_snapshots) = read_u32_be(bytes, 60) else {
+        return false;
+    };
+    let Some(snapshots_offset) = read_u64_be(bytes, 64) else {
+        return false;
+    };
+    if nb_snapshots != 0 || snapshots_offset != 0 {
+        return false;
+    }
+    match version {
+        2 => true,
+        3 => {
+            let Some(incompatible_features) = read_u64_be(bytes, 72) else {
+                return false;
+            };
+            let Some(compatible_features) = read_u64_be(bytes, 80) else {
+                return false;
+            };
+            let Some(autoclear_features) = read_u64_be(bytes, 88) else {
+                return false;
+            };
+            let Some(header_length) = read_u32_be(bytes, 100) else {
+                return false;
+            };
+            if incompatible_features != 0 || compatible_features != 0 || autoclear_features != 0 {
+                return false;
+            }
+            if header_length as usize != QCOW2_V3_HEADER_SIZE {
+                return false;
+            }
+            let mut offset = header_length as usize;
+            loop {
+                let Some(extension_type) = read_u32_be(bytes, offset) else {
+                    return false;
+                };
+                let Some(length_offset) = offset.checked_add(4) else {
+                    return false;
+                };
+                let Some(extension_length) = read_u32_be(bytes, length_offset) else {
+                    return false;
+                };
+                if extension_type == QCOW2_END_EXTENSION {
+                    return extension_length == 0;
+                }
+                if extension_type != QCOW2_FEATURE_NAME_TABLE_EXTENSION
+                    || !extension_length.is_multiple_of(48)
+                {
+                    return false;
+                }
+                let Some(data_start) = offset.checked_add(8) else {
+                    return false;
+                };
+                let Some(data_end) = data_start.checked_add(extension_length as usize) else {
+                    return false;
+                };
+                let Some(padded_end) = data_end.checked_add(7) else {
+                    return false;
+                };
+                let next = padded_end & !7;
+                if next > cluster_size || next <= offset {
+                    return false;
+                }
+                offset = next;
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Return `true` when an io error reports an unusable qcow2 source.
+fn is_source_validation_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::Unsupported
+    )
+}
+
+/// Return `true` when the source header describes a supported standalone image.
+///
+/// The function returns `Ok(false)` when the source is not a standalone
+/// snapshot-free qcow2 image. It creates no target.
+///
+/// # Errors
+///
+/// Returns [`CompactError::Source`] when a source file operation fails.
+fn is_standalone_source(source: &Path) -> std::result::Result<bool, CompactError> {
+    let mut file = File::open(source).map_err(CompactError::Source)?;
+    let length = file.metadata().map_err(CompactError::Source)?.len();
+    if length < QCOW2_V2_HEADER_SIZE as u64 {
+        return Ok(false);
+    }
+    let mut header = vec![0_u8; QCOW2_V2_HEADER_SIZE];
+    if let Err(error) = file.read_exact(&mut header) {
+        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            Ok(false)
+        } else {
+            Err(CompactError::Source(error))
+        };
+    }
+    let Some(cluster_bits) = read_u32_be(&header, 20) else {
+        return Ok(false);
+    };
+    if !(QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits) {
+        return Ok(false);
+    }
+    let cluster_size = 1_usize << cluster_bits;
+    if length < cluster_size as u64 {
+        return Ok(false);
+    }
+    header.resize(cluster_size, 0);
+    if let Err(error) = file.read_exact(&mut header[QCOW2_V2_HEADER_SIZE..]) {
+        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            Ok(false)
+        } else {
+            Err(CompactError::Source(error))
+        };
+    }
+    Ok(is_standalone_header(&header))
+}
+
+/// Open a source qcow2 image when compaction supports its layout.
+///
+/// The function returns `Ok(None)` when the source is not a standalone
+/// snapshot-free qcow2 image.
+///
+/// # Errors
+///
+/// Returns [`CompactError::Source`] when a source file operation fails.
+fn open_standalone_source(
+    source: &Path,
+) -> std::result::Result<Option<FormatAccess<ImagoFile>>, CompactError> {
+    if !is_standalone_source(source)? {
+        return Ok(None);
+    }
+    let source_file = OpenOptions::new()
+        .read(true)
+        .open(source)
+        .map_err(CompactError::Source)?;
+    let source_storage = ImagoFile::try_from(source_file).map_err(CompactError::Source)?;
+    let driver = match Qcow2::<ImagoFile>::builder(source_storage)
+        .backing(None)
+        .open(DenyImplicitOpenGate::default())
+    {
+        Ok(driver) => driver,
+        Err(error) if is_source_validation_error(&error) => return Ok(None),
+        Err(error) => return Err(CompactError::Source(error)),
+    };
+    if driver.implicit_backing_file().is_some()
+        || driver.implicit_backing_format().is_some()
+        || driver.requires_external_data_file()
+        || driver.implicit_external_data_file().is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(FormatAccess::new(driver)))
+}
+
+/// Write a standalone qcow2 copy of `source` to `target` with only mapped data.
+///
+/// The function accepts only standalone snapshot-free qcow2 images. An
+/// image with a backing file, internal snapshots, encryption, feature
+/// bits, an external data file, or unknown header metadata returns
+/// [`CompactOutcome::Unsupported`] before it creates a target.
+///
+/// The function opens `source` read-only with no backing image. It walks
+/// the qcow2 mapping metadata. It skips zero and unallocated ranges without
+/// a read. It copies nonzero chunks from raw mappings. It reads special
+/// and unknown mappings through the format layer. It stops at the end of
+/// the image. The target has the source virtual size and no backing image.
+///
+/// The function checks `cancelled` between chunks. A cancelled call
+/// returns [`CompactOutcome::Cancelled`] and leaves no target file. A
+/// `None` flag never cancels.
+///
+/// # Errors
+///
+/// Returns [`CompactError::Source`] when a source read fails outside a
+/// qcow2 layout validation failure.
+/// Returns [`CompactError::Target`] when the target cannot be created,
+/// written, flushed, or renamed.
+pub(crate) fn compact_with_cancel(
+    source: &Path,
+    target: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<CompactOutcome, CompactError> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Ok(CompactOutcome::Cancelled);
+    }
+    let Some(source) = open_standalone_source(source)? else {
+        return Ok(CompactOutcome::Unsupported);
+    };
+    let size = source.size();
+
+    let parent = crate::builder::parent_or_current(target);
+    let temporary = tempfile::Builder::new()
+        .prefix(".cakwe-compact-")
+        .suffix(".qcow2")
+        .tempfile_in(parent)
+        .map_err(CompactError::Target)?;
+    let target_file = temporary.reopen().map_err(CompactError::Target)?;
+    let target_storage = ImagoFile::try_from(target_file).map_err(CompactError::Target)?;
+    let target_driver = Qcow2::<ImagoFile>::create_builder(target_storage)
+        .size(size)
+        .create_open(DenyImplicitOpenGate::default(), |image| {
+            Ok(Qcow2::<ImagoFile>::builder(image).backing(None).write(true))
+        })
+        .map_err(CompactError::Target)?;
+    let target_driver = FormatAccess::new(target_driver);
+    if target_driver.size() != size {
+        return Err(CompactError::Target(std::io::Error::other(format!(
+            "the compacted qcow2 virtual size is {} bytes, expected {size} bytes",
+            target_driver.size()
+        ))));
+    }
+
+    let mut buffer = vec![0_u8; CHUNK];
+    let mut offset = 0_u64;
+    while offset < size {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Ok(CompactOutcome::Cancelled);
+        }
+        let (mapping, mapping_length) = match source.get_mapping(offset, size - offset) {
+            Ok(result) => result,
+            Err(error) if is_source_validation_error(&error) => {
+                return Ok(CompactOutcome::Unsupported);
+            }
+            Err(error) => return Err(CompactError::Source(error)),
+        };
+        let mapping_length = mapping_length.min(size - offset);
+        if matches!(&mapping, Mapping::Eof { .. }) {
+            break;
+        }
+        if mapping_length == 0 {
+            return Err(CompactError::Source(std::io::Error::other(
+                "the qcow2 mapping has zero length before the end of the image",
+            )));
+        }
+        if matches!(&mapping, Mapping::Zero { .. }) {
+            offset += mapping_length;
+            continue;
+        }
+
+        let mut done = 0_u64;
+        while done < mapping_length {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Ok(CompactOutcome::Cancelled);
+            }
+            let length = (mapping_length - done).min(CHUNK as u64) as usize;
+            let read_result = match &mapping {
+                Mapping::Raw {
+                    storage,
+                    offset: raw_offset,
+                    ..
+                } => {
+                    let storage = *storage;
+                    storage.read(&mut buffer[..length], *raw_offset + done)
+                }
+                // Special mappings, such as compressed clusters, and future
+                // mapping kinds read through the format layer. Imago 0.2.6
+                // cannot write compressed clusters, so tests do not cover
+                // this branch.
+                _ => source.read(&mut buffer[..length], offset + done),
+            };
+            if let Err(error) = read_result {
+                return if is_source_validation_error(&error) {
+                    Ok(CompactOutcome::Unsupported)
+                } else {
+                    Err(CompactError::Source(error))
+                };
+            }
+            if buffer[..length].iter().any(|byte| *byte != 0) {
+                target_driver
+                    .write(&buffer[..length], offset + done)
+                    .map_err(CompactError::Target)?;
+            }
+            done += length as u64;
+        }
+        offset += mapping_length;
+    }
+
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Ok(CompactOutcome::Cancelled);
+    }
+
+    target_driver.flush().map_err(CompactError::Target)?;
+    if target_driver.size() != size {
+        return Err(CompactError::Target(std::io::Error::other(format!(
+            "the compacted qcow2 virtual size is {} bytes, expected {size} bytes",
+            target_driver.size()
+        ))));
+    }
+    drop(target_driver);
+    std::fs::rename(temporary.path(), target).map_err(CompactError::Target)?;
+
+    Ok(CompactOutcome::Compacted(QcowImage {
+        path: target.to_owned(),
+        size,
+    }))
+}
+
 /// Convert a qcow2 image to a raw image. Report each chunk.
 ///
 /// The function writes only non-zero chunks. Unwritten areas stay as holes
@@ -222,6 +629,8 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
     assert_send_sync::<QcowImage>();
     assert_send_sync::<Qcow2Error>();
+    assert_send_sync::<CompactOutcome>();
+    assert_send_sync::<CompactError>();
 };
 
 #[cfg(test)]
@@ -265,6 +674,380 @@ mod error_tests {
         let error = Qcow2Error::Io(std::io::Error::other("example qcow2 failure"));
         assert_eq!(error.to_string(), "example qcow2 failure");
         assert_eq!(error.code(), "disk.io");
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use std::fs::OpenOptions;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+
+    use imago::file::File as ImagoFile;
+    use imago::qcow2::Qcow2;
+    use imago::{DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder};
+
+    use super::{CompactError, CompactOutcome, compact_with_cancel, convert, is_standalone_header};
+    use crate::size::MIN_IMAGE_SIZE;
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    const MIB: u64 = 1024 * 1024;
+    const DATA_CHUNKS: u64 = 8;
+    const DISCARD_START_CHUNK: u64 = 2;
+    const DISCARD_END_CHUNK: u64 = 6;
+
+    /// Return the nonzero data for one 1 MiB source chunk.
+    fn chunk_pattern(chunk: u64) -> Vec<u8> {
+        let mut data = vec![0_u8; MIB as usize];
+        let mut state = 0x9e37_79b9_u32 ^ (chunk as u32).wrapping_mul(0x85eb_ca6b);
+        for byte in &mut data {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        data
+    }
+
+    /// Create a sparse qcow2 source with data chunks and an explicit zero range.
+    fn create_source(directory: &Path) -> Result<(PathBuf, PathBuf)> {
+        let raw = directory.join("source.ext4");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&raw)?;
+        file.set_len(MIN_IMAGE_SIZE)?;
+        for chunk in 0..DATA_CHUNKS {
+            file.seek(SeekFrom::Start(chunk * MIB))?;
+            file.write_all(&chunk_pattern(chunk))?;
+        }
+        file.flush()?;
+        drop(file);
+
+        let source = directory.join("source.qcow2");
+        convert(&raw, &source)?;
+
+        let file = OpenOptions::new().read(true).write(true).open(&source)?;
+        let storage = ImagoFile::try_from(file)?;
+        let driver = Qcow2::<ImagoFile>::builder(storage)
+            .backing(None)
+            .write(true)
+            .open(DenyImplicitOpenGate::default())?;
+        let mut image = FormatAccess::new(driver);
+        let discard_length = (DISCARD_END_CHUNK - DISCARD_START_CHUNK) * MIB;
+        image.discard_to_zero(DISCARD_START_CHUNK * MIB, discard_length)?;
+        image.flush()?;
+        drop(image);
+
+        Ok((raw, source))
+    }
+
+    /// Create an empty standalone qcow2 image, optionally with a backing header.
+    fn create_empty_qcow2(path: &Path, backing: Option<(&str, &str)>) -> Result<()> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        let storage = ImagoFile::try_from(file)?;
+        let builder = Qcow2::<ImagoFile>::create_builder(storage).size(MIN_IMAGE_SIZE);
+        let builder = match backing {
+            Some((filename, format)) => builder.backing(filename.to_owned(), format.to_owned()),
+            None => builder,
+        };
+        let driver = builder.create_open(DenyImplicitOpenGate::default(), |image| {
+            Ok(Qcow2::<ImagoFile>::builder(image).backing(None).write(true))
+        })?;
+        let image = FormatAccess::new(driver);
+        image.flush()?;
+        drop(image);
+        Ok(())
+    }
+
+    /// Write one big-endian 32-bit value into a qcow2 header.
+    fn write_header_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write one big-endian 64-bit value into a qcow2 header.
+    fn write_header_u64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Return a minimal supported standalone qcow2 v3 first cluster.
+    fn standalone_header_fixture() -> Vec<u8> {
+        let mut header = vec![0_u8; 512];
+        write_header_u32(&mut header, 0, super::QCOW2_MAGIC);
+        write_header_u32(&mut header, 4, 3);
+        write_header_u32(&mut header, 20, 9);
+        write_header_u32(&mut header, 96, 4);
+        write_header_u32(&mut header, 100, 104);
+        write_header_u32(&mut header, 104, super::QCOW2_FEATURE_NAME_TABLE_EXTENSION);
+        write_header_u32(&mut header, 108, 0);
+        write_header_u32(&mut header, 112, super::QCOW2_END_EXTENSION);
+        write_header_u32(&mut header, 116, 0);
+        header
+    }
+
+    /// Assert that the header classifier rejects the mutated fixture.
+    fn assert_header_rejected(label: &str, mutate: impl FnOnce(&mut [u8])) {
+        let mut header = standalone_header_fixture();
+        mutate(&mut header);
+        assert!(
+            !is_standalone_header(&header),
+            "the classifier must reject {label}"
+        );
+    }
+
+    /// Patch one big-endian 32-bit header field in an existing image file.
+    fn patch_file_u32(path: &Path, offset: u64, value: u32) -> Result<()> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&value.to_be_bytes())?;
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Patch one big-endian 64-bit header field in an existing image file.
+    fn patch_file_u64(path: &Path, offset: u64, value: u64) -> Result<()> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&value.to_be_bytes())?;
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Read a byte range from a standalone qcow2 image.
+    fn read_qcow2(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let storage = ImagoFile::try_from(file)?;
+        let driver = Qcow2::<ImagoFile>::builder(storage)
+            .backing(None)
+            .open(DenyImplicitOpenGate::default())?;
+        let image = FormatAccess::new(driver);
+        let mut data = vec![0_u8; length];
+        image.read(&mut data, offset)?;
+        Ok(data)
+    }
+
+    #[test]
+    fn compaction_keeps_data_and_shrinks_freed_clusters() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (_, source) = create_source(directory.path())?;
+        let source_length = std::fs::metadata(&source)?.len();
+        let source_size = super::size(&source)?;
+        assert_eq!(source_size, MIN_IMAGE_SIZE, "the source virtual size");
+        let target = directory.path().join("compacted.qcow2");
+
+        let outcome = compact_with_cancel(&source, &target, None)?;
+        let CompactOutcome::Compacted(image) = outcome else {
+            return Err(std::io::Error::other("the compaction produced no image").into());
+        };
+
+        assert_eq!(
+            image.size(),
+            source_size,
+            "the image keeps the virtual size"
+        );
+        assert_eq!(
+            super::size(image.path())?,
+            source_size,
+            "the target header keeps the virtual size"
+        );
+        let target_length = std::fs::metadata(image.path())?.len();
+        assert!(
+            target_length < source_length,
+            "the compacted file ({target_length} bytes) must be smaller than the source ({source_length} bytes)"
+        );
+
+        for chunk in 0..DATA_CHUNKS {
+            let data = read_qcow2(image.path(), chunk * MIB, MIB as usize)?;
+            if (DISCARD_START_CHUNK..DISCARD_END_CHUNK).contains(&chunk) {
+                assert!(
+                    data.iter().all(|byte| *byte == 0),
+                    "the discarded chunk {chunk} must read as zero"
+                );
+            } else {
+                assert_eq!(
+                    data,
+                    chunk_pattern(chunk),
+                    "chunk {chunk} must keep its data"
+                );
+            }
+        }
+        let zero = read_qcow2(image.path(), 16 * MIB, 4096)?;
+        assert!(
+            zero.iter().all(|byte| *byte == 0),
+            "an unallocated range must read as zero"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_leaves_no_target_or_partial_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (_, source) = create_source(directory.path())?;
+        let target = directory.path().join("cancelled.qcow2");
+        let cancelled = AtomicBool::new(true);
+
+        let outcome = compact_with_cancel(&source, &target, Some(&cancelled))?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Cancelled),
+            "a set cancel flag must cancel the compaction: {outcome:?}"
+        );
+        assert!(
+            !target.exists(),
+            "a cancelled compaction must leave no target"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(directory.path())?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".cakwe-compact-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a cancelled compaction must leave no temporary file: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_header_classifier_rejects_unsupported_metadata() {
+        assert!(
+            is_standalone_header(&standalone_header_fixture()),
+            "the base fixture must be a supported header"
+        );
+        assert_header_rejected("a backing file offset", |header| {
+            write_header_u64(header, 8, 4096);
+        });
+        assert_header_rejected("a backing file size", |header| {
+            write_header_u32(header, 16, 8);
+        });
+        assert_header_rejected("snapshots", |header| {
+            write_header_u32(header, 60, 1);
+        });
+        assert_header_rejected("a snapshot table offset", |header| {
+            write_header_u64(header, 64, 512);
+        });
+        assert_header_rejected("encryption", |header| {
+            write_header_u32(header, 32, 1);
+        });
+        assert_header_rejected("incompatible features", |header| {
+            write_header_u64(header, 72, 1);
+        });
+        assert_header_rejected("compatible features", |header| {
+            write_header_u64(header, 80, 1);
+        });
+        assert_header_rejected("autoclear features", |header| {
+            write_header_u64(header, 88, 1);
+        });
+        assert_header_rejected("unknown header bytes", |header| {
+            write_header_u32(header, 100, 112);
+        });
+        assert_header_rejected("an unknown extension", |header| {
+            write_header_u32(header, 104, 0x1234_5678);
+        });
+        assert_header_rejected("a backing format extension", |header| {
+            write_header_u32(header, 104, 0xe279_2aca);
+        });
+        assert_header_rejected("an external data extension", |header| {
+            write_header_u32(header, 104, 0x4441_5441);
+        });
+        assert_header_rejected("an unknown version", |header| {
+            write_header_u32(header, 4, 4);
+        });
+        assert_header_rejected("bad magic", |header| {
+            write_header_u32(header, 0, 0);
+        });
+    }
+
+    #[test]
+    fn backing_file_source_is_unsupported_without_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("backing.qcow2");
+        create_empty_qcow2(&source, Some(("base.qcow2", "qcow2")))?;
+        let target = directory.path().join("target.qcow2");
+
+        let outcome = compact_with_cancel(&source, &target, None)?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Unsupported),
+            "a backing file source must be unsupported: {outcome:?}"
+        );
+        assert!(
+            !target.exists(),
+            "an unsupported source must leave no target"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(directory.path())?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".cakwe-compact-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "an unsupported source must leave no temporary file: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_source_is_unsupported_without_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("snapshot.qcow2");
+        create_empty_qcow2(&source, None)?;
+        patch_file_u32(&source, 60, 1)?;
+        patch_file_u64(&source, 64, 512)?;
+        let target = directory.path().join("target.qcow2");
+
+        let outcome = compact_with_cancel(&source, &target, None)?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Unsupported),
+            "a snapshot source must be unsupported: {outcome:?}"
+        );
+        assert!(
+            !target.exists(),
+            "an unsupported source must leave no target"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn source_and_target_errors_keep_their_stage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let missing_source = directory.path().join("missing.qcow2");
+        let target = directory.path().join("target.qcow2");
+
+        let error = compact_with_cancel(&missing_source, &target, None)
+            .err()
+            .ok_or("a missing source must fail")?;
+        assert!(
+            matches!(
+                &error,
+                CompactError::Source(source) if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "a missing source must return a source error: {error:?}"
+        );
+        assert!(!target.exists(), "a source error must leave no target");
+
+        let (_, source) = create_source(directory.path())?;
+        let missing_parent = directory.path().join("missing-parent");
+        let target = missing_parent.join("target.qcow2");
+        let error = compact_with_cancel(&source, &target, None)
+            .err()
+            .ok_or("a missing target parent must fail")?;
+        assert!(
+            matches!(
+                &error,
+                CompactError::Target(source) if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "a missing target parent must return a target error: {error:?}"
+        );
+        assert!(!target.exists(), "a target error must leave no target");
+        Ok(())
     }
 }
 

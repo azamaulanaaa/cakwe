@@ -69,9 +69,13 @@
 //! A cache disk is a named, standalone qcow2 image with an ext4 filesystem.
 //! The cakwe attaches it to the guest as a block device, and the guest mounts
 //! it at the directory that it should cache, so only that subtree is stored on
-//! the disk. The image is never mounted on the host. Use one disk per cache
-//! class (`target`, `cargo`, package stores) to keep independent sizes and
-//! lifetimes.
+//! the disk. The image is never mounted on the host. A save compacts
+//! eligible standalone snapshot-free qcow2 mappings before gzip, so
+//! unreferenced and discarded clusters leave the stored archive. Images
+//! with a backing file, snapshots, encryption, or other unsupported
+//! metadata are compressed unchanged. The virtual disk size does not
+//! change. Use one disk per cache class (`target`, `cargo`, package
+//! stores) to keep independent sizes and lifetimes.
 //!
 //! ```no_run
 //! use std::path::Path;

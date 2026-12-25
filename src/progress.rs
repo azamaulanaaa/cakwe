@@ -414,28 +414,31 @@ pub(crate) enum UiProgress {
         total_bytes: u64,
     },
     /// The save of one volume to the store starts.
+    ///
+    /// The event fires after optional compaction and before gzip. The
+    /// byte counts cover the qcow2 input passed to gzip.
     VolumeSaveStarted {
         /// The plain volume name.
         label: String,
-        /// The source qcow2 file size in bytes.
+        /// The qcow2 input size in bytes passed to gzip after compaction.
         total_bytes: u64,
     },
     /// The save of one volume made progress.
     VolumeSaveProgress {
         /// The plain volume name.
         label: String,
-        /// The source bytes consumed so far.
+        /// The gzip input bytes consumed so far.
         done_bytes: u64,
-        /// The source qcow2 file size in bytes.
+        /// The qcow2 input size in bytes passed to gzip after compaction.
         total_bytes: u64,
     },
     /// The save of one volume finished.
     VolumeSaveFinished {
         /// The plain volume name.
         label: String,
-        /// The source bytes consumed.
+        /// The gzip input bytes consumed.
         done_bytes: u64,
-        /// The source qcow2 file size in bytes.
+        /// The qcow2 input size in bytes passed to gzip after compaction.
         total_bytes: u64,
         /// The stored artifact size in bytes.
         stored_bytes: u64,

@@ -1,8 +1,12 @@
 //! One named gzip-compressed qcow2 object.
 //!
 //! Volumes use this storage: a named object holds a gzip archive of a
-//! qcow2 image. This module owns the common operations. The wrapper in
-//! [`crate::cache`] adds the creation path.
+//! qcow2 image. This module owns the common operations. A save compacts
+//! eligible standalone snapshot-free qcow2 mappings before gzip, so
+//! unreferenced and discarded clusters leave the stored archive. Images
+//! with backing files, snapshots, encryption, or other unsupported
+//! metadata are compressed unchanged. The virtual disk size does not
+//! change. The wrapper in [`crate::cache`] adds the creation path.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -97,10 +101,18 @@ impl NamedArchive {
         Ok(Some(qcow2::size(path)?))
     }
 
-    /// Compress `path` and store it under the key.
+    /// Compact and compress `path` and store it under the key.
     ///
-    /// The function returns the stored, compressed size in bytes and
-    /// the digest of the raw input.
+    /// The function compacts eligible standalone snapshot-free qcow2
+    /// mappings into a temporary file in the parent directory of `path`.
+    /// Images with a backing file, snapshots, encryption, or other
+    /// unsupported metadata are compressed unchanged. The function
+    /// compresses the compacted image when its physical size is smaller
+    /// than `path`. Otherwise it compresses `path`. The physical size
+    /// comparison is a heuristic. It does not predict the gzip size. The
+    /// function returns the stored, compressed size in bytes and the digest
+    /// of the qcow2 input that it compressed. The function leaves `path`
+    /// unchanged.
     ///
     /// # Errors
     ///
@@ -112,12 +124,19 @@ impl NamedArchive {
         self.save_inner(path, None, None).await
     }
 
-    /// Compress `path`, store it under the key, and report the save.
+    /// Compact and compress `path`, store it under the key, and report the save.
     ///
-    /// The function reports started, progress, and finished events with
-    /// the plain volume name `label` to `progress`. The function returns
-    /// the stored, compressed size in bytes and the digest of the raw
-    /// input.
+    /// The function reports the started event after compaction and before
+    /// gzip. It reports started, progress, and finished events with the
+    /// plain volume name `label` to `progress`. The started and finished
+    /// events use the size of the actual qcow2 input that the function
+    /// compressed after compaction or fallback. The function compresses
+    /// eligible standalone snapshot-free qcow2 mappings when the compacted
+    /// file is physically smaller. Otherwise it compresses `path`
+    /// unchanged. The physical comparison is a heuristic and does not
+    /// predict the gzip size. The function returns the stored, compressed
+    /// size in bytes and the digest of the qcow2 input that it compressed.
+    /// The function leaves `path` unchanged.
     ///
     /// # Errors
     ///
@@ -134,12 +153,19 @@ impl NamedArchive {
         self.save_inner(path, Some((progress, label)), None).await
     }
 
-    /// Compress `path`, store it under the key, and report the save.
+    /// Compact and compress `path`, store it under the key, and report the save.
     ///
-    /// The function stops the compression with
-    /// [`crate::DiskError::Cancelled`] when the caller sets
-    /// `cancelled`. The function returns the stored, compressed size in
-    /// bytes and the digest of the raw input.
+    /// The function returns [`crate::DiskError::Cancelled`] when the
+    /// caller sets `cancelled` during compaction or compression, or before
+    /// the upload check. A flag set after the final check can still
+    /// publish the object. A cancelled call publishes no stored object and
+    /// leaves no temporary file. The function compresses eligible
+    /// standalone snapshot-free qcow2 mappings when the compacted file is
+    /// physically smaller. Otherwise it compresses `path` unchanged. The
+    /// physical comparison is a heuristic and does not predict the gzip
+    /// size. The function returns the stored, compressed size in bytes and
+    /// the digest of the qcow2 input that it compressed. The function
+    /// leaves `path` unchanged.
     ///
     /// # Errors
     ///
@@ -160,23 +186,15 @@ impl NamedArchive {
             .await
     }
 
-    /// Compress `path` and store it under the key. Report only when
-    /// `progress` holds a sink and a label. Stop only when `cancelled`
-    /// holds a flag.
+    /// Compact `path`, compress the smaller image, and store the archive.
+    /// Report only when `progress` holds a sink and a label. Stop only
+    /// when `cancelled` holds a flag.
     async fn save_inner(
         &self,
         path: &Path,
         progress: Option<(&Progress, &str)>,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<(u64, Digest)> {
-        let total_bytes = std::fs::metadata(path)?.len();
-        if let Some((progress, label)) = progress {
-            progress.report(&ProgressEvent::VolumeSaveStarted {
-                label: label.to_owned(),
-                total_bytes,
-            });
-        }
-
         let temporary = tempfile::tempdir_in(parent_or_current(path)).map_err(|error| {
             write_error(
                 error,
@@ -184,8 +202,57 @@ impl NamedArchive {
                 "creating the archive tempdir",
             )
         })?;
-        let archive = temporary.path().join("disk.qcow2.gz");
+        let compacted_path = temporary.path().join("disk.compact.qcow2");
         let source = path.to_owned();
+        let target = compacted_path.clone();
+        let thread_cancelled = cancelled.clone();
+        let compacted = tokio::task::spawn_blocking(move || {
+            qcow2::compact_with_cancel(&source, &target, thread_cancelled.as_deref())
+        })
+        .await
+        .map_err(|source| DiskError::Io(std::io::Error::other(source)))?;
+        let compacted = match compacted {
+            Ok(outcome) => outcome,
+            Err(qcow2::CompactError::Source(source)) => {
+                return Err(write_error(source, path, "compacting the volume image"));
+            }
+            Err(qcow2::CompactError::Target(source)) => {
+                return Err(write_error(
+                    source,
+                    &compacted_path,
+                    "compacting the volume image",
+                ));
+            }
+        };
+
+        let (compress_source, total_bytes) = match compacted {
+            qcow2::CompactOutcome::Cancelled => return Err(DiskError::Cancelled),
+            qcow2::CompactOutcome::Compacted(image) => {
+                let compacted_bytes = std::fs::metadata(image.path())?.len();
+                let original_bytes = std::fs::metadata(path)?.len();
+                // A physical size comparison is a heuristic. It does not
+                // predict the gzip size.
+                if compacted_bytes < original_bytes {
+                    (image.path().to_owned(), compacted_bytes)
+                } else {
+                    (path.to_owned(), original_bytes)
+                }
+            }
+            qcow2::CompactOutcome::Unsupported => {
+                let original_bytes = std::fs::metadata(path)?.len();
+                (path.to_owned(), original_bytes)
+            }
+        };
+
+        if let Some((progress, label)) = progress {
+            progress.report(&ProgressEvent::VolumeSaveStarted {
+                label: label.to_owned(),
+                total_bytes,
+            });
+        }
+
+        let archive = temporary.path().join("disk.qcow2.gz");
+        let source = compress_source;
         let target = archive.clone();
         let thread_cancelled = cancelled.clone();
         let reported = progress.map(|(progress, label)| (progress.clone(), label.to_owned()));

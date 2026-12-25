@@ -1,12 +1,24 @@
 //! Cache disk tests that do not need a network.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use cakwe_disk::{DiskCache, GROUP_ALIGN, MIN_IMAGE_SIZE};
+use cakwe_disk::{DiskCache, DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE};
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::Store;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use imago::file::File as ImagoFile;
+use imago::qcow2::Qcow2;
+use imago::{DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder};
 use object_store::memory::InMemory;
+
+/// The size of one data chunk in bytes.
+const MIB: u64 = 1024 * 1024;
 
 /// Check that the file starts with a qcow2 header.
 fn assert_qcow2(path: &std::path::Path) -> Result<()> {
@@ -17,6 +29,153 @@ fn assert_qcow2(path: &std::path::Path) -> Result<()> {
         magic,
         [0x51, 0x46, 0x49, 0xfb],
         "the qcow2 magic is missing"
+    );
+    Ok(())
+}
+
+/// Return pseudorandom nonzero bytes for one data chunk.
+fn chunk_data(chunk: u64) -> Vec<u8> {
+    let mut data = vec![0_u8; MIB as usize];
+    let mut state = 0x9e37_79b9_u32 ^ (chunk as u32).wrapping_mul(0x85eb_ca6b);
+    for byte in &mut data {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+    data
+}
+
+/// Create a sparse qcow2 source with freed clusters. Return the first data chunk.
+fn create_sparse_source(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    let storage = ImagoFile::try_from(file)?;
+    let driver = Qcow2::<ImagoFile>::create_builder(storage)
+        .size(MIN_IMAGE_SIZE)
+        .create_open(DenyImplicitOpenGate::default(), |image| {
+            Ok(Qcow2::<ImagoFile>::builder(image).backing(None).write(true))
+        })?;
+    let mut image = FormatAccess::new(driver);
+    for chunk in 0..8 {
+        let data = chunk_data(chunk);
+        image.write(data.as_slice(), chunk * MIB)?;
+    }
+    image.discard_to_zero(MIB, 7 * MIB)?;
+    image.flush()?;
+    drop(image);
+    Ok(chunk_data(0))
+}
+
+/// Create an empty standalone qcow2 image, optionally with a backing header.
+fn create_empty_qcow2(
+    path: &Path,
+    cluster_size: Option<usize>,
+    backing: Option<(&str, &str)>,
+) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    let storage = ImagoFile::try_from(file)?;
+    let builder = Qcow2::<ImagoFile>::create_builder(storage).size(MIN_IMAGE_SIZE);
+    let builder = match cluster_size {
+        Some(size) => builder.cluster_size(size),
+        None => builder,
+    };
+    let builder = match backing {
+        Some((filename, format)) => builder.backing(filename.to_owned(), format.to_owned()),
+        None => builder,
+    };
+    let driver = builder.create_open(DenyImplicitOpenGate::default(), |image| {
+        Ok(Qcow2::<ImagoFile>::builder(image).backing(None).write(true))
+    })?;
+    let image = FormatAccess::new(driver);
+    image.flush()?;
+    drop(image);
+    Ok(())
+}
+
+/// Patch one big-endian 32-bit header field in an existing image file.
+fn patch_header_u32(path: &Path, offset: u64, value: u32) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&value.to_be_bytes())?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Patch one big-endian 64-bit header field in an existing image file.
+fn patch_header_u64(path: &Path, offset: u64, value: u64) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&value.to_be_bytes())?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Read a byte range from a standalone qcow2 image.
+fn read_qcow2(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let storage = ImagoFile::try_from(file)?;
+    let driver = Qcow2::<ImagoFile>::builder(storage)
+        .backing(None)
+        .open(DenyImplicitOpenGate::default())?;
+    let image = FormatAccess::new(driver);
+    let mut data = vec![0_u8; length];
+    image.read(&mut data, offset)?;
+    Ok(data)
+}
+
+/// Return the gzip size of `data`.
+fn gzip_length(data: &[u8]) -> Result<u64> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data)?;
+    let compressed = encoder.finish()?;
+    Ok(compressed.len() as u64)
+}
+
+/// Return `true` when a `.tmp` scratch entry sits in `directory`.
+fn scratch_entry_visible(directory: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(".tmp") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Save `source` under `name` and assert that the original bytes were compressed.
+async fn assert_save_uses_original(store: &Store, source: &Path, name: &str) -> Result<()> {
+    let original = std::fs::read(source)?;
+    let cache = DiskCache::new(store.clone(), name);
+    let (stored, digest) = cache.save(source).await?;
+
+    assert!(stored > 0, "the save must store the archive for {name}");
+    assert_eq!(
+        digest,
+        cakwe_store::Digest::hash_bytes(&original),
+        "the digest must cover the unchanged input for {name}"
+    );
+    assert!(
+        cache.exists().await?,
+        "the save must publish an object for {name}"
+    );
+    assert_eq!(
+        std::fs::read(source)?,
+        original,
+        "the save must leave the input unchanged for {name}"
     );
     Ok(())
 }
@@ -79,5 +238,211 @@ async fn rejects_an_unaligned_size() -> Result<()> {
     let result = cache.materialize(&path).await;
     assert!(result.is_err(), "the cache accepted an unaligned size");
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("source.qcow2");
+    let first_chunk = create_sparse_source(&source)?;
+    let original_bytes = std::fs::read(&source)?;
+    let original_gzip = gzip_length(&original_bytes)?;
+
+    let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+    let recorded = seen.clone();
+    let progress = Progress::from_closure(move |event| {
+        if let Ok(mut events) = recorded.lock() {
+            events.push(event.clone());
+        }
+    });
+    let cache = DiskCache::new(store.clone(), "compact:test").progress(progress);
+    let (stored, digest) = cache.save(&source).await?;
+    assert!(
+        stored < original_gzip,
+        "the compacted archive ({stored} bytes) must be smaller than the gzip of the uncompacted source ({original_gzip} bytes)"
+    );
+    assert_eq!(
+        std::fs::read(&source)?,
+        original_bytes,
+        "the save must leave the source unchanged"
+    );
+
+    let load_cache = DiskCache::new(store, "compact:test");
+    let target = workdir.path().join("loaded.qcow2");
+    let loaded = load_cache.materialize(&target).await?;
+    assert!(loaded.loaded(), "the second cache must load from the store");
+    assert_eq!(loaded.size(), MIN_IMAGE_SIZE);
+    let loaded_bytes = std::fs::read(&target)?;
+    assert_eq!(
+        digest,
+        cakwe_store::Digest::hash_bytes(&loaded_bytes),
+        "the digest must cover the compacted qcow2 input"
+    );
+    assert_eq!(
+        read_qcow2(&target, 0, MIB as usize)?,
+        first_chunk,
+        "the surviving data must round-trip"
+    );
+    let zero = read_qcow2(&target, MIB, 4096)?;
+    assert!(
+        zero.iter().all(|byte| *byte == 0),
+        "the discarded range must stay zero"
+    );
+
+    let events = match seen.lock() {
+        Ok(events) => events.clone(),
+        Err(_) => {
+            return Err(std::io::Error::other("the progress lock is poisoned").into());
+        }
+    };
+    let expected_total = loaded_bytes.len() as u64;
+    let mut started = false;
+    let mut saw_progress = false;
+    let mut finished = false;
+    for event in &events {
+        match event {
+            ProgressEvent::VolumeSaveStarted { total_bytes, .. } => {
+                started = true;
+                assert_eq!(
+                    *total_bytes, expected_total,
+                    "the started event must use the gzip input size"
+                );
+            }
+            ProgressEvent::VolumeSaveProgress {
+                done_bytes,
+                total_bytes,
+                ..
+            } => {
+                saw_progress = true;
+                assert_eq!(
+                    *total_bytes, expected_total,
+                    "each progress event must use the gzip input size"
+                );
+                assert!(
+                    *done_bytes <= *total_bytes,
+                    "progress must stay within the total"
+                );
+            }
+            ProgressEvent::VolumeSaveFinished {
+                done_bytes,
+                total_bytes,
+                stored_bytes,
+                ..
+            } => {
+                finished = true;
+                assert_eq!(
+                    *done_bytes, expected_total,
+                    "the finished event must consume the gzip input"
+                );
+                assert_eq!(
+                    *total_bytes, expected_total,
+                    "the finished event must use the gzip input size"
+                );
+                assert_eq!(
+                    *stored_bytes, stored,
+                    "the finished event must report the stored size"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(started, "the save must report a started event");
+    assert!(saw_progress, "the save must report progress");
+    assert!(finished, "the save must report a finished event");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_compresses_a_non_qcow2_input_unchanged() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("plain.bin");
+    let bytes = b"not a qcow2 image";
+    std::fs::write(&source, bytes)?;
+
+    assert_save_uses_original(&store, &source, "plain:test").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_uses_original_when_compaction_is_not_smaller() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("small-clusters.qcow2");
+    create_empty_qcow2(&source, Some(32 * 1024), None)?;
+
+    assert_save_uses_original(&store, &source, "fallback:size").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_compresses_unsupported_qcow2_metadata_unchanged() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+
+    let backing = workdir.path().join("backing.qcow2");
+    create_empty_qcow2(&backing, None, Some(("base.qcow2", "qcow2")))?;
+    assert_save_uses_original(&store, &backing, "fallback:backing").await?;
+
+    let snapshots = workdir.path().join("snapshots.qcow2");
+    create_empty_qcow2(&snapshots, None, None)?;
+    patch_header_u32(&snapshots, 60, 1)?;
+    patch_header_u64(&snapshots, 64, 512)?;
+    assert_save_uses_original(&store, &snapshots, "fallback:snapshots").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_cancellation_leaves_no_object_or_temp_state() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("source.qcow2");
+    let _first_chunk = create_sparse_source(&source)?;
+    let original_bytes = std::fs::read(&source)?;
+
+    let compaction_cancel = Arc::new(AtomicBool::new(true));
+    let cache = DiskCache::new(store.clone(), "cancel:compact");
+    let result = cache.save_cancellable(&source, compaction_cancel).await;
+    assert!(
+        matches!(result, Err(DiskError::Cancelled)),
+        "compaction cancellation must return Cancelled: {result:?}"
+    );
+    assert!(
+        !cache.exists().await?,
+        "a cancelled save must not publish an object"
+    );
+    assert!(
+        !scratch_entry_visible(workdir.path())?,
+        "a cancelled compaction must leave no temp state"
+    );
+
+    let compression_cancel = Arc::new(AtomicBool::new(false));
+    let flag = compression_cancel.clone();
+    let progress = Progress::from_closure(move |event| {
+        if let ProgressEvent::VolumeSaveStarted { .. } = event {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    let cache = DiskCache::new(store, "cancel:compress").progress(progress);
+    let result = cache.save_cancellable(&source, compression_cancel).await;
+    assert!(
+        matches!(result, Err(DiskError::Cancelled)),
+        "compression cancellation must return Cancelled: {result:?}"
+    );
+    assert!(
+        !cache.exists().await?,
+        "a cancelled compression must not publish an object"
+    );
+    assert!(
+        !scratch_entry_visible(workdir.path())?,
+        "a cancelled compression must leave no temp state"
+    );
+    assert_eq!(
+        std::fs::read(&source)?,
+        original_bytes,
+        "cancellation must leave the source unchanged"
+    );
     Ok(())
 }

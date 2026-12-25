@@ -3,7 +3,8 @@
 //! The manager keeps one stable local copy per named volume. A
 //! finished job hands the copy and the volume lock to a background
 //! sync task. The task writes a dirty marker beside the copy. The
-//! task then compresses the copy and uploads it to the store.
+//! task then compacts eligible standalone snapshot-free qcow2 mappings,
+//! compresses the qcow2 input, and uploads it to the store.
 //! A successful sync deletes the local copy and the marker. A
 //! failed sync keeps the local copy and the marker. The registry
 //! tracks each volume as hot, syncing, or dirty. The registry also
@@ -50,15 +51,15 @@ enum VolumeState {
 ///
 /// The task handle is `None` while the sync starts. The handle is
 /// also `None` while `cancel_sync` or the grace join owns the task.
-/// The cancel flag stops the compression phase of the sync. The
-/// outcome is `Some` after the task records its end. The task
+/// The cancel flag stops the compaction and compression phases of the
+/// sync. The outcome is `Some` after the task records its end. The task
 /// records the outcome before the task returns.
 #[derive(Debug)]
 struct SyncingVolume {
     /// The running task, when neither `cancel_sync` nor the grace join
     /// owns it.
     task: Option<JoinHandle<()>>,
-    /// The flag that stops the compression phase.
+    /// The flag that stops the compaction and compression phases.
     cancelled: Arc<AtomicBool>,
     /// The recorded outcome, when the task recorded its end.
     outcome: Option<SyncOutcome>,

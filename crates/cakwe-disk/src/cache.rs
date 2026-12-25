@@ -188,12 +188,19 @@ impl DiskCache {
         })
     }
 
-    /// Compress the qcow2 image at `path` and store it under the name.
+    /// Compact and compress the qcow2 image at `path` and store it under the name.
     ///
-    /// The function replaces the previous image. It returns the stored
-    /// size in bytes and the digest of the raw image at `path`. Call it
-    /// after the guest has unmounted the disk and the VM no longer uses
-    /// it, so the image is consistent.
+    /// The function compacts eligible standalone snapshot-free qcow2
+    /// mappings before gzip, so unreferenced and discarded clusters leave
+    /// the stored archive. The virtual disk size does not change. Images
+    /// with a backing file, snapshots, encryption, or other unsupported
+    /// metadata are compressed unchanged. The function replaces the
+    /// previous image. It compresses the compacted image only when its
+    /// physical size is smaller than `path`. That physical comparison is a
+    /// heuristic. It does not predict the gzip size. It returns the stored
+    /// size in bytes and the digest of the qcow2 input that it compressed.
+    /// Call it after the guest has unmounted the disk and the VM no longer
+    /// uses it, so the image is consistent.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
@@ -207,15 +214,21 @@ impl DiskCache {
             .await
     }
 
-    /// Compress the qcow2 image at `path` and store it under the name.
+    /// Compact and compress the qcow2 image at `path` and store it under the name.
     ///
-    /// The function stops the compression with
-    /// [`crate::DiskError::Cancelled`] when the caller sets
-    /// `cancelled`. A stop before the upload publishes nothing. It
-    /// returns the stored size in bytes and the digest of the raw
-    /// image at `path`.
-    /// Call it after the guest has unmounted the disk and the VM no
-    /// longer uses it, so the image is consistent.
+    /// The function returns [`crate::DiskError::Cancelled`] when the
+    /// caller sets `cancelled` during compaction or compression, or before
+    /// the upload check. A flag set after the final check can still
+    /// publish the object. A cancelled call publishes no stored object and
+    /// leaves no temporary file. The function compacts eligible standalone
+    /// snapshot-free qcow2 mappings before gzip. Images with a backing
+    /// file, snapshots, encryption, or other unsupported metadata are
+    /// compressed unchanged. It compresses the compacted image only when
+    /// its physical size is smaller than `path`. That physical comparison
+    /// is a heuristic. It does not predict the gzip size. It returns the
+    /// stored size in bytes and the digest of the qcow2 input that it
+    /// compressed. Call it after the guest has unmounted the disk and the
+    /// VM no longer uses it, so the image is consistent.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
