@@ -91,7 +91,7 @@ pub(crate) enum CompactOutcome {
     /// The function wrote no target.
     Unsupported,
 
-    /// The caller cancelled the operation. The function wrote no target.
+    /// The caller cancelled the operation. The function left no target file.
     Cancelled,
 }
 
@@ -446,7 +446,9 @@ fn open_standalone_source(
 /// and unknown mappings through the format layer. It stops at the end of
 /// the image. The target has the source virtual size and no backing image.
 ///
-/// The function checks `cancelled` between chunks. A cancelled call
+/// The function checks `cancelled` before it opens the source, between
+/// chunks, and before the final flush. A flag set during flush or rename
+/// can still return [`CompactOutcome::Compacted`]. A cancelled call
 /// returns [`CompactOutcome::Cancelled`] and leaves no target file. A
 /// `None` flag never cancels.
 ///

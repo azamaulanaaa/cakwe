@@ -145,15 +145,34 @@ fn gzip_length(data: &[u8]) -> Result<u64> {
     Ok(compressed.len() as u64)
 }
 
-/// Return `true` when a `.tmp` scratch entry sits in `directory`.
-fn scratch_entry_visible(directory: &Path) -> Result<bool> {
+/// Return `true` when a compacted temp image sits in a tempdir in `directory`.
+fn compacted_temp_exists(directory: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(".tmp") {
+        if entry.file_type()?.is_dir() && entry.path().join("disk.compact.qcow2").exists() {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Assert that `directory` holds no temporary entry.
+fn assert_no_temporary_entries(directory: &Path) -> Result<()> {
+    let mut leftovers = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with(".tmp") || text.starts_with(".cakwe-") {
+            leftovers.push(name);
+        }
+    }
+    assert!(
+        leftovers.is_empty(),
+        "the operation must leave no temporary entry in {}: {leftovers:?}",
+        directory.display()
+    );
+    Ok(())
 }
 
 /// Save `source` under `name` and assert that the original bytes were compressed.
@@ -177,6 +196,7 @@ async fn assert_save_uses_original(store: &Store, source: &Path, name: &str) -> 
         original,
         "the save must leave the input unchanged for {name}"
     );
+    assert_no_temporary_entries(source.parent().unwrap_or_else(|| Path::new(".")))?;
     Ok(())
 }
 
@@ -248,11 +268,25 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
     let source = workdir.path().join("source.qcow2");
     let first_chunk = create_sparse_source(&source)?;
     let original_bytes = std::fs::read(&source)?;
+    let original_length = original_bytes.len() as u64;
     let original_gzip = gzip_length(&original_bytes)?;
 
     let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
     let recorded = seen.clone();
+    let replaced_before_start = Arc::new(AtomicBool::new(false));
+    let replaced = replaced_before_start.clone();
+    let progress_source = source.clone();
+    let progress_directory = workdir.path().to_path_buf();
     let progress = Progress::from_closure(move |event| {
+        if matches!(event, ProgressEvent::VolumeSaveStarted { .. }) {
+            let source_bytes = std::fs::metadata(&progress_source)
+                .map(|metadata| metadata.len())
+                .unwrap_or(u64::MAX);
+            let compacted_present = compacted_temp_exists(&progress_directory).unwrap_or(true);
+            if source_bytes < original_length && !compacted_present {
+                replaced.store(true, Ordering::SeqCst);
+            }
+        }
         if let Ok(mut events) = recorded.lock() {
             events.push(event.clone());
         }
@@ -263,11 +297,41 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
         stored < original_gzip,
         "the compacted archive ({stored} bytes) must be smaller than the gzip of the uncompacted source ({original_gzip} bytes)"
     );
-    assert_eq!(
-        std::fs::read(&source)?,
-        original_bytes,
-        "the save must leave the source unchanged"
+    assert!(
+        replaced_before_start.load(Ordering::SeqCst),
+        "the save must replace the working image before compression starts"
     );
+    let compacted_source = std::fs::read(&source)?;
+    assert!(
+        (compacted_source.len() as u64) < original_length,
+        "the save must replace the working image with the smaller compacted image"
+    );
+    assert_ne!(
+        compacted_source, original_bytes,
+        "the working image must change after a smaller compaction"
+    );
+    assert_qcow2(&source)?;
+    assert_eq!(
+        cakwe_disk::qcow2_size(&source)?,
+        MIN_IMAGE_SIZE,
+        "the local compacted image must keep the virtual disk size"
+    );
+    assert_eq!(
+        digest,
+        cakwe_store::Digest::hash_bytes(&compacted_source),
+        "the digest must cover the compacted qcow2 input now at the source path"
+    );
+    assert_eq!(
+        read_qcow2(&source, 0, MIB as usize)?,
+        first_chunk,
+        "the local compacted image must keep the surviving data"
+    );
+    let local_zero = read_qcow2(&source, MIB, 4096)?;
+    assert!(
+        local_zero.iter().all(|byte| *byte == 0),
+        "the local compacted image must keep the discarded range zero"
+    );
+    assert_no_temporary_entries(workdir.path())?;
 
     let load_cache = DiskCache::new(store, "compact:test");
     let target = workdir.path().join("loaded.qcow2");
@@ -275,6 +339,10 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
     assert!(loaded.loaded(), "the second cache must load from the store");
     assert_eq!(loaded.size(), MIN_IMAGE_SIZE);
     let loaded_bytes = std::fs::read(&target)?;
+    assert_eq!(
+        loaded_bytes, compacted_source,
+        "the stored archive must round-trip the compacted image"
+    );
     assert_eq!(
         digest,
         cakwe_store::Digest::hash_bytes(&loaded_bytes),
@@ -290,6 +358,7 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
         zero.iter().all(|byte| *byte == 0),
         "the discarded range must stay zero"
     );
+    assert_no_temporary_entries(workdir.path())?;
 
     let events = match seen.lock() {
         Ok(events) => events.clone(),
@@ -372,8 +441,48 @@ async fn save_uses_original_when_compaction_is_not_smaller() -> Result<()> {
     let workdir = tempfile::tempdir()?;
     let source = workdir.path().join("small-clusters.qcow2");
     create_empty_qcow2(&source, Some(32 * 1024), None)?;
+    let original = std::fs::read(&source)?;
 
-    assert_save_uses_original(&store, &source, "fallback:size").await?;
+    let started = Arc::new(AtomicBool::new(false));
+    let started_flag = started.clone();
+    let compacted_present = Arc::new(AtomicBool::new(false));
+    let compacted_flag = compacted_present.clone();
+    let progress_directory = workdir.path().to_path_buf();
+    let progress = Progress::from_closure(move |event| {
+        if matches!(event, ProgressEvent::VolumeSaveStarted { .. }) {
+            started_flag.store(true, Ordering::SeqCst);
+            if compacted_temp_exists(&progress_directory).unwrap_or(true) {
+                compacted_flag.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let cache = DiskCache::new(store.clone(), "fallback:size").progress(progress);
+    let (stored, digest) = cache.save(&source).await?;
+
+    assert!(stored > 0, "the save must store the archive");
+    assert!(
+        started.load(Ordering::SeqCst),
+        "the save must report a started event"
+    );
+    assert!(
+        !compacted_present.load(Ordering::SeqCst),
+        "the fallback must remove the compacted temp file before compression starts"
+    );
+    assert_eq!(
+        digest,
+        cakwe_store::Digest::hash_bytes(&original),
+        "the digest must cover the unchanged input"
+    );
+    assert_eq!(
+        std::fs::read(&source)?,
+        original,
+        "the fallback must leave the input unchanged"
+    );
+    assert!(
+        cache.exists().await?,
+        "the save must publish an object for the fallback"
+    );
+    assert_no_temporary_entries(workdir.path())?;
     Ok(())
 }
 
@@ -399,7 +508,7 @@ async fn save_cancellation_leaves_no_object_or_temp_state() -> Result<()> {
     let store = Store::new(InMemory::new());
     let workdir = tempfile::tempdir()?;
     let source = workdir.path().join("source.qcow2");
-    let _first_chunk = create_sparse_source(&source)?;
+    let first_chunk = create_sparse_source(&source)?;
     let original_bytes = std::fs::read(&source)?;
 
     let compaction_cancel = Arc::new(AtomicBool::new(true));
@@ -413,10 +522,12 @@ async fn save_cancellation_leaves_no_object_or_temp_state() -> Result<()> {
         !cache.exists().await?,
         "a cancelled save must not publish an object"
     );
-    assert!(
-        !scratch_entry_visible(workdir.path())?,
-        "a cancelled compaction must leave no temp state"
+    assert_eq!(
+        std::fs::read(&source)?,
+        original_bytes,
+        "a cancelled compaction must leave the source unchanged"
     );
+    assert_no_temporary_entries(workdir.path())?;
 
     let compression_cancel = Arc::new(AtomicBool::new(false));
     let flag = compression_cancel.clone();
@@ -435,14 +546,41 @@ async fn save_cancellation_leaves_no_object_or_temp_state() -> Result<()> {
         !cache.exists().await?,
         "a cancelled compression must not publish an object"
     );
+    assert_no_temporary_entries(workdir.path())?;
+    let compacted = std::fs::read(&source)?;
     assert!(
-        !scratch_entry_visible(workdir.path())?,
-        "a cancelled compression must leave no temp state"
+        (compacted.len() as u64) < original_bytes.len() as u64,
+        "a cancellation after replacement must leave the compacted local copy"
     );
+    assert_qcow2(&source)?;
     assert_eq!(
-        std::fs::read(&source)?,
-        original_bytes,
-        "cancellation must leave the source unchanged"
+        read_qcow2(&source, 0, MIB as usize)?,
+        first_chunk,
+        "the compacted local copy must keep the surviving data"
     );
+    let zero = read_qcow2(&source, MIB, 4096)?;
+    assert!(
+        zero.iter().all(|byte| *byte == 0),
+        "the compacted local copy must keep the discarded range zero"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_failure_leaves_no_object_or_temp_state() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("missing.qcow2");
+    let cache = DiskCache::new(store, "error:missing");
+    let result = cache.save(&source).await;
+    assert!(
+        matches!(result, Err(DiskError::Io(_))),
+        "a missing source must fail with an io error: {result:?}"
+    );
+    assert!(
+        !cache.exists().await?,
+        "a failed save must not publish an object"
+    );
+    assert_no_temporary_entries(workdir.path())?;
     Ok(())
 }

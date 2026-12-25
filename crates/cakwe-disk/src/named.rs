@@ -3,7 +3,10 @@
 //! Volumes use this storage: a named object holds a gzip archive of a
 //! qcow2 image. This module owns the common operations. A save compacts
 //! eligible standalone snapshot-free qcow2 mappings before gzip, so
-//! unreferenced and discarded clusters leave the stored archive. Images
+//! unreferenced and discarded clusters leave the stored archive. When the
+//! compacted file is physically smaller, the save replaces the image at
+//! `path` before gzip to lower the peak temporary disk use. Otherwise it
+//! removes the compacted file and compresses `path` unchanged. Images
 //! with backing files, snapshots, encryption, or other unsupported
 //! metadata are compressed unchanged. The virtual disk size does not
 //! change. The wrapper in [`crate::cache`] adds the creation path.
@@ -106,13 +109,16 @@ impl NamedArchive {
     /// The function compacts eligible standalone snapshot-free qcow2
     /// mappings into a temporary file in the parent directory of `path`.
     /// Images with a backing file, snapshots, encryption, or other
-    /// unsupported metadata are compressed unchanged. The function
-    /// compresses the compacted image when its physical size is smaller
-    /// than `path`. Otherwise it compresses `path`. The physical size
-    /// comparison is a heuristic. It does not predict the gzip size. The
-    /// function returns the stored, compressed size in bytes and the digest
-    /// of the qcow2 input that it compressed. The function leaves `path`
-    /// unchanged.
+    /// unsupported metadata are compressed unchanged. When the compacted
+    /// file is physically smaller than `path`, the function replaces
+    /// `path` with the compacted file in one rename before gzip. This
+    /// lowers the peak temporary disk use during compression. Otherwise
+    /// the function removes the compacted file and compresses `path`
+    /// unchanged. The physical size comparison is a heuristic. It does not
+    /// predict the gzip size. The function returns the stored, compressed
+    /// size in bytes and the digest of the qcow2 input that it compressed.
+    /// If a failure occurs after the replacement, `path` stays a valid
+    /// compacted qcow2 image.
     ///
     /// # Errors
     ///
@@ -130,13 +136,17 @@ impl NamedArchive {
     /// gzip. It reports started, progress, and finished events with the
     /// plain volume name `label` to `progress`. The started and finished
     /// events use the size of the actual qcow2 input that the function
-    /// compressed after compaction or fallback. The function compresses
-    /// eligible standalone snapshot-free qcow2 mappings when the compacted
-    /// file is physically smaller. Otherwise it compresses `path`
-    /// unchanged. The physical comparison is a heuristic and does not
-    /// predict the gzip size. The function returns the stored, compressed
-    /// size in bytes and the digest of the qcow2 input that it compressed.
-    /// The function leaves `path` unchanged.
+    /// compressed after compaction or fallback. The function compacts
+    /// eligible standalone snapshot-free qcow2 mappings. When the
+    /// compacted file is physically smaller, the function replaces `path`
+    /// with the compacted file in one rename before gzip. This lowers the
+    /// peak temporary disk use during compression. Otherwise the function
+    /// removes the compacted file and compresses `path` unchanged. The
+    /// physical comparison is a heuristic and does not predict the gzip
+    /// size. The function returns the stored, compressed size in bytes and
+    /// the digest of the qcow2 input that it compressed. If a failure
+    /// occurs after the replacement, `path` stays a valid compacted qcow2
+    /// image.
     ///
     /// # Errors
     ///
@@ -156,16 +166,21 @@ impl NamedArchive {
     /// Compact and compress `path`, store it under the key, and report the save.
     ///
     /// The function returns [`crate::DiskError::Cancelled`] when the
-    /// caller sets `cancelled` during compaction or compression, or before
-    /// the upload check. A flag set after the final check can still
-    /// publish the object. A cancelled call publishes no stored object and
-    /// leaves no temporary file. The function compresses eligible
-    /// standalone snapshot-free qcow2 mappings when the compacted file is
-    /// physically smaller. Otherwise it compresses `path` unchanged. The
-    /// physical comparison is a heuristic and does not predict the gzip
-    /// size. The function returns the stored, compressed size in bytes and
-    /// the digest of the qcow2 input that it compressed. The function
-    /// leaves `path` unchanged.
+    /// caller sets `cancelled` during compaction, before the replacement,
+    /// during compression, or before the upload check. A flag set after
+    /// the final check can still publish the object. A cancelled call
+    /// publishes no stored object and leaves no temporary file. The
+    /// function compacts eligible standalone snapshot-free qcow2 mappings.
+    /// When the compacted file is physically smaller, the function
+    /// replaces `path` with the compacted file in one rename before gzip.
+    /// This lowers the peak temporary disk use during compression. When
+    /// the compacted file is not smaller, the function removes it and
+    /// compresses `path` unchanged. A cancellation before the replacement
+    /// leaves `path` unchanged. A cancellation after the replacement
+    /// leaves a valid compacted qcow2 image at `path`. The physical
+    /// comparison is a heuristic and does not predict the gzip size. The
+    /// function returns the stored, compressed size in bytes and the
+    /// digest of the qcow2 input that it compressed.
     ///
     /// # Errors
     ///
@@ -186,9 +201,13 @@ impl NamedArchive {
             .await
     }
 
-    /// Compact `path`, compress the smaller image, and store the archive.
-    /// Report only when `progress` holds a sink and a label. Stop only
-    /// when `cancelled` holds a flag.
+    /// Compact `path`, compress the qcow2 input, and store the archive.
+    ///
+    /// A smaller compacted file replaces `path` before gzip. The function
+    /// checks `cancelled` before that replacement. Otherwise the function
+    /// removes the compacted file and uses `path`. Report only when
+    /// `progress` holds a sink and a label. Stop only when `cancelled`
+    /// holds a flag.
     async fn save_inner(
         &self,
         path: &Path,
@@ -225,7 +244,7 @@ impl NamedArchive {
             }
         };
 
-        let (compress_source, total_bytes) = match compacted {
+        let total_bytes = match compacted {
             qcow2::CompactOutcome::Cancelled => return Err(DiskError::Cancelled),
             qcow2::CompactOutcome::Compacted(image) => {
                 let compacted_bytes = std::fs::metadata(image.path())?.len();
@@ -233,15 +252,15 @@ impl NamedArchive {
                 // A physical size comparison is a heuristic. It does not
                 // predict the gzip size.
                 if compacted_bytes < original_bytes {
-                    (image.path().to_owned(), compacted_bytes)
+                    check_cancelled(cancelled.as_deref())?;
+                    replace_working_image(path, image.path())?;
+                    compacted_bytes
                 } else {
-                    (path.to_owned(), original_bytes)
+                    remove_compacted_image(image.path())?;
+                    original_bytes
                 }
             }
-            qcow2::CompactOutcome::Unsupported => {
-                let original_bytes = std::fs::metadata(path)?.len();
-                (path.to_owned(), original_bytes)
-            }
+            qcow2::CompactOutcome::Unsupported => std::fs::metadata(path)?.len(),
         };
 
         if let Some((progress, label)) = progress {
@@ -252,7 +271,7 @@ impl NamedArchive {
         }
 
         let archive = temporary.path().join("disk.qcow2.gz");
-        let source = compress_source;
+        let source = path.to_owned();
         let target = archive.clone();
         let thread_cancelled = cancelled.clone();
         let reported = progress.map(|(progress, label)| (progress.clone(), label.to_owned()));
@@ -280,12 +299,7 @@ impl NamedArchive {
             other => other,
         })?;
 
-        if cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
-            return Err(DiskError::Cancelled);
-        }
+        check_cancelled(cancelled.as_deref())?;
         let file = tokio::fs::File::open(&archive).await?;
         // A store backend write failure keeps the store error. The
         // backend owns the object path. This layer cannot name the
@@ -306,5 +320,119 @@ impl NamedArchive {
     /// Delete the disk from the store.
     pub(crate) async fn delete(&self) -> Result<()> {
         Ok(self.store.delete_named(&self.key).await?)
+    }
+}
+
+/// Return [`DiskError::Cancelled`] when `cancelled` holds a set flag.
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        Err(DiskError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Replace the local working image with the compacted image.
+fn replace_working_image(path: &Path, compacted: &Path) -> Result<()> {
+    std::fs::rename(compacted, path).map_err(|error| {
+        write_error(
+            error,
+            path,
+            "replacing the volume image with the compacted image",
+        )
+    })
+}
+
+/// Remove the compacted image when it did not shrink.
+fn remove_compacted_image(compacted: &Path) -> Result<()> {
+    std::fs::remove_file(compacted).map_err(|error| {
+        write_error(
+            error,
+            compacted,
+            "removing the unused compacted volume image",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::{check_cancelled, remove_compacted_image, replace_working_image};
+    use crate::builder::{DiskError, Result};
+
+    #[test]
+    fn pre_replacement_cancel_check_reports_cancelled() -> Result<()> {
+        assert!(
+            check_cancelled(None).is_ok(),
+            "a missing cancel flag must not cancel"
+        );
+        let clear = AtomicBool::new(false);
+        assert!(
+            check_cancelled(Some(&clear)).is_ok(),
+            "a clear cancel flag must not cancel"
+        );
+        let set = AtomicBool::new(true);
+        assert!(
+            matches!(check_cancelled(Some(&set)), Err(DiskError::Cancelled)),
+            "a set cancel flag must cancel before replacement"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_failure_keeps_the_working_image() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let working = directory.path().join("source.qcow2");
+        let original = b"original image";
+        std::fs::write(&working, original)?;
+        let missing = directory.path().join("missing.qcow2");
+
+        let error = match replace_working_image(&working, &missing) {
+            Ok(()) => {
+                return Err(DiskError::Io(std::io::Error::other(
+                    "the replacement must fail",
+                )));
+            }
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(error, DiskError::Io(_)),
+            "a rename failure must map to an io error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&working)?,
+            original,
+            "a failed replacement must keep the working image unchanged"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removal_failure_reports_an_io_error() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let compacted = directory.path().join("compacted.qcow2");
+        std::fs::create_dir(&compacted)?;
+        std::fs::write(compacted.join("entry"), b"data")?;
+
+        let error = match remove_compacted_image(&compacted) {
+            Ok(()) => {
+                return Err(DiskError::Io(std::io::Error::other(
+                    "the removal must fail",
+                )));
+            }
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(error, DiskError::Io(_)),
+            "a removal failure must map to an io error: {error:?}"
+        );
+        assert!(
+            compacted.exists(),
+            "a failed removal must keep the compacted path"
+        );
+        Ok(())
     }
 }

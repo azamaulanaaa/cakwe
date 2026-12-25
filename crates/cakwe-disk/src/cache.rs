@@ -194,13 +194,18 @@ impl DiskCache {
     /// mappings before gzip, so unreferenced and discarded clusters leave
     /// the stored archive. The virtual disk size does not change. Images
     /// with a backing file, snapshots, encryption, or other unsupported
-    /// metadata are compressed unchanged. The function replaces the
-    /// previous image. It compresses the compacted image only when its
-    /// physical size is smaller than `path`. That physical comparison is a
-    /// heuristic. It does not predict the gzip size. It returns the stored
-    /// size in bytes and the digest of the qcow2 input that it compressed.
-    /// Call it after the guest has unmounted the disk and the VM no longer
-    /// uses it, so the image is consistent.
+    /// metadata are compressed unchanged. The function replaces the stored
+    /// image. When the compacted file is physically smaller than `path`,
+    /// the function replaces `path` with the compacted file in one rename
+    /// before gzip. This lowers the peak temporary disk use during
+    /// compression. When the compacted file is not smaller, the function
+    /// removes it and compresses `path` unchanged. The physical comparison
+    /// is a heuristic. It does not predict the gzip size. The function
+    /// returns the stored size in bytes and the digest of the qcow2 input
+    /// that it compressed. If a failure occurs after the replacement,
+    /// `path` stays a valid compacted qcow2 image. Call it after the guest
+    /// has unmounted the disk and the VM no longer uses it, so the image is
+    /// consistent.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
@@ -217,18 +222,25 @@ impl DiskCache {
     /// Compact and compress the qcow2 image at `path` and store it under the name.
     ///
     /// The function returns [`crate::DiskError::Cancelled`] when the
-    /// caller sets `cancelled` during compaction or compression, or before
-    /// the upload check. A flag set after the final check can still
-    /// publish the object. A cancelled call publishes no stored object and
-    /// leaves no temporary file. The function compacts eligible standalone
-    /// snapshot-free qcow2 mappings before gzip. Images with a backing
-    /// file, snapshots, encryption, or other unsupported metadata are
-    /// compressed unchanged. It compresses the compacted image only when
-    /// its physical size is smaller than `path`. That physical comparison
-    /// is a heuristic. It does not predict the gzip size. It returns the
-    /// stored size in bytes and the digest of the qcow2 input that it
-    /// compressed. Call it after the guest has unmounted the disk and the
-    /// VM no longer uses it, so the image is consistent.
+    /// caller sets `cancelled` during compaction, before the replacement,
+    /// during compression, or before the upload check. A flag set after
+    /// the final check can still publish the object. A cancelled call
+    /// publishes no stored object and leaves no temporary file. The
+    /// function compacts eligible standalone snapshot-free qcow2 mappings
+    /// before gzip. Images with a backing file, snapshots, encryption, or
+    /// other unsupported metadata are compressed unchanged. When the
+    /// compacted file is physically smaller than `path`, the function
+    /// replaces `path` with the compacted file in one rename before gzip.
+    /// This lowers the peak temporary disk use during compression. When
+    /// the compacted file is not smaller, the function removes it and
+    /// compresses `path` unchanged. A cancellation before the replacement
+    /// leaves `path` unchanged. A cancellation after the replacement
+    /// leaves a valid compacted qcow2 image at `path`. The physical
+    /// comparison is a heuristic. It does not predict the gzip size. The
+    /// function returns the stored size in bytes and the digest of the
+    /// qcow2 input that it compressed. Call it after the guest has
+    /// unmounted the disk and the VM no longer uses it, so the image is
+    /// consistent.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
@@ -334,6 +346,25 @@ mod tests {
             .any(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
     }
 
+    /// Assert that `directory` holds no temporary entry.
+    fn assert_no_scratch_entries(directory: &std::path::Path) -> Result<()> {
+        let mut leftovers = Vec::new();
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.starts_with(".tmp") || text.starts_with(".cakwe-") {
+                leftovers.push(name);
+            }
+        }
+        assert!(
+            leftovers.is_empty(),
+            "the operation must leave no temporary entry in {}: {leftovers:?}",
+            directory.display()
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn save_and_load_keep_scratch_in_the_target_parent() -> Result<()> {
         let store = Store::new(InMemory::new());
@@ -350,7 +381,7 @@ mod tests {
         let raw = directory.path().join("volume.ext4");
         std::fs::write(&raw, &bytes)?;
         crate::qcow2::convert(&raw, &source)?;
-        let bytes = std::fs::read(&source)?;
+        let original_bytes = std::fs::read(&source)?;
 
         let cache = DiskCache::new(store.clone(), "fixture");
         let save_cache = cache;
@@ -375,6 +406,12 @@ mod tests {
         assert!(
             scratch_seen,
             "the save scratch tempdir must sit in the target parent"
+        );
+        assert_no_scratch_entries(&save_directory)?;
+        let saved_local_bytes = std::fs::read(&source)?;
+        assert!(
+            saved_local_bytes.len() <= original_bytes.len(),
+            "the save must not grow the local working image"
         );
 
         let load_directory = tempfile::tempdir()?;
@@ -401,12 +438,13 @@ mod tests {
             load_scratch_seen,
             "the load scratch tempdir must sit in the target parent"
         );
-        let source = loaded.path().to_path_buf();
+        let loaded_path = loaded.path().to_path_buf();
         assert_eq!(
-            std::fs::read(&source)?,
-            bytes,
-            "the round trip must keep every byte"
+            std::fs::read(&loaded_path)?,
+            saved_local_bytes,
+            "the round trip must keep every byte of the save input"
         );
+        assert_no_scratch_entries(&load_poll_directory)?;
         Ok(())
     }
 }
