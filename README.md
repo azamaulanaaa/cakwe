@@ -128,6 +128,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 - size sets a new volume's virtual size.
 - fresh: true wipes the volume contents at mount time.
 - overlay: true mounts the volume as an overlay over the image directory instead of a plain directory.
+- A writable volume mount uses ext4 discard, so ext4 reports freed blocks to the virtual disk as discard requests.
 - An existing volume with a different size is an error.
 - A mount path with a . or .. segment is rejected.
 

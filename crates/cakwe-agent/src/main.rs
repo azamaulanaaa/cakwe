@@ -7,7 +7,7 @@
 //!
 //! The manager invokes the agent at `/.cakwe/agent` with one subcommand:
 //!
-//! - `mount <device> <path> [--fresh] [--overlay]` creates `path` and mounts `device` on it. With `--fresh`, the agent wipes the volume contents at mount time. On a plain mount, the wipe runs after the mount. On an overlay mount, the wipe runs before the overlay mount. With `--overlay`, the volume mounts as the writable upper layer.
+//! - `mount <device> <path> [--fresh] [--overlay]` creates `path` and mounts `device` on it. A writable ext4 mount uses the `discard` option, so freed blocks are discarded on the volume device. A read-only ext4 mount does not use `discard`. With `--fresh`, the agent wipes the volume contents at mount time. On a plain mount, the wipe runs after the mount. On an overlay mount, the wipe runs before the overlay mount. With `--overlay`, the volume mounts as the writable upper layer.
 //! - `umount <path>` unmounts `path`
 //! - `compose-root --lower <device>…` merges the lower disks under the
 //!   current root with overlayfs and pivots to the merged root
@@ -168,6 +168,8 @@ fn main() -> ExitCode {
 
 /// Create `path` when it is missing and mount `device` on it.
 ///
+/// A writable mount enables ext4 `discard`, so freed blocks are discarded
+/// on the volume device. A read-only mount does not enable `discard`.
 /// A fresh plain mount wipes the directory contents after the mount.
 /// A fresh overlay mount wipes the volume contents before the overlay mount.
 /// An overlay mount presents the volume through an overlay filesystem.
@@ -201,7 +203,8 @@ fn mount_volume(
         flags |= MountFlags::RDONLY;
     }
 
-    mount(&device, &path_c, c"ext4", flags, c"").map_err(std::io::Error::from)?;
+    mount(&device, &path_c, c"ext4", flags, ext4_mount_data(read_only))
+        .map_err(std::io::Error::from)?;
     if fresh && let Err(error) = wipe_directory_contents(Path::new(path)) {
         let _ = unmount(&path_c, UnmountFlags::empty());
         return Err(error);
@@ -209,9 +212,12 @@ fn mount_volume(
     Ok(())
 }
 
-/// Mount `device` as the writable upper layer of an overlay mount at `path`.
+/// Mount `device` as the upper layer of an overlay mount at `path`.
 ///
 /// The plain directory at `path` binds as the lower layer.
+/// A writable ext4 upper mount enables `discard`, so freed blocks are
+/// discarded on the volume device. A read-only upper mount does not enable
+/// `discard`.
 /// Guest writes persist in the volume.
 /// A fresh mount wipes the volume contents before the overlay mount.
 fn mount_overlay_volume(
@@ -232,7 +238,14 @@ fn mount_overlay_volume(
         if read_only {
             upper_flags |= MountFlags::RDONLY;
         }
-        mount(device, &upper_c, c"ext4", upper_flags, c"").map_err(std::io::Error::from)?;
+        mount(
+            device,
+            &upper_c,
+            c"ext4",
+            upper_flags,
+            ext4_mount_data(read_only),
+        )
+        .map_err(std::io::Error::from)?;
         if fresh {
             wipe_directory_contents(Path::new(&upper_path))?;
         }
@@ -258,6 +271,14 @@ fn mount_overlay_volume(
         remove_staging_mount(&lower_path);
     }
     result
+}
+
+/// Return the ext4 mount data for a writable or read-only volume mount.
+///
+/// A writable mount returns `discard`, so ext4 sends discard requests for
+/// freed blocks to the block device. A read-only mount returns empty mount data.
+fn ext4_mount_data(read_only: bool) -> &'static CStr {
+    if read_only { c"" } else { c"discard" }
 }
 
 /// Return the staging paths for one overlay mount point.
@@ -1227,10 +1248,10 @@ fn cstring(text: &str) -> std::io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, Path, dns_servers_from_env, escape_hex, mount_from_fields, mount_volume,
-        overlay_mount_data, overlay_paths, parse_cgroup_cpu_usage, parse_cgroup_io, parse_cpu_stat,
-        parse_disk_stats, parse_mem_available, parse_net_dev, reset_peak_files, valid_target,
-        wipe_directory_contents, write_resolv_conf_at,
+        Cli, Command, Path, dns_servers_from_env, escape_hex, ext4_mount_data, mount_from_fields,
+        mount_volume, overlay_mount_data, overlay_paths, parse_cgroup_cpu_usage, parse_cgroup_io,
+        parse_cpu_stat, parse_disk_stats, parse_mem_available, parse_net_dev, reset_peak_files,
+        valid_target, wipe_directory_contents, write_resolv_conf_at,
     };
     use clap::Parser;
 
@@ -1340,6 +1361,16 @@ mod tests {
             !std::path::Path::new(path).exists(),
             "a rejected mount must not create the mount path"
         );
+    }
+
+    #[test]
+    fn a_writable_ext4_mount_uses_discard() {
+        assert_eq!(ext4_mount_data(false), c"discard");
+    }
+
+    #[test]
+    fn a_read_only_ext4_mount_does_not_use_discard() {
+        assert_eq!(ext4_mount_data(true), c"");
     }
 
     #[test]
