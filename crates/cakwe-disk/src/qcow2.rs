@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cakwe_progress::{Progress, ProgressEvent};
+use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use imago::file::File as ImagoFile;
 use imago::qcow2::Qcow2;
 use imago::raw::Raw;
@@ -433,6 +433,110 @@ fn open_standalone_source(
     Ok(Some(FormatAccess::new(driver)))
 }
 
+/// The progress reporter for one qcow2 compaction.
+struct CompactProgress<'a> {
+    /// The optional sink and plain volume label.
+    sink: Option<(&'a Progress, &'a str)>,
+    /// The source virtual disk size in bytes.
+    total_bytes: u64,
+    /// The covered virtual offset in bytes.
+    done_bytes: u64,
+    /// The throttle for intermediate progress reports.
+    throttle: ProgressThrottle,
+    /// The covered offset in bytes of the last progress report.
+    last_reported_bytes: u64,
+}
+
+impl<'a> CompactProgress<'a> {
+    /// Create a reporter for one source virtual size.
+    ///
+    /// The reporter uses [`ProgressThrottle::new`] for intermittent
+    /// progress reports.
+    fn new(sink: Option<(&'a Progress, &'a str)>, total_bytes: u64) -> Self {
+        Self {
+            sink,
+            total_bytes,
+            done_bytes: 0,
+            throttle: ProgressThrottle::new(),
+            last_reported_bytes: 0,
+        }
+    }
+
+    /// Report that compaction starts.
+    fn start(&self) {
+        let Some((progress, label)) = self.sink else {
+            return;
+        };
+        progress.report(&ProgressEvent::VolumeCompactStarted {
+            label: label.to_owned(),
+            total_bytes: self.total_bytes,
+        });
+    }
+
+    /// Advance the covered virtual offset and report when the throttle is due.
+    ///
+    /// The function clamps `done_bytes` to the total. It updates the offset
+    /// only when it grows, so offsets stay monotonic. Intermediate progress
+    /// reports obey [`ProgressThrottle`].
+    fn advance(&mut self, done_bytes: u64) {
+        let done_bytes = done_bytes.min(self.total_bytes);
+        if done_bytes <= self.done_bytes {
+            return;
+        }
+        self.done_bytes = done_bytes;
+        if self.sink.is_none() {
+            return;
+        }
+        if self.throttle.should_report(done_bytes) {
+            self.report_progress(done_bytes);
+        }
+    }
+
+    /// Report one progress event at `done_bytes`.
+    fn report_progress(&mut self, done_bytes: u64) {
+        let Some((progress, label)) = self.sink else {
+            return;
+        };
+        self.last_reported_bytes = done_bytes;
+        progress.report(&ProgressEvent::VolumeCompactProgress {
+            label: label.to_owned(),
+            done_bytes,
+            total_bytes: self.total_bytes,
+        });
+    }
+
+    /// Report that compaction finished at `done_bytes`.
+    ///
+    /// A completed compaction reports a final progress event at
+    /// `done_bytes` when no earlier report covered that offset. A
+    /// compaction that stops early reports no extra progress event at the
+    /// stop offset.
+    fn finish(&mut self, done_bytes: u64, completed: bool) {
+        let done_bytes = done_bytes.min(self.total_bytes);
+        self.done_bytes = done_bytes;
+        if self.sink.is_none() {
+            return;
+        }
+        if completed && self.last_reported_bytes < done_bytes {
+            self.report_progress(done_bytes);
+        }
+        let Some((progress, label)) = self.sink else {
+            return;
+        };
+        progress.report(&ProgressEvent::VolumeCompactFinished {
+            label: label.to_owned(),
+            done_bytes,
+            total_bytes: self.total_bytes,
+            completed,
+        });
+    }
+
+    /// Return the covered virtual offset in bytes.
+    fn done_bytes(&self) -> u64 {
+        self.done_bytes
+    }
+}
+
 /// Write a standalone qcow2 copy of `source` to `target` with only mapped data.
 ///
 /// The function accepts only standalone snapshot-free qcow2 images. An
@@ -445,6 +549,29 @@ fn open_standalone_source(
 /// a read. It copies nonzero chunks from raw mappings. It reads special
 /// and unknown mappings through the format layer. It stops at the end of
 /// the image. The target has the source virtual size and no backing image.
+///
+/// When `progress` holds a sink and a label, the function reports
+/// [`ProgressEvent::VolumeCompactStarted`] after it accepts the source and
+/// reads the virtual size. The function advances the covered virtual offset
+/// after each raw chunk, whether it writes nonzero data or skips an all-zero
+/// chunk, and after each skipped zero or unallocated mapping. A skip can
+/// therefore advance progress quickly over a large range. The function
+/// reports [`ProgressEvent::VolumeCompactProgress`] through a
+/// [`ProgressThrottle`] with the default 16 MiB byte step and one second
+/// time step. A completed compaction always reports a final progress event
+/// at `total_bytes` when no earlier report covered it.
+///
+/// `done_bytes` is the covered virtual offset. It includes skipped zero and
+/// unallocated ranges, stays monotonic, and is at most `total_bytes`. The
+/// function reports [`ProgressEvent::VolumeCompactFinished`] on normal
+/// completion with `done_bytes` equal to `total_bytes` and `completed`
+/// equal to `true`. It also reports finished on a cancellation or error
+/// after the start with the current `done_bytes` and `completed` equal to
+/// `false`. An unsupported source that the function rejects before the
+/// start reports no compact events. An unsupported result during the
+/// mapping walk reports finished at the covered offset with `completed`
+/// equal to `false`. The label is the plain volume name. A `None` progress
+/// reports no compact events.
 ///
 /// The function checks `cancelled` before it opens the source, between
 /// chunks, and before the final flush. A flag set during flush or rename
@@ -462,6 +589,7 @@ pub(crate) fn compact_with_cancel(
     source: &Path,
     target: &Path,
     cancelled: Option<&AtomicBool>,
+    progress: Option<(&Progress, &str)>,
 ) -> std::result::Result<CompactOutcome, CompactError> {
     if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Ok(CompactOutcome::Cancelled);
@@ -470,7 +598,28 @@ pub(crate) fn compact_with_cancel(
         return Ok(CompactOutcome::Unsupported);
     };
     let size = source.size();
+    let mut reporter = CompactProgress::new(progress, size);
+    reporter.start();
 
+    let outcome = compact_open_source(&source, target, size, cancelled, &mut reporter);
+    let (finished_done, completed) = match &outcome {
+        Ok(CompactOutcome::Compacted(_)) => (size, true),
+        _ => (reporter.done_bytes(), false),
+    };
+    reporter.finish(finished_done, completed);
+    outcome
+}
+
+/// Compact one open standalone source into `target`.
+///
+/// The function updates `reporter` as the covered virtual offset advances.
+fn compact_open_source(
+    source: &FormatAccess<ImagoFile>,
+    target: &Path,
+    size: u64,
+    cancelled: Option<&AtomicBool>,
+    reporter: &mut CompactProgress<'_>,
+) -> std::result::Result<CompactOutcome, CompactError> {
     let parent = crate::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
         .prefix(".cakwe-compact-")
@@ -517,6 +666,7 @@ pub(crate) fn compact_with_cancel(
         }
         if matches!(&mapping, Mapping::Zero { .. }) {
             offset += mapping_length;
+            reporter.advance(offset);
             continue;
         }
 
@@ -554,6 +704,7 @@ pub(crate) fn compact_with_cancel(
                     .map_err(CompactError::Target)?;
             }
             done += length as u64;
+            reporter.advance(offset + done);
         }
         offset += mapping_length;
     }
@@ -684,8 +835,10 @@ mod compact_tests {
     use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
+    use cakwe_progress::{Progress, ProgressEvent};
     use imago::file::File as ImagoFile;
     use imago::qcow2::Qcow2;
     use imago::{DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder};
@@ -699,6 +852,26 @@ mod compact_tests {
     const DATA_CHUNKS: u64 = 8;
     const DISCARD_START_CHUNK: u64 = 2;
     const DISCARD_END_CHUNK: u64 = 6;
+
+    /// Create one progress sink that collects every event.
+    fn collect_progress() -> (Progress, Arc<Mutex<Vec<ProgressEvent>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        (progress, seen)
+    }
+
+    /// Return the events that one progress sink collected.
+    fn recorded_events(seen: &Arc<Mutex<Vec<ProgressEvent>>>) -> Result<Vec<ProgressEvent>> {
+        match seen.lock() {
+            Ok(events) => Ok(events.clone()),
+            Err(_) => Err(std::io::Error::other("the progress lock is poisoned").into()),
+        }
+    }
 
     /// Return the nonzero data for one 1 MiB source chunk.
     fn chunk_pattern(chunk: u64) -> Vec<u8> {
@@ -742,6 +915,27 @@ mod compact_tests {
         image.flush()?;
         drop(image);
 
+        Ok((raw, source))
+    }
+
+    /// Create a standalone qcow2 source with `data_chunks` nonzero 1 MiB chunks.
+    fn create_large_source(directory: &Path, data_chunks: u64) -> Result<(PathBuf, PathBuf)> {
+        let raw = directory.join("large-source.ext4");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&raw)?;
+        file.set_len(MIN_IMAGE_SIZE)?;
+        for chunk in 0..data_chunks {
+            file.seek(SeekFrom::Start(chunk * MIB))?;
+            file.write_all(&chunk_pattern(chunk))?;
+        }
+        file.flush()?;
+        drop(file);
+
+        let source = directory.join("large-source.qcow2");
+        convert(&raw, &source)?;
         Ok((raw, source))
     }
 
@@ -843,7 +1037,7 @@ mod compact_tests {
         assert_eq!(source_size, MIN_IMAGE_SIZE, "the source virtual size");
         let target = directory.path().join("compacted.qcow2");
 
-        let outcome = compact_with_cancel(&source, &target, None)?;
+        let outcome = compact_with_cancel(&source, &target, None, None)?;
         let CompactOutcome::Compacted(image) = outcome else {
             return Err(std::io::Error::other("the compaction produced no image").into());
         };
@@ -888,13 +1082,317 @@ mod compact_tests {
     }
 
     #[test]
+    fn compaction_reports_monotonic_progress_and_finished_total() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (_, source) = create_source(directory.path())?;
+        let source_size = super::size(&source)?;
+        assert_eq!(
+            source_size, MIN_IMAGE_SIZE,
+            "the source virtual size must match the disk size"
+        );
+        let target = directory.path().join("compacted.qcow2");
+        let (progress, seen) = collect_progress();
+
+        let outcome = compact_with_cancel(&source, &target, None, Some((&progress, "cache")))?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Compacted(_)),
+            "the compaction must finish: {outcome:?}"
+        );
+        let events = recorded_events(&seen)?;
+        assert_eq!(
+            events.first(),
+            Some(&ProgressEvent::VolumeCompactStarted {
+                label: "cache".to_owned(),
+                total_bytes: source_size,
+            }),
+            "the compaction must start with the source virtual size: {events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ProgressEvent::VolumeCompactFinished {
+                label: "cache".to_owned(),
+                done_bytes: source_size,
+                total_bytes: source_size,
+                completed: true,
+            }),
+            "normal completion must finish at the source virtual size: {events:?}"
+        );
+        let progress_events: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::VolumeCompactProgress {
+                    label,
+                    done_bytes,
+                    total_bytes,
+                } => {
+                    assert_eq!(
+                        label, "cache",
+                        "the progress event must use the volume label"
+                    );
+                    Some((*done_bytes, *total_bytes))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !progress_events.is_empty(),
+            "the compaction must report progress: {events:?}"
+        );
+        assert_eq!(
+            progress_events.last(),
+            Some(&(source_size, source_size)),
+            "normal completion must report a final progress at the total: {events:?}"
+        );
+        assert!(
+            progress_events.windows(2).all(|pair| pair[1].0 > pair[0].0),
+            "progress must grow monotonically: {progress_events:?}"
+        );
+        assert!(
+            progress_events.iter().all(|(done_bytes, total_bytes)| {
+                *done_bytes <= *total_bytes && *total_bytes == source_size
+            }),
+            "progress must stay within the source virtual size: {progress_events:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_throttles_progress_and_reports_final_event() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let data_chunks = 16_u64;
+        let (_, source) = create_large_source(directory.path(), data_chunks)?;
+        let source_size = super::size(&source)?;
+        let target = directory.path().join("throttled.qcow2");
+        let (progress, seen) = collect_progress();
+
+        let outcome = compact_with_cancel(&source, &target, None, Some((&progress, "cache")))?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Compacted(_)),
+            "the compaction must finish: {outcome:?}"
+        );
+        let events = recorded_events(&seen)?;
+        assert_eq!(
+            events.first(),
+            Some(&ProgressEvent::VolumeCompactStarted {
+                label: "cache".to_owned(),
+                total_bytes: source_size,
+            }),
+            "the compaction must start with the source virtual size: {events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ProgressEvent::VolumeCompactFinished {
+                label: "cache".to_owned(),
+                done_bytes: source_size,
+                total_bytes: source_size,
+                completed: true,
+            }),
+            "normal completion must finish at the source virtual size: {events:?}"
+        );
+        let progress_events: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::VolumeCompactProgress {
+                    done_bytes,
+                    total_bytes,
+                    ..
+                } => Some((*done_bytes, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            progress_events.len() >= 2,
+            "the compaction must report intermediate progress and a final event: {progress_events:?}"
+        );
+        assert!(
+            progress_events.len() < data_chunks as usize,
+            "the throttle must bound progress below the raw chunk count: {progress_events:?}"
+        );
+        assert_eq!(
+            progress_events.last(),
+            Some(&(source_size, source_size)),
+            "the final progress must cover the source virtual size: {progress_events:?}"
+        );
+        assert!(
+            progress_events.windows(2).all(|pair| pair[1].0 > pair[0].0),
+            "progress must grow monotonically: {progress_events:?}"
+        );
+        assert!(
+            progress_events.iter().all(|(done_bytes, total_bytes)| {
+                *done_bytes <= *total_bytes && *total_bytes == source_size
+            }),
+            "progress must stay within the source virtual size: {progress_events:?}"
+        );
+        assert!(
+            progress_events
+                .windows(2)
+                .any(|pair| pair[1].0 - pair[0].0 > MIB),
+            "a skipped mapping must advance progress by more than one chunk: {progress_events:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_target_error_reports_stopped_finish_at_zero() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source.qcow2");
+        create_empty_qcow2(&source, None)?;
+        let source_size = super::size(&source)?;
+        let target = directory.path().join("missing-parent").join("target.qcow2");
+        let (progress, seen) = collect_progress();
+
+        let result = compact_with_cancel(&source, &target, None, Some((&progress, "error")));
+
+        let error = result.err().ok_or("a missing target parent must fail")?;
+        assert!(
+            matches!(
+                &error,
+                CompactError::Target(source) if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "the missing parent must return a target error: {error:?}"
+        );
+        let events = recorded_events(&seen)?;
+        assert_eq!(
+            events,
+            vec![
+                ProgressEvent::VolumeCompactStarted {
+                    label: "error".to_owned(),
+                    total_bytes: source_size,
+                },
+                ProgressEvent::VolumeCompactFinished {
+                    label: "error".to_owned(),
+                    done_bytes: 0,
+                    total_bytes: source_size,
+                    completed: false,
+                },
+            ],
+            "a target error after start must report a stopped finish at zero"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_cancellation_reports_finished_at_the_current_offset() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let data_chunks = 16_u64;
+        let (_, source) = create_large_source(directory.path(), data_chunks)?;
+        let source_size = super::size(&source)?;
+        let target = directory.path().join("cancelled-mid.qcow2");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let flag = cancelled.clone();
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+            if matches!(event, ProgressEvent::VolumeCompactProgress { .. }) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let outcome = compact_with_cancel(
+            &source,
+            &target,
+            Some(&cancelled),
+            Some((&progress, "cancel")),
+        )?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Cancelled),
+            "the progress callback must cancel the compaction: {outcome:?}"
+        );
+        assert!(
+            !target.exists(),
+            "a cancelled compaction must leave no target"
+        );
+        let events = recorded_events(&seen)?;
+        assert_eq!(
+            events.first(),
+            Some(&ProgressEvent::VolumeCompactStarted {
+                label: "cancel".to_owned(),
+                total_bytes: source_size,
+            }),
+            "the compaction must start before the cancellation: {events:?}"
+        );
+        let last_progress = events.iter().rev().find_map(|event| match event {
+            ProgressEvent::VolumeCompactProgress { done_bytes, .. } => Some(*done_bytes),
+            _ => None,
+        });
+        let Some(last_progress) = last_progress else {
+            return Err(std::io::Error::other(
+                "the compaction must report progress before cancellation",
+            )
+            .into());
+        };
+        assert!(
+            last_progress < source_size,
+            "the cancellation must stop before the end: {last_progress}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ProgressEvent::VolumeCompactFinished {
+                label: "cancel".to_owned(),
+                done_bytes: last_progress,
+                total_bytes: source_size,
+                completed: false,
+            }),
+            "cancellation must finish at the current offset: {events:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_sources_report_no_compact_events() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let plain = directory.path().join("plain.bin");
+        std::fs::write(&plain, b"not a qcow2 image")?;
+        let target = directory.path().join("plain-target.qcow2");
+        let (progress, seen) = collect_progress();
+        let outcome = compact_with_cancel(&plain, &target, None, Some((&progress, "plain")))?;
+        assert!(
+            matches!(&outcome, CompactOutcome::Unsupported),
+            "a plain file must be unsupported: {outcome:?}"
+        );
+        let events = recorded_events(&seen)?;
+        assert!(
+            events.is_empty(),
+            "a non-qcow2 source must report no compact events: {events:?}"
+        );
+
+        let backing = directory.path().join("backing.qcow2");
+        create_empty_qcow2(&backing, Some(("base.qcow2", "qcow2")))?;
+        let target = directory.path().join("backing-target.qcow2");
+        let (progress, seen) = collect_progress();
+        let outcome = compact_with_cancel(&backing, &target, None, Some((&progress, "backing")))?;
+        assert!(
+            matches!(&outcome, CompactOutcome::Unsupported),
+            "a backing file source must be unsupported: {outcome:?}"
+        );
+        let events = recorded_events(&seen)?;
+        assert!(
+            events.is_empty(),
+            "an unsupported qcow2 source must report no compact events: {events:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cancellation_leaves_no_target_or_partial_file() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let (_, source) = create_source(directory.path())?;
         let target = directory.path().join("cancelled.qcow2");
         let cancelled = AtomicBool::new(true);
+        let (progress, seen) = collect_progress();
 
-        let outcome = compact_with_cancel(&source, &target, Some(&cancelled))?;
+        let outcome = compact_with_cancel(
+            &source,
+            &target,
+            Some(&cancelled),
+            Some((&progress, "cache")),
+        )?;
 
         assert!(
             matches!(&outcome, CompactOutcome::Cancelled),
@@ -903,6 +1401,11 @@ mod compact_tests {
         assert!(
             !target.exists(),
             "a cancelled compaction must leave no target"
+        );
+        let events = recorded_events(&seen)?;
+        assert!(
+            events.is_empty(),
+            "a cancellation before start must report no compact events: {events:?}"
         );
         let leftovers: Vec<_> = std::fs::read_dir(directory.path())?
             .filter_map(|entry| entry.ok())
@@ -973,7 +1476,7 @@ mod compact_tests {
         create_empty_qcow2(&source, Some(("base.qcow2", "qcow2")))?;
         let target = directory.path().join("target.qcow2");
 
-        let outcome = compact_with_cancel(&source, &target, None)?;
+        let outcome = compact_with_cancel(&source, &target, None, None)?;
 
         assert!(
             matches!(&outcome, CompactOutcome::Unsupported),
@@ -1004,7 +1507,7 @@ mod compact_tests {
         patch_file_u64(&source, 64, 512)?;
         let target = directory.path().join("target.qcow2");
 
-        let outcome = compact_with_cancel(&source, &target, None)?;
+        let outcome = compact_with_cancel(&source, &target, None, None)?;
 
         assert!(
             matches!(&outcome, CompactOutcome::Unsupported),
@@ -1023,7 +1526,7 @@ mod compact_tests {
         let missing_source = directory.path().join("missing.qcow2");
         let target = directory.path().join("target.qcow2");
 
-        let error = compact_with_cancel(&missing_source, &target, None)
+        let error = compact_with_cancel(&missing_source, &target, None, None)
             .err()
             .ok_or("a missing source must fail")?;
         assert!(
@@ -1038,7 +1541,7 @@ mod compact_tests {
         let (_, source) = create_source(directory.path())?;
         let missing_parent = directory.path().join("missing-parent");
         let target = missing_parent.join("target.qcow2");
-        let error = compact_with_cancel(&source, &target, None)
+        let error = compact_with_cancel(&source, &target, None, None)
             .err()
             .ok_or("a missing target parent must fail")?;
         assert!(

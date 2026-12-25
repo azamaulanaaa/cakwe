@@ -77,7 +77,10 @@
 //! zstd to lower temporary disk use. Legacy gzip archives still load by
 //! content detection. Images with a backing file,
 //! snapshots, encryption, or other unsupported metadata are compressed
-//! unchanged. The virtual disk size does not change. Use one disk per
+//! unchanged. The virtual disk size does not change. A save with progress
+//! reports volume compact progress during eligible compaction before
+//! volume save progress during zstd. A compaction that stops early reports
+//! compact finished with `completed` equal to `false`. Use one disk per
 //! cache class (`target`, `cargo`, package stores) to keep independent
 //! sizes and lifetimes.
 //!

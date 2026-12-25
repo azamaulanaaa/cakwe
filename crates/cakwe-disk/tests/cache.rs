@@ -204,6 +204,58 @@ async fn assert_save_uses_original(store: &Store, source: &Path, name: &str) -> 
     Ok(())
 }
 
+/// Save an unsupported input and assert that it reports save events only.
+async fn assert_save_without_compact_events(
+    store: &Store,
+    source: &Path,
+    name: &str,
+) -> Result<()> {
+    let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+    let recorded = seen.clone();
+    let progress = Progress::from_closure(move |event| {
+        if let Ok(mut events) = recorded.lock() {
+            events.push(event.clone());
+        }
+    });
+    let cache = DiskCache::new(store.clone(), name).progress(progress);
+    let total_bytes = std::fs::metadata(source)?.len();
+    cache.save(source).await?;
+    let events = match seen.lock() {
+        Ok(events) => events.clone(),
+        Err(_) => {
+            return Err(std::io::Error::other("the progress lock is poisoned").into());
+        }
+    };
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            ProgressEvent::VolumeCompactStarted { .. }
+                | ProgressEvent::VolumeCompactProgress { .. }
+                | ProgressEvent::VolumeCompactFinished { .. }
+        )),
+        "an unsupported input must report no compact events for {name}: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ProgressEvent::VolumeSaveStarted { label, total_bytes: total }
+                if label.as_str() == name && *total == total_bytes
+        )),
+        "the save must start with the original input size for {name}: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ProgressEvent::VolumeSaveFinished { label, done_bytes, total_bytes: total, .. }
+                if label.as_str() == name
+                    && *done_bytes == total_bytes
+                    && *total == total_bytes
+        )),
+        "the save must finish with the original input size for {name}: {events:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn creates_loads_and_deletes() -> Result<()> {
     let store = Store::new(InMemory::new());
@@ -400,24 +452,92 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
         }
     };
     let expected_total = loaded_bytes.len() as u64;
-    let mut started = false;
-    let mut saw_progress = false;
-    let mut finished = false;
-    for event in &events {
+    let mut compact_started = None;
+    let mut compact_progress_count = 0_usize;
+    let mut compact_finished = None;
+    let mut last_compact_done = 0_u64;
+    let mut save_started = None;
+    let mut saw_save_progress = false;
+    let mut save_finished = None;
+    for (index, event) in events.iter().enumerate() {
         match event {
-            ProgressEvent::VolumeSaveStarted { total_bytes, .. } => {
-                started = true;
+            ProgressEvent::VolumeCompactStarted { label, total_bytes } => {
+                assert_eq!(
+                    label, "compact:test",
+                    "the compact started event must use the volume label"
+                );
+                assert_eq!(
+                    *total_bytes, MIN_IMAGE_SIZE,
+                    "the compact started event must use the source virtual size"
+                );
+                compact_started = Some(index);
+            }
+            ProgressEvent::VolumeCompactProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => {
+                assert_eq!(
+                    label, "compact:test",
+                    "the compact progress event must use the volume label"
+                );
+                assert_eq!(
+                    *total_bytes, MIN_IMAGE_SIZE,
+                    "each compact progress event must use the source virtual size"
+                );
+                assert!(
+                    *done_bytes <= *total_bytes,
+                    "compact progress must stay within the total"
+                );
+                assert!(
+                    *done_bytes >= last_compact_done,
+                    "compact progress must be monotonic"
+                );
+                last_compact_done = *done_bytes;
+                compact_progress_count += 1;
+            }
+            ProgressEvent::VolumeCompactFinished {
+                label,
+                done_bytes,
+                total_bytes,
+                completed,
+            } => {
+                assert_eq!(
+                    label, "compact:test",
+                    "the compact finished event must use the volume label"
+                );
+                assert_eq!(
+                    *total_bytes, MIN_IMAGE_SIZE,
+                    "the compact finished event must use the source virtual size"
+                );
+                assert_eq!(
+                    *done_bytes, MIN_IMAGE_SIZE,
+                    "the compact finished event must cover the source virtual size"
+                );
+                assert!(*completed, "a normal compaction must report completed true");
+                compact_finished = Some(index);
+            }
+            ProgressEvent::VolumeSaveStarted { label, total_bytes } => {
+                assert_eq!(
+                    label, "compact:test",
+                    "the save started event must use the volume label"
+                );
                 assert_eq!(
                     *total_bytes, expected_total,
                     "the started event must use the zstd input size"
                 );
+                save_started = Some(index);
             }
             ProgressEvent::VolumeSaveProgress {
+                label,
                 done_bytes,
                 total_bytes,
-                ..
             } => {
-                saw_progress = true;
+                assert_eq!(
+                    label, "compact:test",
+                    "the save progress event must use the volume label"
+                );
+                saw_save_progress = true;
                 assert_eq!(
                     *total_bytes, expected_total,
                     "each progress event must use the zstd input size"
@@ -428,12 +548,16 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
                 );
             }
             ProgressEvent::VolumeSaveFinished {
+                label,
                 done_bytes,
                 total_bytes,
                 stored_bytes,
-                ..
             } => {
-                finished = true;
+                assert_eq!(
+                    label, "compact:test",
+                    "the save finished event must use the volume label"
+                );
+                save_finished = Some(index);
                 assert_eq!(
                     *done_bytes, expected_total,
                     "the finished event must consume the zstd input"
@@ -450,9 +574,37 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
             _ => {}
         }
     }
-    assert!(started, "the save must report a started event");
-    assert!(saw_progress, "the save must report progress");
-    assert!(finished, "the save must report a finished event");
+    let (Some(compact_started), Some(compact_finished), Some(save_started), Some(save_finished)) = (
+        compact_started,
+        compact_finished,
+        save_started,
+        save_finished,
+    ) else {
+        return Err(std::io::Error::other(format!(
+            "the save must report every compact and save boundary: {events:?}"
+        ))
+        .into());
+    };
+    assert!(
+        compact_progress_count > 0,
+        "the compaction must report progress: {events:?}"
+    );
+    assert!(
+        compact_started < compact_finished,
+        "the compact start must precede the compact finish: {events:?}"
+    );
+    assert!(
+        compact_finished < save_started,
+        "the compact finish must precede the save start: {events:?}"
+    );
+    assert!(
+        save_started < save_finished,
+        "the save start must precede the save finish: {events:?}"
+    );
+    assert!(
+        saw_save_progress,
+        "the save must report progress: {events:?}"
+    );
     Ok(())
 }
 
@@ -533,6 +685,85 @@ async fn save_compresses_unsupported_qcow2_metadata_unchanged() -> Result<()> {
     patch_header_u32(&snapshots, 60, 1)?;
     patch_header_u64(&snapshots, 64, 512)?;
     assert_save_uses_original(&store, &snapshots, "fallback:snapshots").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_reports_no_compact_events_for_unsupported_inputs() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+
+    let plain = workdir.path().join("plain.bin");
+    std::fs::write(&plain, b"not a qcow2 image")?;
+    assert_save_without_compact_events(&store, &plain, "plain:test").await?;
+
+    let backing = workdir.path().join("backing.qcow2");
+    create_empty_qcow2(&backing, None, Some(("base.qcow2", "qcow2")))?;
+    assert_save_without_compact_events(&store, &backing, "backing:test").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_compaction_error_reports_stopped_finish_and_no_save_started() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("source.qcow2");
+    create_empty_qcow2(&source, None, None)?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let progress_directory = workdir.path().to_path_buf();
+    let progress = Progress::from_closure(move |event| {
+        if matches!(event, ProgressEvent::VolumeCompactStarted { .. })
+            && let Ok(entries) = std::fs::read_dir(&progress_directory)
+        {
+            for entry in entries.flatten() {
+                let is_scratch_dir = entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && entry.file_name().to_string_lossy().starts_with(".tmp");
+                if is_scratch_dir {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        if let Ok(mut events) = recorded.lock() {
+            events.push(event.clone());
+        }
+    });
+    let cache = DiskCache::new(store, "error:compact").progress(progress);
+
+    let result = cache.save(&source).await;
+
+    assert!(
+        matches!(result, Err(DiskError::Io(_))),
+        "the missing compaction target directory must fail with an io error: {result:?}"
+    );
+    let events = match seen.lock() {
+        Ok(events) => events.clone(),
+        Err(_) => {
+            return Err(std::io::Error::other("the progress lock is poisoned").into());
+        }
+    };
+    assert_eq!(
+        events,
+        vec![
+            ProgressEvent::VolumeCompactStarted {
+                label: "error:compact".to_owned(),
+                total_bytes: MIN_IMAGE_SIZE,
+            },
+            ProgressEvent::VolumeCompactFinished {
+                label: "error:compact".to_owned(),
+                done_bytes: 0,
+                total_bytes: MIN_IMAGE_SIZE,
+                completed: false,
+            },
+        ],
+        "a compaction error after start must report started and stopped finished only"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProgressEvent::VolumeSaveStarted { .. })),
+        "a compaction error must not report a save started event: {events:?}"
+    );
     Ok(())
 }
 

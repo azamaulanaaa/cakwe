@@ -727,6 +727,33 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
             wire.done_bytes = *done_bytes;
             wire.total_bytes = *total_bytes;
         }
+        ProgressEvent::VolumeCompactStarted { label, total_bytes } => {
+            wire.kind = ProgressKind::VolumeCompactStarted as i32;
+            wire.label = label.clone();
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::VolumeCompactProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::VolumeCompactProgress as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::VolumeCompactFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            completed,
+        } => {
+            wire.kind = ProgressKind::VolumeCompactFinished as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+            wire.completed = *completed;
+        }
         ProgressEvent::VolumeSaveStarted { label, total_bytes } => {
             wire.kind = ProgressKind::VolumeSaveStarted as i32;
             wire.label = label.clone();
@@ -889,6 +916,27 @@ pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Optio
             done_bytes: wire.done_bytes,
             total_bytes: wire.total_bytes,
         },
+        x if x == ProgressKind::VolumeCompactStarted as i32 => {
+            ProgressEvent::VolumeCompactStarted {
+                label: wire.label,
+                total_bytes: wire.total_bytes,
+            }
+        }
+        x if x == ProgressKind::VolumeCompactProgress as i32 => {
+            ProgressEvent::VolumeCompactProgress {
+                label: wire.label,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+            }
+        }
+        x if x == ProgressKind::VolumeCompactFinished as i32 => {
+            ProgressEvent::VolumeCompactFinished {
+                label: wire.label,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+                completed: wire.completed,
+            }
+        }
         x if x == ProgressKind::VolumeSaveStarted as i32 => ProgressEvent::VolumeSaveStarted {
             label: wire.label,
             total_bytes: wire.total_bytes,
@@ -1400,6 +1448,27 @@ mod tests {
             ProgressEvent::ExportFinished {
                 done_bytes: 1024,
                 total_bytes: 1024,
+            },
+            ProgressEvent::VolumeCompactStarted {
+                label: "build-cache".to_owned(),
+                total_bytes: 8192,
+            },
+            ProgressEvent::VolumeCompactProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: 4096,
+                total_bytes: 8192,
+            },
+            ProgressEvent::VolumeCompactFinished {
+                label: "build-cache".to_owned(),
+                done_bytes: 8192,
+                total_bytes: 8192,
+                completed: true,
+            },
+            ProgressEvent::VolumeCompactFinished {
+                label: "cancel-cache".to_owned(),
+                done_bytes: 4096,
+                total_bytes: 8192,
+                completed: false,
             },
             ProgressEvent::VolumeSaveStarted {
                 label: "build-cache".to_owned(),

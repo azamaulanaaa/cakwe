@@ -1,8 +1,10 @@
 //! Progress events for `cakwe` work.
 //!
 //! The crates that do slow work emit events. The sink receives each event.
-//! A sink may drop an event. Text payload fields are plain `String`
-//! values by design. The crate stays dependency-free and opaque to sinks.
+//! Events cover pulls, disk builds, exports, snapshot transfers, and volume
+//! compaction and saves. A sink may drop an event. Text payload fields are
+//! plain `String` values by design. The crate stays dependency-free and
+//! opaque to sinks.
 //!
 //! # Examples
 //!
@@ -228,7 +230,7 @@ where
     }
 }
 
-/// One progress step in a pull, a rootfs build, or a cache step.
+/// One progress step in a pull, disk build, export, snapshot, or volume operation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ProgressEvent {
@@ -464,6 +466,53 @@ pub enum ProgressEvent {
         virtual_bytes: u64,
         /// The stored artifact size in bytes.
         stored_bytes: u64,
+    },
+
+    /// The qcow2 compaction of one volume starts.
+    ///
+    /// `label` is the plain volume name. `total_bytes` is the source virtual
+    /// disk size in bytes. Compaction skips holes, so progress can advance
+    /// quickly over unallocated ranges.
+    VolumeCompactStarted {
+        /// The plain volume name.
+        label: String,
+        /// The source qcow2 virtual disk size in bytes.
+        total_bytes: u64,
+    },
+
+    /// The qcow2 compaction of one volume made progress.
+    ///
+    /// `done_bytes` is the virtual offset covered by compaction so far. It
+    /// includes skipped zero and unallocated ranges. The value is monotonic
+    /// and stays at most `total_bytes`. Intermediate reports are throttled.
+    /// A completed compaction reports a final progress event at
+    /// `total_bytes` when no earlier report covered it.
+    VolumeCompactProgress {
+        /// The plain volume name.
+        label: String,
+        /// The covered virtual offset in bytes, including skipped ranges.
+        done_bytes: u64,
+        /// The source qcow2 virtual disk size in bytes.
+        total_bytes: u64,
+    },
+
+    /// The qcow2 compaction of one volume finished.
+    ///
+    /// The event fires after the start on normal completion, cancellation,
+    /// error, or an unsupported result during the mapping walk. On normal
+    /// completion, `done_bytes` equals `total_bytes` and `completed` is
+    /// `true`. On cancellation, error, or an unsupported result during the
+    /// walk, `done_bytes` is the covered virtual offset at that point and
+    /// `completed` is `false`.
+    VolumeCompactFinished {
+        /// The plain volume name.
+        label: String,
+        /// The covered virtual offset in bytes, including skipped ranges.
+        done_bytes: u64,
+        /// The source qcow2 virtual disk size in bytes.
+        total_bytes: u64,
+        /// True when compaction covered the whole source.
+        completed: bool,
     },
 
     /// The zstd compression of one volume starts.

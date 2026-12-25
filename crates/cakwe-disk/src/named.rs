@@ -10,7 +10,11 @@
 //! removes the compacted file and compresses `path` unchanged. Images
 //! with backing files, snapshots, encryption, or other unsupported
 //! metadata are compressed unchanged. The virtual disk size does not
-//! change. The wrapper in [`crate::cache`] adds the creation path.
+//! change. A save with progress reports volume compact events during
+//! eligible compaction before it reports volume save events for zstd.
+//! A compaction that stops early reports compact finished with
+//! `completed` equal to `false`. The wrapper in [`crate::cache`] adds the
+//! creation path.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -134,11 +138,20 @@ impl NamedArchive {
 
     /// Compact and compress `path`, store it under the key, and report the save.
     ///
-    /// The function reports the started event after compaction and before
-    /// zstd. It reports started, progress, and finished events with the
-    /// plain volume name `label` to `progress`. The started and finished
-    /// events use the size of the actual qcow2 input that the function
-    /// compressed after compaction or fallback. The function compacts
+    /// The function reports volume compact started, progress, and finished
+    /// events with the plain volume name `label` during eligible compaction.
+    /// An unsupported source that the function rejects before compaction
+    /// starts reports no compact events. An unsupported result during the
+    /// compaction walk, a cancellation after compaction starts, or a
+    /// compaction error reports compact finished with `completed` equal to
+    /// `false`. A completed compaction reports compact finished with
+    /// `completed` equal to `true`. A compaction error returns before the
+    /// function reports any save event. The function reports the save
+    /// started event after compaction and before zstd. It reports save
+    /// started, progress, and finished events with the plain volume name
+    /// `label` to `progress`. The save started and finished events use the
+    /// size of the actual qcow2 input that the function compressed after
+    /// compaction or fallback. The function compacts
     /// eligible standalone snapshot-free qcow2 mappings. When the
     /// compacted file is physically smaller, the function replaces `path`
     /// with the compacted file in one rename before zstd. This lowers the
@@ -167,7 +180,15 @@ impl NamedArchive {
 
     /// Compact and compress `path`, store it under the key, and report the save.
     ///
-    /// The function returns [`crate::DiskError::Cancelled`] when the
+    /// The function reports volume compact progress during eligible
+    /// compaction and volume save progress during zstd with the plain volume
+    /// name `label`. A cancellation before compaction starts reports no
+    /// compact events. A cancellation or error after compaction starts
+    /// reports compact finished at the current offset with `completed`
+    /// equal to `false`. An unsupported result during the compaction walk
+    /// also reports compact finished with `completed` equal to `false`. The
+    /// function returns
+    /// [`crate::DiskError::Cancelled`] when the
     /// caller sets `cancelled` during compaction, before the replacement,
     /// during compression, or before the upload check. A flag set after
     /// the final check can still publish the object. A cancelled call
@@ -207,9 +228,9 @@ impl NamedArchive {
     ///
     /// A smaller compacted file replaces `path` before zstd. The function
     /// checks `cancelled` before that replacement. Otherwise the function
-    /// removes the compacted file and uses `path`. Report only when
-    /// `progress` holds a sink and a label. Stop only when `cancelled`
-    /// holds a flag.
+    /// removes the compacted file and uses `path`. Report compact and save
+    /// events only when `progress` holds a sink and a label. Stop only when
+    /// `cancelled` holds a flag.
     async fn save_inner(
         &self,
         path: &Path,
@@ -227,8 +248,17 @@ impl NamedArchive {
         let source = path.to_owned();
         let target = compacted_path.clone();
         let thread_cancelled = cancelled.clone();
+        let compact_progress =
+            progress.map(|(progress, label)| (progress.clone(), label.to_owned()));
         let compacted = tokio::task::spawn_blocking(move || {
-            qcow2::compact_with_cancel(&source, &target, thread_cancelled.as_deref())
+            qcow2::compact_with_cancel(
+                &source,
+                &target,
+                thread_cancelled.as_deref(),
+                compact_progress
+                    .as_ref()
+                    .map(|(progress, label)| (progress, label.as_str())),
+            )
         })
         .await
         .map_err(|source| DiskError::Io(std::io::Error::other(source)))?;

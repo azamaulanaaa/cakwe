@@ -299,6 +299,9 @@ enum ProgressKind {
   PROGRESS_KIND_VOLUME_SAVE_STARTED = 19;
   PROGRESS_KIND_VOLUME_SAVE_PROGRESS = 20;
   PROGRESS_KIND_VOLUME_SAVE_FINISHED = 21;
+  PROGRESS_KIND_VOLUME_COMPACT_STARTED = 22;
+  PROGRESS_KIND_VOLUME_COMPACT_PROGRESS = 23;
+  PROGRESS_KIND_VOLUME_COMPACT_FINISHED = 24;
 }
 
 // One progress step for a pull or a base disk build. Fields that the
@@ -340,8 +343,12 @@ message ProgressEvent {
   uint64 virtual_bytes = 16;
   // The stored artifact size in bytes.
   uint64 stored_bytes = 17;
-  // The plain volume name. Volume save events use it.
+  // The plain volume name. Volume save and compact events use it.
   string label = 18;
+  // True when the volume compaction completed. A volume compact finished
+  // event uses it. The value is false when compaction stopped by
+  // cancellation, error, or an unsupported result during the walk.
+  bool completed = 19;
 }
 
 // One started step. The index is the 1-based step position.

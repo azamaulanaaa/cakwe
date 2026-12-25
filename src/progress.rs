@@ -10,7 +10,8 @@
 //! each mode. Downloaded layer states and sizes stay in each mode.
 //! Cached layers and the pull status show only in verbose mode.
 //! Each stage with a start and a finish pins progress lines.
-//! The form is the cakwe form. Each app line
+//! Volume compact and save stages pin lines with the plain volume name
+//! and byte counts. The form is the cakwe form. Each app line
 //! starts with `[cakwe]`. Layer lines form one table. The colon after
 //! each layer label sits in the same column on each layer line.
 //! The animated bars use the `indicatif` crate. The library computes
@@ -66,6 +67,8 @@ enum BarKey {
     SnapshotSpool(String),
     /// The bar for one snapshot upload. The value is the snapshot label.
     SnapshotUpload(String),
+    /// The bar for one volume compaction. The value is the plain volume name.
+    VolumeCompact(String),
     /// The bar for one volume save. The value is the plain volume name.
     VolumeSave(String),
     /// The bar for one queued admission wait.
@@ -413,6 +416,42 @@ pub(crate) enum UiProgress {
         /// The spool size in bytes.
         total_bytes: u64,
     },
+    /// The compaction of one volume starts.
+    ///
+    /// The byte counts cover the source qcow2 virtual disk size. Compaction
+    /// skips holes, so progress can advance quickly over unallocated ranges.
+    VolumeCompactStarted {
+        /// The plain volume name.
+        label: String,
+        /// The source qcow2 virtual disk size in bytes.
+        total_bytes: u64,
+    },
+    /// The compaction of one volume made progress.
+    ///
+    /// Plain mode throttles progress lines through the shared plain gate.
+    VolumeCompactProgress {
+        /// The plain volume name.
+        label: String,
+        /// The covered virtual offset in bytes, including skipped ranges.
+        done_bytes: u64,
+        /// The source qcow2 virtual disk size in bytes.
+        total_bytes: u64,
+    },
+    /// The compaction of one volume finished.
+    ///
+    /// A normal completion reports `done_bytes` equal to `total_bytes` and
+    /// `completed` true. A cancellation, error, or unsupported result after
+    /// the start reports the current offset and `completed` false.
+    VolumeCompactFinished {
+        /// The plain volume name.
+        label: String,
+        /// The covered virtual offset in bytes, including skipped ranges.
+        done_bytes: u64,
+        /// The source qcow2 virtual disk size in bytes.
+        total_bytes: u64,
+        /// True when compaction covered the whole source.
+        completed: bool,
+    },
     /// The save of one volume to the store starts.
     ///
     /// The event fires after optional compaction and before zstd. The
@@ -496,6 +535,11 @@ impl UiProgress {
                 ..
             }
             | Self::SnapshotUploadProgress {
+                done_bytes,
+                total_bytes,
+                ..
+            }
+            | Self::VolumeCompactProgress {
                 done_bytes,
                 total_bytes,
                 ..
@@ -707,6 +751,32 @@ impl UiProgress {
                 label: label.clone(),
                 done_bytes: *done_bytes,
                 total_bytes: *total_bytes,
+            },
+            ProgressEvent::VolumeCompactStarted { label, total_bytes } => {
+                Self::VolumeCompactStarted {
+                    label: label.clone(),
+                    total_bytes: *total_bytes,
+                }
+            }
+            ProgressEvent::VolumeCompactProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => Self::VolumeCompactProgress {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+            },
+            ProgressEvent::VolumeCompactFinished {
+                label,
+                done_bytes,
+                total_bytes,
+                completed,
+            } => Self::VolumeCompactFinished {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+                completed: *completed,
             },
             ProgressEvent::VolumeSaveStarted { label, total_bytes } => Self::VolumeSaveStarted {
                 label: label.clone(),
@@ -1191,6 +1261,17 @@ impl TerminalProgress {
                 );
                 return;
             }
+            if let UiProgress::VolumeCompactStarted { label, total_bytes } = progress {
+                let key = BarKey::VolumeCompact(label.clone());
+                self.upsert_bar(
+                    state,
+                    key,
+                    format!("[cakwe] volume {label}: compacting"),
+                    0,
+                    *total_bytes,
+                );
+                return;
+            }
             if let UiProgress::VolumeSaveStarted { label, total_bytes } = progress {
                 let key = BarKey::VolumeSave(label.clone());
                 self.upsert_bar(
@@ -1349,6 +1430,9 @@ fn finished_bar_key(progress: &UiProgress) -> Option<BarKey> {
         UiProgress::SnapshotUploadFinished { label, .. } => {
             Some(BarKey::SnapshotUpload(label.clone()))
         }
+        UiProgress::VolumeCompactFinished { label, .. } => {
+            Some(BarKey::VolumeCompact(label.clone()))
+        }
         UiProgress::VolumeSaveFinished { label, .. } => Some(BarKey::VolumeSave(label.clone())),
         _ => None,
     }
@@ -1414,6 +1498,16 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
         } => Some((
             BarKey::SnapshotUpload(label.clone()),
             snapshot_prefix(label, "uploading"),
+            *done_bytes,
+            *total_bytes,
+        )),
+        UiProgress::VolumeCompactProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => Some((
+            BarKey::VolumeCompact(label.clone()),
+            format!("[cakwe] volume {label}: compacting"),
             *done_bytes,
             *total_bytes,
         )),
@@ -1925,6 +2019,46 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             "[cakwe] snapshot {label}: uploaded {}",
             crate::table::human_bytes(*done_bytes)
         )],
+        UiProgress::VolumeCompactStarted { label, total_bytes } => vec![format!(
+            "[cakwe] volume {label}: compacting {}",
+            crate::table::human_bytes(*total_bytes)
+        )],
+        UiProgress::VolumeCompactProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            let key = BarKey::VolumeCompact(label.clone());
+            if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
+                vec![format!(
+                    "[cakwe] volume {label}: compacting {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        UiProgress::VolumeCompactFinished {
+            label,
+            done_bytes,
+            completed,
+            ..
+        } => {
+            state
+                .plain_gates
+                .remove(&BarKey::VolumeCompact(label.clone()));
+            if *completed {
+                vec![format!(
+                    "[cakwe] volume {label}: compacted {}",
+                    crate::table::human_bytes(*done_bytes)
+                )]
+            } else {
+                vec![format!(
+                    "[cakwe] volume {label}: compaction stopped at {}",
+                    crate::table::human_bytes(*done_bytes)
+                )]
+            }
+        }
         UiProgress::VolumeSaveStarted { label, total_bytes } => vec![format!(
             "[cakwe] volume {label}: saving {}",
             crate::table::human_bytes(*total_bytes)
@@ -2380,6 +2514,95 @@ mod tests {
         assert!(
             !lines.iter().any(|line| line.contains("cached")),
             "a fresh build must not claim a cache hit: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn volume_compact_events_pin_plain_lines() {
+        let mut state = State::default();
+        let started = UiProgress::VolumeCompactStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            ["[cakwe] volume build-cache: compacting 32.00MiB"]
+        );
+        let progress = UiProgress::VolumeCompactProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            progress.byte_counts(),
+            Some((16 * 1024 * 1024, 32 * 1024 * 1024)),
+            "the byte counts must carry done and total"
+        );
+        assert_eq!(
+            event_lines(&progress, &mut state, false),
+            ["[cakwe] volume build-cache: compacting 50% 16.00MiB/32.00MiB"]
+        );
+        let total = UiProgress::VolumeCompactProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(event_lines(&total, &mut state, false), Vec::<String>::new());
+        let finished = UiProgress::VolumeCompactFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            completed: true,
+        };
+        assert_eq!(
+            event_lines(&finished, &mut state, false),
+            ["[cakwe] volume build-cache: compacted 32.00MiB"]
+        );
+        let cancelled = UiProgress::VolumeCompactFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            completed: false,
+        };
+        assert_eq!(
+            event_lines(&cancelled, &mut state, false),
+            ["[cakwe] volume build-cache: compaction stopped at 16.00MiB"]
+        );
+        assert!(
+            state.plain_gates.is_empty(),
+            "a stopped compaction must drop its plain progress gate"
+        );
+    }
+
+    #[test]
+    fn plain_volume_compact_progress_burst_stays_bounded() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Plain, false);
+        let total_bytes = 32 * 1024 * 1024;
+        renderer.report_progress(&UiProgress::VolumeCompactStarted {
+            label: "build-cache".to_owned(),
+            total_bytes,
+        });
+        for chunk in 1..=32_u64 {
+            renderer.report_progress(&UiProgress::VolumeCompactProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: chunk * 1024 * 1024,
+                total_bytes,
+            });
+        }
+        renderer.report_progress(&UiProgress::VolumeCompactFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: total_bytes,
+            total_bytes,
+            completed: true,
+        });
+        assert_eq!(
+            renderer.captured_lines(),
+            [
+                "[cakwe] volume build-cache: compacting 32.00MiB",
+                "[cakwe] volume build-cache: compacting 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume build-cache: compacted 32.00MiB",
+            ],
+            "a plain progress burst must stay bounded by the plain gate"
         );
     }
 
@@ -3194,6 +3417,84 @@ mod tests {
             renderer.captured_lines(),
             ["[cakwe] export: exported 2.00KiB"],
             "the finish must print the complete line"
+        );
+    }
+
+    #[test]
+    fn a_volume_compact_start_creates_the_bar_in_animated_mode() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::VolumeCompactStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        });
+        let key = BarKey::VolumeCompact("build-cache".to_owned());
+        let started_bar = bar(&renderer, &key);
+        assert!(started_bar.is_some(), "the volume compact bar must exist");
+        if let Some(bar) = started_bar {
+            assert_eq!(bar.position(), 0, "the bar must start at zero");
+            assert_eq!(bar.length(), Some(32 * 1024 * 1024));
+            assert_eq!(
+                bar.prefix().as_str(),
+                "[cakwe] volume build-cache: compacting",
+                "the bar must name the volume and the compact stage"
+            );
+            assert_eq!(
+                bar.message().as_str(),
+                "0B/32.00MiB",
+                "the bar must show the done and total byte counts"
+            );
+        }
+        renderer.report_progress(&UiProgress::VolumeCompactProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        });
+        let moved_bar = bar(&renderer, &key);
+        assert!(
+            matches!(moved_bar, Some(ref moved) if moved.position() == 16 * 1024 * 1024),
+            "the progress event must move the bar: {moved_bar:?}"
+        );
+        renderer.report_progress(&UiProgress::VolumeCompactFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            completed: true,
+        });
+        assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] volume build-cache: compacted 32.00MiB"],
+            "the finish must print the complete line"
+        );
+    }
+
+    #[test]
+    fn a_volume_compact_finish_clears_the_bar_on_cancellation() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::VolumeCompactStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        });
+        renderer.report_progress(&UiProgress::VolumeCompactProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 8 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        });
+        assert_eq!(bar_count(&renderer), 1, "the compact bar must stay active");
+        renderer.report_progress(&UiProgress::VolumeCompactFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 8 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            completed: false,
+        });
+        assert_eq!(
+            bar_count(&renderer),
+            0,
+            "the finished event must clear the bar on cancellation"
+        );
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] volume build-cache: compaction stopped at 8.00MiB"]
         );
     }
 

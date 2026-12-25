@@ -48,7 +48,10 @@
 //!   `done_bytes`, `total_bytes`, `elapsed_ms`,
 //!   `layers`, `total_layer_bytes`, `manifest_digest`, `platform`,
 //!   `downloaded_layers`, `cached_layers`, `image_existed`, `label`,
-//!   `virtual_bytes`, and `stored_bytes`.
+//!   `virtual_bytes`, and `stored_bytes`. Volume compact and save events
+//!   use `label`, `done_bytes`, and `total_bytes`. A volume compact
+//!   finished event also uses `completed`. Their `progress_kind` values
+//!   name the stage and step.
 //! - `progress_finish`: no fields. The event clears active bars.
 //! - `step_started`: `index`, `label`.
 //! - `step_stderr_header`: `index`, `label`.
@@ -1277,6 +1280,39 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             total_bytes = total_bytes,
             "progress"
         ),
+        ProgressEvent::VolumeCompactStarted { label, total_bytes } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_compact_started",
+            label = %sanitize(label),
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::VolumeCompactProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_compact_progress",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::VolumeCompactFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            completed,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_compact_finished",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            completed = completed,
+            "progress"
+        ),
         ProgressEvent::VolumeSaveStarted { label, total_bytes } => tracing::info!(
             name: "progress", target: UI_TARGET, parent: parent,
             progress_kind = "volume_save_started",
@@ -1379,6 +1415,7 @@ fn progress_is_boundary(event: &ProgressEvent) -> bool {
             | ProgressEvent::ExportProgress { .. }
             | ProgressEvent::SnapshotSpoolProgress { .. }
             | ProgressEvent::SnapshotUploadProgress { .. }
+            | ProgressEvent::VolumeCompactProgress { .. }
             | ProgressEvent::VolumeSaveProgress { .. }
     )
 }
@@ -1392,6 +1429,7 @@ fn progress_stage_key(event: &ProgressEvent) -> String {
         ProgressEvent::ExportProgress { .. } => "export".to_owned(),
         ProgressEvent::SnapshotSpoolProgress { label, .. } => format!("spool:{label}"),
         ProgressEvent::SnapshotUploadProgress { label, .. } => format!("upload:{label}"),
+        ProgressEvent::VolumeCompactProgress { label, .. } => format!("volume-compact:{label}"),
         ProgressEvent::VolumeSaveProgress { label, .. } => format!("volume-save:{label}"),
         _ => String::new(),
     }
@@ -1709,6 +1747,21 @@ fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
             done_bytes: done(),
             total_bytes: total_bytes(),
         },
+        "volume_compact_started" => UiProgress::VolumeCompactStarted {
+            label: label(),
+            total_bytes: total_bytes(),
+        },
+        "volume_compact_progress" => UiProgress::VolumeCompactProgress {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "volume_compact_finished" => UiProgress::VolumeCompactFinished {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+            completed: fields.truth("completed"),
+        },
         "volume_save_started" => UiProgress::VolumeSaveStarted {
             label: label(),
             total_bytes: total_bytes(),
@@ -2003,8 +2056,8 @@ mod tests {
         emit_export_skipped_warning, emit_job_queued, emit_job_report, emit_payload_hash_warning,
         emit_progress, emit_rpc_finished, emit_server_shutdown, emit_server_started,
         emit_step_finished, emit_step_report, emit_step_started, emit_step_stderr_header,
-        emit_step_truncated, resolve_directive, resolve_server_format, server_fmt_layer,
-        server_json_layer,
+        emit_step_truncated, progress_is_boundary, progress_stage_key, resolve_directive,
+        resolve_server_format, server_fmt_layer, server_json_layer,
     };
     use crate::progress::{Mode, TerminalProgress};
 
@@ -2501,5 +2554,235 @@ mod tests {
                 "[cakwe] snapshot /data: copying 50% 1.00KiB/2.00KiB",
             ]
         );
+    }
+
+    #[test]
+    fn volume_compact_progress_has_a_stage_key_and_boundaries() {
+        let progress = ProgressEvent::VolumeCompactProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 2048,
+            total_bytes: 4096,
+        };
+        assert!(
+            !progress_is_boundary(&progress),
+            "byte progress must not clear the stage gate"
+        );
+        assert_eq!(
+            progress_stage_key(&progress),
+            "volume-compact:build-cache",
+            "the compact stage key must name the volume"
+        );
+        let started = ProgressEvent::VolumeCompactStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 4096,
+        };
+        assert!(
+            progress_is_boundary(&started),
+            "the compact start must clear the stage gate"
+        );
+        let finished = ProgressEvent::VolumeCompactFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 4096,
+            total_bytes: 4096,
+            completed: true,
+        };
+        assert!(
+            progress_is_boundary(&finished),
+            "the compact finish must clear the stage gate"
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_volume_compact_progress_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_progress(
+                &ProgressEvent::VolumeCompactStarted {
+                    label: "build-cache".to_owned(),
+                    total_bytes: 32 * 1024 * 1024,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactProgress {
+                    label: "build-cache".to_owned(),
+                    done_bytes: 16 * 1024 * 1024,
+                    total_bytes: 32 * 1024 * 1024,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactFinished {
+                    label: "build-cache".to_owned(),
+                    done_bytes: 32 * 1024 * 1024,
+                    total_bytes: 32 * 1024 * 1024,
+                    completed: true,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactStarted {
+                    label: "cancel-cache".to_owned(),
+                    total_bytes: 32 * 1024 * 1024,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactProgress {
+                    label: "cancel-cache".to_owned(),
+                    done_bytes: 8 * 1024 * 1024,
+                    total_bytes: 32 * 1024 * 1024,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactFinished {
+                    label: "cancel-cache".to_owned(),
+                    done_bytes: 8 * 1024 * 1024,
+                    total_bytes: 32 * 1024 * 1024,
+                    completed: false,
+                },
+                None,
+            );
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] volume build-cache: compacting 32.00MiB",
+                "[cakwe] volume build-cache: compacting 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume build-cache: compacted 32.00MiB",
+                "[cakwe] volume cancel-cache: compacting 32.00MiB",
+                "[cakwe] volume cancel-cache: compaction stopped at 8.00MiB",
+            ]
+        );
+    }
+
+    #[test]
+    fn server_json_layer_maps_volume_compact_progress() -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("debug"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            emit_progress(
+                &ProgressEvent::VolumeCompactStarted {
+                    label: "build-cache".to_owned(),
+                    total_bytes: 4096,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactProgress {
+                    label: "build-cache".to_owned(),
+                    done_bytes: 2048,
+                    total_bytes: 4096,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactFinished {
+                    label: "build-cache".to_owned(),
+                    done_bytes: 4096,
+                    total_bytes: 4096,
+                    completed: true,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumeCompactFinished {
+                    label: "cancel-cache".to_owned(),
+                    done_bytes: 2048,
+                    total_bytes: 4096,
+                    completed: false,
+                },
+                None,
+            );
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "each compact event must write one JSON line: {text:?}"
+        );
+        let Some(started) = lines
+            .iter()
+            .find(|line| line.contains("\"progress_kind\":\"volume_compact_started\""))
+        else {
+            return Err(std::io::Error::other(format!(
+                "the JSON log must hold a compact started event: {text:?}"
+            ))
+            .into());
+        };
+        assert!(
+            started.contains("\"label\":\"build-cache\""),
+            "the started event must hold the label: {started:?}"
+        );
+        assert!(
+            started.contains("\"total_bytes\":4096"),
+            "the started event must hold the total: {started:?}"
+        );
+        let Some(progress) = lines
+            .iter()
+            .find(|line| line.contains("\"progress_kind\":\"volume_compact_progress\""))
+        else {
+            return Err(std::io::Error::other(format!(
+                "the JSON log must hold a compact progress event: {text:?}"
+            ))
+            .into());
+        };
+        assert!(
+            progress.contains("\"done_bytes\":2048"),
+            "the progress event must hold the done bytes: {progress:?}"
+        );
+        assert!(
+            progress.contains("\"total_bytes\":4096"),
+            "the progress event must hold the total bytes: {progress:?}"
+        );
+        let Some(finished) = lines.iter().find(|line| {
+            line.contains("\"progress_kind\":\"volume_compact_finished\"")
+                && line.contains("\"label\":\"build-cache\"")
+        }) else {
+            return Err(std::io::Error::other(format!(
+                "the JSON log must hold a compact finished event: {text:?}"
+            ))
+            .into());
+        };
+        assert!(
+            finished.contains("\"done_bytes\":4096"),
+            "the finished event must hold the done bytes: {finished:?}"
+        );
+        assert!(
+            finished.contains("\"total_bytes\":4096"),
+            "the finished event must hold the total bytes: {finished:?}"
+        );
+        assert!(
+            finished.contains("\"completed\":true"),
+            "the completed event must hold completed true: {finished:?}"
+        );
+        let Some(stopped) = lines.iter().find(|line| {
+            line.contains("\"progress_kind\":\"volume_compact_finished\"")
+                && line.contains("\"label\":\"cancel-cache\"")
+        }) else {
+            return Err(std::io::Error::other(format!(
+                "the JSON log must hold a stopped compact event: {text:?}"
+            ))
+            .into());
+        };
+        assert!(
+            stopped.contains("\"done_bytes\":2048"),
+            "the stopped event must hold the done bytes: {stopped:?}"
+        );
+        assert!(
+            stopped.contains("\"completed\":false"),
+            "the stopped event must hold completed false: {stopped:?}"
+        );
+        Ok(())
     }
 }

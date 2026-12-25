@@ -119,9 +119,13 @@ impl DiskCache {
     /// Set the progress sink for disk builds and saves.
     ///
     /// The sink reports the disk conversion when the cache builds a new
-    /// image. The sink reports volume save progress in [`Self::save`]. A
-    /// restore from the store reports nothing. The default sink reports
-    /// nothing. The last call wins.
+    /// image. The sink reports volume compact progress during eligible
+    /// compaction and volume save progress during zstd in [`Self::save`]
+    /// and [`Self::save_cancellable`]. A compaction that is cancelled,
+    /// fails, or becomes unsupported after it starts reports compact
+    /// finished with `completed` equal to `false`. A restore from the
+    /// store reports nothing. The default sink reports nothing. The last
+    /// call wins.
     pub fn progress(mut self, progress: Progress) -> Self {
         self.progress = Some(progress);
         self
@@ -202,10 +206,17 @@ impl DiskCache {
     /// removes it and compresses `path` unchanged. The physical comparison
     /// is a heuristic. It does not predict the zstd size. The function
     /// returns the stored size in bytes and the digest of the qcow2 input
-    /// that it compressed. If a failure occurs after the replacement,
-    /// `path` stays a valid compacted qcow2 image. Call it after the guest
-    /// has unmounted the disk and the VM no longer uses it, so the image is
-    /// consistent.
+    /// that it compressed. The function reports volume compact started,
+    /// progress, and finished events during eligible compaction and volume
+    /// save progress during zstd to the configured progress sink. An
+    /// unsupported compaction that stops before it starts reports no compact
+    /// events. A compaction that is cancelled, fails, or becomes unsupported
+    /// after it starts reports compact finished with `completed` equal to
+    /// `false`. A compaction that completes reports compact finished with
+    /// `completed` equal to `true`. If a failure occurs after the
+    /// replacement, `path` stays a valid compacted qcow2 image. Call it
+    /// after the guest has unmounted the disk and the VM no longer uses it,
+    /// so the image is consistent.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
@@ -238,7 +249,14 @@ impl DiskCache {
     /// leaves a valid compacted qcow2 image at `path`. The physical
     /// comparison is a heuristic. It does not predict the zstd size. The
     /// function returns the stored size in bytes and the digest of the
-    /// qcow2 input that it compressed. Call it after the guest has
+    /// qcow2 input that it compressed. The function reports volume compact
+    /// started, progress, and finished events during eligible compaction and
+    /// volume save progress during zstd to the configured progress sink. An
+    /// unsupported compaction that stops before it starts reports no compact
+    /// events. A compaction that is cancelled, fails, or becomes unsupported
+    /// after it starts reports compact finished with `completed` equal to
+    /// `false`. A compaction that completes reports compact finished with
+    /// `completed` equal to `true`. Call it after the guest has
     /// unmounted the disk and the VM no longer uses it, so the image is
     /// consistent.
     /// # Errors
