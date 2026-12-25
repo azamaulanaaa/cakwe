@@ -427,7 +427,7 @@ mod error_tests {
             DiskError::Digest(store),
             DiskError::Io(std::io::Error::other("test failure")),
             DiskError::OutOfSpace {
-                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                path: PathBuf::from("/cache/volumes/disk.qcow2.zst"),
                 operation: "compressing the volume archive",
                 source: std::io::Error::from(std::io::ErrorKind::StorageFull),
             },
@@ -468,13 +468,13 @@ mod error_tests {
     fn a_full_filesystem_reads_as_out_of_space_with_the_path() {
         let mapped = super::write_error(
             std::io::Error::other("no space left on device"),
-            std::path::Path::new("/cache/volumes/disk.qcow2.gz"),
+            std::path::Path::new("/cache/volumes/disk.qcow2.zst"),
             "compressing the volume archive",
         );
         // `other` has no StorageFull kind. Build the kind case too.
         let full = super::write_error(
             std::io::Error::from(std::io::ErrorKind::StorageFull),
-            std::path::Path::new("/cache/volumes/disk.qcow2.gz"),
+            std::path::Path::new("/cache/volumes/disk.qcow2.zst"),
             "compressing the volume archive",
         );
 
@@ -482,9 +482,9 @@ mod error_tests {
         assert_eq!(full.code(), "disk.out_of_space");
         assert_eq!(
             full.to_string(),
-            "the disk write to `/cache/volumes/disk.qcow2.gz` failed while \
+            "the disk write to `/cache/volumes/disk.qcow2.zst` failed while \
              compressing the volume archive: no storage space. \
-             Free space at `/cache/volumes/disk.qcow2.gz`."
+             Free space at `/cache/volumes/disk.qcow2.zst`."
         );
     }
 

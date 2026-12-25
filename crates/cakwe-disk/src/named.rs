@@ -1,11 +1,12 @@
-//! One named gzip-compressed qcow2 object.
+//! One named zstd-compressed qcow2 object.
 //!
-//! Volumes use this storage: a named object holds a gzip archive of a
-//! qcow2 image. This module owns the common operations. A save compacts
-//! eligible standalone snapshot-free qcow2 mappings before gzip, so
+//! Volumes use this storage: a named object holds a zstd archive of a
+//! qcow2 image. Legacy gzip archives still load by content detection. This
+//! module owns the common operations. A save compacts
+//! eligible standalone snapshot-free qcow2 mappings before zstd, so
 //! unreferenced and discarded clusters leave the stored archive. When the
 //! compacted file is physically smaller, the save replaces the image at
-//! `path` before gzip to lower the peak temporary disk use. Otherwise it
+//! `path` before zstd to lower the peak temporary disk use. Otherwise it
 //! removes the compacted file and compresses `path` unchanged. Images
 //! with backing files, snapshots, encryption, or other unsupported
 //! metadata are compressed unchanged. The virtual disk size does not
@@ -55,7 +56,8 @@ impl NamedArchive {
 
     /// Fetch and decompress the disk into `path`.
     ///
-    /// The archive tempdir sits in the parent directory of `path`.
+    /// The function accepts zstd archives and legacy gzip archives. The
+    /// archive tempdir sits in the parent directory of `path`.
     /// The tempdir shares the filesystem of the target copy.
     ///
     /// Returns the virtual disk size, or `None` when the object is absent.
@@ -78,7 +80,7 @@ impl NamedArchive {
                 "creating the archive tempdir",
             )
         })?;
-        let archive = temporary.path().join("disk.qcow2.gz");
+        let archive = temporary.path().join("disk.qcow2.zst");
         let file = tokio::fs::File::create(&archive)
             .await
             .map_err(|error| write_error(error, &archive, "creating the volume archive"))?;
@@ -111,11 +113,11 @@ impl NamedArchive {
     /// Images with a backing file, snapshots, encryption, or other
     /// unsupported metadata are compressed unchanged. When the compacted
     /// file is physically smaller than `path`, the function replaces
-    /// `path` with the compacted file in one rename before gzip. This
+    /// `path` with the compacted file in one rename before zstd. This
     /// lowers the peak temporary disk use during compression. Otherwise
     /// the function removes the compacted file and compresses `path`
     /// unchanged. The physical size comparison is a heuristic. It does not
-    /// predict the gzip size. The function returns the stored, compressed
+    /// predict the zstd size. The function returns the stored, compressed
     /// size in bytes and the digest of the qcow2 input that it compressed.
     /// If a failure occurs after the replacement, `path` stays a valid
     /// compacted qcow2 image.
@@ -133,16 +135,16 @@ impl NamedArchive {
     /// Compact and compress `path`, store it under the key, and report the save.
     ///
     /// The function reports the started event after compaction and before
-    /// gzip. It reports started, progress, and finished events with the
+    /// zstd. It reports started, progress, and finished events with the
     /// plain volume name `label` to `progress`. The started and finished
     /// events use the size of the actual qcow2 input that the function
     /// compressed after compaction or fallback. The function compacts
     /// eligible standalone snapshot-free qcow2 mappings. When the
     /// compacted file is physically smaller, the function replaces `path`
-    /// with the compacted file in one rename before gzip. This lowers the
+    /// with the compacted file in one rename before zstd. This lowers the
     /// peak temporary disk use during compression. Otherwise the function
     /// removes the compacted file and compresses `path` unchanged. The
-    /// physical comparison is a heuristic and does not predict the gzip
+    /// physical comparison is a heuristic and does not predict the zstd
     /// size. The function returns the stored, compressed size in bytes and
     /// the digest of the qcow2 input that it compressed. If a failure
     /// occurs after the replacement, `path` stays a valid compacted qcow2
@@ -172,13 +174,13 @@ impl NamedArchive {
     /// publishes no stored object and leaves no temporary file. The
     /// function compacts eligible standalone snapshot-free qcow2 mappings.
     /// When the compacted file is physically smaller, the function
-    /// replaces `path` with the compacted file in one rename before gzip.
+    /// replaces `path` with the compacted file in one rename before zstd.
     /// This lowers the peak temporary disk use during compression. When
     /// the compacted file is not smaller, the function removes it and
     /// compresses `path` unchanged. A cancellation before the replacement
     /// leaves `path` unchanged. A cancellation after the replacement
     /// leaves a valid compacted qcow2 image at `path`. The physical
-    /// comparison is a heuristic and does not predict the gzip size. The
+    /// comparison is a heuristic and does not predict the zstd size. The
     /// function returns the stored, compressed size in bytes and the
     /// digest of the qcow2 input that it compressed.
     ///
@@ -203,7 +205,7 @@ impl NamedArchive {
 
     /// Compact `path`, compress the qcow2 input, and store the archive.
     ///
-    /// A smaller compacted file replaces `path` before gzip. The function
+    /// A smaller compacted file replaces `path` before zstd. The function
     /// checks `cancelled` before that replacement. Otherwise the function
     /// removes the compacted file and uses `path`. Report only when
     /// `progress` holds a sink and a label. Stop only when `cancelled`
@@ -250,7 +252,7 @@ impl NamedArchive {
                 let compacted_bytes = std::fs::metadata(image.path())?.len();
                 let original_bytes = std::fs::metadata(path)?.len();
                 // A physical size comparison is a heuristic. It does not
-                // predict the gzip size.
+                // predict the zstd size.
                 if compacted_bytes < original_bytes {
                     check_cancelled(cancelled.as_deref())?;
                     replace_working_image(path, image.path())?;
@@ -270,7 +272,7 @@ impl NamedArchive {
             });
         }
 
-        let archive = temporary.path().join("disk.qcow2.gz");
+        let archive = temporary.path().join("disk.qcow2.zst");
         let source = path.to_owned();
         let target = archive.clone();
         let thread_cancelled = cancelled.clone();

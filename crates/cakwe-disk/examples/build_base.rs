@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
     let disk = builder.build(image.store().clone()).await?;
 
     println!(
-        "stored {} (qcow2 {} bytes virtual, gzip {} bytes)",
+        "stored {} (qcow2 {} bytes virtual, zstd {} bytes)",
         disk.digest(),
         disk.size(),
         disk.stored_size()

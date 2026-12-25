@@ -1947,7 +1947,7 @@ mod error_tests {
                 directories: 2,
             },
             SnapshotError::OutOfSpace {
-                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                path: PathBuf::from("/cache/volumes/disk.qcow2.zst"),
                 operation: "compressing the volume archive",
                 source: std::io::Error::from(std::io::ErrorKind::StorageFull),
             },
@@ -2006,18 +2006,18 @@ mod error_tests {
         // test in the builder module holds the same literal.
         assert_eq!(
             SnapshotError::OutOfSpace {
-                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                path: PathBuf::from("/cache/volumes/disk.qcow2.zst"),
                 operation: "compressing the volume archive",
                 source: std::io::Error::from(std::io::ErrorKind::StorageFull),
             }
             .to_string(),
-            "the disk write to `/cache/volumes/disk.qcow2.gz` failed while \
+            "the disk write to `/cache/volumes/disk.qcow2.zst` failed while \
              compressing the volume archive: no storage space. \
-             Free space at `/cache/volumes/disk.qcow2.gz`."
+             Free space at `/cache/volumes/disk.qcow2.zst`."
         );
         assert_eq!(
             SnapshotError::OutOfSpace {
-                path: PathBuf::from("/cache/volumes/disk.qcow2.gz"),
+                path: PathBuf::from("/cache/volumes/disk.qcow2.zst"),
                 operation: "compressing the volume archive",
                 source: std::io::Error::from(std::io::ErrorKind::StorageFull),
             }

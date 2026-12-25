@@ -466,25 +466,25 @@ pub enum ProgressEvent {
         stored_bytes: u64,
     },
 
-    /// The gzip compression of one volume starts.
+    /// The zstd compression of one volume starts.
     ///
     /// The caller reports this event after any qcow2 compaction. `label`
     /// is the plain volume name. `total_bytes` is the size in bytes of the
-    /// qcow2 input passed to gzip.
+    /// qcow2 input passed to zstd.
     VolumeSaveStarted {
         /// The plain volume name.
         label: String,
-        /// The qcow2 input size in bytes passed to gzip after compaction.
+        /// The qcow2 input size in bytes passed to zstd after compaction.
         total_bytes: u64,
     },
 
-    /// The gzip compression of one volume made progress.
+    /// The zstd compression of one volume made progress.
     VolumeSaveProgress {
         /// The plain volume name.
         label: String,
-        /// The gzip input bytes consumed so far.
+        /// The zstd input bytes consumed so far.
         done_bytes: u64,
-        /// The qcow2 input size in bytes passed to gzip after compaction.
+        /// The qcow2 input size in bytes passed to zstd after compaction.
         total_bytes: u64,
     },
 
@@ -492,9 +492,9 @@ pub enum ProgressEvent {
     VolumeSaveFinished {
         /// The plain volume name.
         label: String,
-        /// The gzip input bytes consumed.
+        /// The zstd input bytes consumed.
         done_bytes: u64,
-        /// The qcow2 input size in bytes passed to gzip after compaction.
+        /// The qcow2 input size in bytes passed to zstd after compaction.
         total_bytes: u64,
         /// The stored artifact size in bytes.
         stored_bytes: u64,

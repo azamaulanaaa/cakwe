@@ -3034,8 +3034,8 @@ mod tests {
         let key = DiskCache::new(manager.store.clone(), name.as_str())
             .key()
             .to_owned();
-        let garbage = root.path().join("garbage.gz");
-        std::fs::write(&garbage, b"not gzip data")?;
+        let garbage = root.path().join("garbage.zst");
+        std::fs::write(&garbage, b"not zstd data")?;
         let file = tokio::fs::File::open(&garbage).await?;
         manager.store.put_named(&key, file).await?;
 
@@ -3074,7 +3074,7 @@ mod tests {
                 StoreSource::Directory(root.path().join("objects")),
                 root.path().join("cache"),
             )?;
-        let name: VolumeName = "gzip-cache".parse()?;
+        let name: VolumeName = "zstd-cache".parse()?;
         manager
             .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
             .await?;
@@ -3098,7 +3098,7 @@ mod tests {
 
         let stable = volume::stable_path(manager.cache_dir(), &name);
         std::fs::write(&stable, b"not a qcow2 image")?;
-        // A valid gzip object over invalid qcow2 content. The
+        // A valid zstd object over invalid qcow2 content. The
         // decompress step succeeds. The qcow2 read must fail.
         let garbage = root.path().join("garbage.bin");
         std::fs::write(&garbage, b"not a qcow2 image")?;

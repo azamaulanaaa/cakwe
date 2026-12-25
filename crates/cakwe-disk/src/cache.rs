@@ -151,9 +151,9 @@ impl DiskCache {
 
     /// Materialize the cache as a local qcow2 at `path`.
     ///
-    /// When the named image is present, the function restores it. When it is
-    /// absent, the function builds an empty ext4 image, makes it qcow2, and
-    /// stores it under the name.
+    /// When the named image is present, the function restores it. Legacy gzip
+    /// archives still load. When it is absent, the function builds an empty
+    /// ext4 image, makes it qcow2, and stores it under the name.
     /// # Errors
     ///
     /// Returns [`crate::SizeError::InvalidSize`] when the size is not a multiple of one block group.
@@ -191,16 +191,16 @@ impl DiskCache {
     /// Compact and compress the qcow2 image at `path` and store it under the name.
     ///
     /// The function compacts eligible standalone snapshot-free qcow2
-    /// mappings before gzip, so unreferenced and discarded clusters leave
+    /// mappings before zstd, so unreferenced and discarded clusters leave
     /// the stored archive. The virtual disk size does not change. Images
     /// with a backing file, snapshots, encryption, or other unsupported
     /// metadata are compressed unchanged. The function replaces the stored
     /// image. When the compacted file is physically smaller than `path`,
     /// the function replaces `path` with the compacted file in one rename
-    /// before gzip. This lowers the peak temporary disk use during
+    /// before zstd. This lowers the peak temporary disk use during
     /// compression. When the compacted file is not smaller, the function
     /// removes it and compresses `path` unchanged. The physical comparison
-    /// is a heuristic. It does not predict the gzip size. The function
+    /// is a heuristic. It does not predict the zstd size. The function
     /// returns the stored size in bytes and the digest of the qcow2 input
     /// that it compressed. If a failure occurs after the replacement,
     /// `path` stays a valid compacted qcow2 image. Call it after the guest
@@ -227,16 +227,16 @@ impl DiskCache {
     /// the final check can still publish the object. A cancelled call
     /// publishes no stored object and leaves no temporary file. The
     /// function compacts eligible standalone snapshot-free qcow2 mappings
-    /// before gzip. Images with a backing file, snapshots, encryption, or
+    /// before zstd. Images with a backing file, snapshots, encryption, or
     /// other unsupported metadata are compressed unchanged. When the
     /// compacted file is physically smaller than `path`, the function
-    /// replaces `path` with the compacted file in one rename before gzip.
+    /// replaces `path` with the compacted file in one rename before zstd.
     /// This lowers the peak temporary disk use during compression. When
     /// the compacted file is not smaller, the function removes it and
     /// compresses `path` unchanged. A cancellation before the replacement
     /// leaves `path` unchanged. A cancellation after the replacement
     /// leaves a valid compacted qcow2 image at `path`. The physical
-    /// comparison is a heuristic. It does not predict the gzip size. The
+    /// comparison is a heuristic. It does not predict the zstd size. The
     /// function returns the stored size in bytes and the digest of the
     /// qcow2 input that it compressed. Call it after the guest has
     /// unmounted the disk and the VM no longer uses it, so the image is

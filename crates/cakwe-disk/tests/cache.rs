@@ -16,9 +16,13 @@ use imago::file::File as ImagoFile;
 use imago::qcow2::Qcow2;
 use imago::{DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder};
 use object_store::memory::InMemory;
+use zstd::stream::write::Encoder as ZstdEncoder;
 
 /// The size of one data chunk in bytes.
 const MIB: u64 = 1024 * 1024;
+
+/// The zstd level used by production disk archive compression.
+const ZSTD_LEVEL: i32 = 3;
 
 /// Check that the file starts with a qcow2 header.
 fn assert_qcow2(path: &std::path::Path) -> Result<()> {
@@ -137,9 +141,9 @@ fn read_qcow2(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Return the gzip size of `data`.
-fn gzip_length(data: &[u8]) -> Result<u64> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+/// Return the zstd size of `data`.
+fn zstd_length(data: &[u8]) -> Result<u64> {
+    let mut encoder = ZstdEncoder::new(Vec::new(), ZSTD_LEVEL)?;
     encoder.write_all(data)?;
     let compressed = encoder.finish()?;
     Ok(compressed.len() as u64)
@@ -235,6 +239,35 @@ async fn creates_loads_and_deletes() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn materialize_loads_a_legacy_gzip_archive() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("legacy-source.qcow2");
+    create_empty_qcow2(&source, None, None)?;
+    let bytes = std::fs::read(&source)?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&bytes)?;
+    let archive = encoder.finish()?;
+
+    let cache = DiskCache::new(store.clone(), "legacy:gzip");
+    store.put_named(cache.key(), archive.as_slice()).await?;
+
+    let target = workdir.path().join("loaded.qcow2");
+    let loaded = cache.materialize(&target).await?;
+    assert!(
+        loaded.loaded(),
+        "the legacy gzip object must load from the store"
+    );
+    assert_eq!(loaded.size(), MIN_IMAGE_SIZE);
+    assert_eq!(
+        std::fs::read(&target)?,
+        bytes,
+        "the legacy gzip object must round-trip"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn defaults_to_the_minimum_size() -> Result<()> {
     let store = Store::new(InMemory::new());
     let workdir = tempfile::tempdir()?;
@@ -269,7 +302,7 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
     let first_chunk = create_sparse_source(&source)?;
     let original_bytes = std::fs::read(&source)?;
     let original_length = original_bytes.len() as u64;
-    let original_gzip = gzip_length(&original_bytes)?;
+    let original_zstd = zstd_length(&original_bytes)?;
 
     let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
     let recorded = seen.clone();
@@ -294,8 +327,8 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
     let cache = DiskCache::new(store.clone(), "compact:test").progress(progress);
     let (stored, digest) = cache.save(&source).await?;
     assert!(
-        stored < original_gzip,
-        "the compacted archive ({stored} bytes) must be smaller than the gzip of the uncompacted source ({original_gzip} bytes)"
+        stored < original_zstd,
+        "the compacted archive ({stored} bytes) must be smaller than the zstd of the uncompacted source ({original_zstd} bytes)"
     );
     assert!(
         replaced_before_start.load(Ordering::SeqCst),
@@ -376,7 +409,7 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
                 started = true;
                 assert_eq!(
                     *total_bytes, expected_total,
-                    "the started event must use the gzip input size"
+                    "the started event must use the zstd input size"
                 );
             }
             ProgressEvent::VolumeSaveProgress {
@@ -387,7 +420,7 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
                 saw_progress = true;
                 assert_eq!(
                     *total_bytes, expected_total,
-                    "each progress event must use the gzip input size"
+                    "each progress event must use the zstd input size"
                 );
                 assert!(
                     *done_bytes <= *total_bytes,
@@ -403,11 +436,11 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
                 finished = true;
                 assert_eq!(
                     *done_bytes, expected_total,
-                    "the finished event must consume the gzip input"
+                    "the finished event must consume the zstd input"
                 );
                 assert_eq!(
                     *total_bytes, expected_total,
-                    "the finished event must use the gzip input size"
+                    "the finished event must use the zstd input size"
                 );
                 assert_eq!(
                     *stored_bytes, stored,

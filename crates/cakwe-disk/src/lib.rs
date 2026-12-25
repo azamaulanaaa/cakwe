@@ -21,7 +21,8 @@
 //! - *ext4* is the Linux filesystem inside the disk image.
 //! - *qcow2* is the copy-on-write disk image format that the guest boots.
 //! - A *layer* is one compressed tar archive from an OCI image.
-//! - A *disk artifact* is the gzip-compressed qcow2 image in the store.
+//! - A *disk artifact* is the zstd-compressed qcow2 image in the store.
+//!   Legacy gzip artifacts still load by content detection.
 //!
 //! # Example
 //!
@@ -70,10 +71,11 @@
 //! The cakwe attaches it to the guest as a block device, and the guest mounts
 //! it at the directory that it should cache, so only that subtree is stored on
 //! the disk. The image is never mounted on the host. A save compacts
-//! eligible standalone snapshot-free qcow2 mappings before gzip, so
+//! eligible standalone snapshot-free qcow2 mappings before zstd, so
 //! unreferenced and discarded clusters leave the stored archive. When the
 //! compacted file is smaller, the save replaces the local image before
-//! gzip to lower temporary disk use. Images with a backing file,
+//! zstd to lower temporary disk use. Legacy gzip archives still load by
+//! content detection. Images with a backing file,
 //! snapshots, encryption, or other unsupported metadata are compressed
 //! unchanged. The virtual disk size does not change. Use one disk per
 //! cache class (`target`, `cargo`, package stores) to keep independent
