@@ -640,13 +640,13 @@ impl Cakwe {
     /// runs. A cancelled sync keeps the local copy and the dirty
     /// marker for a later retry.
     ///
-    /// The function logs one warning with the volume names when a
-    /// sync still runs at the call. The function logs each failed
-    /// sync at error level. Each error log line holds the stable
-    /// code, the volume name, and the full message. The function
-    /// logs each cancelled sync at warning level. The function
-    /// returns an error for the first failed sync. A cancelled sync
-    /// is not a failure.
+    /// The function logs one info message with the volume names
+    /// when a sync still runs at the call. The function logs each
+    /// failed sync at error level. Each error log line holds the
+    /// stable code, the volume name, and the full message. The
+    /// function logs each cancelled sync at warning level. The
+    /// function returns an error for the first failed sync. A
+    /// cancelled sync is not a failure.
     /// # Errors
     ///
     /// Returns [`crate::Error`] with the first failed sync, when a
@@ -659,12 +659,13 @@ impl Cakwe {
     /// interrupt control.
     ///
     /// A standalone run calls the function after the run ends. The
-    /// wait has no deadline. The saves run to their end. The first
-    /// interrupt only warns. A second interrupt within the
-    /// confirmation window cancels each save that still runs. See
-    /// [`Cakwe::shutdown`] for the full
-    /// contract. This function replaces the grace period with the
-    /// interrupt stages.
+    /// function logs one info message with the volume names when a
+    /// sync still runs at the call. The wait has no deadline. The
+    /// saves run to their end. The first interrupt only warns. A
+    /// second interrupt within the confirmation window cancels
+    /// each save that still runs. See [`Cakwe::shutdown`] for the
+    /// full contract. This function replaces the grace period with
+    /// the interrupt stages.
     /// # Errors
     ///
     /// Returns [`crate::Error`] with the first failed sync, when a
@@ -680,9 +681,10 @@ impl Cakwe {
     /// Wait for the pending volume syncs, at most `grace` for the
     /// running ones.
     ///
-    /// The function warns when a sync still runs at the call. The
-    /// function cancels each sync that outruns `grace`. See
-    /// [`Cakwe::shutdown`] for the full contract.
+    /// The function logs one info message with the volume names
+    /// when a sync still runs at the call. The function cancels
+    /// each sync that outruns `grace`. See [`Cakwe::shutdown`] for
+    /// the full contract.
     /// # Errors
     ///
     /// Returns [`crate::Error`] with the first failed sync, when a
@@ -704,10 +706,14 @@ impl Cakwe {
                 .collect::<Vec<_>>()
                 .join(", ");
             if interrupts.is_some() {
-                tracing::warn!(volumes = %names, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish.");
+                tracing::info!(volumes = %names, "waiting for volume saves before exit");
             } else {
                 let grace_seconds = grace.as_secs();
-                tracing::warn!(volumes = %names, grace_seconds, "volume saves are still in progress at shutdown. The shutdown waits for the saves to finish. A save that runs longer than the grace period is cancelled.");
+                tracing::info!(
+                    volumes = %names,
+                    grace_seconds,
+                    "waiting for volume saves before exit. A save that runs longer than the grace period is cancelled."
+                );
             }
         }
         let outcomes = match interrupts {
