@@ -546,17 +546,17 @@ impl<'a> CompactProgress<'a> {
 ///
 /// The function opens `source` read-only with no backing image. It walks
 /// the qcow2 mapping metadata. It skips zero and unallocated ranges without
-/// a read. It copies nonzero chunks from raw mappings. It reads special
-/// and unknown mappings through the format layer. It stops at the end of
-/// the image. The target has the source virtual size and no backing image.
+/// a read. It copies every mapped raw, special, and unknown chunk. It reads
+/// raw mappings from storage and reads special and unknown mappings through
+/// the format layer. It stops at the end of the image. The target has the
+/// source virtual size and no backing image.
 ///
 /// When `progress` holds a sink and a label, the function reports
 /// [`ProgressEvent::VolumeCompactStarted`] after it accepts the source and
 /// reads the virtual size. The function advances the covered virtual offset
-/// after each raw chunk, whether it writes nonzero data or skips an all-zero
-/// chunk, and after each skipped zero or unallocated mapping. A skip can
-/// therefore advance progress quickly over a large range. The function
-/// reports [`ProgressEvent::VolumeCompactProgress`] through a
+/// after each read chunk and after each skipped zero or unallocated mapping.
+/// A skip can therefore advance progress quickly over a large range. The
+/// function reports [`ProgressEvent::VolumeCompactProgress`] through a
 /// [`ProgressThrottle`] with the default 16 MiB byte step and one second
 /// time step. A completed compaction always reports a final progress event
 /// at `total_bytes` when no earlier report covered it.
@@ -698,11 +698,9 @@ fn compact_open_source(
                     Err(CompactError::Source(error))
                 };
             }
-            if buffer[..length].iter().any(|byte| *byte != 0) {
-                target_driver
-                    .write(&buffer[..length], offset + done)
-                    .map_err(CompactError::Target)?;
-            }
+            target_driver
+                .write(&buffer[..length], offset + done)
+                .map_err(CompactError::Target)?;
             done += length as u64;
             reporter.advance(offset + done);
         }
@@ -841,7 +839,9 @@ mod compact_tests {
     use cakwe_progress::{Progress, ProgressEvent};
     use imago::file::File as ImagoFile;
     use imago::qcow2::Qcow2;
-    use imago::{DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder};
+    use imago::{
+        DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder, Mapping,
+    };
 
     use super::{CompactError, CompactOutcome, compact_with_cancel, convert, is_standalone_header};
     use crate::size::MIN_IMAGE_SIZE;
@@ -1028,6 +1028,18 @@ mod compact_tests {
         Ok(data)
     }
 
+    /// Return whether the qcow2 mapping at `offset` is a raw mapping.
+    fn is_raw_mapping(path: &Path, offset: u64, length: u64) -> Result<bool> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let storage = ImagoFile::try_from(file)?;
+        let driver = Qcow2::<ImagoFile>::builder(storage)
+            .backing(None)
+            .open(DenyImplicitOpenGate::default())?;
+        let image = FormatAccess::new(driver);
+        let (mapping, _) = image.get_mapping(offset, length)?;
+        Ok(matches!(mapping, Mapping::Raw { .. }))
+    }
+
     #[test]
     fn compaction_keeps_data_and_shrinks_freed_clusters() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -1077,6 +1089,46 @@ mod compact_tests {
         assert!(
             zero.iter().all(|byte| *byte == 0),
             "an unallocated range must read as zero"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_keeps_allocated_zero_data_as_a_raw_mapping() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source-zero-raw.qcow2");
+        create_empty_qcow2(&source, None)?;
+
+        let file = OpenOptions::new().read(true).write(true).open(&source)?;
+        let storage = ImagoFile::try_from(file)?;
+        let driver = Qcow2::<ImagoFile>::builder(storage)
+            .backing(None)
+            .write(true)
+            .open(DenyImplicitOpenGate::default())?;
+        let source_image = FormatAccess::new(driver);
+        let zeros = vec![0_u8; MIB as usize];
+        source_image.write(&zeros[..], 0)?;
+        source_image.flush()?;
+        drop(source_image);
+        assert!(
+            is_raw_mapping(&source, 0, MIB)?,
+            "the source fixture must have an allocated zero raw mapping"
+        );
+
+        let target = directory.path().join("compacted-zero-raw.qcow2");
+        let outcome = compact_with_cancel(&source, &target, None, None)?;
+        let CompactOutcome::Compacted(image) = outcome else {
+            return Err(std::io::Error::other("the compaction produced no image").into());
+        };
+
+        let data = read_qcow2(image.path(), 0, MIB as usize)?;
+        assert!(
+            data.iter().all(|byte| *byte == 0),
+            "the compacted zero chunk must read as zero"
+        );
+        assert!(
+            is_raw_mapping(image.path(), 0, MIB)?,
+            "the compacted zero chunk must stay an allocated raw mapping"
         );
         Ok(())
     }
