@@ -708,11 +708,10 @@ impl Cakwe {
             if interrupts.is_some() {
                 tracing::info!(volumes = %names, "waiting for volume saves before exit");
             } else {
-                let grace_seconds = grace.as_secs();
                 tracing::info!(
                     volumes = %names,
-                    grace_seconds,
-                    "waiting for volume saves before exit. A save that runs longer than the grace period is cancelled."
+                    grace_seconds = grace.as_secs(),
+                    "waiting for volume saves before exit, a save over the grace period is cancelled"
                 );
             }
         }
@@ -738,7 +737,10 @@ impl Cakwe {
                     }
                 }
                 SyncOutcome::Cancelled => {
-                    tracing::warn!(volume = %name, "the volume save was cancelled at shutdown. The local copy stays dirty for a later retry.");
+                    tracing::warn!(
+                        volume = %name,
+                        "volume save cancelled at shutdown, local copy stays dirty for retry"
+                    );
                 }
                 SyncOutcome::Synced => {}
             }

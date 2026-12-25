@@ -76,9 +76,10 @@ pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
 /// Return an error for a remote listen address with no token. Return an
 /// error for a listen address conflict with the client `--server` option.
 /// Return an error for two different server token values.
-/// The first interrupt only warns. The server continues. A second
-/// interrupt within the confirmation window cancels each running job
-/// and stops the transport. A terminate signal confirms at once.
+/// The first interrupt logs a warning and the server continues. A
+/// second interrupt within the confirmation window cancels each
+/// running job and stops the transport. A terminate signal confirms
+/// at once.
 /// After `server_started` is logged, the function emits one shutdown
 /// event for a transport failure. The event carries the failure text.
 /// The function returns exit code 1. The caller writes no second
@@ -119,7 +120,8 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         logging::emit_server_auth_disabled(&args.listen);
     }
     // The signal watcher owns the warn-first stages. The first
-    // interrupt only warns. The server continues. A second interrupt
+    // interrupt only warns. The server logs the warning with no live
+    // countdown. The server continues. A second interrupt
     // within the confirmation window cancels each running job and
     // stops the transport. Each signal also feeds the save wait after
     // the transport stops. A terminate signal counts as an interrupt
@@ -143,9 +145,10 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
             }
             match stage.on_signal(kind) {
                 InterruptAction::Warn => {
+                    let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
                     tracing::warn!(
-                        interrupt_window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs(),
-                        "an interrupt arrived. The server continues. Press Ctrl+C again within the window to stop the server now."
+                        interrupt_window_seconds = window_seconds,
+                        "interrupt received, press Ctrl+C again within {window_seconds}s to stop the server"
                     );
                 }
                 InterruptAction::Confirm => {
@@ -278,7 +281,11 @@ impl InterruptStage {
     }
 
     /// Map one signal kind at an explicit time to its action.
-    fn on_signal_at(&mut self, kind: ShutdownSignalKind, now: Instant) -> InterruptAction {
+    pub(crate) fn on_signal_at(
+        &mut self,
+        kind: ShutdownSignalKind,
+        now: Instant,
+    ) -> InterruptAction {
         match kind {
             ShutdownSignalKind::Interrupt => {
                 if self.confirmed {

@@ -574,9 +574,10 @@ fn note_interrupt(
         return InterruptEffect::Force;
     }
     *warned_at = Some(now);
+    let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
     tracing::warn!(
-        interrupt_window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs(),
-        "an interrupt arrived while volume saves run. The saves continue with no deadline. A second interrupt inside the window cancels the saves now."
+        interrupt_window_seconds = window_seconds,
+        "interrupt received, press Ctrl+C again within {window_seconds}s to cancel volume saves"
     );
     InterruptEffect::Extended
 }

@@ -23,6 +23,7 @@ mod wire;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
 use cakwe_core::{
@@ -33,6 +34,12 @@ use cakwe_core::{
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};
 use tracing::Instrument as _;
+
+/// The tick interval for the interrupt confirmation countdown.
+///
+/// Each tick reads the remaining time from the countdown deadline.
+/// A short interval clears the bar near the end of the window.
+const INTERRUPT_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
     if cakwe_vm::is_worker() {
@@ -570,6 +577,24 @@ pub(crate) fn ensure_job_payloads(
     Ok(())
 }
 
+/// Apply one shutdown signal to the volume-save countdown.
+///
+/// A warning interrupt starts or restarts the countdown. A confirming
+/// signal clears the countdown at once. The core still decides the
+/// volume-save cancellation from the forwarded signal.
+fn apply_shutdown_countdown(
+    renderer: &progress::TerminalProgress,
+    action: server::InterruptAction,
+) {
+    match action {
+        server::InterruptAction::Warn => renderer.start_interrupt_countdown(
+            progress::InterruptTarget::CancelVolumeSaves,
+            cakwe_core::INTERRUPT_CONFIRM_WINDOW,
+        ),
+        server::InterruptAction::Confirm => renderer.clear_interrupt_countdown(),
+    }
+}
+
 /// Run one job. Print guest output chunks during each step.
 ///
 /// Guest standard output and guest standard error go to standard
@@ -619,6 +644,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     job.resources.vcpus = convert::resolve_vcpus(job.resources.vcpus, manager.budget_vcpus())?;
     ensure_job_payloads(&job, &cli.cache_dir(), manager.network_enabled())?;
     let queued_renderer = renderer.clone();
+    let interrupt_renderer = renderer.clone();
     let printer = std::sync::Arc::new(std::sync::Mutex::new(
         output::StepPrinter::new(renderer).parent_span(span.clone()),
     ));
@@ -629,7 +655,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let queued_ticker_renderer = queued_renderer.clone();
     // The ticker redraws the queued line each second. The local run
     // has no event loop to poll. The finish call stops the ticker
-    // loop. The abort after the run also stops the ticker task.
+    // loop. The abort and await after the run join the ticker task.
     let queued_ticker = tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -638,10 +664,20 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             }
         }
     });
+    // The interrupt ticker updates the countdown bar from its deadline.
+    // It runs through the save wait and stops after shutdown.
+    let interrupt_ticker_renderer = interrupt_renderer.clone();
+    let interrupt_ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(INTERRUPT_TICK_INTERVAL).await;
+            interrupt_ticker_renderer.tick_interrupt_countdown();
+        }
+    });
     // The run phase handles interrupts in the select loop below.
-    // The first interrupt only warns. The confirming interrupt
-    // cancels the run through this token. The save wait after the
-    // run gets a fresh interrupt channel.
+    // The first interrupt only warns and starts the countdown.
+    // The confirming interrupt clears the countdown and cancels the
+    // run through this token. The save wait after the run gets a
+    // fresh interrupt channel and a fresh countdown stage.
     let cancel = CancelToken::new();
     let print_error: std::sync::Arc<std::sync::Mutex<Option<Error>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -753,29 +789,44 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             kind = server::wait_for_shutdown_signal() => {
                 match stage.on_signal(kind) {
                     server::InterruptAction::Warn => {
+                        let window_seconds =
+                            cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs();
                         tracing::warn!(
-                            interrupt_window_seconds =
-                                cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs(),
-                            "an interrupt arrived. The job continues. Press Ctrl+C again within the window to stop the job now."
+                            interrupt_window_seconds = window_seconds,
+                            "interrupt received, press Ctrl+C again within {window_seconds}s to stop the job"
+                        );
+                        interrupt_renderer.start_interrupt_countdown(
+                            progress::InterruptTarget::StopJob,
+                            cakwe_core::INTERRUPT_CONFIRM_WINDOW,
                         );
                     }
-                    server::InterruptAction::Confirm => cancel.cancel(),
+                    server::InterruptAction::Confirm => {
+                        interrupt_renderer.clear_interrupt_countdown();
+                        cancel.cancel();
+                    }
                 }
             }
         }
     };
     queued_ticker.abort();
+    let _ = queued_ticker.await;
     queued_renderer.finish_queued();
+    interrupt_renderer.clear_interrupt_countdown();
     // Join the background volume syncs before the process exits. A
     // failed job keeps its syncs. The run error keeps priority over
     // a sync error. The wait has no deadline. The first interrupt
-    // only warns. A second interrupt within the confirmation window
-    // cancels the saves. A terminate signal counts as an interrupt
-    // pair.
+    // only warns and starts the countdown. A second interrupt within
+    // the confirmation window clears the countdown and cancels the
+    // saves. A terminate signal clears the countdown and confirms at
+    // once.
     let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let shutdown_renderer = interrupt_renderer.clone();
     let signal_task = tokio::spawn(async move {
+        let mut stage = server::InterruptStage::new();
         loop {
-            match server::wait_for_shutdown_signal().await {
+            let kind = server::wait_for_shutdown_signal().await;
+            apply_shutdown_countdown(&shutdown_renderer, stage.on_signal(kind));
+            match kind {
                 server::ShutdownSignalKind::Interrupt => {
                     let _sent = interrupt_tx.send(());
                 }
@@ -789,6 +840,10 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     });
     let shutdown_result = manager.shutdown_with_interrupts(&mut interrupt_rx).await;
     signal_task.abort();
+    let _ = signal_task.await;
+    interrupt_ticker.abort();
+    let _ = interrupt_ticker.await;
+    interrupt_renderer.clear_interrupt_countdown();
     let outcome = match (outcome_result, shutdown_result) {
         (Ok(outcome), Ok(())) => outcome,
         (Err(error), _) => return Err(error.into()),
@@ -1026,10 +1081,10 @@ mod tests {
     use std::process::ExitCode;
 
     use super::{
-        ObjectSweep, bulk_summary, ensure_job_payloads, exit_code, format_exported_volume_line,
-        job_needs_network, job_needs_qemu, skipped_base_disk_in_use_line,
-        skipped_base_disk_missing_line, skipped_image_line, skipped_volume_held_line,
-        skipped_volume_missing_line, sweep_line,
+        ObjectSweep, apply_shutdown_countdown, bulk_summary, ensure_job_payloads, exit_code,
+        format_exported_volume_line, job_needs_network, job_needs_qemu,
+        skipped_base_disk_in_use_line, skipped_base_disk_missing_line, skipped_image_line,
+        skipped_volume_held_line, skipped_volume_missing_line, sweep_line,
     };
 
     #[test]
@@ -1280,5 +1335,113 @@ mod tests {
         assert_eq!(exit_code(124), ExitCode::from(124));
         assert_eq!(exit_code(256), ExitCode::FAILURE);
         assert_eq!(exit_code(-5), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn shutdown_countdown_follows_the_interrupt_window() {
+        use std::time::{Duration, Instant};
+
+        use crate::progress::{InterruptTarget, Mode, TerminalProgress};
+        use crate::server::{InterruptStage, ShutdownSignalKind};
+
+        let renderer = TerminalProgress::with_mode(Mode::Animated, false);
+        let start = Instant::now();
+
+        let mut stage = InterruptStage::new();
+        apply_shutdown_countdown(
+            &renderer,
+            stage.on_signal_at(ShutdownSignalKind::Interrupt, start),
+        );
+        assert!(
+            renderer.has_active_bars(),
+            "the first interrupt must start the countdown"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_target(),
+            Some(InterruptTarget::CancelVolumeSaves),
+            "the first interrupt must target the volume-save cancel"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_line().as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 5s to cancel volume saves"),
+            "the first interrupt must show the volume-save countdown"
+        );
+
+        apply_shutdown_countdown(
+            &renderer,
+            stage.on_signal_at(
+                ShutdownSignalKind::Interrupt,
+                start + Duration::from_millis(1),
+            ),
+        );
+        assert!(
+            !renderer.has_active_bars(),
+            "the second interrupt must clear the countdown"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_target(),
+            None,
+            "the second interrupt must clear the countdown target"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_line(),
+            None,
+            "the second interrupt must clear the countdown bar"
+        );
+
+        let mut stage = InterruptStage::new();
+        apply_shutdown_countdown(
+            &renderer,
+            stage.on_signal_at(ShutdownSignalKind::Interrupt, start),
+        );
+        assert!(
+            renderer.has_active_bars(),
+            "a warning interrupt must start the countdown"
+        );
+        renderer.clear_interrupt_countdown();
+        apply_shutdown_countdown(
+            &renderer,
+            stage.on_signal_at(
+                ShutdownSignalKind::Interrupt,
+                start + cakwe_core::INTERRUPT_CONFIRM_WINDOW,
+            ),
+        );
+        assert!(
+            renderer.has_active_bars(),
+            "an interrupt at the window limit must start a new countdown"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_target(),
+            Some(InterruptTarget::CancelVolumeSaves),
+            "the restarted countdown must keep the volume-save target"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_line().as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 5s to cancel volume saves"),
+            "the restarted countdown must show the volume-save countdown"
+        );
+
+        #[cfg(unix)]
+        {
+            let mut stage = InterruptStage::new();
+            apply_shutdown_countdown(
+                &renderer,
+                stage.on_signal_at(ShutdownSignalKind::Terminate, start),
+            );
+            assert!(
+                !renderer.has_active_bars(),
+                "a terminate signal must clear the countdown"
+            );
+            assert_eq!(
+                renderer.interrupt_countdown_target(),
+                None,
+                "a terminate signal must clear the countdown target"
+            );
+            assert_eq!(
+                renderer.interrupt_countdown_line(),
+                None,
+                "a terminate signal must clear the countdown bar"
+            );
+        }
     }
 }

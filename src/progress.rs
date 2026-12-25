@@ -18,6 +18,8 @@
 //! the bar width. Plain lines keep the cakwe form.
 //! With an active bar, a force line suspends the bars around the write.
 //! A force line writes straight to standard error with no active bar.
+//! An interrupt confirmation countdown shows one transient bar in
+//! animated mode and writes no countdown line in plain mode.
 //!
 //! The lines use ASCII only. The sink must not panic.
 //! A write error drops the line and does not stop the work.
@@ -73,6 +75,8 @@ enum BarKey {
     VolumeSave(String),
     /// The bar for one queued admission wait.
     Queued,
+    /// The bar for one interrupt confirmation countdown.
+    Interrupt,
 }
 
 /// The mutable state for one renderer.
@@ -88,6 +92,8 @@ struct State {
     queued: Option<QueuedState>,
     /// The queued display finished flag for this run.
     queued_done: bool,
+    /// The active interrupt confirmation countdown.
+    interrupt: Option<InterruptCountdown>,
 }
 
 /// The percent step of one plain progress decile.
@@ -119,6 +125,63 @@ struct QueuedState {
     position: Option<u32>,
     /// The time of the last plain line. The value is `None` before the first line.
     last_plain: Option<Instant>,
+}
+
+/// The action that a confirming interrupt cancels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterruptTarget {
+    /// Stop the running job.
+    StopJob,
+    /// Cancel the volume saves that still run.
+    CancelVolumeSaves,
+}
+
+impl InterruptTarget {
+    /// Return the action phrase for one countdown line.
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::StopJob => "stop job",
+            Self::CancelVolumeSaves => "cancel volume saves",
+        }
+    }
+}
+
+/// The state of one interrupt confirmation countdown.
+#[derive(Debug)]
+struct InterruptCountdown {
+    /// The deadline of the confirmation window.
+    deadline: Instant,
+    /// The action that a confirming interrupt cancels.
+    target: InterruptTarget,
+}
+
+impl InterruptCountdown {
+    /// Create one countdown from a window length and a start time.
+    fn new(target: InterruptTarget, window: Duration, now: Instant) -> Self {
+        Self {
+            deadline: now + window,
+            target,
+        }
+    }
+
+    /// Return the time left before the deadline at `now`.
+    fn remaining(&self, now: Instant) -> Duration {
+        self.deadline.saturating_duration_since(now)
+    }
+
+    /// Return the whole seconds left for display at `now`.
+    ///
+    /// The value rounds up so the first second keeps the full window
+    /// count. The value is zero at the deadline.
+    fn remaining_seconds(&self, now: Instant) -> u64 {
+        let remaining = self.remaining(now);
+        let seconds = remaining.as_secs();
+        if remaining.subsec_nanos() == 0 {
+            seconds
+        } else {
+            seconds.saturating_add(1)
+        }
+    }
 }
 
 /// The state of the reentrant terminal lock.
@@ -880,6 +943,17 @@ pub(crate) fn format_queued_final_line(reason: &str, elapsed: Duration) -> Strin
     )
 }
 
+/// Format one interrupt confirmation countdown line.
+///
+/// The line starts with the `[cakwe]` prefix.
+/// `remaining_seconds` is the whole seconds left before the deadline.
+pub(crate) fn format_interrupt_line(target: InterruptTarget, remaining_seconds: u64) -> String {
+    format!(
+        "[cakwe] interrupt: press Ctrl+C again within {remaining_seconds}s to {}",
+        target.phrase()
+    )
+}
+
 /// A progress renderer for standard error.
 ///
 /// Every terminal write takes the terminal lock first. Code that
@@ -1061,6 +1135,112 @@ impl TerminalProgress {
         self.write_line_held(&line, &state);
     }
 
+    /// Start or restart one interrupt confirmation countdown.
+    ///
+    /// Animated mode shows one transient status bar. Plain mode keeps
+    /// the warning line only and writes no countdown line.
+    pub(crate) fn start_interrupt_countdown(&self, target: InterruptTarget, window: Duration) {
+        self.start_interrupt_countdown_at(target, window, Instant::now());
+    }
+
+    /// Start or restart one interrupt countdown at an explicit time.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
+    )]
+    fn start_interrupt_countdown_at(
+        &self,
+        target: InterruptTarget,
+        window: Duration,
+        now: Instant,
+    ) {
+        let _terminal = self.terminal_lock.lock();
+        let mut state = self.state.lock().expect("progress state lock poisoned");
+        state.interrupt = Some(InterruptCountdown::new(target, window, now));
+        self.render_interrupt(&mut state, now);
+    }
+
+    /// Render the interrupt countdown for one tick.
+    ///
+    /// The remaining time comes from the countdown deadline. An expired
+    /// countdown clears its bar and state. Plain mode writes no line.
+    pub(crate) fn tick_interrupt_countdown(&self) {
+        self.tick_interrupt_countdown_at(Instant::now());
+    }
+
+    /// Render or clear the interrupt countdown at an explicit time.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
+    )]
+    fn tick_interrupt_countdown_at(&self, now: Instant) {
+        let _terminal = self.terminal_lock.lock();
+        let mut state = self.state.lock().expect("progress state lock poisoned");
+        self.render_interrupt(&mut state, now);
+    }
+
+    /// Clear the active interrupt countdown at once.
+    ///
+    /// The call clears the transient interrupt bar when one exists.
+    /// Plain mode writes no line and clears no terminal cells.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
+    )]
+    pub(crate) fn clear_interrupt_countdown(&self) {
+        let _terminal = self.terminal_lock.lock();
+        let mut state = self.state.lock().expect("progress state lock poisoned");
+        state.interrupt = None;
+        if self.mode == Mode::Animated
+            && let Some(bar) = state.bars.remove(&BarKey::Interrupt)
+        {
+            bar.finish_and_clear();
+        }
+    }
+
+    /// Render the active interrupt countdown. The caller holds both locks.
+    ///
+    /// Animated mode updates the transient bar in place. Plain mode
+    /// writes no line. An expired countdown clears the bar and state.
+    fn render_interrupt(&self, state: &mut State, now: Instant) {
+        let Some(countdown) = state.interrupt.as_ref() else {
+            return;
+        };
+        let target = countdown.target;
+        let remaining_seconds = countdown.remaining_seconds(now);
+        if remaining_seconds == 0 {
+            state.interrupt = None;
+            if self.mode == Mode::Animated
+                && let Some(bar) = state.bars.remove(&BarKey::Interrupt)
+            {
+                bar.finish_and_clear();
+            }
+            return;
+        }
+        if self.mode == Mode::Animated {
+            let line = format_interrupt_line(target, remaining_seconds);
+            self.upsert_interrupt_bar(state, &line);
+        }
+    }
+
+    /// Create the interrupt bar or update the interrupt bar in place.
+    fn upsert_interrupt_bar(&self, state: &mut State, line: &str) {
+        if let Some(bar) = state.bars.get(&BarKey::Interrupt) {
+            bar.set_style(message_bar_style());
+            bar.set_length(0);
+            bar.set_position(0);
+            bar.set_message(line.to_owned());
+            return;
+        }
+        let Some(multi) = &self.multi else {
+            return;
+        };
+        let bar = multi.add(ProgressBar::new(0));
+        bar.set_style(message_bar_style());
+        bar.set_message(line.to_owned());
+        state.bars.insert(BarKey::Interrupt, bar);
+    }
+
     /// Render the active queued line. The caller holds both locks.
     ///
     /// Animated mode updates the queued bar in place.
@@ -1090,7 +1270,7 @@ impl TerminalProgress {
     /// Create the queued bar or update the queued bar in place.
     fn upsert_queued_bar(&self, state: &mut State, line: &str) {
         if let Some(bar) = state.bars.get(&BarKey::Queued) {
-            bar.set_style(queued_bar_style());
+            bar.set_style(message_bar_style());
             bar.set_length(0);
             bar.set_position(0);
             bar.set_message(line.to_owned());
@@ -1100,7 +1280,7 @@ impl TerminalProgress {
             return;
         };
         let bar = multi.add(ProgressBar::new(0));
-        bar.set_style(queued_bar_style());
+        bar.set_style(message_bar_style());
         bar.set_message(line.to_owned());
         state.bars.insert(BarKey::Queued, bar);
     }
@@ -1127,6 +1307,23 @@ impl TerminalProgress {
             .lock()
             .expect("captured lines lock poisoned")
             .clone()
+    }
+
+    /// Return the active interrupt countdown target in tests.
+    #[cfg(test)]
+    pub(crate) fn interrupt_countdown_target(&self) -> Option<InterruptTarget> {
+        let state = self.state.lock().ok()?;
+        state.interrupt.as_ref().map(|countdown| countdown.target)
+    }
+
+    /// Return the active interrupt countdown bar message in tests.
+    #[cfg(test)]
+    pub(crate) fn interrupt_countdown_line(&self) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        state
+            .bars
+            .get(&BarKey::Interrupt)
+            .map(|bar| bar.message().to_string())
     }
 
     /// Record one captured line in tests.
@@ -1193,6 +1390,7 @@ impl TerminalProgress {
     pub(crate) fn finish(&self) {
         let _terminal = self.terminal_lock.lock();
         let mut state = self.state.lock().expect("progress state lock poisoned");
+        state.interrupt = None;
         for (_key, bar) in state.bars.drain() {
             bar.finish_and_clear();
         }
@@ -1391,11 +1589,11 @@ impl Drop for TerminalProgress {
     }
 }
 
-/// Return the style for the queued bar.
+/// Return the style for one message-only bar.
 ///
-/// The template shows the message only. The queued line has no bar fill.
-/// The style uses ASCII characters only.
-fn queued_bar_style() -> ProgressStyle {
+/// The template shows the message only. The queued wait and interrupt
+/// countdown lines have no bar fill. The style uses ASCII characters only.
+fn message_bar_style() -> ProgressStyle {
     match ProgressStyle::with_template("{msg}") {
         Ok(style) => style,
         Err(_) => ProgressStyle::default_bar(),
@@ -2093,10 +2291,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        BarKey, LineRoute, Mode, State, UiProgress, display_reference, event_lines,
-        format_byte_values, format_queued_elapsed, format_queued_final_line, format_queued_line,
-        layer_count_noun, layer_line, line_route, percent, pinned_lines, progress_value,
-        pull_finished_status, repository, select_mode, short_digest, snapshot_progress_line,
+        BarKey, InterruptTarget, LineRoute, Mode, State, UiProgress, display_reference,
+        event_lines, format_byte_values, format_interrupt_line, format_queued_elapsed,
+        format_queued_final_line, format_queued_line, layer_count_noun, layer_line, line_route,
+        percent, pinned_lines, progress_value, pull_finished_status, repository, select_mode,
+        short_digest, snapshot_progress_line,
     };
 
     const LAYER: &str = "sha256:59e85b249bc5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2115,6 +2314,19 @@ mod tests {
         match renderer.state.lock() {
             Ok(state) => state.bars.len(),
             Err(_) => 0,
+        }
+    }
+
+    /// Return the current interrupt countdown bar message.
+    fn interrupt_line(renderer: &super::TerminalProgress) -> Option<String> {
+        bar(renderer, &BarKey::Interrupt).map(|bar| bar.message().to_string())
+    }
+
+    /// Return `true` when an interrupt countdown is active.
+    fn interrupt_active(renderer: &super::TerminalProgress) -> bool {
+        match renderer.state.lock() {
+            Ok(state) => state.interrupt.is_some(),
+            Err(_) => false,
         }
     }
 
@@ -2280,6 +2492,196 @@ mod tests {
         assert_eq!(
             renderer.captured_lines().last().map(String::as_str),
             Some("[cakwe] queued for 0s: waiting for resources")
+        );
+    }
+
+    #[test]
+    fn interrupt_line_format_names_action_and_seconds() {
+        assert_eq!(
+            format_interrupt_line(InterruptTarget::StopJob, 5),
+            "[cakwe] interrupt: press Ctrl+C again within 5s to stop job"
+        );
+        assert_eq!(
+            format_interrupt_line(InterruptTarget::CancelVolumeSaves, 5),
+            "[cakwe] interrupt: press Ctrl+C again within 5s to cancel volume saves"
+        );
+        assert_eq!(
+            format_interrupt_line(InterruptTarget::CancelVolumeSaves, 1),
+            "[cakwe] interrupt: press Ctrl+C again within 1s to cancel volume saves"
+        );
+    }
+
+    #[test]
+    fn interrupt_countdown_ticks_from_the_full_window_and_clears_at_expiry() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Animated, false);
+        let start = Instant::now();
+        let window = cakwe_core::INTERRUPT_CONFIRM_WINDOW;
+
+        renderer.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+
+        assert_eq!(
+            interrupt_line(&renderer).as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 5s to stop job"),
+            "the countdown must start at the full window"
+        );
+        assert!(interrupt_active(&renderer), "the countdown must be active");
+        assert_eq!(bar_count(&renderer), 1, "one interrupt bar must show");
+
+        renderer.tick_interrupt_countdown_at(start + Duration::from_millis(100));
+        assert_eq!(
+            interrupt_line(&renderer).as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 5s to stop job"),
+            "the remaining seconds must round up inside the first second"
+        );
+
+        for (second, label) in [(1_u64, "4s"), (2, "3s"), (3, "2s"), (4, "1s")] {
+            let expected =
+                format!("[cakwe] interrupt: press Ctrl+C again within {label} to stop job");
+            renderer.tick_interrupt_countdown_at(start + Duration::from_secs(second));
+            assert_eq!(
+                interrupt_line(&renderer).as_deref(),
+                Some(expected.as_str()),
+                "the countdown must show {label} at second {second}"
+            );
+        }
+
+        renderer.tick_interrupt_countdown_at(start + window);
+        assert_eq!(bar_count(&renderer), 0, "expiry must clear the bar");
+        assert!(!interrupt_active(&renderer), "expiry must clear the state");
+        assert!(
+            !renderer.has_active_bars(),
+            "expiry must leave no active bar"
+        );
+    }
+
+    #[test]
+    fn interrupt_countdown_clears_early() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Animated, false);
+        let start = Instant::now();
+        let window = cakwe_core::INTERRUPT_CONFIRM_WINDOW;
+        renderer.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+
+        renderer.clear_interrupt_countdown();
+
+        assert_eq!(bar_count(&renderer), 0, "clear must drop the bar");
+        assert!(!interrupt_active(&renderer), "clear must drop the state");
+        assert!(!renderer.has_active_bars(), "clear must leave no bar");
+        assert!(
+            renderer.captured_lines().is_empty(),
+            "an animated clear must print no line"
+        );
+    }
+
+    #[test]
+    fn interrupt_countdown_replaces_an_active_window() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Animated, false);
+        let start = Instant::now();
+        let window = cakwe_core::INTERRUPT_CONFIRM_WINDOW;
+        renderer.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+        assert_eq!(bar_count(&renderer), 1, "the first bar must show");
+        assert_eq!(
+            interrupt_line(&renderer).as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 5s to stop job")
+        );
+
+        let restart = start + Duration::from_secs(2);
+        renderer.start_interrupt_countdown_at(InterruptTarget::CancelVolumeSaves, window, restart);
+
+        assert_eq!(bar_count(&renderer), 1, "the restart must keep one bar");
+        assert_eq!(
+            renderer.interrupt_countdown_target(),
+            Some(InterruptTarget::CancelVolumeSaves),
+            "the restart must replace the target"
+        );
+        assert_eq!(
+            interrupt_line(&renderer).as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 5s to cancel volume saves"),
+            "the restart must replace the message and deadline"
+        );
+
+        renderer.tick_interrupt_countdown_at(start + window);
+        assert!(
+            interrupt_active(&renderer),
+            "the new deadline must replace the old deadline"
+        );
+        assert_eq!(
+            interrupt_line(&renderer).as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 2s to cancel volume saves")
+        );
+        assert_eq!(bar_count(&renderer), 1, "the restart must not add a bar");
+    }
+
+    #[test]
+    fn interrupt_countdown_starts_a_new_window_after_expiry() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Animated, false);
+        let start = Instant::now();
+        let window = cakwe_core::INTERRUPT_CONFIRM_WINDOW;
+        renderer.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+        renderer.tick_interrupt_countdown_at(start + window);
+        assert_eq!(bar_count(&renderer), 0, "the first window must expire");
+
+        let restart = start + window + Duration::from_secs(10);
+        renderer.start_interrupt_countdown_at(InterruptTarget::CancelVolumeSaves, window, restart);
+
+        assert!(interrupt_active(&renderer), "the new window must be active");
+        assert_eq!(bar_count(&renderer), 1, "the new bar must show");
+        assert_eq!(
+            interrupt_line(&renderer).as_deref(),
+            Some("[cakwe] interrupt: press Ctrl+C again within 5s to cancel volume saves"),
+            "the new window must start at the full window with its action"
+        );
+    }
+
+    #[test]
+    fn plain_interrupt_countdown_prints_no_lines() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Plain, false);
+        let start = Instant::now();
+        let window = cakwe_core::INTERRUPT_CONFIRM_WINDOW;
+
+        renderer.start_interrupt_countdown_at(InterruptTarget::CancelVolumeSaves, window, start);
+        renderer.tick_interrupt_countdown_at(start + Duration::from_secs(1));
+        renderer.tick_interrupt_countdown_at(start + Duration::from_secs(4));
+        renderer.clear_interrupt_countdown();
+        assert!(
+            renderer.captured_lines().is_empty(),
+            "plain mode must not print countdown lines"
+        );
+        assert!(
+            !interrupt_active(&renderer),
+            "plain clear must drop the state"
+        );
+        assert_eq!(bar_count(&renderer), 0, "plain mode must have no bar");
+
+        renderer.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+        renderer.tick_interrupt_countdown_at(start + window);
+        assert!(
+            renderer.captured_lines().is_empty(),
+            "plain expiry must not print countdown lines"
+        );
+        assert!(
+            !interrupt_active(&renderer),
+            "plain expiry must drop the state"
+        );
+    }
+
+    #[test]
+    fn finish_clears_the_interrupt_countdown() {
+        let renderer = super::TerminalProgress::with_mode(Mode::Animated, false);
+        let start = Instant::now();
+        let window = cakwe_core::INTERRUPT_CONFIRM_WINDOW;
+        renderer.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+
+        renderer.finish();
+
+        assert_eq!(
+            bar_count(&renderer),
+            0,
+            "finish must clear the interrupt bar"
+        );
+        assert!(!interrupt_active(&renderer), "finish must clear the state");
+        assert!(
+            !renderer.has_active_bars(),
+            "finish must leave no active bar"
         );
     }
 
