@@ -73,18 +73,21 @@
 //! it at the directory that it should cache, so only that subtree is stored on
 //! the disk. The image is never mounted on the host. A save compacts
 //! eligible standalone snapshot-free qcow2 mappings before zstd, so
-//! unreferenced and discarded clusters leave the stored archive. When the
-//! compacted file is smaller, the save replaces the local image before
-//! zstd to lower temporary disk use. The stored archive format is zstd only.
-//! Older gzip cache archives are invalid. [`DiskCache::materialize`] returns
-//! invalid data for them and leaves the target and store unchanged. The
-//! manager replaces a corrupt stored volume copy with a fresh empty volume.
-//! Images with a backing file,
-//! snapshots, encryption, or other unsupported metadata are compressed
-//! unchanged. The virtual disk size does not change. A save with progress
-//! reports volume compact progress during eligible compaction before
-//! volume save progress during zstd. A compaction that stops early reports
-//! compact finished with `completed` equal to `false`. Use one disk per
+//! unreferenced and discarded clusters leave the stored archive. The save
+//! skips compaction when the image has no zero mapping range to reclaim, so
+//! a dense image needs only one metadata walk. When the compacted file is
+//! smaller, the save replaces the local image before zstd to lower
+//! temporary disk use. The stored archive format is zstd only. Older gzip
+//! cache archives are invalid. [`DiskCache::materialize`] returns invalid
+//! data for them and leaves the target and store unchanged. The manager
+//! replaces a corrupt stored volume copy with a fresh empty volume.
+//! Images with a backing file, snapshots, encryption, or other unsupported
+//! metadata are compressed unchanged. The virtual disk size does not
+//! change. A save with progress reports volume compact progress during
+//! eligible compaction before volume save progress during zstd. A skipped
+//! or unsupported preflight reports no compact events. A compaction that
+//! stops early reports compact finished with `completed` equal to `false`.
+//! Use one disk per
 //! cache class (`target`, `cargo`, package stores) to keep independent
 //! sizes and lifetimes.
 //!

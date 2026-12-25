@@ -6,16 +6,18 @@
 //! corrupt store copy and replaces the volume with a fresh empty volume. This
 //! module owns the common operations. A save compacts
 //! eligible standalone snapshot-free qcow2 mappings before zstd, so
-//! unreferenced and discarded clusters leave the stored archive. When the
-//! compacted file is physically smaller, the save replaces the image at
-//! `path` before zstd to lower the peak temporary disk use. Otherwise it
-//! removes the compacted file and compresses `path` unchanged. Images
-//! with backing files, snapshots, encryption, or other unsupported
-//! metadata are compressed unchanged. The virtual disk size does not
-//! change. A save with progress reports volume compact events during
-//! eligible compaction before it reports volume save events for zstd.
-//! A compaction that stops early reports compact finished with
-//! `completed` equal to `false`. The wrapper in [`crate::cache`] adds the
+//! unreferenced and discarded clusters leave the stored archive. The save
+//! skips compaction when the source has no zero mapping range to reclaim, so
+//! a dense image needs only one metadata walk. When the compacted file is
+//! physically smaller, the save replaces the image at `path` before zstd to
+//! lower the peak temporary disk use. Otherwise it removes the compacted
+//! file and compresses `path` unchanged. Images with backing files,
+//! snapshots, encryption, or other unsupported metadata are compressed
+//! unchanged. The virtual disk size does not change. A save with progress
+//! reports volume compact events during eligible compaction before it reports
+//! volume save events for zstd. A skipped or unsupported preflight reports no
+//! compact events. A compaction that stops early reports compact finished
+//! with `completed` equal to `false`. The wrapper in [`crate::cache`] adds the
 //! creation path.
 
 use std::path::Path;
@@ -119,9 +121,10 @@ impl NamedArchive {
     ///
     /// The function compacts eligible standalone snapshot-free qcow2
     /// mappings into a temporary file in the parent directory of `path`.
-    /// Images with a backing file, snapshots, encryption, or other
-    /// unsupported metadata are compressed unchanged. When the compacted
-    /// file is physically smaller than `path`, the function replaces
+    /// The function skips compaction when the source has no zero mapping
+    /// range to reclaim. Images with a backing file, snapshots, encryption,
+    /// or other unsupported metadata are compressed unchanged. When the
+    /// compacted file is physically smaller than `path`, the function replaces
     /// `path` with the compacted file in one rename before zstd. This
     /// lowers the peak temporary disk use during compression. Otherwise
     /// the function removes the compacted file and compresses `path`
@@ -145,8 +148,8 @@ impl NamedArchive {
     ///
     /// The function reports volume compact started, progress, and finished
     /// events with the plain volume name `label` during eligible compaction.
-    /// An unsupported source that the function rejects before compaction
-    /// starts reports no compact events. An unsupported result during the
+    /// A source that the preflight skips or rejects before compaction starts
+    /// reports no compact events. An unsupported result during the
     /// compaction walk, a cancellation after compaction starts, or a
     /// compaction error reports compact finished with `completed` equal to
     /// `false`. A completed compaction reports compact finished with
@@ -157,7 +160,8 @@ impl NamedArchive {
     /// `label` to `progress`. The save started and finished events use the
     /// size of the actual qcow2 input that the function compressed after
     /// compaction or fallback. The function compacts
-    /// eligible standalone snapshot-free qcow2 mappings. When the
+    /// eligible standalone snapshot-free qcow2 mappings. It skips compaction
+    /// when the source has no zero mapping range to reclaim. When the
     /// compacted file is physically smaller, the function replaces `path`
     /// with the compacted file in one rename before zstd. This lowers the
     /// peak temporary disk use during compression. Otherwise the function
@@ -187,11 +191,13 @@ impl NamedArchive {
     ///
     /// The function reports volume compact progress during eligible
     /// compaction and volume save progress during zstd with the plain volume
-    /// name `label`. A cancellation before compaction starts reports no
-    /// compact events. A cancellation or error after compaction starts
-    /// reports compact finished at the current offset with `completed`
-    /// equal to `false`. An unsupported result during the compaction walk
-    /// also reports compact finished with `completed` equal to `false`. The
+    /// name `label`. A source that the preflight skips or rejects before
+    /// compaction starts reports no compact events. A cancellation during
+    /// preflight reports no compact events and returns without a target. A
+    /// cancellation or error after compaction starts reports compact finished
+    /// at the current offset with `completed` equal to `false`. An
+    /// unsupported result during the compaction walk also reports compact
+    /// finished with `completed` equal to `false`. The
     /// function returns
     /// [`crate::DiskError::Cancelled`] when the
     /// caller sets `cancelled` during compaction, before the replacement,
@@ -199,7 +205,8 @@ impl NamedArchive {
     /// the final check can still publish the object. A cancelled call
     /// publishes no stored object and leaves no temporary file. The
     /// function compacts eligible standalone snapshot-free qcow2 mappings.
-    /// When the compacted file is physically smaller, the function
+    /// It skips compaction when the source has no zero mapping range to
+    /// reclaim. When the compacted file is physically smaller, the function
     /// replaces `path` with the compacted file in one rename before zstd.
     /// This lowers the peak temporary disk use during compression. When
     /// the compacted file is not smaller, the function removes it and
@@ -233,9 +240,11 @@ impl NamedArchive {
     ///
     /// A smaller compacted file replaces `path` before zstd. The function
     /// checks `cancelled` before that replacement. Otherwise the function
-    /// removes the compacted file and uses `path`. Report compact and save
-    /// events only when `progress` holds a sink and a label. Stop only when
-    /// `cancelled` holds a flag.
+    /// removes the compacted file and uses `path`. A skipped or unsupported
+    /// compaction uses `path`. Report compact and save events only when
+    /// `progress` holds a sink and a label. A skipped or unsupported
+    /// preflight reports no compact events. Stop only when `cancelled` holds
+    /// a flag.
     async fn save_inner(
         &self,
         path: &Path,
@@ -297,7 +306,9 @@ impl NamedArchive {
                     original_bytes
                 }
             }
-            qcow2::CompactOutcome::Unsupported => std::fs::metadata(path)?.len(),
+            qcow2::CompactOutcome::Skipped | qcow2::CompactOutcome::Unsupported => {
+                std::fs::metadata(path)?.len()
+            }
         };
 
         if let Some((progress, label)) = progress {

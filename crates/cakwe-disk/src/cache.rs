@@ -121,11 +121,13 @@ impl DiskCache {
     /// The sink reports the disk conversion when the cache builds a new
     /// image. The sink reports volume compact progress during eligible
     /// compaction and volume save progress during zstd in [`Self::save`]
-    /// and [`Self::save_cancellable`]. A compaction that is cancelled,
-    /// fails, or becomes unsupported after it starts reports compact
-    /// finished with `completed` equal to `false`. A restore from the
-    /// store reports nothing. The default sink reports nothing. The last
-    /// call wins.
+    /// and [`Self::save_cancellable`]. The save skips compaction without
+    /// compact events when the image has no zero mapping range to reclaim. A
+    /// skipped or unsupported preflight reports no compact events. A
+    /// compaction that is cancelled, fails, or becomes unsupported after it
+    /// starts reports compact finished with `completed` equal to `false`. A
+    /// restore from the store reports nothing. The default sink reports
+    /// nothing. The last call wins.
     pub fn progress(mut self, progress: Progress) -> Self {
         self.progress = Some(progress);
         self
@@ -201,27 +203,27 @@ impl DiskCache {
     ///
     /// The function compacts eligible standalone snapshot-free qcow2
     /// mappings before zstd, so unreferenced and discarded clusters leave
-    /// the stored archive. The virtual disk size does not change. Images
-    /// with a backing file, snapshots, encryption, or other unsupported
-    /// metadata are compressed unchanged. The function replaces the stored
-    /// image. When the compacted file is physically smaller than `path`,
-    /// the function replaces `path` with the compacted file in one rename
-    /// before zstd. This lowers the peak temporary disk use during
+    /// the stored archive. The virtual disk size does not change. It skips
+    /// compaction when the image has no zero mapping range to reclaim.
+    /// Images with a backing file, snapshots, encryption, or other
+    /// unsupported metadata are compressed unchanged. The function replaces
+    /// the stored image. When the compacted file is physically smaller than
+    /// `path`, the function replaces `path` with the compacted file in one
+    /// rename before zstd. This lowers the peak temporary disk use during
     /// compression. When the compacted file is not smaller, the function
     /// removes it and compresses `path` unchanged. The physical comparison
     /// is a heuristic. It does not predict the zstd size. The function
     /// returns the stored size in bytes and the digest of the qcow2 input
     /// that it compressed. The function reports volume compact started,
     /// progress, and finished events during eligible compaction and volume
-    /// save progress during zstd to the configured progress sink. An
-    /// unsupported compaction that stops before it starts reports no compact
-    /// events. A compaction that is cancelled, fails, or becomes unsupported
-    /// after it starts reports compact finished with `completed` equal to
-    /// `false`. A compaction that completes reports compact finished with
-    /// `completed` equal to `true`. If a failure occurs after the
-    /// replacement, `path` stays a valid compacted qcow2 image. Call it
-    /// after the guest has unmounted the disk and the VM no longer uses it,
-    /// so the image is consistent.
+    /// save progress during zstd to the configured progress sink. A skipped
+    /// or unsupported preflight reports no compact events. A compaction that
+    /// is cancelled, fails, or becomes unsupported after it starts reports
+    /// compact finished with `completed` equal to `false`. A compaction that
+    /// completes reports compact finished with `completed` equal to `true`.
+    /// If a failure occurs after the replacement, `path` stays a valid
+    /// compacted qcow2 image. Call it after the guest has unmounted the disk
+    /// and the VM no longer uses it, so the image is consistent.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
@@ -243,8 +245,9 @@ impl DiskCache {
     /// the final check can still publish the object. A cancelled call
     /// publishes no stored object and leaves no temporary file. The
     /// function compacts eligible standalone snapshot-free qcow2 mappings
-    /// before zstd. Images with a backing file, snapshots, encryption, or
-    /// other unsupported metadata are compressed unchanged. When the
+    /// before zstd. It skips compaction when the image has no zero mapping
+    /// range to reclaim. Images with a backing file, snapshots, encryption,
+    /// or other unsupported metadata are compressed unchanged. When the
     /// compacted file is physically smaller than `path`, the function
     /// replaces `path` with the compacted file in one rename before zstd.
     /// This lowers the peak temporary disk use during compression. When
@@ -256,12 +259,13 @@ impl DiskCache {
     /// function returns the stored size in bytes and the digest of the
     /// qcow2 input that it compressed. The function reports volume compact
     /// started, progress, and finished events during eligible compaction and
-    /// volume save progress during zstd to the configured progress sink. An
-    /// unsupported compaction that stops before it starts reports no compact
-    /// events. A compaction that is cancelled, fails, or becomes unsupported
-    /// after it starts reports compact finished with `completed` equal to
-    /// `false`. A compaction that completes reports compact finished with
-    /// `completed` equal to `true`. Call it after the guest has
+    /// volume save progress during zstd to the configured progress sink. A
+    /// skipped or unsupported preflight reports no compact events. A
+    /// cancellation during preflight reports no compact events and leaves
+    /// `path` unchanged. A compaction that is cancelled, fails, or becomes
+    /// unsupported after it starts reports compact finished with `completed`
+    /// equal to `false`. A compaction that completes reports compact
+    /// finished with `completed` equal to `true`. Call it after the guest has
     /// unmounted the disk and the VM no longer uses it, so the image is
     /// consistent.
     /// # Errors
@@ -304,7 +308,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use cakwe_progress::{Progress, ProgressEvent};
-    use cakwe_store::Store;
+    use cakwe_store::{Digest, Store};
     use object_store::memory::InMemory;
 
     use super::DiskCache;
@@ -385,6 +389,77 @@ mod tests {
             "the operation must leave no temporary entry in {}: {leftovers:?}",
             directory.display()
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dense_cache_save_skips_compaction_without_compact_events() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let directory = tempfile::tempdir()?;
+        let raw = directory.path().join("dense.ext4");
+        let mut bytes = vec![0_u8; 4 * 1024 * 1024];
+        let mut state = 0x9e37_79b9_u32;
+        for byte in &mut bytes {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = ((state >> 24) as u8) | 1;
+        }
+        std::fs::write(&raw, &bytes)?;
+        let source = directory.path().join("dense.qcow2");
+        crate::qcow2::convert(&raw, &source)?;
+        let original = std::fs::read(&source)?;
+        let expected_digest = Digest::hash_bytes(&original);
+
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        let cache = DiskCache::new(store, "dense").progress(progress);
+
+        let (stored, digest) = cache.save(&source).await?;
+
+        assert!(stored > 0, "the save must store the archive");
+        assert_eq!(
+            digest, expected_digest,
+            "a skipped compaction must compress the unchanged qcow2 input"
+        );
+        assert_eq!(
+            std::fs::read(&source)?,
+            original,
+            "a skipped compaction must not change the local image"
+        );
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(DiskError::Io(std::io::Error::other(
+                    "the test lock must stay valid",
+                )));
+            }
+        };
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                ProgressEvent::VolumeCompactStarted { .. }
+                    | ProgressEvent::VolumeCompactProgress { .. }
+                    | ProgressEvent::VolumeCompactFinished { .. }
+            )),
+            "a dense save that skips compaction must report no compact events: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveStarted { .. })),
+            "a dense save must report the save start: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveFinished { .. })),
+            "a dense save must report the save finish: {events:?}"
+        );
+        assert_no_scratch_entries(directory.path())?;
         Ok(())
     }
 

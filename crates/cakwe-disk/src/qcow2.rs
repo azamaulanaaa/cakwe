@@ -87,6 +87,12 @@ pub(crate) enum CompactOutcome {
     /// The function wrote the compacted standalone qcow2 image to the target path.
     Compacted(QcowImage),
 
+    /// The source has no zero mapping range to reclaim.
+    ///
+    /// The source is a supported standalone qcow2 image. The function wrote
+    /// no target and reported no compact events.
+    Skipped,
+
     /// The source is not a standalone snapshot-free qcow2 image.
     /// The function wrote no target.
     Unsupported,
@@ -433,6 +439,74 @@ fn open_standalone_source(
     Ok(Some(FormatAccess::new(driver)))
 }
 
+/// The result of the compaction preflight metadata walk.
+#[derive(Debug)]
+enum CompactPreflight {
+    /// The source has a zero mapping range with positive length.
+    Reclaimable,
+
+    /// The source has no zero mapping range with positive length.
+    NoGain,
+
+    /// The source mapping metadata is unsupported.
+    Unsupported,
+
+    /// The caller cancelled the walk.
+    Cancelled,
+}
+
+/// Decide whether compaction can reclaim space from `source`.
+///
+/// The function walks only `get_mapping` metadata across `size`. It reads no
+/// image data. It stops at the first zero mapping range with positive length.
+/// A validation mapping error returns [`CompactPreflight::Unsupported`]. A
+/// zero-length mapping before the end of the image returns
+/// [`CompactError::Source`].
+///
+/// # Errors
+///
+/// Returns [`CompactError::Source`] when a mapping lookup fails outside a
+/// qcow2 validation failure or returns a zero-length mapping.
+fn check_compact_preflight(
+    source: &FormatAccess<ImagoFile>,
+    size: u64,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<CompactPreflight, CompactError> {
+    let mut offset = 0_u64;
+    while offset < size {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Ok(CompactPreflight::Cancelled);
+        }
+        let (mapping, mapping_length) = match source.get_mapping(offset, size - offset) {
+            Ok(result) => result,
+            Err(error) if is_source_validation_error(&error) => {
+                return Ok(CompactPreflight::Unsupported);
+            }
+            Err(error) => return Err(CompactError::Source(error)),
+        };
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Ok(CompactPreflight::Cancelled);
+        }
+        let mapping_length = mapping_length.min(size - offset);
+        if matches!(&mapping, Mapping::Eof { .. }) {
+            break;
+        }
+        if mapping_length == 0 {
+            return Err(CompactError::Source(std::io::Error::other(
+                "the qcow2 mapping has zero length before the end of the image",
+            )));
+        }
+        if matches!(&mapping, Mapping::Zero { .. }) {
+            return Ok(CompactPreflight::Reclaimable);
+        }
+        offset += mapping_length;
+    }
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Ok(CompactPreflight::Cancelled);
+    }
+    Ok(CompactPreflight::NoGain)
+}
+
 /// The progress reporter for one qcow2 compaction.
 struct CompactProgress<'a> {
     /// The optional sink and plain volume label.
@@ -539,6 +613,14 @@ impl<'a> CompactProgress<'a> {
 
 /// Write a standalone qcow2 copy of `source` to `target` with only mapped data.
 ///
+/// A compaction can shrink a standalone qcow2 image only when at least one
+/// zero mapping range has positive length. Before it reports progress or
+/// creates a target, the function walks the mapping metadata only and stops at
+/// the first such range. The walk reads no image data. A supported source with
+/// no zero mapping range returns [`CompactOutcome::Skipped`]. A mapping error
+/// for invalid qcow2 metadata returns [`CompactOutcome::Unsupported`]. Both
+/// results create no target and report no compact events.
+///
 /// The function accepts only standalone snapshot-free qcow2 images. An
 /// image with a backing file, internal snapshots, encryption, feature
 /// bits, an external data file, or unknown header metadata returns
@@ -546,20 +628,21 @@ impl<'a> CompactProgress<'a> {
 ///
 /// The function opens `source` read-only with no backing image. It walks
 /// the qcow2 mapping metadata. It skips zero and unallocated ranges without
-/// a read. It copies every mapped raw, special, and unknown chunk. It reads
-/// raw mappings from storage and reads special and unknown mappings through
-/// the format layer. It stops at the end of the image. The target has the
-/// source virtual size and no backing image.
+/// a read. It copies every nonzero mapped raw, special, and unknown chunk. It
+/// reads raw mappings from storage and reads special and unknown mappings
+/// through the format layer. It stops at the end of the image. The target has
+/// the source virtual size and no backing image.
 ///
 /// When `progress` holds a sink and a label, the function reports
-/// [`ProgressEvent::VolumeCompactStarted`] after it accepts the source and
-/// reads the virtual size. The function advances the covered virtual offset
-/// after each read chunk and after each skipped zero or unallocated mapping.
-/// A skip can therefore advance progress quickly over a large range. The
-/// function reports [`ProgressEvent::VolumeCompactProgress`] through a
-/// [`ProgressThrottle`] with the default 16 MiB byte step and one second
-/// time step. A completed compaction always reports a final progress event
-/// at `total_bytes` when no earlier report covered it.
+/// [`ProgressEvent::VolumeCompactStarted`] after the preflight accepts the
+/// source and after it reads the virtual size. The function advances the
+/// covered virtual offset after each read chunk and after each skipped zero or
+/// unallocated mapping. A skip can therefore advance progress quickly over a
+/// large range. The function reports
+/// [`ProgressEvent::VolumeCompactProgress`] through a [`ProgressThrottle`]
+/// with the default 16 MiB byte step and one second time step. A completed
+/// compaction always reports a final progress event at `total_bytes` when no
+/// earlier report covered it.
 ///
 /// `done_bytes` is the covered virtual offset. It includes skipped zero and
 /// unallocated ranges, stays monotonic, and is at most `total_bytes`. The
@@ -567,22 +650,25 @@ impl<'a> CompactProgress<'a> {
 /// completion with `done_bytes` equal to `total_bytes` and `completed`
 /// equal to `true`. It also reports finished on a cancellation or error
 /// after the start with the current `done_bytes` and `completed` equal to
-/// `false`. An unsupported source that the function rejects before the
-/// start reports no compact events. An unsupported result during the
-/// mapping walk reports finished at the covered offset with `completed`
-/// equal to `false`. The label is the plain volume name. A `None` progress
-/// reports no compact events.
+/// `false`. A source that the function rejects or skips before the start
+/// reports no compact events. An unsupported result during the mapping walk
+/// reports finished at the covered offset with `completed` equal to `false`.
+/// The label is the plain volume name. A `None` progress reports no compact
+/// events.
 ///
 /// The function checks `cancelled` before it opens the source, between
-/// chunks, and before the final flush. A flag set during flush or rename
-/// can still return [`CompactOutcome::Compacted`]. A cancelled call
-/// returns [`CompactOutcome::Cancelled`] and leaves no target file. A
-/// `None` flag never cancels.
+/// preflight mappings, before the compact start, between chunks, and before
+/// the final flush. A cancellation before the start returns
+/// [`CompactOutcome::Cancelled`] with no target and no compact events. A flag
+/// set during flush or rename can still return [`CompactOutcome::Compacted`].
+/// A cancelled call returns [`CompactOutcome::Cancelled`] and leaves no
+/// target file. A `None` flag never cancels.
 ///
 /// # Errors
 ///
 /// Returns [`CompactError::Source`] when a source read fails outside a
-/// qcow2 layout validation failure.
+/// qcow2 layout validation failure or a mapping lookup returns a zero-length
+/// mapping.
 /// Returns [`CompactError::Target`] when the target cannot be created,
 /// written, flushed, or renamed.
 pub(crate) fn compact_with_cancel(
@@ -598,6 +684,15 @@ pub(crate) fn compact_with_cancel(
         return Ok(CompactOutcome::Unsupported);
     };
     let size = source.size();
+    match check_compact_preflight(&source, size, cancelled)? {
+        CompactPreflight::Reclaimable => {}
+        CompactPreflight::NoGain => return Ok(CompactOutcome::Skipped),
+        CompactPreflight::Unsupported => return Ok(CompactOutcome::Unsupported),
+        CompactPreflight::Cancelled => return Ok(CompactOutcome::Cancelled),
+    }
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Ok(CompactOutcome::Cancelled);
+    }
     let mut reporter = CompactProgress::new(progress, size);
     reporter.start();
 
@@ -843,7 +938,10 @@ mod compact_tests {
         DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder, Mapping,
     };
 
-    use super::{CompactError, CompactOutcome, compact_with_cancel, convert, is_standalone_header};
+    use super::{
+        CompactError, CompactOutcome, CompactPreflight, check_compact_preflight,
+        compact_with_cancel, convert, is_standalone_header,
+    };
     use crate::size::MIN_IMAGE_SIZE;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -852,6 +950,7 @@ mod compact_tests {
     const DATA_CHUNKS: u64 = 8;
     const DISCARD_START_CHUNK: u64 = 2;
     const DISCARD_END_CHUNK: u64 = 6;
+    const DENSE_MIB: u64 = 4;
 
     /// Create one progress sink that collects every event.
     fn collect_progress() -> (Progress, Arc<Mutex<Vec<ProgressEvent>>>) {
@@ -937,6 +1036,66 @@ mod compact_tests {
         let source = directory.join("large-source.qcow2");
         convert(&raw, &source)?;
         Ok((raw, source))
+    }
+
+    /// Create a standalone qcow2 source with every virtual chunk mapped as raw data.
+    fn create_dense_source(directory: &Path) -> Result<(PathBuf, u64)> {
+        let size = DENSE_MIB * MIB;
+        let source = directory.join("dense-source.qcow2");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&source)?;
+        let storage = ImagoFile::try_from(file)?;
+        let driver = Qcow2::<ImagoFile>::create_builder(storage)
+            .size(size)
+            .create_open(DenyImplicitOpenGate::default(), |image| {
+                Ok(Qcow2::<ImagoFile>::builder(image).backing(None).write(true))
+            })?;
+        let image = FormatAccess::new(driver);
+        for chunk in 0..DENSE_MIB {
+            image.write(&chunk_pattern(chunk), chunk * MIB)?;
+        }
+        image.flush()?;
+        drop(image);
+        Ok((source, size))
+    }
+
+    /// Assert that `source` has only nonzero mappings across `size`.
+    fn assert_dense_source_has_no_zero_mappings(source: &Path, size: u64) -> Result<()> {
+        let file = OpenOptions::new().read(true).open(source)?;
+        let storage = ImagoFile::try_from(file)?;
+        let driver = Qcow2::<ImagoFile>::builder(storage)
+            .backing(None)
+            .open(DenyImplicitOpenGate::default())?;
+        let image = FormatAccess::new(driver);
+        let mut offset = 0_u64;
+        let mut mappings = 0_usize;
+        while offset < size {
+            let (mapping, mapping_length) = image.get_mapping(offset, size - offset)?;
+            let mapping_length = mapping_length.min(size - offset);
+            assert!(
+                !matches!(&mapping, Mapping::Zero { .. }),
+                "the dense fixture must have no zero mapping at offset {offset}: {mapping:?}"
+            );
+            assert!(
+                !matches!(&mapping, Mapping::Eof { .. }),
+                "the dense fixture must not end at offset {offset}"
+            );
+            assert!(
+                mapping_length > 0,
+                "the dense fixture mapping at offset {offset} must have positive length"
+            );
+            mappings += 1;
+            offset += mapping_length;
+        }
+        assert!(
+            mappings > 0,
+            "the dense fixture must contain at least one mapping"
+        );
+        Ok(())
     }
 
     /// Create an empty standalone qcow2 image, optionally with a backing header.
@@ -1129,6 +1288,94 @@ mod compact_tests {
         assert!(
             is_raw_mapping(image.path(), 0, MIB)?,
             "the compacted zero chunk must stay an allocated raw mapping"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_skips_dense_source_without_target_or_events() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (source, size) = create_dense_source(directory.path())?;
+        assert_eq!(
+            super::size(&source)?,
+            size,
+            "the dense fixture virtual size must match the requested size"
+        );
+        assert_dense_source_has_no_zero_mappings(&source, size)?;
+        let original = std::fs::read(&source)?;
+        let target = directory.path().join("dense-compacted.qcow2");
+        let (progress, seen) = collect_progress();
+
+        let outcome = compact_with_cancel(&source, &target, None, Some((&progress, "dense")))?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Skipped),
+            "a dense source with no zero mappings must skip compaction: {outcome:?}"
+        );
+        assert!(
+            !target.exists(),
+            "a skipped compaction must leave no target"
+        );
+        let events = recorded_events(&seen)?;
+        assert!(
+            events.is_empty(),
+            "a skipped compaction must report no compact events: {events:?}"
+        );
+        assert_eq!(
+            std::fs::read(&source)?,
+            original,
+            "a skipped compaction must not change the source"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(directory.path())?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".cakwe-compact-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a skipped compaction must leave no temporary file: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_cancellation_returns_before_target_or_events() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (source, size) = create_dense_source(directory.path())?;
+        let file = OpenOptions::new().read(true).open(&source)?;
+        let storage = ImagoFile::try_from(file)?;
+        let driver = Qcow2::<ImagoFile>::builder(storage)
+            .backing(None)
+            .open(DenyImplicitOpenGate::default())?;
+        let image = FormatAccess::new(driver);
+        let cancelled = AtomicBool::new(true);
+        let preflight = check_compact_preflight(&image, size, Some(&cancelled))?;
+        assert!(
+            matches!(preflight, CompactPreflight::Cancelled),
+            "a set cancel flag must stop the preflight walk: {preflight:?}"
+        );
+
+        let target = directory.path().join("cancelled-dense.qcow2");
+        let (progress, seen) = collect_progress();
+        let outcome = compact_with_cancel(
+            &source,
+            &target,
+            Some(&cancelled),
+            Some((&progress, "dense")),
+        )?;
+
+        assert!(
+            matches!(&outcome, CompactOutcome::Cancelled),
+            "a cancelled dense compaction must return cancelled: {outcome:?}"
+        );
+        assert!(
+            !target.exists(),
+            "a cancelled compaction must leave no target"
+        );
+        let events = recorded_events(&seen)?;
+        assert!(
+            events.is_empty(),
+            "a cancelled preflight must report no compact events: {events:?}"
         );
         Ok(())
     }
