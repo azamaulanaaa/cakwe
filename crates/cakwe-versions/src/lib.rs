@@ -267,8 +267,8 @@ ref = "v6.0.0"
 commit = "0197bbc420fdeed30831065ee83bc7450e23db03"
 license = "LGPL-2.1-only"
 [kernel]
-commit = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
-sha256 = "3d87857ee9cb95bd621ee4a9f67486ecbf9eb13531cbf3ce1666bc56b420e74a"
+version = "7.3.8"
+sha256 = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
 license = "GPL-2.0-only"
 [qemu]
 version = "7.2+dfsg-7+deb12u18+b3"

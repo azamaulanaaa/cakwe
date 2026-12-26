@@ -6,11 +6,32 @@ status = "blocked"
 blocked_reason = "Windows guest boot does not work."
 
 [kernel]
-seed_config = "config-libkrunfw_aarch64"
+seed_config = "kernel-aarch64.config"
 arch = "arm64"
 cross_compile = "aarch64-linux-gnu-"
-enable = ["HYPERV"]
-disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+enable = [
+    "HYPERV",
+    "NET",
+    "INET",
+    "UNIX",
+    "BLK_DEV",
+    "DEVTMPFS",
+    "TMPFS",
+    "VIRTIO",
+    "VIRTIO_MMIO",
+    "VIRTIO_BLK",
+    "VIRTIO_NET",
+    "VIRTIO_CONSOLE",
+    "VSOCKETS",
+    "VIRTIO_VSOCKETS",
+    "DAX",
+    "FUSE_FS",
+    "VIRTIO_FS",
+    "FUSE_DAX",
+    "EXT4_FS",
+    "OVERLAY_FS",
+]
+disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
 
 [bundle]
 format = "raw"

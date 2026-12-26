@@ -7,7 +7,7 @@
 //! The downloader fetches the pinned kernel tarball.
 
 use crate::builder::{Paths, create_dir_all};
-use crate::config::Config;
+use crate::config::{Config, kernel_tarball_url, seed_config_path};
 use crate::error::DriverError;
 use crate::kernel_build::{self, expected_kernel_image_warning};
 use crate::kernel_config as kernel_editor;
@@ -152,10 +152,7 @@ impl<'a> KernelBuilder<'a> {
         kernel_build::require_build_tools()?;
 
         let tarball = self.paths.src.join(KERNEL_TARBALL);
-        let kernel_url = format!(
-            "https://github.com/libkrun/linux/archive/{}.tar.gz",
-            self.config.pins.kernel_commit
-        );
+        let kernel_url = kernel_tarball_url(&self.config.pins.kernel_version);
         self.downloader
             .ensure_tarball(&tarball, &kernel_url, &self.config.pins.kernel_sha256)?;
 
@@ -253,7 +250,7 @@ impl<'a> KernelBuilder<'a> {
         let archive_dir = self
             .paths
             .src
-            .join(format!("linux-{}", self.config.pins.kernel_commit));
+            .join(format!("linux-{}", self.config.pins.kernel_version));
         if archive_dir != kernel_dir {
             std::fs::rename(&archive_dir, &kernel_dir).map_err(|source| FsError::WriteFile {
                 path: kernel_dir.clone(),
@@ -261,7 +258,7 @@ impl<'a> KernelBuilder<'a> {
             })?;
         }
 
-        let config_path = self.paths.src.join(&self.config.kernel.seed_config);
+        let config_path = seed_config_path(&self.paths.driver, &self.config.kernel.seed_config);
         let config_data = read_file_limited(&config_path, COPY_CHUNK_SIZE as u64)?;
         let dot_config = kernel_dir.join(".config");
         write_atomic(&dot_config, &config_data)?;
@@ -587,8 +584,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         let path: PathBuf = dir.join("utsrelease.h");
-        std::fs::write(&path, "#define UTS_RELEASE \"7.3.6\"\n")?;
-        assert_eq!(read_kernel_version(&path)?, "7.3.6");
+        std::fs::write(&path, "#define UTS_RELEASE \"7.3.8\"\n")?;
+        assert_eq!(read_kernel_version(&path)?, "7.3.8");
         Ok(())
     }
 

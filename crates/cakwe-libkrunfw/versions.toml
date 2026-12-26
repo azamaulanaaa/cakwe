@@ -2,17 +2,13 @@
 # This file is packaged inside the crate.
 # The build script reads it when CAKWE_LIBKRUNFW_VERSIONS is unset.
 # The pin parser in `cakwe-versions` is generic and stores every section and key.
-# This crate requires only the `[libkrunfw]` and `[kernel]` pins below.
+# This crate requires only the `[kernel]` pins below.
 # The root workspace build script uses the root versions.toml.
+# The root file also keeps the `[libkrunfw]` pins for CLI ABI provenance.
 # Each section holds string assignments only.
 # Comment lines and blank lines are allowed.
 
-[libkrunfw]
-ref = "v6.1.1"
-commit = "01b998d40d69b9386093a3d11bd75d19a988c463"
-license = "LGPL-2.1-only"
-
 [kernel]
-commit = "b950734b8c1c191ad13e7e23e46eb1ac686a20b3"
-sha256 = "15a29cf24a164b87d7b5f8fc6cee41fc96c43e3125f5b485b8b751b9286a448b"
+version = "7.3.8"
+sha256 = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
 license = "GPL-2.0-only"

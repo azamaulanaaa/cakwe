@@ -5,7 +5,7 @@
 //! The build script writes the payload manifest and zstd-compressed bytes under
 //! `OUT_DIR`.
 //! [`BundledKernel`] wraps one `cakwe_versions::BundledPayload` container.
-//! The container pairs the zstd-compressed payload bytes with the kernel commit
+//! The container pairs the zstd-compressed payload bytes with the kernel
 //! version, the logical image SHA-256 value, and the parsed license expression.
 //! The metadata SHA-256 value is the hash of the logical raw kernel image.
 //! [`BundledKernel::bytes`] returns the stored zstd-compressed bytes.
@@ -118,7 +118,7 @@ impl BundledKernel {
         self.payload.as_ref().map(|payload| payload.metadata())
     }
 
-    /// Return the kernel commit version from the bundled container.
+    /// Return the kernel version from the bundled container.
     ///
     /// The function returns `None` when the build bundled no payload.
     #[must_use]
@@ -187,7 +187,7 @@ mod tests {
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-    const KERNEL_VERSION: &str = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea";
+    const KERNEL_VERSION: &str = "7.3.8";
 
     /// The zstd compression level for test payloads.
     const TEST_COMPRESSION_LEVEL: i32 = 3;

@@ -23,8 +23,7 @@ mod target;
 
 use cakwe_clang::fsutil::{FsError, path_exists, read_file_limited, sha256_file_hex, write_atomic};
 use cakwe_clang::{
-    ClangBuilder, DownloaderBuilder, DownloaderError, ExecError, LlvmTools, check_tool,
-    run_capture_env_cleared, run_env_cleared,
+    ClangBuilder, DownloaderBuilder, DownloaderError, ExecError, LlvmTools, run_env_cleared,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -36,8 +35,6 @@ const MAX_SEED_CONFIG_BYTES: u64 = 1 << 20;
 /// The zstd compression level for the bundled kernel payload.
 const PAYLOAD_COMPRESSION_LEVEL: i32 = 19;
 
-/// The libkrunfw repository URL for the pinned seed config checkout.
-const LIBKRUNFW_URL: &str = "https://github.com/containers/libkrunfw";
 /// The environment variable that names an explicit pin file.
 const VERSIONS_ENV: &str = "CAKWE_LIBKRUNFW_VERSIONS";
 /// The pin file packaged inside this crate.
@@ -83,14 +80,6 @@ enum BuildError {
     MissingPackagedVersions {
         /// The pin file path.
         path: PathBuf,
-    },
-    /// The pinned source checkout does not sit at the pinned commit.
-    #[error("the pinned checkout is at `{actual}` but the pin is `{expected}`")]
-    CommitMismatch {
-        /// The commit that the checkout holds.
-        actual: String,
-        /// The pinned commit value.
-        expected: String,
     },
     /// The built kernel image is missing after Kbuild.
     #[error("the kernel image `{path}` does not exist after Kbuild")]
@@ -182,7 +171,6 @@ fn run() -> Result<(), BuildError> {
     let clang = ClangBuilder::new().target(target.clang_target()).build()?;
     let tools = LlvmTools::resolve()?;
     let downloader = DownloaderBuilder::new().build()?;
-    check_tool("git")?;
     kernel_build::require_build_tools()?;
 
     let work_dir = out_dir.join("bundle-kernel");
@@ -192,20 +180,8 @@ fn run() -> Result<(), BuildError> {
     create_dir_all(&log_dir)?;
     let kbuild_env = kernel_build::environment();
 
-    let libkrunfw_dir = src_dir.join("libkrunfw");
-    ensure_checkout(
-        &libkrunfw_dir,
-        LIBKRUNFW_URL,
-        &config.pins.libkrunfw_ref,
-        &config.pins.libkrunfw_commit,
-        &kbuild_env,
-    )?;
-
     let tarball = src_dir.join(KERNEL_TARBALL);
-    let kernel_url = format!(
-        "https://github.com/libkrun/linux/archive/{}.tar.gz",
-        config.pins.kernel_commit
-    );
+    let kernel_url = config::kernel_tarball_url(&config.pins.kernel_version);
     downloader.ensure_tarball(&tarball, &kernel_url, &config.pins.kernel_sha256)?;
 
     let kernel_dir = src_dir.join(KERNEL_DIR);
@@ -229,7 +205,7 @@ fn run() -> Result<(), BuildError> {
         ],
         &env_refs,
     )?;
-    let archive_dir = src_dir.join(format!("linux-{}", config.pins.kernel_commit));
+    let archive_dir = src_dir.join(format!("linux-{}", config.pins.kernel_version));
     if archive_dir != kernel_dir {
         std::fs::rename(&archive_dir, &kernel_dir).map_err(|source| FsError::WriteFile {
             path: kernel_dir.clone(),
@@ -237,7 +213,7 @@ fn run() -> Result<(), BuildError> {
         })?;
     }
 
-    let seed_path = libkrunfw_dir.join(&config.kernel.seed_config);
+    let seed_path = config::seed_config_path(&manifest_dir, &config.kernel.seed_config);
     let seed_data = read_file_limited(&seed_path, MAX_SEED_CONFIG_BYTES)?;
     let dot_config = kernel_dir.join(".config");
     write_atomic(&dot_config, &seed_data)?;
@@ -308,7 +284,7 @@ fn run() -> Result<(), BuildError> {
     write_manifest(
         &out_dir,
         true,
-        &config.pins.kernel_commit,
+        &config.pins.kernel_version,
         &actual_sha,
         config.pins.kernel_license.raw(),
     )?;
@@ -319,6 +295,8 @@ fn run() -> Result<(), BuildError> {
 fn emit_directives() {
     for file in [
         "build.rs",
+        "config/kernel-x86_64.config",
+        "config/kernel-aarch64.config",
         "src/bundle_format.rs",
         "src/config.rs",
         "src/kernel_build.rs",
@@ -384,77 +362,6 @@ fn write_manifest(
     );
     write_atomic(&out_dir.join("kernel_payload.rs"), text.as_bytes())?;
     Ok(())
-}
-
-/// Ensure one git checkout sits at the pinned commit with cleared env.
-fn ensure_checkout(
-    src: &Path,
-    repository: &str,
-    reference: &str,
-    commit: &str,
-    env: &[(String, String)],
-) -> Result<(), BuildError> {
-    let refs = env_refs(env);
-    let git_dir = src.join(".git");
-    if !path_exists(&git_dir) {
-        if let Some(parent) = src.parent() {
-            create_dir_all(parent)?;
-        }
-        let src_text = src.display().to_string();
-        run_env_cleared(
-            &[
-                "git",
-                "-c",
-                "http.lowSpeedLimit=1000",
-                "-c",
-                "http.lowSpeedTime=30",
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                reference,
-                repository,
-                &src_text,
-            ],
-            &refs,
-        )?;
-    }
-    let actual = git_rev_parse(src, &refs)?;
-    if actual == commit {
-        return Ok(());
-    }
-    let src_text = src.display().to_string();
-    let safe_dir = format!("safe.directory={}", src.display());
-    run_env_cleared(
-        &[
-            "git", "-c", &safe_dir, "-C", &src_text, "fetch", "--depth", "1", "origin", reference,
-        ],
-        &refs,
-    )?;
-    run_env_cleared(
-        &[
-            "git", "-c", &safe_dir, "-C", &src_text, "checkout", "--detach", commit,
-        ],
-        &refs,
-    )?;
-    let actual = git_rev_parse(src, &refs)?;
-    if actual != commit {
-        return Err(BuildError::CommitMismatch {
-            actual,
-            expected: commit.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Return the checkout HEAD commit with cleared env.
-fn git_rev_parse(src: &Path, env: &[(&str, &str)]) -> Result<String, ExecError> {
-    let src_text = src.display().to_string();
-    let safe_dir = format!("safe.directory={}", src.display());
-    run_capture_env_cleared(
-        &["git", "-c", &safe_dir, "-C", &src_text, "rev-parse", "HEAD"],
-        env,
-    )
 }
 
 /// Return borrowed key and value pairs for one env allowlist.

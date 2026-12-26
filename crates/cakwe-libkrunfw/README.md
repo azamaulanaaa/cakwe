@@ -18,11 +18,11 @@ The driver uses the sibling `cakwe-clang` crate as its toolchain helper.
 The helper resolves clang, LLD, and LLVM tools.
 It also runs commands, fetches verified downloads, hashes files, and links
 the ABI wrapper.
-The driver crate owns the libkrunfw build policy: the libkrun and Linux
-pins, the kernel configs, Kbuild invocation, config verification,
-the kernel bundle, and the ABI link wrapper.
+The driver crate owns the libkrunfw build policy: the vanilla Linux
+pin, the crate-owned kernel configs, Kbuild invocation, config
+verification, the kernel bundle, and the ABI link wrapper.
 Only Kbuild (`make`, `/bin/sh`, `bc`, `bison`, `flex`, `perl`),
-`git`, and `tar` remain external beside the LLVM tools.
+`tar`, and `xz` remain external beside the LLVM tools.
 Source downloads run in process through `ureq`.
 The kernel stage needs eight LLVM tools: `clang`, `ld.lld`,
 `llvm-ar`, `llvm-nm`, `llvm-objcopy`, `llvm-objdump`,
@@ -43,7 +43,7 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/lib.rs` | Orchestration. Parses options and calls the builder. |
 | `src/target.rs` | Target tags and config file stems. |
 | `src/config.rs` | Merged config. One `Config` value holds the per-target sections and the typed pins from `versions.toml`. |
-| `versions.toml` | Packaged pins for the bundled kernel build when `CAKWE_LIBKRUNFW_VERSIONS` is unset. It holds only the `[libkrunfw]` and `[kernel]` sections this crate uses. |
+| `versions.toml` | Packaged pins for the bundled kernel build when `CAKWE_LIBKRUNFW_VERSIONS` is unset. It holds only the `[kernel]` section this crate uses. |
 | `build.rs` | Optional bundled kernel build when the `bundle-kernel` feature is enabled. |
 | `src/bundle.rs` | Bundled kernel payload wrapper over the zstd-compressed `cakwe-versions` bundled prebuild container behind the `bundle-kernel` feature. |
 | `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
@@ -55,7 +55,8 @@ They provide the objects that clang passes to LLD with `-B`.
 | `src/abi_link.rs` | Link wrapper. Copies `abi.c`. Links the library through the helper linker. |
 | `../cakwe-clang/src/linker.rs` | Helper linker builder. Computes the per-target link flags. |
 | `config/*.toml` | One config file per target. See the config section below. |
-| `../cakwe-clang/src/downloader.rs` | Helper downloader builder. Pinned git checkout and kernel tarball over `ureq`. |
+| `config/kernel-*.config` | Normalized vanilla Linux 7.3.8 seed kernel configs for x86_64 and aarch64. |
+| `../cakwe-clang/src/downloader.rs` | Helper downloader builder. Kernel tarball over `ureq`. |
 | `src/kernel_config.rs` | Kernel `.config` editor. |
 | `src/kernel_bundle.rs` | Bundler builder and bundle stage. Checks the stamp. Writes `blob.bin` and `meta.h`. |
 | `abi.c` | libkrunfw ABI 6 wrapper. Linked with clang. |
@@ -93,7 +94,7 @@ directory.
 The driver builds from source only when no usable library exists.
 Pass `--force` to rebuild from source.
 The remaining inputs come from the environment: `JOBS`, `FORCE`,
-`LIBKRUNFW_DIR`, `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
+`CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
 The optional bundled kernel build script also reads
 `CAKWE_LIBKRUNFW_VERSIONS`.
 
@@ -110,14 +111,14 @@ The feature enables the single `cakwe-versions` `bundle-prebuild` feature.
 The build stores the zstd-compressed kernel image in a `BundledPayload`
 container from `cakwe-versions`.
 The container keeps metadata with the compressed image bytes: the pinned
-kernel commit version, the logical image SHA-256 value, and the parsed license
+kernel version, the logical image SHA-256 value, and the parsed license
 expression.
 The manifest SHA-256 value and the container metadata SHA-256 value are the
 hashes of the logical raw kernel image, not the compressed bytes.
 The build compresses the raw kernel image with zstd level 19 and writes the
 payload and its manifest under `OUT_DIR`.
 
-The feature needs clang, LLD, the LLVM tools, `make`, `git`, `tar`, `bc`,
+The feature needs clang, LLD, the LLVM tools, `make`, `tar`, `xz`, `bc`,
 `bison`, `flex`, `perl`, and network access. The build script runs Kbuild
 with explicit flags and clears host environment variables except `PATH`,
 `PKG_CONFIG_PATH`, and `LD_LIBRARY_PATH`.
@@ -132,7 +133,7 @@ newer pins from the network.
 payload handle. When the manifest marks the payload as unavailable, the
 handle holds no payload. `metadata()` returns `Some` payload metadata when
 available and `None` otherwise, and `version()` returns `Some` pinned kernel
-commit version or `None`. The `sha256()` accessor returns the logical raw
+version or `None`. The `sha256()` accessor returns the logical raw
 kernel image SHA-256 value, or an empty string when unavailable. `bytes()`
 returns the stored zstd-compressed bytes, or an empty slice when unavailable.
 `verify()` checks the stored bytes against the metadata. The
@@ -153,9 +154,13 @@ The driver parses the file for the requested target at runtime.
 The merged loader also reads the pins in the resolved pin file.
 The `cakwe-versions` crate is a generic section and key pin parser.
 It stores every section and every key and requires none of them.
-`cakwe-libkrunfw` requires only its own `[libkrunfw]` and `[kernel]` pins.
+`cakwe-libkrunfw` requires only its own `[kernel]` pins: `version`, `sha256`,
+and `license`.
 The license pins parse through `Licenses` in `cakwe-versions`.
-The packaged `versions.toml` has only those two sections.
+The packaged `versions.toml` has only the `[kernel]` section.
+The root `versions.toml` also keeps the `[libkrunfw]` ref, commit, and license
+for CLI ABI provenance. The kernel build does not read them.
+The crate is pre-1.0. The public `Pins` field set can change in a minor release.
 `cakwe-libkrunfw` ignores each unrelated section and key in a pin file.
 The driver reads `<workspace>/versions.toml` by default, or the path passed
 by a library caller. The optional bundled kernel build script reads
@@ -173,11 +178,31 @@ out = "aarch64-unknown-linux-gnu/release"
 status = "tested"
 
 [kernel]
-seed_config = "config-libkrunfw_aarch64"
+seed_config = "kernel-aarch64.config"
 arch = "arm64"
 cross_compile = "aarch64-linux-gnu-"
-enable = []
-disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+enable = [
+    "NET",
+    "INET",
+    "UNIX",
+    "BLK_DEV",
+    "DEVTMPFS",
+    "TMPFS",
+    "VIRTIO",
+    "VIRTIO_MMIO",
+    "VIRTIO_BLK",
+    "VIRTIO_NET",
+    "VIRTIO_CONSOLE",
+    "VSOCKETS",
+    "VIRTIO_VSOCKETS",
+    "DAX",
+    "FUSE_FS",
+    "VIRTIO_FS",
+    "FUSE_DAX",
+    "EXT4_FS",
+    "OVERLAY_FS",
+]
+disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
 
 [bundle]
 format = "raw"
@@ -195,14 +220,23 @@ args = []
 `driver.status` is `tested`, `experimental`, `blocked`, or `unsupported`.
 `driver.blocked_reason` is optional text that a blocked target prints in
 its build warning.
+The `seed_config` value names a file in the crate `config/` directory.
+The two seed configs are based on the libkrunfw v6.1.1 configs.
+They are normalized with `make olddefconfig` against the vanilla Linux 7.3.8 Kconfig.
+The normalized files contain no undefined symbols.
+The libkrun-only `CONFIG_TSI` symbol and the libkrun arm64
+`CONFIG_ARM64_MEMORY_MODEL_CONTROL` and `CONFIG_ARM64_ACTLR_STATE` symbols
+are absent.
+Each target enables the required virtio, vsock, FUSE, DAX, ext4, and
+overlayfs options and disables `MODULES`.
+The `[kernel]` pin selects the upstream tarball
+`https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz`.
 `kernel.enable` and `kernel.disable` hold symbol names without the
 `CONFIG_` prefix.
-`HEADERS_INSTALL` is in `disable` for every target.
+`HEADERS_INSTALL` and `MODULES` are in `disable` for every target.
 The verify step checks the full change list.
 A disabled symbol must be absent from `auto.conf`, and an enabled symbol must be present.
 After configuration the driver applies the full disable list again.
-The old code reapplied only the arch quirks at this point.
-The x86_64 kernel image hash is unchanged by the wider apply.
 `bundle.format` is `elf` or `raw`.
 `link.target` is a stamp and print value.
 Clang triple mapping stays in code in `src/target.rs` and the helper linker.
@@ -350,13 +384,13 @@ The bundle stamp file records the SHA-256 of `blob.bin`.
 A damaged cached kernel image or blob is detected and rebuilt.
 The bundle cache checks that `meta.h` exists.
 The bundle cache does not hash `meta.h`.
-The libkrunfw checkout contributes only its kernel config content to
-the stamps.
-Its path and dirty state do not invalidate anything.
-The pins in `versions.toml` (the libkrunfw commit, kernel commit, and
-kernel SHA-256) enter the kernel stamp. The root workspace build passes the
-root `versions.toml`. The optional bundled build reads
-`CAKWE_LIBKRUNFW_VERSIONS` or the packaged crate `versions.toml`.
+The crate-owned kernel seed config content enters the kernel stamp through
+its SHA-256.
+The libkrunfw checkout no longer takes part in the build.
+The pins in `versions.toml` (the kernel version and kernel SHA-256) enter
+the kernel stamp. The root workspace build passes the root `versions.toml`.
+The optional bundled build reads `CAKWE_LIBKRUNFW_VERSIONS` or the packaged
+crate `versions.toml`.
 
 The driver directory is explicit in every stamp.
 It cannot accidentally walk the repository.

@@ -15,8 +15,8 @@
 //! cargo run --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64
 //! ```
 //!
-//! Environment variables: `JOBS`, `FORCE`, `LIBKRUNFW_DIR`,
-//! `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
+//! Environment variables: `JOBS`, `FORCE`, `CAKWE_LIBKRUNFW_BIN`, and
+//! `CAKWE_LIBKRUNFW_CACHE`.
 //!
 //! Module layout:
 //!
@@ -209,10 +209,7 @@ pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
 
     let force = args.force || std::env::var("FORCE").is_ok_and(|value| value == "1");
 
-    let src = match std::env::var_os("LIBKRUNFW_DIR") {
-        Some(dir) => absolute_path(&workspace, &PathBuf::from(dir)),
-        None => cache.join("src/libkrunfw"),
-    };
+    let src = cache.join("src");
     let jobs = match args.jobs {
         Some(jobs) => jobs,
         None => jobs_from_env().map_err(RunError::Parse)?,

@@ -36,10 +36,10 @@ The guest kernel inside libkrunfw is **GPL-2.0-only**. libkrunfw stores the
 kernel image as data and does not execute code from it, so libkrunfw is not a
 derivative work of the Linux kernel.
 
-The kernel source is downloaded from:
+The kernel source is vanilla Linux 7.3.8, downloaded from:
 
 ```text
-https://github.com/libkrun/linux/archive/b950734b8c1c191ad13e7e23e46eb1ac686a20b3.tar.gz
+https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
 ```
 
 The pinned SHA-256 is in `versions.toml`.

@@ -112,7 +112,7 @@ pub(crate) fn run_build_step(
 ///
 /// The function returns `MissingTool` for the first missing tool.
 pub(crate) fn require_build_tools() -> Result<(), ClangError> {
-    for tool in ["make", "tar", "bc", "bison", "flex", "perl"] {
+    for tool in ["make", "tar", "xz", "bc", "bison", "flex", "perl"] {
         check_tool(tool)?;
     }
     Ok(())

@@ -19,8 +19,8 @@
 //! Change error texts in stamped files in one batch only.
 //!
 //! Everything else comes from the environment.
-//! The environment holds `JOBS`, `FORCE`, `LIBKRUNFW_DIR`,
-//! `CAKWE_LIBKRUNFW_BIN`, and `CAKWE_LIBKRUNFW_CACHE`.
+//! The environment holds `JOBS`, `FORCE`, `CAKWE_LIBKRUNFW_BIN`, and
+//! `CAKWE_LIBKRUNFW_CACHE`.
 //! The current directory gives the root as a fallback.
 
 use crate::config::{Config, Status};

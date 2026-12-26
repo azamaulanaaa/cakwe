@@ -5,11 +5,31 @@ out = "aarch64-unknown-linux-gnu/release"
 status = "tested"
 
 [kernel]
-seed_config = "config-libkrunfw_aarch64"
+seed_config = "kernel-aarch64.config"
 arch = "arm64"
 cross_compile = "aarch64-linux-gnu-"
-enable = []
-disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+enable = [
+    "NET",
+    "INET",
+    "UNIX",
+    "BLK_DEV",
+    "DEVTMPFS",
+    "TMPFS",
+    "VIRTIO",
+    "VIRTIO_MMIO",
+    "VIRTIO_BLK",
+    "VIRTIO_NET",
+    "VIRTIO_CONSOLE",
+    "VSOCKETS",
+    "VIRTIO_VSOCKETS",
+    "DAX",
+    "FUSE_FS",
+    "VIRTIO_FS",
+    "FUSE_DAX",
+    "EXT4_FS",
+    "OVERLAY_FS",
+]
+disable = ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
 
 [bundle]
 format = "raw"
@@ -23,6 +43,6 @@ soname = "libkrunfw.so.6"
 args = []
 
 [expected]
-kernel_image_sha256 = "5517245830dffcfc155255a0713e78c3a7cecc40ce3b49e3fc744636fb133568"
+kernel_image_sha256 = "ea74ee5f8d75f455847ce8ee8d2d3f1e79e03a3832afe5d369efd76399eff77c"
 clang_version = "19.1.7"
 lld_version = "19.1.7"

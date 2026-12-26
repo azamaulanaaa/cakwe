@@ -46,7 +46,7 @@ The last call to one setter wins.
 | `src/target.rs` | Architecture, operating system, target pair, and clang triples. |
 | `src/clang.rs` | Clang builder, version capture, and LLVM tool resolution. |
 | `src/linker.rs` | Small C link builder. Computes the per-target link flags. |
-| `src/downloader.rs` | Downloader builder. Verified files and pinned git checkouts. |
+| `src/downloader.rs` | Downloader builder. Verified file downloads. |
 | `src/exec.rs` | Process and output helpers. |
 | `src/fsutil.rs` | File system and stamp helpers. |
 

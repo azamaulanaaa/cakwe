@@ -1833,11 +1833,12 @@ impl Source {
                 println!("cargo:rerun-if-changed={}", cache.display());
                 println!(
                     "cargo:rerun-if-changed={}",
-                    workspace
-                        .join("target/libkrunfw/src/libkrunfw/tarballs")
-                        .display()
+                    workspace.join("target/libkrunfw/src/tarballs").display()
                 );
-                println!("cargo:rerun-if-env-changed=LIBKRUNFW_DIR");
+                let config_dir = cakwe_libkrunfw::driver_dir().join("config");
+                for name in ["kernel-x86_64.config", "kernel-aarch64.config"] {
+                    println!("cargo:rerun-if-changed={}", config_dir.join(name).display());
+                }
                 println!("cargo:rerun-if-env-changed=CAKWE_LIBKRUNFW_CACHE");
                 println!("cargo:rerun-if-env-changed=JOBS");
                 println!("cargo:rerun-if-env-changed=FORCE");

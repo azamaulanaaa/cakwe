@@ -289,8 +289,8 @@ mod tests {
             pinned(
                 BundledKind::Kernel,
                 None,
-                "7.3.6",
-                Some("guest, sha256 3d87857ee9cb"),
+                "7.3.8",
+                Some("guest, sha256 92e118f37ec9"),
                 "GPL-2.0-only",
             ),
             pinned(
@@ -310,7 +310,7 @@ mod tests {
         ];
         assert_eq!(
             format_long_version("0.1.0", &entries),
-            "cakwe 0.1.0\nlibkrunfw: 6.0.0 (commit 0197bbc) LGPL-2.1-only\nkernel: 7.3.6 (guest, sha256 3d87857ee9cb) GPL-2.0-only\nqemu-user: aarch64 7.2+dfsg-7+deb12u18+b3 GPL-2.0 family\ngvproxy: 0.9.1 (gvproxy-linux-amd64) Apache-2.0"
+            "cakwe 0.1.0\nlibkrunfw: 6.0.0 (commit 0197bbc) LGPL-2.1-only\nkernel: 7.3.8 (guest, sha256 92e118f37ec9) GPL-2.0-only\nqemu-user: aarch64 7.2+dfsg-7+deb12u18+b3 GPL-2.0 family\ngvproxy: 0.9.1 (gvproxy-linux-amd64) Apache-2.0"
         );
     }
 

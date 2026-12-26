@@ -37,7 +37,7 @@ pub enum DriverError {
     /// A command line error.
     #[error(transparent)]
     Cli(#[from] CliError),
-    /// A source download error.
+    /// A kernel tarball download error.
     #[error(transparent)]
     Downloader(#[from] DownloaderError),
     /// A command execution error.
@@ -132,25 +132,17 @@ mod tests {
             DriverError::Cli(CliError::DriverDirNotFound {
                 root: PathBuf::from("/tmp"),
             }),
-            DriverError::Downloader(DownloaderError::InvalidCheckoutDir {
-                path: PathBuf::from("/tmp/libkrunfw"),
-            }),
-            DriverError::Downloader(DownloaderError::CommitMismatch {
-                actual: "aaaa".to_owned(),
-                expected_ref: "v6.0.0".to_owned(),
-                expected_commit: "bbbb".to_owned(),
-            }),
             DriverError::Downloader(DownloaderError::ChecksumMismatch {
                 actual: "aaaa".to_owned(),
                 expected: "bbbb".to_owned(),
             }),
             DriverError::Downloader(DownloaderError::InvalidTimeout { seconds: 0 }),
             DriverError::Downloader(DownloaderError::DownloadFailed {
-                url: "https://example.invalid/kernel.tar.gz".to_owned(),
+                url: "https://example.invalid/linux-7.3.8.tar.xz".to_owned(),
                 message: "test error".to_owned(),
             }),
             DriverError::Downloader(DownloaderError::DownloadTooLarge {
-                url: "https://example.invalid/kernel.tar.gz".to_owned(),
+                url: "https://example.invalid/linux-7.3.8.tar.xz".to_owned(),
             }),
             DriverError::Exec(ExecError::CommandFailed {
                 program: "make".to_owned(),
@@ -220,11 +212,11 @@ mod tests {
 
     #[test]
     fn all_errors_cover_every_leaf_variant() {
-        // Clang 3 + Kernel 2 + Cli 3 + Downloader 6 + Exec 2 + Fs 5 +
-        // Config 4 + KernelConfig 3 + Linker 2 + Bundle 10 = 40 leaf
+        // Clang 3 + Kernel 2 + Cli 3 + Downloader 4 + Exec 2 + Fs 5 +
+        // Config 4 + KernelConfig 3 + Linker 2 + Bundle 10 = 38 leaf
         // variants. The wrapper variants of Clang, Downloader, Config,
         // KernelConfig, and Linker delegate to these leaves and add none.
-        assert_eq!(all_errors().len(), 40);
+        assert_eq!(all_errors().len(), 38);
     }
 
     #[test]
@@ -325,22 +317,6 @@ mod tests {
                 "the prebuilt library `/tmp/libkrunfw.so` does not exist or holds no bytes. \
                  Pass a libkrunfw shared library file with --libkrunfw-bin \
                  or CAKWE_LIBKRUNFW_BIN.",
-            ),
-            (
-                DriverError::Downloader(DownloaderError::InvalidCheckoutDir {
-                    path: PathBuf::from("/tmp/libkrunfw"),
-                }),
-                "the checkout `/tmp/libkrunfw` does not exist. \
-                 Point the checkout at an existing source tree.",
-            ),
-            (
-                DriverError::Downloader(DownloaderError::CommitMismatch {
-                    actual: "aaaa".to_owned(),
-                    expected_ref: "v6.0.0".to_owned(),
-                    expected_commit: "bbbb".to_owned(),
-                }),
-                "the checkout is at `aaaa` but the pin is \
-                 `bbbb` from `v6.0.0`. Use a checkout at the pinned commit.",
             ),
             (
                 DriverError::Cli(CliError::InvalidNumber {

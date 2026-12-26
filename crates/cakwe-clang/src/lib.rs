@@ -37,9 +37,7 @@ pub mod linker;
 pub mod target;
 
 pub use clang::{Clang, ClangBuilder, ClangError, LlvmTools, check_tool, normalized_tool_version};
-pub use downloader::{
-    Downloader, DownloaderBuilder, DownloaderError, MAX_DOWNLOAD_BYTES, SourceKind,
-};
+pub use downloader::{Downloader, DownloaderBuilder, DownloaderError, MAX_DOWNLOAD_BYTES};
 pub use exec::{
     CAPTURE_LIMIT_BYTES, COMMAND_TIMEOUT_SECS, ExecError, PROBE_TIMEOUT_SECS, run, run_capture,
     run_capture_env_cleared, run_env_cleared, run_logged, run_logged_env_cleared,

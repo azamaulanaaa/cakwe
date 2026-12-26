@@ -5,19 +5,15 @@
 //! The builder defaults the retry count to 3.
 //! The builder defaults the overall time limit to 600 seconds.
 //! The built downloader fetches one verified file at a time.
-//! The downloader also clones and pins a git checkout.
 //! This module depends on paths and hashes only.
 //! The module reads no driver config.
 //!
 //! File downloads run in process through `ureq`.
 //! No download tool subprocess runs.
 
-use crate::exec;
-use crate::exec::ExecError;
 use crate::fsutil;
 use crate::fsutil::FsError;
 use std::path::Path;
-use std::path::PathBuf;
 
 /// The download connect timeout, in seconds.
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
@@ -29,10 +25,6 @@ const DEFAULT_RETRIES: u64 = 3;
 /// mebibytes. Six hundred seconds covers a slow link without
 /// letting a stalled download hang the build for good.
 const DEFAULT_MAX_TIME_SECS: u64 = 600;
-/// The git low-speed limit, in bytes per second.
-const GIT_LOW_SPEED_LIMIT_BPS: u64 = 1000;
-/// The git low-speed time window, in seconds.
-const GIT_LOW_SPEED_TIME_SECS: u64 = 30;
 
 /// The largest file that one download writes, in bytes.
 pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -40,29 +32,6 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// One error of the downloader.
 #[derive(Debug, thiserror::Error)]
 pub enum DownloaderError {
-    /// The checkout directory does not exist.
-    #[error(
-        "the checkout `{path}` does not exist. \
-         Point the checkout at an existing source tree."
-    )]
-    InvalidCheckoutDir {
-        /// The directory that the caller names.
-        path: PathBuf,
-    },
-    /// The checkout does not match the pinned commit.
-    #[error(
-        "the checkout is at `{actual}` but the pin is \
-         `{expected_commit}` from `{expected_ref}`. \
-         Use a checkout at the pinned commit."
-    )]
-    CommitMismatch {
-        /// The commit that the checkout holds.
-        actual: String,
-        /// The pinned reference value.
-        expected_ref: String,
-        /// The pinned commit value.
-        expected_commit: String,
-    },
     /// The downloaded file does not match the expected SHA-256 value.
     #[error("the download sha256 is `{actual}` but the pin is `{expected}`")]
     ChecksumMismatch {
@@ -94,9 +63,6 @@ pub enum DownloaderError {
         /// The URL that exceeds the size limit.
         url: String,
     },
-    /// A command error of a clone, fetch, or download step.
-    #[error(transparent)]
-    Exec(#[from] ExecError),
     /// A file system error of a cache or download step.
     #[error(transparent)]
     Fs(#[from] FsError),
@@ -106,13 +72,10 @@ impl DownloaderError {
     /// Return the stable error name.
     pub fn name(&self) -> &'static str {
         match self {
-            Self::InvalidCheckoutDir { .. } => "InvalidCheckoutDir",
-            Self::CommitMismatch { .. } => "CommitMismatch",
             Self::ChecksumMismatch { .. } => "ChecksumMismatch",
             Self::InvalidTimeout { .. } => "InvalidTimeout",
             Self::DownloadFailed { .. } => "DownloadFailed",
             Self::DownloadTooLarge { .. } => "DownloadTooLarge",
-            Self::Exec(error) => error.name(),
             Self::Fs(error) => error.name(),
         }
     }
@@ -122,22 +85,6 @@ const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<DownloaderError>();
 };
-
-/// Where a source tree comes from.
-#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SourceKind {
-    /// The driver manages the checkout under the cache directory.
-    ///
-    /// The downloader clones the tree when absent.
-    /// The downloader fetches and checks out the pinned commit on a mismatch.
-    #[default]
-    Managed,
-    /// The caller names the checkout.
-    ///
-    /// The checkout must hold a `Makefile` and sit at the pinned commit.
-    Explicit,
-}
 
 /// The builder of one [`Downloader`].
 ///
@@ -240,89 +187,6 @@ pub struct Downloader {
 }
 
 impl Downloader {
-    /// Ensure one git checkout at `dest`.
-    ///
-    /// An explicit tree must exist and sit at the pinned commit.
-    /// A managed tree is cloned when absent.
-    /// A managed tree at a wrong commit is fetched and checked out again.
-    ///
-    /// # Errors
-    ///
-    /// The function returns `InvalidCheckoutDir` for a missing explicit tree.
-    /// The function returns `CommitMismatch` for a wrong commit.
-    /// The function returns `CommandFailed` for a failed git command.
-    pub fn ensure_git_checkout(
-        &self,
-        dest: &Path,
-        repository: &str,
-        reference: &str,
-        commit: &str,
-        kind: SourceKind,
-    ) -> Result<(), DownloaderError> {
-        let explicit = kind == SourceKind::Explicit;
-        if explicit {
-            if !fsutil::path_exists(dest) {
-                return Err(DownloaderError::InvalidCheckoutDir {
-                    path: dest.to_path_buf(),
-                });
-            }
-        } else {
-            let git_dir = dest.join(".git");
-            if !fsutil::path_exists(&git_dir) {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(|source| FsError::CreateDir {
-                        path: parent.to_path_buf(),
-                        source,
-                    })?;
-                }
-                let low_speed_limit = format!("http.lowSpeedLimit={GIT_LOW_SPEED_LIMIT_BPS}");
-                let low_speed_time = format!("http.lowSpeedTime={GIT_LOW_SPEED_TIME_SECS}");
-                exec::run(&[
-                    "git",
-                    "-c",
-                    &low_speed_limit,
-                    "-c",
-                    &low_speed_time,
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    reference,
-                    repository,
-                    &dest.display().to_string(),
-                ])?;
-            }
-        }
-
-        let actual = git_rev_parse(dest)?;
-        if actual == commit {
-            // The commit is pinned above. Nothing else about this checkout (its
-            // path, unrelated dirty files) enters any caller stamp. Callers
-            // hash the files they consume from it by content.
-            return Ok(());
-        }
-
-        if explicit {
-            return Err(DownloaderError::CommitMismatch {
-                actual,
-                expected_ref: reference.to_owned(),
-                expected_commit: commit.to_owned(),
-            });
-        }
-
-        // Recover the managed checkout automatically.
-        git_fetch_checkout(dest, reference, commit)?;
-        let actual = git_rev_parse(dest)?;
-        if actual != commit {
-            return Err(DownloaderError::CommitMismatch {
-                actual,
-                expected_ref: reference.to_owned(),
-                expected_commit: commit.to_owned(),
-            });
-        }
-        Ok(())
-    }
-
     /// Ensure the tarball at `tarball` matches `expected_sha`.
     ///
     /// The name stays tarball-wide. The logic is the generic
@@ -509,50 +373,9 @@ fn fetch_to_temp(
     Ok(())
 }
 
-/// Return the HEAD commit of the checkout at `src`.
-fn git_rev_parse(src: &Path) -> Result<String, DownloaderError> {
-    let safe_dir = format!("safe.directory={}", src.display());
-    Ok(exec::run_capture(&[
-        "git",
-        "-c",
-        &safe_dir,
-        "-C",
-        &src.display().to_string(),
-        "rev-parse",
-        "HEAD",
-    ])?)
-}
-
-/// Fetch the pinned ref and check out the pinned commit in `src`.
-fn git_fetch_checkout(src: &Path, reference: &str, commit: &str) -> Result<(), DownloaderError> {
-    let safe_dir = format!("safe.directory={}", src.display());
-    exec::run(&[
-        "git",
-        "-c",
-        &safe_dir,
-        "-C",
-        &src.display().to_string(),
-        "fetch",
-        "--depth",
-        "1",
-        "origin",
-        reference,
-    ])?;
-    Ok(exec::run(&[
-        "git",
-        "-c",
-        &safe_dir,
-        "-C",
-        &src.display().to_string(),
-        "checkout",
-        "--detach",
-        commit,
-    ])?)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DownloaderBuilder, DownloaderError, SourceKind};
+    use super::{DownloaderBuilder, DownloaderError};
     use crate::fsutil;
     use std::path::PathBuf;
 
@@ -604,7 +427,6 @@ mod tests {
         assert_eq!(builder.connect_timeout_secs, 20);
         assert_eq!(builder.retries, 0);
         assert_eq!(builder.max_time_secs, 120);
-        assert_eq!(SourceKind::default(), SourceKind::Managed);
     }
 
     #[test]
@@ -688,14 +510,6 @@ mod tests {
 
     fn all_errors() -> Vec<DownloaderError> {
         vec![
-            DownloaderError::InvalidCheckoutDir {
-                path: PathBuf::from("/tmp/checkout"),
-            },
-            DownloaderError::CommitMismatch {
-                actual: "aaaa".to_owned(),
-                expected_ref: "v6.0.0".to_owned(),
-                expected_commit: "bbbb".to_owned(),
-            },
             DownloaderError::ChecksumMismatch {
                 actual: "aaaa".to_owned(),
                 expected: "bbbb".to_owned(),
@@ -708,14 +522,6 @@ mod tests {
             DownloaderError::DownloadTooLarge {
                 url: "https://example.invalid/payload.tar.gz".to_owned(),
             },
-            DownloaderError::Exec(crate::exec::ExecError::CommandFailed {
-                program: "make".to_owned(),
-                status: "exit status: 2".to_owned(),
-            }),
-            DownloaderError::Exec(crate::exec::ExecError::StartCommand {
-                program: "make".to_owned(),
-                source: test_io_error(),
-            }),
             DownloaderError::Fs(crate::fsutil::FsError::ReadFile {
                 path: PathBuf::from("/tmp/input"),
                 source: test_io_error(),

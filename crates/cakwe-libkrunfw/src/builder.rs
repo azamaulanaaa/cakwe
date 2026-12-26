@@ -7,7 +7,7 @@
 
 use crate::abi_link::{lib_stamp_parts, link_libkrunfw};
 use crate::cli::{CliError, print_built_library, print_cached_kernel, print_cached_library};
-use crate::config::{Config, KernelConfig, Pins};
+use crate::config::{Config, KernelConfig, Pins, seed_config_path};
 use crate::error::DriverError;
 use crate::fsutil::{Stage, stage_stamp};
 use crate::kernel::KernelBuilder;
@@ -15,16 +15,12 @@ pub(crate) use crate::kernel_build::DEFAULT_JOBS;
 use crate::kernel_build::default_jobs;
 use crate::kernel_bundle::BundlerBuilder;
 use crate::target::Target;
-use cakwe_clang::clang::check_tool;
 use cakwe_clang::fsutil::{
     FsError, path_exists, sha256_file_hex, stamp_first_line_matches, stamp_matches,
     stamp_second_line_matches, write_atomic,
 };
 use cakwe_clang::linker::runtime_dir;
-use cakwe_clang::{
-    Clang, ClangBuilder, Downloader, DownloaderBuilder, DownloaderError, LlvmTools, RuntimeDir,
-    SourceKind,
-};
+use cakwe_clang::{Clang, ClangBuilder, Downloader, DownloaderBuilder, LlvmTools, RuntimeDir};
 use std::path::{Path, PathBuf};
 
 /// The paths of one build.
@@ -32,7 +28,7 @@ use std::path::{Path, PathBuf};
 pub struct Paths {
     /// The cache directory that holds the sources and the outputs.
     pub cache: PathBuf,
-    /// The libkrunfw source directory.
+    /// The kernel staging source directory.
     pub src: PathBuf,
     /// The driver source directory.
     pub driver: PathBuf,
@@ -129,7 +125,6 @@ impl DriverBuilder {
         let clang = ClangBuilder::new()
             .target(self.target.clang_target())
             .build()?;
-        check_tool("git")?;
         let tools = LlvmTools::resolve()?;
         let downloader = DownloaderBuilder::new().build()?;
         // The aarch64 Linux link needs the cross runtime directory.
@@ -177,7 +172,6 @@ impl Driver {
     /// Build the target library.
     ///
     /// The function locks the cache for the whole build.
-    /// The function fetches the libkrunfw source.
     /// The function reuses a cached kernel when the stamp matches.
     /// The function bundles the kernel and links the library.
     /// The function returns the library path.
@@ -207,29 +201,7 @@ impl Driver {
             source,
         })?;
 
-        let kind = if std::env::var_os("LIBKRUNFW_DIR").is_some() {
-            SourceKind::Explicit
-        } else {
-            SourceKind::Managed
-        };
-        if kind == SourceKind::Explicit {
-            let makefile = self.paths.src.join("Makefile");
-            if !path_exists(&makefile) {
-                return Err(DownloaderError::InvalidCheckoutDir {
-                    path: self.paths.src.clone(),
-                }
-                .into());
-            }
-        }
-        self.downloader.ensure_git_checkout(
-            &self.paths.src,
-            "https://github.com/containers/libkrunfw",
-            &self.config.pins.libkrunfw_ref,
-            &self.config.pins.libkrunfw_commit,
-            kind,
-        )?;
-
-        let config_path = self.paths.src.join(&self.config.kernel.seed_config);
+        let config_path = seed_config_path(&self.paths.driver, &self.config.kernel.seed_config);
         let config_hash = sha256_file_hex(&config_path)?;
 
         create_dir_all(&self.paths.out)?;
@@ -345,7 +317,7 @@ impl Driver {
 
 /// Return the extra stamp parts of the kernel stage, in stamp order.
 ///
-/// The parts hold the seed config hash and the pins.
+/// The parts hold the seed config hash and the kernel pins.
 /// The parts hold the target tag and the canonical kernel section.
 /// The parts hold the clang and LLD versions.
 /// No part holds the bundle, link, or expected section.
@@ -360,8 +332,7 @@ fn kernel_stamp_parts(
     Ok(vec![
         config_hash.to_owned(),
         pins.kernel_sha256.clone(),
-        pins.kernel_commit.clone(),
-        pins.libkrunfw_commit.clone(),
+        pins.kernel_version.clone(),
         target.name().to_owned(),
         String::from_utf8_lossy(&kernel.canonical_bytes()?).into_owned(),
         clang_version.to_owned(),
@@ -488,9 +459,8 @@ mod tests {
 
     fn test_pins() -> Pins {
         Pins {
+            kernel_version: "kernel-version".to_owned(),
             kernel_sha256: "kernel-sha".to_owned(),
-            kernel_commit: "kernel-commit".to_owned(),
-            libkrunfw_commit: "libkrunfw-commit".to_owned(),
             ..Pins::default()
         }
     }
@@ -538,15 +508,14 @@ mod tests {
     fn kernel_stamp_parts_keep_the_clang_order() -> TestResult<()> {
         let config = linux_config()?;
         let parts = kernel_parts(&config)?;
-        assert_eq!(parts.len(), 8);
+        assert_eq!(parts.len(), 7);
         assert_eq!(parts[0], "config-hash");
         assert_eq!(parts[1], "kernel-sha");
-        assert_eq!(parts[2], "kernel-commit");
-        assert_eq!(parts[3], "libkrunfw-commit");
-        assert_eq!(parts[4], "linux_amd64");
-        assert!(parts[5].contains("\"arch\":\"x86_64\""), "parts: {parts:?}");
+        assert_eq!(parts[2], "kernel-version");
+        assert_eq!(parts[3], "linux_amd64");
+        assert!(parts[4].contains("\"arch\":\"x86_64\""), "parts: {parts:?}");
+        assert_eq!(parts[5], "19.1.7");
         assert_eq!(parts[6], "19.1.7");
-        assert_eq!(parts[7], "19.1.7");
         Ok(())
     }
 

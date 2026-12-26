@@ -20,7 +20,7 @@
 //! The parser lives in the `cakwe-versions` crate.
 //! The root build script, the root binary tests, and this module
 //! use that crate. The defect texts live there only.
-//! This module requires only the `[libkrunfw]` and `[kernel]` pins it uses.
+//! This module requires only the `[kernel]` pins it uses.
 
 use crate::bundle_format::BundleFormat;
 use crate::kernel_config::{Change, SymbolState};
@@ -176,7 +176,7 @@ impl DriverConfig {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct KernelConfig {
-    /// The seed kernel config file name in the libkrunfw checkout.
+    /// The seed kernel config file name in the crate config directory.
     pub seed_config: String,
     /// The Kbuild `ARCH` value.
     pub arch: String,
@@ -312,19 +312,14 @@ pub struct ExpectedConfig {
 
 /// The pins that this crate reads from the pin file.
 ///
-/// The type holds only the `[libkrunfw]` and `[kernel]` values this crate uses.
+/// The type holds only the `[kernel]` values this crate uses.
 /// The generic parser keeps every other section and key for other consumers.
+/// The crate is pre-1.0, so this field set can change in a minor release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Pins {
-    /// The libkrunfw reference value.
-    pub libkrunfw_ref: String,
-    /// The libkrunfw commit value.
-    pub libkrunfw_commit: String,
-    /// The libkrunfw license value.
-    pub libkrunfw_license: Licenses,
-    /// The guest kernel commit value.
-    pub kernel_commit: String,
+    /// The guest kernel version value.
+    pub kernel_version: String,
     /// The guest kernel archive SHA-256 value.
     pub kernel_sha256: String,
     /// The guest kernel license value.
@@ -335,10 +330,7 @@ impl Default for Pins {
     fn default() -> Self {
         // Serde uses this default for the skipped field before the loader replaces it.
         Self {
-            libkrunfw_ref: String::new(),
-            libkrunfw_commit: String::new(),
-            libkrunfw_license: Licenses::from(License::Other(String::new())),
-            kernel_commit: String::new(),
+            kernel_version: String::new(),
             kernel_sha256: String::new(),
             kernel_license: Licenses::from(License::Other(String::new())),
         }
@@ -348,7 +340,7 @@ impl Default for Pins {
 impl Pins {
     /// Build the typed pins from one parsed pin file.
     ///
-    /// The function requires the six pin values this crate uses.
+    /// The function requires the three pin values this crate uses.
     ///
     /// # Errors
     ///
@@ -357,11 +349,7 @@ impl Pins {
     /// The function returns `InvalidLicense` when a license value is empty.
     fn from_versions(versions: &Versions, path: &Path) -> Result<Self, ConfigError> {
         Ok(Self {
-            libkrunfw_ref: require_pin(versions, path, "libkrunfw", "ref")?,
-            libkrunfw_commit: require_pin(versions, path, "libkrunfw", "commit")?,
-            libkrunfw_license: require_pin(versions, path, "libkrunfw", "license")?
-                .parse::<Licenses>()?,
-            kernel_commit: require_pin(versions, path, "kernel", "commit")?,
+            kernel_version: require_pin(versions, path, "kernel", "version")?,
             kernel_sha256: require_pin(versions, path, "kernel", "sha256")?,
             kernel_license: require_pin(versions, path, "kernel", "license")?
                 .parse::<Licenses>()?,
@@ -442,6 +430,19 @@ pub fn config_path(driver: &Path, target: Target) -> PathBuf {
         .join(format!("{}.toml", target.config_name()))
 }
 
+/// Return the seed kernel config path under the driver config directory.
+#[must_use]
+pub fn seed_config_path(driver: &Path, seed_config: &str) -> PathBuf {
+    driver.join("config").join(seed_config)
+}
+
+/// Return the upstream tarball URL for one kernel version.
+#[must_use]
+pub fn kernel_tarball_url(version: &str) -> String {
+    let series = version.split('.').next().unwrap_or(version);
+    format!("https://cdn.kernel.org/pub/linux/kernel/v{series}.x/linux-{version}.tar.xz")
+}
+
 /// Read and parse the config file at `path`.
 ///
 /// # Errors
@@ -482,8 +483,9 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, ConfigError> {
 
 /// Validate the path-shaped and non-empty snapshot values.
 ///
-/// `driver.out` and `kernel.seed_config` join under a base
-/// directory, so each must stay relative with no parent segment.
+/// `driver.out` joins under the cache directory and `kernel.seed_config`
+/// joins under the config directory, so each must stay relative with no
+/// parent segment.
 /// `link.lib_name` names one output file, so it must stay a plain
 /// file name. `kernel.arch` and `kernel.cross_compile` feed Kbuild
 /// arguments, so each must stay non-empty.
@@ -656,16 +658,65 @@ mod tests {
         Ok(load_config(&driver_dir(), &versions_path(), target)?)
     }
 
+    const X86_ENABLE: &[&str] = &[
+        "NET",
+        "INET",
+        "UNIX",
+        "BLK_DEV",
+        "DEVTMPFS",
+        "TMPFS",
+        "VIRTIO",
+        "VIRTIO_PCI",
+        "VIRTIO_MMIO",
+        "VIRTIO_BLK",
+        "VIRTIO_NET",
+        "VIRTIO_CONSOLE",
+        "VSOCKETS",
+        "VIRTIO_VSOCKETS",
+        "DAX",
+        "FUSE_FS",
+        "VIRTIO_FS",
+        "FUSE_DAX",
+        "EXT4_FS",
+        "OVERLAY_FS",
+    ];
+    const AARCH64_ENABLE: &[&str] = &[
+        "NET",
+        "INET",
+        "UNIX",
+        "BLK_DEV",
+        "DEVTMPFS",
+        "TMPFS",
+        "VIRTIO",
+        "VIRTIO_MMIO",
+        "VIRTIO_BLK",
+        "VIRTIO_NET",
+        "VIRTIO_CONSOLE",
+        "VSOCKETS",
+        "VIRTIO_VSOCKETS",
+        "DAX",
+        "FUSE_FS",
+        "VIRTIO_FS",
+        "FUSE_DAX",
+        "EXT4_FS",
+        "OVERLAY_FS",
+    ];
+
+    fn assert_enable(actual: &[String], expected: &[&str]) {
+        let actual_refs: Vec<&str> = actual.iter().map(String::as_str).collect();
+        assert_eq!(actual_refs, expected);
+    }
+
     #[test]
     fn linux_x86_64_config_matches_the_matrix() -> TestResult<()> {
         let config = load(Target::X86_64_Linux)?;
         assert_eq!(config.driver.out, "x86_64-unknown-linux-gnu/release");
         assert_eq!(config.driver.status, Status::Tested);
-        assert_eq!(config.kernel.seed_config, "config-libkrunfw_x86_64");
+        assert_eq!(config.kernel.seed_config, "kernel-x86_64.config");
         assert_eq!(config.kernel.arch, "x86_64");
         assert_eq!(config.kernel.cross_compile, "x86_64-linux-gnu-");
-        assert!(config.kernel.enable.is_empty());
-        assert_eq!(config.kernel.disable, ["HEADERS_INSTALL"]);
+        assert_enable(&config.kernel.enable, X86_ENABLE);
+        assert_eq!(config.kernel.disable, ["HEADERS_INSTALL", "MODULES"]);
         assert_eq!(config.bundle.format, BundleFormat::Elf);
         assert_eq!(config.bundle.input, "vmlinux");
         assert_eq!(config.bundle.page_size, 65536);
@@ -681,13 +732,13 @@ mod tests {
         let config = load(Target::Aarch64_Linux)?;
         assert_eq!(config.driver.out, "aarch64-unknown-linux-gnu/release");
         assert_eq!(config.driver.status, Status::Tested);
-        assert_eq!(config.kernel.seed_config, "config-libkrunfw_aarch64");
+        assert_eq!(config.kernel.seed_config, "kernel-aarch64.config");
         assert_eq!(config.kernel.arch, "arm64");
         assert_eq!(config.kernel.cross_compile, "aarch64-linux-gnu-");
-        assert!(config.kernel.enable.is_empty());
+        assert_enable(&config.kernel.enable, AARCH64_ENABLE);
         assert_eq!(
             config.kernel.disable,
-            ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+            ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
         );
         assert_eq!(config.bundle.format, BundleFormat::Raw);
         assert_eq!(config.bundle.input, "arch/arm64/boot/Image");
@@ -705,10 +756,11 @@ mod tests {
         assert_eq!(windows_amd64.driver.out, "x86_64-pc-windows-gnu/release");
         assert_eq!(windows_amd64.driver.status, Status::Tested);
         assert_eq!(windows_amd64.driver.blocked_reason, None);
-        assert_eq!(windows_amd64.kernel.seed_config, "config-libkrunfw_x86_64");
+        assert_eq!(windows_amd64.kernel.seed_config, "kernel-x86_64.config");
         assert_eq!(windows_amd64.kernel.arch, "x86_64");
         assert_eq!(windows_amd64.kernel.cross_compile, "x86_64-linux-gnu-");
-        assert_eq!(windows_amd64.kernel.disable, ["HEADERS_INSTALL"]);
+        assert_enable(&windows_amd64.kernel.enable, X86_ENABLE);
+        assert_eq!(windows_amd64.kernel.disable, ["HEADERS_INSTALL", "MODULES"]);
         assert_eq!(windows_amd64.bundle.page_size, 4096);
         assert_eq!(windows_amd64.link.target, "x86_64-windows-gnu");
         assert_eq!(windows_amd64.link.lib_name, "libkrunfw.dll");
@@ -726,20 +778,23 @@ mod tests {
         assert_eq!(windows_arm64.bundle.format, BundleFormat::Raw);
         assert_eq!(windows_arm64.link.target, "aarch64-windows-gnu");
         assert_eq!(windows_arm64.link.lib_name, "libkrunfw.dll");
-        assert_eq!(windows_arm64.kernel.enable, ["HYPERV"]);
+        let mut windows_arm64_enable = vec!["HYPERV"];
+        windows_arm64_enable.extend_from_slice(AARCH64_ENABLE);
+        assert_enable(&windows_arm64.kernel.enable, &windows_arm64_enable);
         assert_eq!(
             windows_arm64.kernel.disable,
-            ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+            ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
         );
 
         let macos = load(Target::Aarch64_Macos)?;
         assert_eq!(macos.driver.out, "aarch64-apple-darwin/release");
         assert_eq!(macos.driver.status, Status::Experimental);
-        assert_eq!(macos.kernel.seed_config, "config-libkrunfw_aarch64");
+        assert_eq!(macos.kernel.seed_config, "kernel-aarch64.config");
         assert_eq!(macos.kernel.arch, "arm64");
+        assert_enable(&macos.kernel.enable, AARCH64_ENABLE);
         assert_eq!(
             macos.kernel.disable,
-            ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM"]
+            ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
         );
         assert_eq!(macos.link.target, "arm64-apple-darwin");
         assert_eq!(macos.link.lib_name, "libkrunfw.6.dylib");
@@ -760,6 +815,12 @@ mod tests {
             assert!(!config.driver.out.is_empty(), "target {target:?}");
             assert!(!config.kernel.seed_config.is_empty(), "target {target:?}");
             assert!(!config.link.lib_name.is_empty(), "target {target:?}");
+            let seed_path = super::seed_config_path(&driver_dir(), &config.kernel.seed_config);
+            assert!(
+                seed_path.is_file(),
+                "the seed config for {target:?} must exist at {}",
+                seed_path.display()
+            );
             assert!(
                 config
                     .kernel
@@ -767,6 +828,66 @@ mod tests {
                     .contains(&"HEADERS_INSTALL".to_owned()),
                 "HEADERS_INSTALL is in the disable list for {target:?}"
             );
+            assert!(
+                config.kernel.disable.contains(&"MODULES".to_owned()),
+                "MODULES is in the disable list for {target:?}"
+            );
+            let required = if config.kernel.arch == "arm64" {
+                AARCH64_ENABLE
+            } else {
+                X86_ENABLE
+            };
+            for symbol in required {
+                assert!(
+                    config.kernel.enable.iter().any(|have| have == symbol),
+                    "the target {target:?} must require `CONFIG_{symbol}`"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seed_configs_are_normalized_for_vanilla_7_3_8() -> TestResult<()> {
+        for (seed, arch, required) in [
+            ("kernel-x86_64.config", "x86_64", X86_ENABLE),
+            ("kernel-aarch64.config", "arm64", AARCH64_ENABLE),
+        ] {
+            let path = super::seed_config_path(&driver_dir(), seed);
+            let text = std::fs::read_to_string(&path)?;
+            let header = format!("# Linux/{arch} 7.3.8 Kernel Configuration");
+            assert!(
+                text.contains(&header),
+                "the seed config `{}` must hold `{header}`",
+                path.display()
+            );
+            assert!(
+                !text.contains("6.12.91"),
+                "the seed config `{}` still holds an old version",
+                path.display()
+            );
+            assert!(
+                text.contains("# CONFIG_MODULES is not set"),
+                "the seed config `{}` must keep modules disabled",
+                path.display()
+            );
+            for symbol in required {
+                let enabled = format!("CONFIG_{symbol}=y");
+                assert!(
+                    text.contains(&enabled),
+                    "the seed config `{}` must contain `{enabled}`",
+                    path.display()
+                );
+            }
+            for symbol in ["TSI", "ARM64_ACTLR_STATE", "ARM64_MEMORY_MODEL_CONTROL"] {
+                let enabled = format!("CONFIG_{symbol}=");
+                let disabled = format!("# CONFIG_{symbol} is not set");
+                assert!(
+                    !text.contains(&enabled) && !text.contains(&disabled),
+                    "the seed config `{}` must not contain `CONFIG_{symbol}`",
+                    path.display()
+                );
+            }
         }
         Ok(())
     }
@@ -776,11 +897,30 @@ mod tests {
         let config = load(Target::Aarch64_Windows)?;
         let changes = config.kernel.changes();
         let symbols: Vec<&str> = changes.iter().map(|change| change.symbol).collect();
-        assert_eq!(symbols, ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "HYPERV"]);
-        assert!(!changes[0].is_enabled());
-        assert!(!changes[1].is_enabled());
-        assert!(!changes[2].is_enabled());
-        assert!(changes[3].is_enabled());
+        let expected: Vec<&str> = config
+            .kernel
+            .disable
+            .iter()
+            .chain(&config.kernel.enable)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(symbols, expected);
+        let disable_count = config.kernel.disable.len();
+        assert!(
+            changes[..disable_count]
+                .iter()
+                .all(|change| !change.is_enabled())
+        );
+        assert!(
+            changes[disable_count..]
+                .iter()
+                .all(|change| change.is_enabled())
+        );
+        assert_eq!(
+            config.kernel.disable,
+            ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
+        );
+        assert!(config.kernel.enable.contains(&"HYPERV".to_owned()));
         Ok(())
     }
 
@@ -1031,9 +1171,8 @@ mod tests {
     #[test]
     fn merged_config_carries_the_workspace_pins() -> TestResult<()> {
         let config = load(Target::X86_64_Linux)?;
-        assert_eq!(config.pins.libkrunfw_ref, "v6.0.0");
+        assert_eq!(config.pins.kernel_version, "7.3.8");
         assert_eq!(config.pins.kernel_sha256.len(), 64);
-        assert!(!config.pins.kernel_commit.is_empty());
         assert_eq!(config.pins.kernel_license.raw(), "GPL-2.0-only");
         assert_eq!(
             config.pins.kernel_license.expression(),
@@ -1042,14 +1181,14 @@ mod tests {
         Ok(())
     }
 
-    const VALID_PINS: &str = r#"[libkrunfw]
+    const VALID_PINS: &str = r#"[kernel]
+version = "7.3.8"
+sha256 = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
+license = "GPL-2.0-only"
+[libkrunfw]
 ref = "v6.0.0"
 commit = "0197bbc420fdeed30831065ee83bc7450e23db03"
 license = "LGPL-2.1-only"
-[kernel]
-commit = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
-sha256 = "3d87857ee9cb95bd621ee4a9f67486ecbf9eb13531cbf3ce1666bc56b420e74a"
-license = "GPL-2.0-only"
 [qemu]
 version = "7.2+dfsg-7+deb12u18+b3"
 amd64_sha256 = "c3e3ba2bd87f8c5b9a5da5ef21b5a3b82d7c63b89dd448d9ddaa4eabc5b6e402"
@@ -1065,15 +1204,19 @@ windows_arm64_sha256 = "cda8091bc4698510af3b094eb9c88bec100f2018b326140e2efab31d
 license = "Apache-2.0"
 "#;
 
-    const MINIMAL_PINS: &str = r#"[libkrunfw]
-ref = "v6.0.0"
-commit = "0197bbc420fdeed30831065ee83bc7450e23db03"
-license = "LGPL-2.1-only"
-[kernel]
-commit = "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
-sha256 = "3d87857ee9cb95bd621ee4a9f67486ecbf9eb13531cbf3ce1666bc56b420e74a"
+    const MINIMAL_PINS: &str = r#"[kernel]
+version = "7.3.8"
+sha256 = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
 license = "GPL-2.0-only"
 "#;
+
+    #[test]
+    fn kernel_tarball_url_names_the_upstream_stable_tarball() {
+        assert_eq!(
+            super::kernel_tarball_url("7.3.8"),
+            "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz"
+        );
+    }
 
     #[test]
     fn parse_versions_text_accepts_a_valid_file() -> TestResult<()> {
@@ -1083,10 +1226,7 @@ license = "GPL-2.0-only"
             versions.require("libkrunfw", "commit")?,
             "0197bbc420fdeed30831065ee83bc7450e23db03"
         );
-        assert_eq!(
-            versions.get("kernel", "commit"),
-            Some("7da3f420c2531f5e6ef2d81e4a9ba65112c2feea")
-        );
+        assert_eq!(versions.get("kernel", "version"), Some("7.3.8"));
         assert_eq!(versions.get("qemu", "license"), Some("GPL-2.0 family"));
         assert_eq!(versions.get("gvproxy", "version"), Some("0.9.1"));
         Ok(())
@@ -1094,15 +1234,15 @@ license = "GPL-2.0-only"
 
     #[test]
     fn read_versions_file_rejects_a_missing_required_key() -> TestResult<()> {
-        let path = temp_pin_file("missing-commit", "[libkrunfw]\nref = \"v6.0.0\"\n")?;
+        let path = temp_pin_file("missing-sha256", "[kernel]\nversion = \"7.3.8\"\n")?;
         let result = read_versions_file(&path);
         assert!(result.is_err(), "a missing key must fail");
         if let Err(error) = result {
             assert!(matches!(error, ConfigError::MissingVersionValue { .. }));
             assert_eq!(
                 error.to_string(),
-                "`versions.toml` has no `libkrunfw.commit` value. \
-                 Add the `libkrunfw.commit` value to the file."
+                "`versions.toml` has no `kernel.sha256` value. \
+                 Add the `kernel.sha256` value to the file."
             );
         }
         Ok(())
@@ -1112,20 +1252,7 @@ license = "GPL-2.0-only"
     fn read_versions_file_accepts_a_minimal_pin_file() -> TestResult<()> {
         let path = temp_pin_file("minimal", MINIMAL_PINS)?;
         let pins = read_versions_file(&path)?;
-        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
-        assert_eq!(
-            pins.libkrunfw_commit,
-            "0197bbc420fdeed30831065ee83bc7450e23db03"
-        );
-        assert_eq!(pins.libkrunfw_license.raw(), "LGPL-2.1-only");
-        assert_eq!(
-            pins.libkrunfw_license.expression(),
-            &LicenseExpression::License(License::Lgpl21Only)
-        );
-        assert_eq!(
-            pins.kernel_commit,
-            "7da3f420c2531f5e6ef2d81e4a9ba65112c2feea"
-        );
+        assert_eq!(pins.kernel_version, "7.3.8");
         assert_eq!(pins.kernel_sha256.len(), 64);
         assert_eq!(pins.kernel_license.raw(), "GPL-2.0-only");
         assert_eq!(
@@ -1140,7 +1267,7 @@ license = "GPL-2.0-only"
         let text = format!("{VALID_PINS}[unknown]\nfoo = \"bar\"\n");
         let path = temp_pin_file("extra", &text)?;
         let pins = read_versions_file(&path)?;
-        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
+        assert_eq!(pins.kernel_version, "7.3.8");
         assert_eq!(pins.kernel_license.raw(), "GPL-2.0-only");
         assert_eq!(pins.kernel_license, "GPL-2.0-only".parse::<Licenses>()?);
         Ok(())
@@ -1223,7 +1350,7 @@ license = "GPL-2.0-only"
     fn read_versions_file_reads_a_valid_file() -> TestResult<()> {
         let path = temp_pin_file("valid", VALID_PINS)?;
         let pins = read_versions_file(&path)?;
-        assert_eq!(pins.libkrunfw_ref, "v6.0.0");
+        assert_eq!(pins.kernel_version, "7.3.8");
         Ok(())
     }
 
@@ -1231,8 +1358,8 @@ license = "GPL-2.0-only"
     fn packaged_versions_file_reads_the_pins() -> TestResult<()> {
         let path = driver_dir().join("versions.toml");
         let pins = read_versions_file(&path)?;
-        assert_eq!(pins.libkrunfw_ref, "v6.1.1");
-        assert!(!pins.kernel_sha256.is_empty());
+        assert_eq!(pins.kernel_version, "7.3.8");
+        assert_eq!(pins.kernel_sha256.len(), 64);
         Ok(())
     }
 
