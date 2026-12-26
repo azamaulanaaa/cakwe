@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// The cakwe guest control protocol.
+//
+// A connection opens with Hello. It then carries one Exec session or one
+// SignalEntrypoint request. Every request and response carries one body.
+// A field number or type is never reused. New fields are appended, and a
+// deleted field number is reserved in the same change. Prost discards
+// unknown fields.
+
+syntax = "proto3";
+
+package cakwe.guest.v1;
+
+// A terminal size.
+message WindowSize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+// What to run and how.
+message ExecSpec {
+  bytes program = 1;
+  repeated string args = 2;
+  repeated string env = 3;
+  optional bytes cwd = 4;
+  optional uint32 uid = 5;
+  optional uint32 gid = 6;
+  repeated uint32 additional_gids = 7;
+  optional uint32 umask = 8;
+  WindowSize tty = 9;
+}
+
+// The host protocol version.
+message Hello {
+  uint32 version = 1;
+}
+
+// A signal for the guest entrypoint or process.
+message SignalEntrypoint {
+  int32 signal = 1;
+}
+
+// Stdin bytes from the host.
+message Stdin {
+  bytes data = 1;
+}
+
+// End of stdin.
+message StdinEof {}
+
+// Resize the guest pseudo-terminal.
+message Resize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+// A signal for the guest process.
+message Signal {
+  int32 signal = 1;
+}
+
+// One request from the host to the guest.
+message Request {
+  oneof body {
+    Hello hello = 1;
+    ExecSpec exec = 2;
+    SignalEntrypoint signal_entrypoint = 3;
+    Stdin stdin = 4;
+    StdinEof stdin_eof = 5;
+    Resize resize = 6;
+    Signal signal = 7;
+  }
+}
+
+// The guest process id.
+message Started {
+  int32 pid = 1;
+}
+
+// Standard output bytes from the guest.
+message Stdout {
+  bytes data = 1;
+}
+
+// Standard error bytes from the guest.
+message Stderr {
+  bytes data = 1;
+}
+
+// Additional stdin credit from the guest.
+message StdinCredit {
+  uint32 amount = 1;
+}
+
+// How the guest process ended.
+message ExitStatus {
+  oneof kind {
+    int32 exit_code = 1;
+    int32 signal = 2;
+  }
+}
+
+// Why the guest could not carry out a request.
+message Failure {
+  int32 errno = 1;
+  string message = 2;
+}
+
+// The request succeeded.
+message Ok {}
+
+// One response from the guest to the host.
+message Response {
+  oneof body {
+    Hello hello = 1;
+    Started started = 2;
+    Stdout stdout = 3;
+    Stderr stderr = 4;
+    StdinCredit stdin_credit = 5;
+    ExitStatus exited = 6;
+    Failure failed = 7;
+    Ok ok = 8;
+  }
+}

@@ -90,22 +90,18 @@ the agent file through `agent_bin`.
 ## Guest control protocol
 
 `cakwe-agent` and `cakwe-vm` share the `cakwe-protocol` crate. The crate
-owns the control protocol types, the length-prefixed wire codec, the host
-client, and the guest control server. The whole crate, including the host
-client, is licensed under **Apache-2.0** only.
+owns the control protocol types, the protobuf schema (`cakwe.guest.v1`), the
+length-prefixed frame codec, the host client, and the guest control server.
+The whole crate is licensed under **MIT OR Apache-2.0**.
 
 The guest control server lives in `crates/cakwe-protocol/src/server.rs`,
-behind the `server` feature. That file adapts
-`init/init-binary/src/server.rs` from libkrun at commit
-`35010041be248e17d662730b1869d249151918e2`, so it stays under
-**Apache-2.0** with its upstream header. The adaptation drops the upstream
-rlimit support, adds safety comments for the unsafe code, and returns an
-error for a poisoned writer lock. The workspace depends on the released
-`libkrun` 2.0.0 crate.
+behind the `server` feature. It is a cakwe-owned implementation with no
+derived third-party code. The workspace still depends on the released
+`libkrun` 2.0.0 crate for the VMM.
 
 A release that ships `cakwe-vm`, `cakwe-core`, the `cakwe` CLI, or a
-guest disk with the agent must include the Apache-2.0 license text and
-the libkrun notice for that server file.
+guest disk with the agent must include the MIT and Apache-2.0 license texts.
+No third-party notice is needed for the guest control protocol.
 
 ## cargo-deny scope
 

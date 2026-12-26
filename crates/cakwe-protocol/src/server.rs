@@ -1,56 +1,135 @@
-// SPDX-License-Identifier: Apache-2.0
-//
-//! Guest side of the control protocol: accept connections from the host on a
-//! vsock port, spawn processes and relay their I/O, deliver signals.
-//!
-//! Processes start through a short-lived helper child. The start uses a
-//! double fork. The server never reaps the processes itself. Init keeps its
-//! plain `waitpid(-1)` loop. The server works the same in init and in tests.
-//! The helper hands back a pidfd for each process. The pidfd keeps signal
-//! delivery safe against pid reuse. The helper reports the wait status when
-//! the process is gone.
-//!
-//! This file adapts `init/init-binary/src/server.rs` from libkrun at
-//! revision `35010041be248e17d662730b1869d249151918e2`. The adaptation drops
-//! the upstream rlimit support. The adaptation adds safety comments. The
-//! adaptation returns an error for a poisoned writer lock.
-//!
-//! This module contains unsafe code. The crate lint set denies unsafe code.
-//! The inner attribute below turns that deny off for this file only. Audit
-//! scope: the vsock socket calls, the pidfd calls, the pipe and socketpair
-//! calls, the pty calls, and the descriptor flags calls in this file. The
-//! scope covers the helper and workload forks. The scope covers the process
-//! start calls: `dup2`, `setsid`, the controlling-terminal ioctl, `chdir`,
-//! `umask`, and the credential calls (`setgroups`, `setresgid`, and
-//! `setresuid`). The scope covers the helper calls: `kill`, `close_range`,
-//! `waitpid`, `signal`, and `sigprocmask`. The scope covers the exec call,
-//! the fd passing calls, the poll calls, the read and write calls, the
-//! shutdown call, and the terminal resize ioctl.
+// SPDX-License-Identifier: MIT OR Apache-2.0
 #![expect(
     unsafe_code,
     reason = "the guest control server needs Linux vsock, pidfd, fork, exec, and pty FFI calls"
 )]
+//! Guest-side control server for cakwe.
+//!
+//! The server listens on a vsock port and accepts connections only from the
+//! host CID. One connection carries one operation. A hello probe, a signal to
+//! the entrypoint, or one exec session uses its own connection.
+//!
+//! Process creation uses a short-lived helper child and a double fork. The
+//! helper opens a pidfd for the workload and passes that pidfd and the wait
+//! status to the server over a Unix status socket. The helper reaps the
+//! workload. The server never waits on or reaps any child process.
+//!
+//! The server is Linux-specific. Unsafe code in this file stays inside the
+//! Linux socket, pidfd, fork, exec, terminal, and syscall calls that the
+//! control protocol needs.
 
-use std::collections::VecDeque;
-use std::ffi::{CStr, CString};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::io::{self, Read, Write};
-use std::mem;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::mem::{self, size_of};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::protocol::{
-    self as control, ExecSpec, ExitStatus, Failure, IO_CHUNK_LEN, PROTOCOL_VERSION, Request,
-    Response, STDIN_WINDOW, WindowSize,
+    self, ExecSpec, ExitStatus, Failure, IO_CHUNK_LEN, PROTOCOL_VERSION, Request, Response,
+    STDIN_WINDOW, WindowSize,
 };
 
-/// The wait time before the accept loop retries a transient accept error.
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// The vsock port backlog that queues host connections before the accept thread starts.
+const LISTEN_BACKLOG: c_int = 16;
 
-/// The listen backlog for the guest control vsock socket.
-const LISTEN_BACKLOG: libc::c_int = 16;
+/// The pause after a transient accept failure before the listener accepts again.
+const ACCEPT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The noun name of the accept thread that init sees in the guest.
+const ACCEPT_THREAD_NAME: &str = "cakwe-protocol";
+
+/// The byte count of the workload pid in the helper status message.
+const PID_MESSAGE_BYTES: usize = size_of::<c_int>();
+
+/// The byte count of the raw wait status in the helper status message.
+const WAIT_STATUS_BYTES: usize = size_of::<c_int>();
+
+/// The byte count of the child exec error report `[step, errno]`.
+const ERROR_REPORT_BYTES: usize = 1 + size_of::<c_int>();
+
+unsafe extern "C" {
+    /// Return the address of the thread-local `errno` value on Linux.
+    #[link_name = "__errno_location"]
+    fn linux_errno_location() -> *mut c_int;
+}
+
+/// Read the current thread-local `errno` value.
+///
+/// This call is async-signal-safe after a fork in the helper and workload
+/// children. The symbol is present in glibc and musl Linux C libraries.
+fn current_errno() -> i32 {
+    // SAFETY: `__errno_location` returns a valid pointer into the current
+    // thread's thread-local storage for the life of the thread.
+    unsafe { *linux_errno_location() }
+}
+
+/// Return the plain OS message for `errno` without the Rust code suffix.
+fn os_error_text(errno: i32) -> String {
+    let text = io::Error::from_raw_os_error(errno).to_string();
+    let suffix = format!(" (os error {errno})");
+    match text.strip_suffix(&suffix) {
+        Some(plain) => plain.to_owned(),
+        None => text,
+    }
+}
+
+/// Build a wire failure from one context and one errno.
+fn failure_from_errno(context: &str, errno: i32) -> Failure {
+    Failure {
+        errno,
+        message: format!("{context}: {}", os_error_text(errno)),
+    }
+}
+
+/// Build a wire failure from one context and one I/O error.
+fn failure_from_io(context: &str, error: &io::Error) -> Failure {
+    failure_from_errno(context, error.raw_os_error().unwrap_or(libc::EIO))
+}
+
+/// Build an internal invalid-data error with one exact message.
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Test-only storage for emitted log lines.
+#[cfg(test)]
+static TEST_LOG_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Emit one server log line to standard error.
+fn emit_log(message: String) {
+    #[cfg(test)]
+    {
+        if let Ok(mut lines) = TEST_LOG_LINES.lock() {
+            lines.push(message);
+        }
+    }
+    #[cfg(not(test))]
+    {
+        eprintln!("{message}");
+    }
+}
+
+/// Return and clear the log lines collected in tests.
+#[cfg(test)]
+fn take_test_logs() -> Vec<String> {
+    TEST_LOG_LINES
+        .lock()
+        .map(|mut lines| mem::take(&mut *lines))
+        .unwrap_or_default()
+}
+
+/// Log one failed accept call.
+fn log_accept_error(error: &io::Error) {
+    emit_log(format!("cakwe-agent: control server: accept: {error}"));
+}
+
+/// Log one failed connection handler.
+fn log_connection_error(error: &io::Error) {
+    emit_log(format!("cakwe-agent: control server: {error}"));
+}
 
 /// The guest side of the control protocol listener.
 #[derive(Debug)]
@@ -59,86 +138,153 @@ pub struct Server {
 }
 
 impl Server {
-    /// Listen before the workload fork so early host connections queue.
+    /// Bind and listen on `port` before the workload fork so early host
+    /// connections queue.
     ///
     /// # Errors
     ///
-    /// Returns an error when the server cannot open, bind, or listen on the
-    /// vsock socket.
-    pub fn bind(port: u32) -> io::Result<Server> {
-        let listener = vsock_listen(port)?;
-        Ok(Server { listener })
+    /// Returns an error when the vsock socket cannot be created, bound, or put
+    /// in the listening state.
+    pub fn bind(port: u32) -> io::Result<Self> {
+        let socket = unsafe {
+            // SAFETY: `socket` opens a new descriptor and returns it or a
+            // negative error value.
+            libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+        };
+        if socket < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `socket` returned a fresh nonnegative descriptor that this
+        // function now owns.
+        let listener = unsafe { OwnedFd::from_raw_fd(socket) };
+
+        // SAFETY: `sockaddr_vm` is a plain C data structure and an all-zero
+        // value is valid before the fields fill.
+        let mut address: libc::sockaddr_vm = unsafe { mem::zeroed() };
+        address.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        address.svm_port = port;
+        address.svm_cid = libc::VMADDR_CID_ANY;
+        let address_len = size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+        let bound = unsafe {
+            // SAFETY: `address` is a valid `sockaddr_vm` and `address_len`
+            // matches its byte size.
+            libc::bind(
+                listener.as_raw_fd(),
+                ptr::addr_of!(address).cast::<libc::sockaddr>(),
+                address_len,
+            )
+        };
+        if bound < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let listening = unsafe {
+            // SAFETY: `listener` is a live socket descriptor.
+            libc::listen(listener.as_raw_fd(), LISTEN_BACKLOG)
+        };
+        if listening < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { listener })
     }
 
-    /// Start accepting after the workload fork so init forks while
+    /// Start the accept thread after the workload fork so init forks while
     /// single-threaded. Only the host CID is accepted.
     ///
     /// # Errors
     ///
-    /// Returns an error when the workload pidfd cannot be opened or the
-    /// accept thread cannot start.
+    /// Returns an error when the workload pidfd cannot be opened or the accept
+    /// thread cannot start.
     pub fn start(self, workload: i32) -> io::Result<()> {
-        let workload = Arc::new(pidfd_open(workload)?);
-        thread::Builder::new()
-            .name("cakwe-protocol".into())
-            .spawn(move || accept_loop(self.listener, workload))?;
+        let workload_pidfd = open_pidfd(workload)?;
+        let shared_pidfd = Arc::new(workload_pidfd);
+        let Self { listener } = self;
+        let builder = thread::Builder::new().name(ACCEPT_THREAD_NAME.to_owned());
+        let _accept_thread = builder.spawn(move || accept_loop(listener, Some(shared_pidfd)))?;
         Ok(())
     }
 }
 
-fn last_error() -> io::Error {
-    io::Error::last_os_error()
-}
-
-fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
-    // SAFETY: the syscall has no pointer arguments and returns a new fd or
-    // a negative error number.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) as RawFd };
-    if fd < 0 {
-        return Err(last_error());
+/// Open a pidfd for `pid` without waiting on the process.
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+    let result = unsafe {
+        // SAFETY: `pidfd_open` takes two integer arguments and returns a new
+        // descriptor or a negative error value.
+        libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long)
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: the kernel returned a valid, owned descriptor on success.
+    let fd = result as RawFd;
+    // SAFETY: the successful syscall returned a fresh descriptor that this
+    // function now owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn vsock_listen(port: u32) -> io::Result<OwnedFd> {
-    // SAFETY: the socket call takes no pointers and returns a new fd or a
-    // negative error number.
-    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(last_error());
-    }
-    // SAFETY: the socket call returned a valid, owned descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: `sockaddr_vm` is plain data and all zero bytes are valid.
-    let mut addr: libc::sockaddr_vm = unsafe { mem::zeroed() };
-    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
-    addr.svm_cid = libc::VMADDR_CID_ANY;
-    addr.svm_port = port;
-    // SAFETY: `fd` is valid, `addr` matches the sockaddr_vm layout, and the
-    // length is the size of `sockaddr_vm`.
-    let ret = unsafe {
-        libc::bind(
-            fd.as_raw_fd(),
-            &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
-            mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+/// Send `signal` to the process behind `pidfd`.
+fn send_pidfd_signal(pidfd: RawFd, signal: i32) -> io::Result<()> {
+    let result = unsafe {
+        // SAFETY: the null `siginfo_t` pointer is allowed by
+        // `pidfd_send_signal` for a plain signal.
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd as libc::c_long,
+            signal as libc::c_long,
+            ptr::null_mut::<libc::siginfo_t>(),
+            0 as libc::c_long,
         )
     };
-    if ret < 0 {
-        return Err(last_error());
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
-    // SAFETY: `fd` is a valid bound socket descriptor.
-    if unsafe { libc::listen(fd.as_raw_fd(), LISTEN_BACKLOG) } < 0 {
-        return Err(last_error());
-    }
-    Ok(fd)
 }
 
-fn accept_loop(listener: OwnedFd, workload: Arc<OwnedFd>) {
+/// Return `true` when `address` names a vsock peer at the host CID.
+fn is_host_peer(address: &libc::sockaddr_vm) -> bool {
+    address.svm_family == libc::AF_VSOCK as libc::sa_family_t
+        && address.svm_cid == libc::VMADDR_CID_HOST
+}
+
+/// Return `true` when the accepted peer is the host CID.
+fn peer_is_host(fd: RawFd) -> bool {
+    // SAFETY: `sockaddr_vm` is a plain C data structure and an all-zero value
+    // is valid before `getpeername` fills it.
+    let mut address: libc::sockaddr_vm = unsafe { mem::zeroed() };
+    let mut length = size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+    let result = unsafe {
+        // SAFETY: `address` and `length` are valid writable pointers for the
+        // duration of this call.
+        libc::getpeername(
+            fd,
+            ptr::addr_of_mut!(address).cast::<libc::sockaddr>(),
+            &mut length,
+        )
+    };
+    if result < 0 {
+        return false;
+    }
+    is_host_peer(&address)
+}
+
+/// Accept connections until the listener becomes unusable.
+fn accept_loop(listener: OwnedFd, workload: Option<Arc<OwnedFd>>) {
+    accept_loop_until(listener, workload, peer_is_host, || false);
+}
+
+/// Accept connections with a peer admission check and a test stop condition.
+fn accept_loop_until<F, S>(listener: OwnedFd, workload: Option<Arc<OwnedFd>>, mut admit: F, stop: S)
+where
+    F: FnMut(RawFd) -> bool,
+    S: Fn() -> bool,
+{
     loop {
-        // SAFETY: `listener` is a valid socket descriptor and the null
-        // address pointers are accepted by accept4.
-        let fd = unsafe {
+        if stop() {
+            return;
+        }
+        let accepted = unsafe {
+            // SAFETY: `listener` is a live socket descriptor. Null address
+            // pointers mean the peer address is read later.
             libc::accept4(
                 listener.as_raw_fd(),
                 ptr::null_mut(),
@@ -146,95 +292,148 @@ fn accept_loop(listener: OwnedFd, workload: Arc<OwnedFd>) {
                 libc::SOCK_CLOEXEC,
             )
         };
-        if fd < 0 {
-            let err = last_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EINTR) | Some(libc::ECONNABORTED)
-            ) {
+        if accepted < 0 {
+            let error = io::Error::last_os_error();
+            let errno = error.raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR || errno == libc::ECONNABORTED {
                 continue;
             }
-            eprintln!("cakwe-agent: control server: accept: {err}");
-            // The listener is closed when this thread returns, which frees the
-            // vsock port for a guest process to bind and impersonate the host's
-            // control endpoint. Keep it for transient failures (EMFILE,
-            // ENOMEM, ...) and give up only if the socket itself is unusable.
+            log_accept_error(&error);
             if matches!(
-                err.raw_os_error(),
-                Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+                errno,
+                libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP
             ) {
                 return;
             }
-            thread::sleep(ACCEPT_RETRY_DELAY);
+            thread::sleep(ACCEPT_RETRY_INTERVAL);
             continue;
         }
-        // SAFETY: accept4 returned a valid, owned descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        if !peer_is_host(&fd) {
+        // SAFETY: `accept4` returned a fresh nonnegative descriptor that this
+        // loop now owns.
+        let connection_fd = unsafe { OwnedFd::from_raw_fd(accepted) };
+        if !admit(connection_fd.as_raw_fd()) {
+            drop(connection_fd);
             continue;
         }
-        let workload = workload.clone();
-        thread::spawn(move || {
-            if let Err(e) = handle_connection(fd, Some(workload)) {
-                eprintln!("cakwe-agent: control server: {e}");
+        let connection = Arc::new(Connection::new(connection_fd));
+        let workload_for_connection = workload.as_ref().map(Arc::clone);
+        let _connection_thread = thread::Builder::new().spawn(move || {
+            if let Err(error) = serve_connection(connection, workload_for_connection) {
+                log_connection_error(&error);
             }
         });
     }
 }
 
-fn peer_is_host(fd: &OwnedFd) -> bool {
-    // SAFETY: `sockaddr_vm` is plain data and all zero bytes are valid.
-    let mut addr: libc::sockaddr_vm = unsafe { mem::zeroed() };
-    let mut len = mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
-    // SAFETY: `fd` is valid, `addr` and `len` are valid writable pointers,
-    // and the buffer is large enough for `sockaddr_vm`.
-    let ret = unsafe {
-        libc::getpeername(
-            fd.as_raw_fd(),
-            &mut addr as *mut libc::sockaddr_vm as *mut libc::sockaddr,
-            &mut len,
-        )
-    };
-    ret == 0
-        && addr.svm_family == libc::AF_VSOCK as libc::sa_family_t
-        && addr.svm_cid == libc::VMADDR_CID_HOST
+/// One framed response serializer for a control connection.
+#[derive(Debug)]
+struct Connection {
+    fd: OwnedFd,
+    writer: Mutex<WriterState>,
 }
 
-/// Plain read/write on a borrowed descriptor, so the same code serves vsock
-/// connections in the guest and Unix socket pairs in tests.
-struct FdIo<'a>(BorrowedFd<'a>);
+/// The write state that stops responses after the exit frame.
+#[derive(Debug)]
+struct WriterState {
+    closed: bool,
+}
 
-impl Read for FdIo<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            // SAFETY: `self.0` is a valid descriptor and `buf` gives a valid
-            // writable buffer of length `buf.len()`.
-            let n = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = last_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
+impl Connection {
+    /// Wrap `fd` as a serialized control connection.
+    fn new(fd: OwnedFd) -> Self {
+        Self {
+            fd,
+            writer: Mutex::new(WriterState { closed: false }),
         }
+    }
+
+    /// Return the underlying control socket descriptor.
+    fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// Read one framed request from the host.
+    fn read_request(&self) -> io::Result<Request> {
+        let mut reader = FdReader::new(self.raw_fd());
+        protocol::read(&mut reader)
+    }
+
+    /// Write one response frame while no other thread writes a frame.
+    fn write_response(&self, response: &Response) -> io::Result<()> {
+        let state = self.writer.lock();
+        let Ok(state) = state else {
+            return Err(io::Error::other("the control writer lock is poisoned"));
+        };
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the control response stream is closed",
+            ));
+        }
+        let mut writer = FdWriter::new(self.raw_fd());
+        protocol::write(&mut writer, response)
+    }
+
+    /// Write the final exit frame and stop further response frames.
+    fn write_exited(&self, status: ExitStatus) -> io::Result<()> {
+        let state = self.writer.lock();
+        let Ok(mut state) = state else {
+            return Err(io::Error::other("the control writer lock is poisoned"));
+        };
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the control response stream is closed",
+            ));
+        }
+        state.closed = true;
+        let mut writer = FdWriter::new(self.raw_fd());
+        protocol::write(&mut writer, &Response::Exited(status))
+    }
+
+    /// Half-close the write side of the control socket.
+    fn shutdown_write(&self) {
+        let _result = unsafe {
+            // SAFETY: `fd` is a live socket descriptor owned by this
+            // connection.
+            libc::shutdown(self.raw_fd(), libc::SHUT_WR)
+        };
     }
 }
 
-impl Write for FdIo<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        loop {
-            // SAFETY: `self.0` is a valid descriptor and `buf` gives a valid
-            // readable buffer of length `buf.len()`.
-            let n = unsafe { libc::write(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = last_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
+/// A blocking reader that retries `EINTR` around `read`.
+struct FdReader {
+    fd: RawFd,
+}
+
+impl FdReader {
+    /// Borrow `fd` for reading.
+    fn new(fd: RawFd) -> Self {
+        Self { fd }
+    }
+}
+
+impl Read for FdReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        read_fd_once(self.fd, buffer)
+    }
+}
+
+/// A blocking writer that retries `EINTR` around `write`.
+struct FdWriter {
+    fd: RawFd,
+}
+
+impl FdWriter {
+    /// Borrow `fd` for writing.
+    fn new(fd: RawFd) -> Self {
+        Self { fd }
+    }
+}
+
+impl Write for FdWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        write_fd_once(self.fd, buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -242,157 +441,757 @@ impl Write for FdIo<'_> {
     }
 }
 
-fn invalid(msg: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
-}
-
-fn failure(errno: i32, what: &str) -> Failure {
-    Failure {
-        errno,
-        message: format!("{what}: {}", io::Error::from_raw_os_error(errno)),
-    }
-}
-
-/// Serve one connection until its request is complete.
-///
-/// # Errors
-///
-/// Returns an error when the control stream fails or carries an invalid
-/// request sequence.
-fn handle_connection(sock: OwnedFd, workload: Option<Arc<OwnedFd>>) -> io::Result<()> {
-    let sock = Arc::new(sock);
-    let mut io = FdIo(sock.as_fd());
-
-    match control::read::<Request>(&mut io)? {
-        Request::Hello { version } if version == PROTOCOL_VERSION => {}
-        Request::Hello { .. } => {
-            let f = failure(libc::EPROTONOSUPPORT, "protocol version");
-            return control::write(&mut io, &Response::Failed(f));
+/// Read once from `fd` and retry `EINTR`.
+fn read_fd_once(fd: RawFd, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        let count = unsafe {
+            // SAFETY: `buffer` is valid for writes of its full length and `fd`
+            // is a descriptor supplied by the caller.
+            libc::read(fd, buffer.as_mut_ptr().cast::<c_void>(), buffer.len())
+        };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
         }
-        _ => return Err(invalid("expected hello")),
+        return Ok(count as usize);
     }
-    control::write(
-        &mut io,
-        &Response::Hello {
-            version: PROTOCOL_VERSION,
-        },
-    )?;
+}
 
-    // Controller::open only checks that the guest answers, then hangs up.
-    let request = match control::read::<Request>(&mut io) {
+/// Write once to `fd` and retry `EINTR`.
+fn write_fd_once(fd: RawFd, buffer: &[u8]) -> io::Result<usize> {
+    loop {
+        let count = unsafe {
+            // SAFETY: `buffer` is valid for reads of its full length and `fd`
+            // is a descriptor supplied by the caller.
+            libc::write(fd, buffer.as_ptr().cast::<c_void>(), buffer.len())
+        };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+        return Ok(count as usize);
+    }
+}
+
+/// Serve one admitted control connection.
+fn serve_connection(connection: Arc<Connection>, workload: Option<Arc<OwnedFd>>) -> io::Result<()> {
+    let first = connection.read_request()?;
+    match first {
+        Request::Hello { version } => {
+            if version != PROTOCOL_VERSION {
+                let failure = failure_from_errno("protocol version", libc::EPROTONOSUPPORT);
+                connection.write_response(&Response::Failed(failure))?;
+                return Ok(());
+            }
+            connection.write_response(&Response::Hello {
+                version: PROTOCOL_VERSION,
+            })?;
+        }
+        _ => return Err(invalid_data("expected hello")),
+    }
+
+    let next = match connection.read_request() {
         Ok(request) => request,
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-        Err(e) => return Err(e),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(error) => return Err(error),
     };
-    match request {
+
+    match next {
         Request::SignalEntrypoint { signal } => {
-            let response = match workload {
-                Some(pidfd) => match pidfd_send_signal(pidfd.as_fd(), signal) {
-                    Ok(()) => Response::Ok,
-                    Err(e) => Response::Failed(io_failure(e, "signal workload")),
-                },
-                None => Response::Failed(failure(libc::ESRCH, "workload pid unknown")),
-            };
-            control::write(&mut io, &response)
+            handle_signal_entrypoint(&connection, workload.as_ref(), signal)
         }
-        Request::Exec(spec) => match spawn(&spec) {
-            Ok(child) => start_relay(sock, child),
-            Err(f) => control::write(&mut io, &Response::Failed(f)),
+        Request::Exec(spec) => handle_exec(connection, spec),
+        _ => Err(invalid_data("expected an exec or signal request")),
+    }
+}
+
+/// Handle one signal request for the entrypoint workload.
+fn handle_signal_entrypoint(
+    connection: &Connection,
+    workload: Option<&Arc<OwnedFd>>,
+    signal: i32,
+) -> io::Result<()> {
+    let response = match workload {
+        Some(pidfd) => match send_pidfd_signal(pidfd.as_raw_fd(), signal) {
+            Ok(()) => Response::Ok,
+            Err(error) => Response::Failed(failure_from_io("signal workload", &error)),
         },
-        _ => Err(invalid("expected an exec or signal request")),
-    }
+        None => Response::Failed(failure_from_errno("workload pid unknown", libc::ESRCH)),
+    };
+    connection.write_response(&response)
 }
 
-fn start_relay(sock: Arc<OwnedFd>, mut child: Child) -> io::Result<()> {
-    if let Err(e) = control::write(
-        &mut FdIo(sock.as_fd()),
-        &Response::Started { pid: child.pid },
-    ) {
-        hangup(&mut child.input, &child.pidfd);
-        return Err(e);
-    }
-    relay(sock, child)
+/// Spawn the process for one exec request and relay its session.
+fn handle_exec(connection: Arc<Connection>, spec: ExecSpec) -> io::Result<()> {
+    let spawned = match spawn_process(spec) {
+        Ok(spawned) => spawned,
+        Err(failure) => return connection.write_response(&Response::Failed(failure)),
+    };
+    run_exec_session(connection, spawned)
 }
 
-struct Child {
+/// The server side of one started exec process.
+struct SpawnedProcess {
     pid: i32,
     pidfd: Arc<OwnedFd>,
-    /// The helper writes the raw wait status here once the process is gone.
-    status: OwnedFd,
-    input: Input,
-    stdout: Arc<OwnedFd>,
-    stderr: Option<OwnedFd>,
+    status_socket: OwnedFd,
+    input: InputChannel,
+    stdout: Option<Arc<OwnedFd>>,
+    stderr: Option<Arc<OwnedFd>>,
 }
 
-enum Input {
-    Pipe(Option<OwnedFd>),
-    Pty(Arc<OwnedFd>),
+/// The server-side input sink of one exec process.
+enum InputChannel {
+    Pipe(OwnedFd),
+    Terminal(Arc<OwnedFd>),
     Closed,
 }
 
-impl Input {
-    fn fd(&self) -> Option<BorrowedFd<'_>> {
+impl InputChannel {
+    /// Return the input sink descriptor when one exists.
+    fn raw_fd(&self) -> Option<RawFd> {
         match self {
-            Input::Pipe(fd) => fd.as_ref().map(|fd| fd.as_fd()),
-            Input::Pty(master) => Some(master.as_fd()),
-            Input::Closed => None,
+            Self::Pipe(fd) => Some(fd.as_raw_fd()),
+            Self::Terminal(master) => Some(master.as_raw_fd()),
+            Self::Closed => None,
         }
     }
 
-    fn eof(&mut self) {
-        match self {
-            Input::Pipe(fd) => *fd = None,
-            Input::Pty(_) => *self = Input::Closed,
-            Input::Closed => {}
+    /// Return `true` when the input sink is a terminal master.
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+
+    /// End the input sink without signaling the workload.
+    fn end(&mut self) {
+        if !matches!(self, Self::Closed) {
+            *self = Self::Closed;
+        }
+    }
+
+    /// Write pending bytes once to the input sink.
+    fn write_nonblocking(&self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(fd) = self.raw_fd() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the stdin input is closed",
+            ));
+        };
+        write_fd_once(fd, bytes)
+    }
+
+    /// Apply a terminal window size when the input sink is a terminal master.
+    fn resize(&self, window: WindowSize) {
+        if let Self::Terminal(master) = self {
+            let size = libc::winsize {
+                ws_row: window.rows,
+                ws_col: window.cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let _result = unsafe {
+                // SAFETY: `master` is a live terminal master descriptor and
+                // `size` is a valid `winsize` for the ioctl request.
+                libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, ptr::addr_of!(size))
+            };
         }
     }
 }
 
-/// Raw descriptors the process inherits. A pty slave serves as stdin,
-/// stdout, and stderr.
-struct ChildFds {
-    stdin: RawFd,
-    stdout: RawFd,
-    stderr: RawFd,
-    tty: bool,
+/// End the input sink and send `SIGHUP` to the workload.
+fn hang_up(input: &mut InputChannel, pidfd: &OwnedFd) {
+    input.end();
+    let _result = send_pidfd_signal(pidfd.as_raw_fd(), libc::SIGHUP);
 }
 
-struct Credentials {
+/// Run the started session: input relay thread plus output relay on this thread.
+fn run_exec_session(connection: Arc<Connection>, spawned: SpawnedProcess) -> io::Result<()> {
+    let SpawnedProcess {
+        pid,
+        pidfd,
+        status_socket,
+        mut input,
+        mut stdout,
+        mut stderr,
+    } = spawned;
+
+    if let Err(error) = connection.write_response(&Response::Started { pid }) {
+        hang_up(&mut input, &pidfd);
+        return Err(error);
+    }
+
+    let input_connection = Arc::clone(&connection);
+    let input_pidfd = Arc::clone(&pidfd);
+    let input_thread = match thread::Builder::new().spawn(move || {
+        run_stdin_relay(input_connection, input_pidfd, input);
+    }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _result = send_pidfd_signal(pidfd.as_raw_fd(), libc::SIGHUP);
+            return Err(error);
+        }
+    };
+
+    let relay_result = forward_output(&connection, status_socket, &mut stdout, &mut stderr);
+    connection.shutdown_write();
+    let _join_result = input_thread.join();
+    relay_result
+}
+
+/// Relay host stdin requests to the child input until the host hangs up.
+fn run_stdin_relay(connection: Arc<Connection>, pidfd: Arc<OwnedFd>, input: InputChannel) {
+    let mut relay = StdinRelay {
+        connection,
+        pidfd,
+        input,
+        pending: Vec::new(),
+        eof_seen: false,
+        eof_applied: false,
+    };
+    relay.run();
+}
+
+/// State for the stdin credit and request relay thread.
+struct StdinRelay {
+    connection: Arc<Connection>,
+    pidfd: Arc<OwnedFd>,
+    input: InputChannel,
+    pending: Vec<u8>,
+    eof_seen: bool,
+    eof_applied: bool,
+}
+
+impl StdinRelay {
+    /// End input and send `SIGHUP` to the workload.
+    fn hang_up(&mut self) {
+        self.input.end();
+        let _result = send_pidfd_signal(self.pidfd.as_raw_fd(), libc::SIGHUP);
+    }
+
+    /// Run the stdin request loop.
+    fn run(&mut self) {
+        loop {
+            if self.eof_seen && self.pending.is_empty() && !self.eof_applied {
+                self.input.end();
+                self.eof_applied = true;
+            }
+            if self.input.raw_fd().is_none() {
+                self.pending.clear();
+            }
+
+            let input_fd = self.input.raw_fd();
+            let monitor_input = input_fd.is_some() && !self.pending.is_empty();
+            let mut fds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 2];
+            fds[0] = libc::pollfd {
+                fd: self.connection.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if let Some(fd) = input_fd
+                && monitor_input
+            {
+                fds[1] = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+            }
+            let count = if monitor_input { 2 } else { 1 };
+
+            let poll_result = loop {
+                let result = unsafe {
+                    // SAFETY: `fds` has `count` initialized entries.
+                    libc::poll(fds.as_mut_ptr(), count, -1)
+                };
+                if result < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break result;
+                }
+                break result;
+            };
+            if poll_result < 0 {
+                self.hang_up();
+                return;
+            }
+
+            if count == 2 {
+                let revents = fds[1].revents;
+                if revents != 0 {
+                    if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        self.input.end();
+                        self.pending.clear();
+                    } else {
+                        let write_result = self.input.write_nonblocking(&self.pending);
+                        match write_result {
+                            Ok(0) => {}
+                            Ok(written) => {
+                                let written = written.min(self.pending.len());
+                                self.pending.drain(..written);
+                                let credit = Response::StdinCredit(written as u32);
+                                if self.connection.write_response(&credit).is_err() {
+                                    self.hang_up();
+                                    return;
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(_) => {
+                                self.input.end();
+                                self.pending.clear();
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if fds[0].revents == 0 {
+                continue;
+            }
+            let request = match self.connection.read_request() {
+                Ok(request) => request,
+                Err(_) => {
+                    self.hang_up();
+                    return;
+                }
+            };
+            self.dispatch(request);
+        }
+    }
+
+    /// Handle one host request during the stdin relay.
+    fn dispatch(&mut self, request: Request) {
+        match request {
+            Request::Stdin(data) => {
+                if self.eof_seen {
+                    return;
+                }
+                if data.len() > STDIN_WINDOW.saturating_sub(self.pending.len()) {
+                    self.hang_up();
+                    return;
+                }
+                self.pending.extend_from_slice(&data);
+            }
+            Request::StdinEof => {
+                if self.eof_seen {
+                    return;
+                }
+                self.eof_seen = true;
+                if self.input.is_terminal() {
+                    self.pending.clear();
+                    self.hang_up();
+                    self.eof_applied = true;
+                }
+            }
+            Request::Resize(window) => self.input.resize(window),
+            Request::Signal { signal } => {
+                let _result = send_pidfd_signal(self.pidfd.as_raw_fd(), signal);
+            }
+            Request::Hello { .. } | Request::Exec(_) | Request::SignalEntrypoint { .. } => {}
+        }
+    }
+}
+
+/// The result of one output source read.
+enum OutputRead {
+    Data(Vec<u8>),
+    End,
+    WouldBlock,
+}
+
+/// Read one output chunk from a stdout or stderr source.
+fn read_output_once(fd: RawFd, buffer: &mut [u8]) -> io::Result<OutputRead> {
+    match read_fd_once(fd, buffer) {
+        Ok(0) => Ok(OutputRead::End),
+        Ok(count) => Ok(OutputRead::Data(buffer[..count].to_vec())),
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(OutputRead::End),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(OutputRead::WouldBlock),
+        Err(error) => Err(error),
+    }
+}
+
+/// Make `fd` nonblocking and return the OS error if either fcntl fails.
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe {
+        // SAFETY: `fd` is a live descriptor owned by the caller.
+        libc::fcntl(fd, libc::F_GETFL)
+    };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = unsafe {
+        // SAFETY: `fd` is a live descriptor owned by the caller and the flags
+        // value came from `F_GETFL`.
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK)
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Drain every currently available byte from one output source.
+fn drain_output_source(
+    connection: &Connection,
+    source: &mut Option<Arc<OwnedFd>>,
+    stdout: bool,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let Some(handle) = source.as_ref() else {
+        return Ok(());
+    };
+    let fd = handle.as_raw_fd();
+    set_nonblocking(fd)?;
+    loop {
+        match read_output_once(fd, buffer)? {
+            OutputRead::Data(bytes) => {
+                let response = if stdout {
+                    Response::Stdout(bytes)
+                } else {
+                    Response::Stderr(bytes)
+                };
+                connection.write_response(&response)?;
+            }
+            OutputRead::End => {
+                *source = None;
+                break;
+            }
+            OutputRead::WouldBlock => break,
+        }
+    }
+    Ok(())
+}
+
+/// Read, relay, and drain the process output until its wait status arrives.
+fn forward_output(
+    connection: &Connection,
+    status_socket: OwnedFd,
+    stdout: &mut Option<Arc<OwnedFd>>,
+    stderr: &mut Option<Arc<OwnedFd>>,
+) -> io::Result<()> {
+    const OUTPUT_EVENTS: libc::c_short = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+
+    let mut buffer = vec![0_u8; IO_CHUNK_LEN];
+    loop {
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 3];
+        let mut count = 0_usize;
+
+        let status_slot = count;
+        fds[status_slot] = libc::pollfd {
+            fd: status_socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        count += 1;
+
+        let stdout_slot = if let Some(handle) = stdout.as_ref() {
+            let slot = count;
+            fds[slot] = libc::pollfd {
+                fd: handle.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+            Some(slot)
+        } else {
+            None
+        };
+
+        let stderr_slot = if let Some(handle) = stderr.as_ref() {
+            let slot = count;
+            fds[slot] = libc::pollfd {
+                fd: handle.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+            Some(slot)
+        } else {
+            None
+        };
+
+        let polled = loop {
+            let result = unsafe {
+                // SAFETY: `fds` has `count` initialized entries.
+                libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, -1)
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break result;
+            }
+            break result;
+        };
+        if polled < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if polled == 0 {
+            continue;
+        }
+
+        if let Some(slot) = stdout_slot
+            && fds[slot].revents & OUTPUT_EVENTS != 0
+            && let Some(handle) = stdout.as_ref()
+        {
+            let fd = handle.as_raw_fd();
+            match read_output_once(fd, &mut buffer)? {
+                OutputRead::Data(bytes) => {
+                    connection.write_response(&Response::Stdout(bytes))?;
+                }
+                OutputRead::End => *stdout = None,
+                OutputRead::WouldBlock => {}
+            }
+        }
+
+        if let Some(slot) = stderr_slot
+            && fds[slot].revents & OUTPUT_EVENTS != 0
+            && let Some(handle) = stderr.as_ref()
+        {
+            let fd = handle.as_raw_fd();
+            match read_output_once(fd, &mut buffer)? {
+                OutputRead::Data(bytes) => {
+                    connection.write_response(&Response::Stderr(bytes))?;
+                }
+                OutputRead::End => *stderr = None,
+                OutputRead::WouldBlock => {}
+            }
+        }
+
+        if fds[status_slot].revents != 0 {
+            let status = read_wait_status(status_socket.as_raw_fd());
+            drain_output_source(connection, stdout, true, &mut buffer)?;
+            drain_output_source(connection, stderr, false, &mut buffer)?;
+            connection.write_exited(status)?;
+            return Ok(());
+        }
+    }
+}
+
+/// Read and decode one raw wait status from the helper status socket.
+fn read_wait_status(fd: RawFd) -> ExitStatus {
+    let mut bytes = [0_u8; WAIT_STATUS_BYTES];
+    let mut reader = FdReader::new(fd);
+    if reader.read_exact(&mut bytes).is_err() {
+        return ExitStatus::Exited(125);
+    }
+    decode_wait_status(c_int::from_ne_bytes(bytes))
+}
+
+/// Decode one raw wait status into the protocol exit status.
+fn decode_wait_status(status: c_int) -> ExitStatus {
+    if libc::WIFEXITED(status) {
+        ExitStatus::Exited(libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        ExitStatus::Signaled(libc::WTERMSIG(status))
+    } else {
+        ExitStatus::Exited(125)
+    }
+}
+
+/// The prepared, async-signal-safe data for the first child and workload.
+#[derive(Clone, Copy)]
+struct ChildPlan {
+    terminal_slave: Option<RawFd>,
+    child_stdin: RawFd,
+    child_stdout: RawFd,
+    child_stderr: RawFd,
+    report_write: RawFd,
+    helper_socket: RawFd,
+    program: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    cwd: *const c_char,
+    umask: Option<libc::mode_t>,
+    identity_changes: bool,
+    groups: *const libc::gid_t,
+    groups_len: usize,
+    gid: Option<libc::gid_t>,
+    uid: Option<libc::uid_t>,
+}
+
+/// The C strings and pointer arrays that must stay alive across the fork.
+struct PreparedExec {
+    program: CString,
+    _args: Vec<CString>,
+    argv: Vec<*const c_char>,
+    _env: Vec<CString>,
+    envp: Vec<*const c_char>,
+    cwd: Option<CString>,
+    groups: Vec<libc::gid_t>,
     uid: Option<libc::uid_t>,
     gid: Option<libc::gid_t>,
-    groups: Vec<libc::gid_t>,
     umask: Option<libc::mode_t>,
+    tty: Option<WindowSize>,
 }
 
-impl Credentials {
-    fn switches_identity(&self) -> bool {
-        self.uid.is_some() || self.gid.is_some() || !self.groups.is_empty()
+/// Validate and convert an exec specification before any descriptor or fork.
+fn prepare_exec(spec: ExecSpec) -> Result<PreparedExec, Failure> {
+    if spec.uid == Some(u32::MAX) || spec.gid == Some(u32::MAX) {
+        return Err(failure_from_errno("uid or gid", libc::EINVAL));
+    }
+
+    let program =
+        CString::new(spec.program).map_err(|_| failure_from_errno("program path", libc::EINVAL))?;
+
+    let mut args = Vec::new();
+    if spec.args.is_empty() {
+        args.push(program.clone());
+    } else {
+        for argument in spec.args {
+            let argument = CString::new(argument.into_bytes())
+                .map_err(|_| failure_from_errno("argument", libc::EINVAL))?;
+            args.push(argument);
+        }
+    }
+
+    let mut env = Vec::new();
+    for entry in spec.env {
+        let entry = CString::new(entry.into_bytes())
+            .map_err(|_| failure_from_errno("environment variable", libc::EINVAL))?;
+        env.push(entry);
+    }
+
+    let cwd = match spec.cwd {
+        Some(bytes) => Some(
+            CString::new(bytes)
+                .map_err(|_| failure_from_errno("working directory", libc::EINVAL))?,
+        ),
+        None => None,
+    };
+
+    let mut argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(ptr::null());
+    let mut envp: Vec<*const c_char> = env.iter().map(|entry| entry.as_ptr()).collect();
+    envp.push(ptr::null());
+
+    Ok(PreparedExec {
+        program,
+        _args: args,
+        argv,
+        _env: env,
+        envp,
+        cwd,
+        groups: spec.additional_gids,
+        uid: spec.uid,
+        gid: spec.gid,
+        umask: spec.umask,
+        tty: spec.tty,
+    })
+}
+
+/// The pre-fork descriptors owned by the server and the child sides.
+struct Descriptors {
+    report_read: OwnedFd,
+    report_write: OwnedFd,
+    status_server: OwnedFd,
+    status_helper: OwnedFd,
+    child_stdio: Vec<OwnedFd>,
+    input: InputChannel,
+    stdout: Arc<OwnedFd>,
+    stderr: Option<Arc<OwnedFd>>,
+    child_stdin: RawFd,
+    child_stdout: RawFd,
+    child_stderr: RawFd,
+    terminal_slave: Option<RawFd>,
+}
+
+/// Allocate all descriptors for one spawn before the first fork.
+fn allocate_descriptors(tty: Option<WindowSize>) -> Result<Descriptors, Failure> {
+    let (report_read, report_write) =
+        allocate_pipe().map_err(|error| failure_from_io("pipe", &error))?;
+    let (status_server, status_helper) =
+        allocate_socketpair().map_err(|error| failure_from_io("socketpair", &error))?;
+
+    match tty {
+        None => {
+            let (stdin_read, stdin_write) =
+                allocate_pipe().map_err(|error| failure_from_io("pipe", &error))?;
+            let (stdout_read, stdout_write) =
+                allocate_pipe().map_err(|error| failure_from_io("pipe", &error))?;
+            let (stderr_read, stderr_write) =
+                allocate_pipe().map_err(|error| failure_from_io("pipe", &error))?;
+            let child_stdin = stdin_read.as_raw_fd();
+            let child_stdout = stdout_write.as_raw_fd();
+            let child_stderr = stderr_write.as_raw_fd();
+            Ok(Descriptors {
+                report_read,
+                report_write,
+                status_server,
+                status_helper,
+                child_stdio: vec![stdin_read, stdout_write, stderr_write],
+                input: InputChannel::Pipe(stdin_write),
+                stdout: Arc::new(stdout_read),
+                stderr: Some(Arc::new(stderr_read)),
+                child_stdin,
+                child_stdout,
+                child_stderr,
+                terminal_slave: None,
+            })
+        }
+        Some(window) => {
+            let (master, slave) =
+                allocate_pty(window).map_err(|error| failure_from_io("openpty", &error))?;
+            let slave_fd = slave.as_raw_fd();
+            let master = Arc::new(master);
+            Ok(Descriptors {
+                report_read,
+                report_write,
+                status_server,
+                status_helper,
+                child_stdio: vec![slave],
+                input: InputChannel::Terminal(Arc::clone(&master)),
+                stdout: master,
+                stderr: None,
+                child_stdin: slave_fd,
+                child_stdout: slave_fd,
+                child_stderr: slave_fd,
+                terminal_slave: Some(slave_fd),
+            })
+        }
     }
 }
 
-/// The exec error report step for a working directory change.
-const STEP_CHDIR: u8 = 1;
-/// The exec error report step for a credentials change.
-const STEP_CREDENTIALS: u8 = 2;
-/// The exec error report step for the exec call.
-const STEP_EXEC: u8 = 3;
-
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` points to two writable integers, which pipe2 fills with
-    // the new descriptor numbers on success.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
-        return Err(last_error());
+/// Create one close-on-exec pipe.
+fn allocate_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0_i32; 2];
+    let result = unsafe {
+        // SAFETY: `fds` is a valid two-element writable array.
+        libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: pipe2 returned two valid, owned descriptor numbers on success.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    // SAFETY: both descriptors are fresh and exclusively owned here.
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: both descriptors are fresh and exclusively owned here.
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read, write))
 }
 
-fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` points to two writable integers, which socketpair fills
-    // with the new descriptor numbers on success.
-    let ret = unsafe {
+/// Create one close-on-exec Unix stream socket pair.
+fn allocate_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0_i32; 2];
+    let result = unsafe {
+        // SAFETY: `fds` is a valid two-element writable array.
         libc::socketpair(
             libc::AF_UNIX,
             libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
@@ -400,1576 +1199,2870 @@ fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
             fds.as_mut_ptr(),
         )
     };
-    if ret < 0 {
-        return Err(last_error());
+    if result != 0 {
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: socketpair returned two valid, owned descriptor numbers.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    // SAFETY: both descriptors are fresh and exclusively owned here.
+    let server = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: both descriptors are fresh and exclusively owned here.
+    let helper = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((server, helper))
 }
 
-fn openpty(size: &WindowSize) -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut master = -1;
-    let mut slave = -1;
-    let winsize = libc::winsize {
-        ws_row: size.rows,
-        ws_col: size.cols,
+/// Create one pseudo-terminal with close-on-exec on both ends.
+fn allocate_pty(window: WindowSize) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let size = libc::winsize {
+        ws_row: window.rows,
+        ws_col: window.cols,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: the output pointers are valid, the name and termios pointers
-    // are null as openpty permits, and `winsize` is a valid initial size.
-    let ret = unsafe {
+    let result = unsafe {
+        // SAFETY: all pointers are valid and the optional name and termios
+        // pointers are null.
         libc::openpty(
-            &mut master,
-            &mut slave,
+            &mut master_fd,
+            &mut slave_fd,
             ptr::null_mut(),
             ptr::null(),
-            &winsize,
+            &size,
         )
     };
-    if ret < 0 {
-        return Err(last_error());
-    }
-    // SAFETY: openpty returned two valid, owned descriptor numbers.
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    for fd in [&master, &slave] {
-        // SAFETY: `fd` is a valid descriptor and F_SETFD only reads the flag
-        // argument.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(last_error());
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        for fd in [master_fd, slave_fd] {
+            if fd >= 0 {
+                let _closed = unsafe {
+                    // SAFETY: `openpty` created this descriptor before it
+                    // reported a failure.
+                    libc::close(fd)
+                };
+            }
         }
+        return Err(error);
     }
+    if master_fd < 0 || slave_fd < 0 {
+        for fd in [master_fd, slave_fd] {
+            if fd >= 0 {
+                let _closed = unsafe {
+                    // SAFETY: `openpty` created this descriptor.
+                    libc::close(fd)
+                };
+            }
+        }
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    // SAFETY: `openpty` returned fresh nonnegative descriptors that this
+    // function now owns.
+    let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    // SAFETY: `openpty` returned fresh nonnegative descriptors that this
+    // function now owns.
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+    set_cloexec(master.as_raw_fd())?;
+    set_cloexec(slave.as_raw_fd())?;
     Ok((master, slave))
 }
 
-fn set_nonblocking(fd: BorrowedFd) -> io::Result<()> {
-    // SAFETY: `fd` is a valid descriptor and F_GETFL takes no extra value.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    // SAFETY: `fd` is a valid descriptor and F_SETFL reads only the integer
-    // flag value.
-    if flags < 0
-        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(last_error());
-    }
-    Ok(())
-}
-
-fn cstring(s: &[u8], what: &'static str) -> Result<CString, Failure> {
-    CString::new(s).map_err(|_| failure(libc::EINVAL, what))
-}
-
-fn io_failure(e: io::Error, what: &str) -> Failure {
-    failure(e.raw_os_error().unwrap_or(libc::EIO), what)
-}
-
-fn spawn(spec: &ExecSpec) -> Result<Child, Failure> {
-    if spec.uid == Some(u32::MAX) || spec.gid == Some(u32::MAX) {
-        return Err(failure(libc::EINVAL, "uid or gid"));
-    }
-    let program = cstring(&spec.program, "program path")?;
-    let args: Vec<CString> = if spec.args.is_empty() {
-        vec![program.clone()]
+/// Set `FD_CLOEXEC` on one descriptor.
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let result = unsafe {
+        // SAFETY: `fd` is a live descriptor owned by the caller.
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC)
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
     } else {
-        spec.args
-            .iter()
-            .map(|a| cstring(a.as_bytes(), "argument"))
-            .collect::<Result<_, _>>()?
-    };
-    let env: Vec<CString> = spec
-        .env
-        .iter()
-        .map(|e| cstring(e.as_bytes(), "environment variable"))
-        .collect::<Result<_, _>>()?;
-    let cwd = spec
+        Ok(())
+    }
+}
+
+/// Build the copy-only child plan from validated data and allocated fds.
+fn build_child_plan(prepared: &PreparedExec, descriptors: &Descriptors) -> ChildPlan {
+    let cwd = prepared
         .cwd
-        .as_deref()
-        .map(|d| cstring(d, "working directory"))
-        .transpose()?;
-    let argv: Vec<*const libc::c_char> = args
-        .iter()
-        .map(|s| s.as_ptr())
-        .chain([ptr::null()])
-        .collect();
-    let envp: Vec<*const libc::c_char> = env
-        .iter()
-        .map(|s| s.as_ptr())
-        .chain([ptr::null()])
-        .collect();
-    let credentials = Credentials {
-        uid: spec.uid,
-        gid: spec.gid,
-        groups: spec.additional_gids.clone(),
-        umask: spec.umask.map(|m| m as libc::mode_t),
+        .as_ref()
+        .map_or(ptr::null(), |path| path.as_ptr());
+    let groups = if prepared.groups.is_empty() {
+        ptr::null()
+    } else {
+        prepared.groups.as_ptr()
     };
+    ChildPlan {
+        terminal_slave: descriptors.terminal_slave,
+        child_stdin: descriptors.child_stdin,
+        child_stdout: descriptors.child_stdout,
+        child_stderr: descriptors.child_stderr,
+        report_write: descriptors.report_write.as_raw_fd(),
+        helper_socket: descriptors.status_helper.as_raw_fd(),
+        program: prepared.program.as_ptr(),
+        argv: prepared.argv.as_ptr(),
+        envp: prepared.envp.as_ptr(),
+        cwd,
+        umask: prepared.umask,
+        identity_changes: prepared.uid.is_some()
+            || prepared.gid.is_some()
+            || !prepared.groups.is_empty(),
+        groups,
+        groups_len: prepared.groups.len(),
+        gid: prepared.gid,
+        uid: prepared.uid,
+    }
+}
 
-    let (exec_err_rx, exec_err_tx) = pipe().map_err(|e| io_failure(e, "pipe"))?;
-    let (helper_sock, server_sock) = socketpair().map_err(|e| io_failure(e, "socketpair"))?;
+/// Spawn one workload through the helper and collect its server-side channels.
+fn spawn_process(spec: ExecSpec) -> Result<SpawnedProcess, Failure> {
+    let prepared = prepare_exec(spec)?;
+    let descriptors = allocate_descriptors(prepared.tty)?;
+    let plan = build_child_plan(&prepared, &descriptors);
 
-    let (input, stdout, stderr, child_fds, child_only) = match &spec.tty {
-        Some(size) => {
-            let (master, slave) = openpty(size).map_err(|e| io_failure(e, "openpty"))?;
-            let fds = ChildFds {
-                stdin: slave.as_raw_fd(),
-                stdout: slave.as_raw_fd(),
-                stderr: slave.as_raw_fd(),
-                tty: true,
-            };
-            let master = Arc::new(master);
-            (Input::Pty(master.clone()), master, None, fds, vec![slave])
-        }
-        None => {
-            let (in_r, in_w) = pipe().map_err(|e| io_failure(e, "pipe"))?;
-            let (out_r, out_w) = pipe().map_err(|e| io_failure(e, "pipe"))?;
-            let (err_r, err_w) = pipe().map_err(|e| io_failure(e, "pipe"))?;
-            let fds = ChildFds {
-                stdin: in_r.as_raw_fd(),
-                stdout: out_w.as_raw_fd(),
-                stderr: err_w.as_raw_fd(),
-                tty: false,
-            };
-            (
-                Input::Pipe(Some(in_w)),
-                Arc::new(out_r),
-                Some(err_r),
-                fds,
-                vec![in_r, out_w, err_w],
-            )
-        }
+    let first_fork = unsafe {
+        // SAFETY: all strings, pointer arrays, and descriptors stay alive in
+        // this frame across the fork. The child branch enters only
+        // async-signal-safe code and calls `_exit`.
+        libc::fork()
     };
-
-    // SAFETY: after this fork, the helper calls only async-signal-safe
-    // functions. The helper makes no allocation.
-    let helper = unsafe { libc::fork() };
-    if helper < 0 {
-        return Err(io_failure(last_error(), "fork"));
+    if first_fork < 0 {
+        return Err(failure_from_io("fork", &io::Error::last_os_error()));
     }
-    if helper == 0 {
-        // SAFETY: this child comes from the fork above. Fork gives the
-        // child no other threads. The fork copies each argument. Each
-        // pointer stays valid in the child.
-        unsafe {
-            helper_main(
-                helper_sock.as_raw_fd(),
-                exec_err_tx.as_raw_fd(),
-                &child_fds,
-                cwd.as_deref(),
-                &credentials,
-                &program,
-                argv.as_ptr(),
-                envp.as_ptr(),
-            );
-        }
-    }
-    drop(helper_sock);
-    drop(exec_err_tx);
-    drop(child_only);
-
-    let (pidfd, pid) = recv_pidfd(&server_sock).map_err(|e| io_failure(e, "receive pidfd"))?;
-
-    let mut report = [0u8; 5];
-    if FdIo(exec_err_rx.as_fd()).read_exact(&mut report).is_ok() {
-        let errno = i32::from_ne_bytes([report[1], report[2], report[3], report[4]]);
-        let what = match report[0] {
-            STEP_CHDIR => "chdir",
-            STEP_CREDENTIALS => "set credentials",
-            _ => "execve",
-        };
-        return Err(failure(errno, what));
+    if first_fork == 0 {
+        // SAFETY: `plan` points into data and descriptors kept alive in this
+        // parent frame at the fork, and this process is the first child.
+        unsafe { run_helper_child(plan) };
     }
 
-    if let Some(fd) = input.fd() {
-        set_nonblocking(fd).map_err(|e| io_failure(e, "fcntl"))?;
-    }
-
-    Ok(Child {
-        pid,
-        pidfd: Arc::new(pidfd),
-        status: server_sock,
+    let Descriptors {
+        report_read,
+        report_write,
+        status_server,
+        status_helper,
+        child_stdio,
         input,
         stdout,
+        stderr,
+        child_stdin: _,
+        child_stdout: _,
+        child_stderr: _,
+        terminal_slave: _,
+    } = descriptors;
+    drop(report_write);
+    drop(status_helper);
+    drop(child_stdio);
+
+    let (workload_pid, pidfd) = match receive_status_message(status_server.as_raw_fd()) {
+        Ok(received) => received,
+        Err(error) => return Err(failure_from_io("receive pidfd", &error)),
+    };
+
+    let mut report_reader = FdReader::new(report_read.as_raw_fd());
+    let mut report = [0_u8; ERROR_REPORT_BYTES];
+    if report_reader.read_exact(&mut report).is_ok() {
+        let step = report[0];
+        let mut errno_bytes = [0_u8; size_of::<c_int>()];
+        errno_bytes.copy_from_slice(&report[1..ERROR_REPORT_BYTES]);
+        let errno = c_int::from_ne_bytes(errno_bytes);
+        let context = match step {
+            1 => "chdir",
+            2 => "set credentials",
+            _ => "execve",
+        };
+        return Err(failure_from_errno(context, errno));
+    }
+    drop(report_read);
+
+    if let Some(fd) = input.raw_fd()
+        && let Err(error) = set_nonblocking(fd)
+    {
+        return Err(failure_from_io("fcntl", &error));
+    }
+
+    Ok(SpawnedProcess {
+        pid: workload_pid,
+        pidfd: Arc::new(pidfd),
+        status_socket: status_server,
+        input,
+        stdout: Some(stdout),
         stderr,
     })
 }
 
-/// Runs in the forked helper: only async-signal-safe calls, no allocation.
-///
-/// # Safety
-///
-/// The caller must call this only in a freshly forked child. The child must
-/// have no other threads. Each pointed-to value must stay valid for the
-/// call. `argv` must be a null-terminated array of valid C string pointers.
-/// `envp` must be a null-terminated array of valid C string pointers.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the helper needs the descriptor set, credentials, and exec state"
-)]
-unsafe fn helper_main(
-    sock: RawFd,
-    exec_err_tx: RawFd,
-    fds: &ChildFds,
-    cwd: Option<&CStr>,
-    credentials: &Credentials,
-    program: &CStr,
-    argv: *const *const libc::c_char,
-    envp: *const *const libc::c_char,
-) -> ! {
-    // SAFETY: this runs in a forked helper with no other threads. All calls
-    // in this block except the second fork are async-signal-safe. The helper
-    // only touches inherited descriptors and private plain data.
-    unsafe {
-        let pid = libc::fork();
-        if pid < 0 {
-            libc::_exit(127);
-        }
-        if pid == 0 {
-            child_main(fds, cwd, credentials, program, argv, envp, exec_err_tx);
-        }
-
-        // Nobody but this helper can reap the child yet, so the pid cannot be
-        // reused before the pidfd exists.
-        let pidfd = libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) as RawFd;
-        if pidfd < 0 || send_pidfd(sock, pidfd, pid) < 0 {
-            libc::kill(pid, libc::SIGKILL);
-            libc::_exit(127);
-        }
-
-        // Every other inherited descriptor would keep pipes of this or other
-        // sessions open, so the server would never see their EOF.
-        libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_uint,
-            (sock - 1) as libc::c_uint,
-            0 as libc::c_uint,
-        );
-        libc::syscall(
-            libc::SYS_close_range,
-            (sock + 1) as libc::c_uint,
-            libc::c_uint::MAX,
-            0 as libc::c_uint,
-        );
-
-        let mut status: libc::c_int = 0;
-        while libc::waitpid(pid, &mut status, 0) < 0 {
-            // SAFETY: `__errno_location` returns a valid thread-local pointer.
-            if *libc::__errno_location() != libc::EINTR {
-                status = 0;
-                break;
-            }
-        }
-        let bytes = status.to_ne_bytes();
-        libc::write(sock, bytes.as_ptr().cast(), bytes.len());
-        libc::_exit(0)
-    }
-}
-
-/// Runs in the grandchild between fork and exec: only async-signal-safe calls.
-///
-/// # Safety
-///
-/// The caller must call this only in a freshly forked child. The child must
-/// have no other threads. Each pointed-to value must stay valid for the
-/// call. `argv` must be a null-terminated array of valid C string pointers.
-/// `envp` must be a null-terminated array of valid C string pointers.
-/// `exec_err_tx` must be a valid writable descriptor.
-unsafe fn child_main(
-    fds: &ChildFds,
-    cwd: Option<&CStr>,
-    credentials: &Credentials,
-    program: &CStr,
-    argv: *const *const libc::c_char,
-    envp: *const *const libc::c_char,
-    exec_err_tx: RawFd,
-) -> ! {
-    // SAFETY: the caller upholds the async-signal-safe child context and
-    // the validity of all pointed-to data and descriptors.
-    unsafe {
-        if fds.tty {
-            libc::setsid();
-            libc::ioctl(fds.stdin, libc::TIOCSCTTY as _, 0);
-        }
-        libc::dup2(fds.stdin, libc::STDIN_FILENO);
-        libc::dup2(fds.stdout, libc::STDOUT_FILENO);
-        libc::dup2(fds.stderr, libc::STDERR_FILENO);
-
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        let mut set: libc::sigset_t = mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigprocmask(libc::SIG_SETMASK, &set, ptr::null_mut());
-
-        if let Some(cwd) = cwd
-            && libc::chdir(cwd.as_ptr()) < 0
-        {
-            child_fail(exec_err_tx, STEP_CHDIR);
-        }
-        if let Some(mask) = credentials.umask {
-            libc::umask(mask);
-        }
-        // Switching identity needs CAP_SETGID/CAP_SETUID; a request without
-        // credentials keeps the server's and must work unprivileged too.
-        if credentials.switches_identity() {
-            if libc::setgroups(credentials.groups.len(), credentials.groups.as_ptr()) < 0 {
-                child_fail(exec_err_tx, STEP_CREDENTIALS);
-            }
-            if let Some(gid) = credentials.gid
-                && libc::setresgid(gid, gid, gid) < 0
-            {
-                child_fail(exec_err_tx, STEP_CREDENTIALS);
-            }
-            if let Some(uid) = credentials.uid
-                && libc::setresuid(uid, uid, uid) < 0
-            {
-                child_fail(exec_err_tx, STEP_CREDENTIALS);
-            }
-        }
-        libc::execve(program.as_ptr(), argv, envp);
-        child_fail(exec_err_tx, STEP_EXEC)
-    }
-}
-
-/// Report the current errno to the parent and exit the forked child.
-///
-/// # Safety
-///
-/// The caller must call this only in a forked child with `exec_err_tx` set
-/// to a valid writable descriptor.
-unsafe fn child_fail(exec_err_tx: RawFd, step: u8) -> ! {
-    // SAFETY: `__errno_location` returns a valid thread-local pointer and
-    // `exec_err_tx` is a valid descriptor in the forked child.
-    unsafe {
-        let errno = (*libc::__errno_location()).to_ne_bytes();
-        let report = [step, errno[0], errno[1], errno[2], errno[3]];
-        libc::write(exec_err_tx, report.as_ptr().cast(), report.len());
-        libc::_exit(127)
-    }
-}
-
-#[repr(C)]
-struct PidfdControl {
-    header: libc::cmsghdr,
-    fd: RawFd,
-}
-
-/// Send `pidfd` with `pid` as payload over `sock` (async-signal-safe).
-///
-/// # Safety
-///
-/// The caller must call this only in a forked child. `sock` must be a valid
-/// connected Unix stream descriptor and `pidfd` must be a valid descriptor.
-unsafe fn send_pidfd(sock: RawFd, pidfd: RawFd, pid: i32) -> isize {
-    // SAFETY: the caller supplies a valid socket and pidfd. The stack
-    // buffers outlive the sendmsg call and match the required layouts.
-    unsafe {
-        let payload = pid.to_ne_bytes();
-        let mut iov = libc::iovec {
-            iov_base: payload.as_ptr() as *mut libc::c_void,
-            iov_len: payload.len(),
-        };
-        let mut control: PidfdControl = mem::zeroed();
-        control.header.cmsg_level = libc::SOL_SOCKET;
-        control.header.cmsg_type = libc::SCM_RIGHTS;
-        control.header.cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as _;
-        control.fd = pidfd;
-        let mut msg: libc::msghdr = mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = (&mut control as *mut PidfdControl).cast();
-        msg.msg_controllen = mem::size_of::<PidfdControl>() as _;
-        libc::sendmsg(sock, &msg, 0)
-    }
-}
-
-fn recv_pidfd(sock: &OwnedFd) -> io::Result<(OwnedFd, i32)> {
-    let mut payload = [0u8; 4];
+/// Recv the workload pid and pidfd sent by the helper.
+fn receive_status_message(socket_fd: RawFd) -> io::Result<(i32, OwnedFd)> {
+    let mut payload = [0_u8; PID_MESSAGE_BYTES];
+    let mut control = [0_usize; CMSG_SPACE_PIDFD.div_ceil(size_of::<usize>())];
     let mut iov = libc::iovec {
-        iov_base: payload.as_mut_ptr().cast(),
+        iov_base: payload.as_mut_ptr().cast::<c_void>(),
         iov_len: payload.len(),
     };
-    // SAFETY: both types are plain C control/data structures and all zero
-    // bytes are valid.
-    let mut control: PidfdControl = unsafe { mem::zeroed() };
-    // SAFETY: `msghdr` is plain data and all zero bytes are valid.
-    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = (&mut control as *mut PidfdControl).cast();
-    msg.msg_controllen = mem::size_of::<PidfdControl>() as _;
+    // SAFETY: `msghdr` is a plain C structure and an all-zero value is valid
+    // before the fields fill.
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+    message.msg_iov = ptr::addr_of_mut!(iov);
+    message.msg_iovlen = 1;
 
-    let n = loop {
-        // SAFETY: `sock` is a valid descriptor and `iov`, `control`, and
-        // `msg` stay alive and describe writable buffers of the stated sizes.
-        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
-        if n >= 0 {
-            break n;
+    let received = loop {
+        message.msg_control = control.as_mut_ptr().cast::<c_void>();
+        message.msg_controllen = CMSG_SPACE_PIDFD;
+        message.msg_flags = 0;
+        let result = unsafe {
+            // SAFETY: the message, iovec, and control buffer are valid
+            // writable storage for this call.
+            libc::recvmsg(socket_fd, &mut message, libc::MSG_CMSG_CLOEXEC)
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
         }
-        let err = last_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
+        break result;
     };
-    if n != payload.len() as isize {
-        return Err(invalid("helper exited before starting the process"));
+
+    if received != PID_MESSAGE_BYTES as isize {
+        close_received_control_fds(&message);
+        return Err(invalid_data("helper exited before starting the process"));
     }
-    // SAFETY: CMSG_LEN is a pure arithmetic macro over a valid fd size.
-    let expected_len = unsafe { libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) } as usize;
-    if msg.msg_flags & libc::MSG_CTRUNC != 0
-        || (msg.msg_controllen as usize) < expected_len
-        || control.header.cmsg_len as usize != expected_len
-        || control.header.cmsg_level != libc::SOL_SOCKET
-        || control.header.cmsg_type != libc::SCM_RIGHTS
+
+    let invalid = |message: &libc::msghdr| {
+        close_received_control_fds(message);
+        invalid_data("helper sent no pidfd")
+    };
+    if message.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(invalid(&message));
+    }
+    if message.msg_controllen < CMSG_LEN_PIDFD {
+        return Err(invalid(&message));
+    }
+    let cmsg = unsafe {
+        // SAFETY: `message` holds the control buffer filled by `recvmsg`.
+        libc::CMSG_FIRSTHDR(&message)
+    };
+    if cmsg.is_null() {
+        return Err(invalid_data("helper sent no pidfd"));
+    }
+    // SAFETY: `CMSG_FIRSTHDR` returned a non-null header inside the control
+    // buffer.
+    let (cmsg_len, cmsg_level, cmsg_type) =
+        unsafe { ((*cmsg).cmsg_len, (*cmsg).cmsg_level, (*cmsg).cmsg_type) };
+    if cmsg_len != CMSG_LEN_PIDFD || cmsg_level != libc::SOL_SOCKET || cmsg_type != libc::SCM_RIGHTS
     {
-        return Err(invalid("helper sent no pidfd"));
+        return Err(invalid(&message));
     }
-    Ok((
-        // SAFETY: the checked SCM_RIGHTS cmsg delivered one new, owned fd.
-        unsafe { OwnedFd::from_raw_fd(control.fd) },
-        i32::from_ne_bytes(payload),
-    ))
+    let pidfd = unsafe {
+        // SAFETY: the validated SCM_RIGHTS header contains one descriptor in
+        // its aligned data slot.
+        ptr::read(libc::CMSG_DATA(cmsg).cast::<RawFd>())
+    };
+    if pidfd < 0 {
+        return Err(invalid(&message));
+    }
+    // SAFETY: the kernel installed this descriptor with `MSG_CMSG_CLOEXEC`
+    // and this function now owns it.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    Ok((i32::from_ne_bytes(payload), pidfd))
 }
 
-fn pidfd_send_signal(pidfd: BorrowedFd, signal: i32) -> io::Result<()> {
-    // SAFETY: `pidfd` is a valid descriptor and the null siginfo pointer is
-    // allowed by pidfd_send_signal.
-    let ret = unsafe {
+/// Close any descriptor slots the kernel installed in a rejected message.
+fn close_received_control_fds(message: &libc::msghdr) {
+    let cmsg = unsafe {
+        // SAFETY: `message` holds the control buffer filled by `recvmsg`.
+        libc::CMSG_FIRSTHDR(message)
+    };
+    if cmsg.is_null() {
+        return;
+    }
+    // SAFETY: the header pointer points inside the received control buffer.
+    let (cmsg_len, level, kind) =
+        unsafe { ((*cmsg).cmsg_len, (*cmsg).cmsg_level, (*cmsg).cmsg_type) };
+    if level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS {
+        return;
+    }
+    let available = cmsg_len.min(message.msg_controllen);
+    if available <= CMSG_DATA_OFFSET {
+        return;
+    }
+    let data = unsafe {
+        // SAFETY: the header passed the length check and points into the
+        // buffer owned by the caller.
+        libc::CMSG_DATA(cmsg)
+    };
+    let count = (available - CMSG_DATA_OFFSET) / size_of::<RawFd>();
+    for index in 0..count {
+        let fd = unsafe {
+            // SAFETY: `index` stays within the received descriptor slots.
+            ptr::read_unaligned(data.add(index * size_of::<RawFd>()).cast::<RawFd>())
+        };
+        if fd >= 0 {
+            let _closed = unsafe {
+                // SAFETY: the kernel installed this descriptor for this
+                // process and it is not used after rejection.
+                libc::close(fd)
+            };
+        }
+    }
+}
+
+/// Run inside the first child: second fork, pidfd transfer, wait, and status.
+///
+/// # Safety
+///
+/// The plan must point to valid prepared strings, pointer arrays, and open
+/// descriptors inherited from the parent. The caller must be the forked child
+/// and must not hold allocator or lock state.
+unsafe fn run_helper_child(plan: ChildPlan) -> ! {
+    let workload = unsafe {
+        // SAFETY: this process is single-threaded after the first fork and
+        // the child branch uses only async-signal-safe calls.
+        libc::fork()
+    };
+    if workload < 0 {
+        unsafe {
+            // SAFETY: `_exit` ends this child without running destructors.
+            libc::_exit(127);
+        }
+    }
+    if workload == 0 {
+        unsafe {
+            // SAFETY: the workload child receives the same prepared plan.
+            setup_workload(plan);
+        }
+    }
+
+    let pidfd = unsafe {
+        // SAFETY: `pidfd_open` takes integer arguments and returns a fresh
+        // descriptor or a negative error value.
         libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            signal,
-            ptr::null::<libc::siginfo_t>(),
-            0 as libc::c_uint,
+            libc::SYS_pidfd_open,
+            workload as libc::c_long,
+            0 as libc::c_long,
+        ) as c_int
+    };
+    if pidfd < 0 {
+        unsafe {
+            // SAFETY: `workload` is the child created above.
+            libc::kill(workload, libc::SIGKILL);
+            // SAFETY: `_exit` ends this helper without destructors.
+            libc::_exit(127);
+        }
+    }
+
+    let sent = unsafe {
+        // SAFETY: the helper socket and pidfd are valid descriptors inherited
+        // or opened in this child.
+        send_status_message(plan.helper_socket, workload, pidfd)
+    };
+    let _closed = unsafe {
+        // SAFETY: the helper opened `pidfd` and no longer needs it.
+        libc::close(pidfd)
+    };
+    if !sent {
+        unsafe {
+            // SAFETY: `workload` is the child created above.
+            libc::kill(workload, libc::SIGKILL);
+            // SAFETY: `_exit` ends this helper without destructors.
+            libc::_exit(127);
+        }
+    }
+
+    unsafe {
+        // SAFETY: the helper socket is valid and all other descriptors above
+        // fd 2 must be closed before waiting.
+        close_inherited_descriptors(plan.helper_socket);
+    }
+
+    let mut status: c_int = 0;
+    loop {
+        let result = unsafe {
+            // SAFETY: `workload` is this helper's child and `status` is a
+            // valid writable pointer.
+            libc::waitpid(workload, &mut status, 0)
+        };
+        if result < 0 {
+            let errno = current_errno();
+            if errno == libc::EINTR {
+                continue;
+            }
+            status = 0;
+        }
+        break;
+    }
+
+    let bytes = status.to_ne_bytes();
+    let _written = unsafe {
+        // SAFETY: `plan.helper_socket` is open and `bytes` is a valid
+        // four-byte buffer.
+        libc::write(
+            plan.helper_socket,
+            bytes.as_ptr().cast::<c_void>(),
+            bytes.len(),
         )
     };
-    if ret < 0 {
-        return Err(last_error());
-    }
-    Ok(())
-}
-
-fn poll(fds: &mut [libc::pollfd]) -> io::Result<()> {
-    loop {
-        // SAFETY: `fds` is a valid mutable slice of `pollfd` entries and the
-        // pointer and length describe that exact slice.
-        let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-        if ret >= 0 {
-            return Ok(());
-        }
-        let err = last_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
+    unsafe {
+        // SAFETY: `_exit` ends the helper without destructors.
+        libc::_exit(0);
     }
 }
 
-fn pollfd(fd: BorrowedFd, events: libc::c_short) -> libc::pollfd {
-    libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events,
-        revents: 0,
+/// Send the workload pid and pidfd in one helper status message.
+///
+/// # Safety
+///
+/// `socket` must be an open Unix stream socket and `pidfd` must be an open
+/// descriptor for `pid`.
+unsafe fn send_status_message(socket: RawFd, pid: i32, pidfd: RawFd) -> bool {
+    let mut control = [0_usize; CMSG_SPACE_PIDFD.div_ceil(size_of::<usize>())];
+    let control_bytes = control.as_mut_ptr().cast::<u8>();
+    let header = control_bytes.cast::<libc::cmsghdr>();
+    unsafe {
+        // SAFETY: `control` is zero-initialized, aligned storage large enough
+        // for one `cmsghdr` plus one descriptor slot.
+        (*header).cmsg_len = CMSG_LEN_PIDFD as _;
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        let slot = libc::CMSG_DATA(header).cast::<RawFd>();
+        ptr::write(slot, pidfd);
     }
-}
 
-const READABLE: libc::c_short = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
-
-fn hangup(input: &mut Input, pidfd: &OwnedFd) {
-    input.eof();
-    let _ = pidfd_send_signal(pidfd.as_fd(), libc::SIGHUP);
-}
-
-fn relay(sock: Arc<OwnedFd>, child: Child) -> io::Result<()> {
-    let Child {
-        pid: _,
-        pidfd,
-        status,
-        input,
-        stdout,
-        stderr,
-    } = child;
-
-    let writer = Arc::new(Mutex::new(()));
-    let reader = {
-        let sock = sock.clone();
-        let pidfd = pidfd.clone();
-        let writer = writer.clone();
-        thread::spawn(move || host_to_guest(&sock, input, &pidfd, &writer))
+    let mut payload = pid.to_ne_bytes();
+    let iov = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast::<c_void>(),
+        iov_len: payload.len(),
     };
-    let result = guest_to_host(&sock, &stdout, stderr.as_ref(), &status, &writer);
-    // Close only the write side after the exit response. A full shutdown
-    // makes the Windows vsock proxy close the host socket while the host
-    // can still send or read data. Winsock then resets the connection and
-    // the host reports WSAECONNRESET in place of the exit response. The
-    // host closes its end after it reads the exit response. The reader then
-    // sees EOF and the join returns.
-    // SAFETY: `sock` is a valid descriptor, so shutdown only affects its
-    // socket state.
-    unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_WR) };
-    let _ = reader.join();
-    result
+    let mut message: libc::msghdr = unsafe {
+        // SAFETY: `msghdr` is a plain C structure and an all-zero value is
+        // valid before the fields fill.
+        mem::zeroed()
+    };
+    message.msg_iov = ptr::addr_of!(iov).cast_mut();
+    message.msg_iovlen = 1;
+    message.msg_control = control_bytes.cast::<c_void>();
+    message.msg_controllen = CMSG_SPACE_PIDFD;
+    let sent = unsafe {
+        // SAFETY: the message points to valid stack storage and the open
+        // helper socket.
+        libc::sendmsg(socket, &message, 0)
+    };
+    sent == payload.len() as isize
 }
 
-fn write_response(sock: &OwnedFd, writer: &Mutex<()>, response: &Response) -> io::Result<()> {
-    // The lock guards no data. Poison loses no state. Return an error.
-    let _guard = writer
-        .lock()
-        .map_err(|_| io::Error::other("the control writer lock is poisoned"))?;
-    control::write(&mut FdIo(sock.as_fd()), response)
+/// Close every descriptor above fd 2 except `helper_socket`.
+///
+/// # Safety
+///
+/// This must run only in the forked helper before any other descriptor is
+/// opened. It uses raw syscalls only.
+unsafe fn close_inherited_descriptors(helper_socket: RawFd) {
+    let socket = helper_socket as u32;
+    let first_last = socket.wrapping_sub(1);
+    let second_first = socket.wrapping_add(1);
+    let _first = unsafe {
+        // SAFETY: `close_range` is a raw descriptor syscall with integer
+        // arguments.
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_long,
+            first_last as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    let _second = unsafe {
+        // SAFETY: `close_range` is a raw descriptor syscall with integer
+        // arguments.
+        libc::syscall(
+            libc::SYS_close_range,
+            second_first as libc::c_long,
+            u32::MAX as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
 }
 
-/// Forward one read from `src`. Returns false once it has nothing more to deliver.
-fn forward(
-    sock: &OwnedFd,
-    writer: &Mutex<()>,
-    src: &OwnedFd,
-    stderr: bool,
-    buf: &mut [u8],
-) -> io::Result<bool> {
-    match FdIo(src.as_fd()).read(buf) {
-        Ok(0) => Ok(false),
-        Ok(n) => {
-            let data = buf[..n].to_vec();
-            let msg = if stderr {
-                Response::Stderr(data)
-            } else {
-                Response::Stdout(data)
-            };
-            write_response(sock, writer, &msg)?;
-            Ok(true)
-        }
-        Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
-        Err(e) => Err(e),
-    }
-}
-
-fn drain(
-    sock: &OwnedFd,
-    writer: &Mutex<()>,
-    src: &OwnedFd,
-    stderr: bool,
-    buf: &mut [u8],
-) -> io::Result<()> {
-    set_nonblocking(src.as_fd())?;
-    loop {
-        match FdIo(src.as_fd()).read(buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => {
-                let data = buf[..n].to_vec();
-                let msg = if stderr {
-                    Response::Stderr(data)
-                } else {
-                    Response::Stdout(data)
-                };
-                write_response(sock, writer, &msg)?;
-            }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EIO) =>
-            {
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn exit_status(wait_status: libc::c_int) -> ExitStatus {
-    if libc::WIFEXITED(wait_status) {
-        ExitStatus::Exited(libc::WEXITSTATUS(wait_status))
-    } else if libc::WIFSIGNALED(wait_status) {
-        ExitStatus::Signaled(libc::WTERMSIG(wait_status))
-    } else {
-        ExitStatus::Exited(125)
-    }
-}
-
-fn guest_to_host(
-    sock: &OwnedFd,
-    stdout: &OwnedFd,
-    stderr: Option<&OwnedFd>,
-    status: &OwnedFd,
-    writer: &Mutex<()>,
-) -> io::Result<()> {
-    let mut buf = vec![0u8; IO_CHUNK_LEN];
-    let mut stdout_open = true;
-    let mut stderr_open = stderr.is_some();
-
-    loop {
-        let mut fds = vec![pollfd(status.as_fd(), libc::POLLIN)];
-        if stdout_open {
-            fds.push(pollfd(stdout.as_fd(), libc::POLLIN));
-        }
-        if let (true, Some(stderr)) = (stderr_open, stderr) {
-            fds.push(pollfd(stderr.as_fd(), libc::POLLIN));
-        }
-        poll(&mut fds)?;
-
-        let mut idx = 1;
-        if stdout_open {
-            if fds[idx].revents & READABLE != 0 {
-                stdout_open = forward(sock, writer, stdout, false, &mut buf)?;
-            }
-            idx += 1;
-        }
-        if let (true, Some(stderr)) = (stderr_open, stderr)
-            && fds[idx].revents & READABLE != 0
-        {
-            stderr_open = forward(sock, writer, stderr, true, &mut buf)?;
-        }
-
-        if fds[0].revents & READABLE != 0 {
-            let mut raw = [0u8; 4];
-            let status = match FdIo(status.as_fd()).read_exact(&mut raw) {
-                Ok(()) => exit_status(libc::c_int::from_ne_bytes(raw)),
-                Err(_) => ExitStatus::Exited(125),
-            };
-            if stdout_open {
-                drain(sock, writer, stdout, false, &mut buf)?;
-            }
-            if let (true, Some(stderr)) = (stderr_open, stderr) {
-                drain(sock, writer, stderr, true, &mut buf)?;
-            }
-            return write_response(sock, writer, &Response::Exited(status));
-        }
-    }
-}
-
-fn host_to_guest(sock: &OwnedFd, mut input: Input, pidfd: &OwnedFd, writer: &Mutex<()>) {
-    let mut pending: VecDeque<u8> = VecDeque::new();
-    let mut stdin_eof = false;
-    let mut stdin_eof_delivered = false;
-
-    loop {
-        if stdin_eof && pending.is_empty() && !stdin_eof_delivered {
-            input.eof();
-            stdin_eof_delivered = true;
-        }
-        if input.fd().is_none() {
-            pending.clear();
-        }
-        // The host limits stdin by credit, so signals remain readable when
-        // the process stops consuming stdin.
-        let mut fds = Vec::with_capacity(2);
-        fds.push(pollfd(sock.as_fd(), libc::POLLIN));
-        if let (Some(fd), false) = (input.fd(), pending.is_empty()) {
-            fds.push(pollfd(fd, libc::POLLOUT));
-        }
-        if poll(&mut fds).is_err() {
-            hangup(&mut input, pidfd);
-            return;
-        }
-        let sock_ready = fds[0].revents != 0;
-        let input_ready = !pending.is_empty() && fds[fds.len() - 1].revents != 0;
-
-        if input_ready {
-            if fds[fds.len() - 1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                input.eof();
-                pending.clear();
-            } else {
-                let written = input.fd().map(|fd| FdIo(fd).write(pending.as_slices().0));
-                match written {
-                    Some(Ok(n)) => {
-                        drop(pending.drain(..n));
-                        if write_response(sock, writer, &Response::StdinCredit(n as u32)).is_err() {
-                            hangup(&mut input, pidfd);
-                            return;
-                        }
-                    }
-                    Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Some(Err(_)) => {
-                        input.eof();
-                        pending.clear();
-                    }
-                    None => {}
-                }
-            }
-        }
-
-        if !sock_ready {
-            continue;
-        }
-        let request = match control::read::<Request>(&mut FdIo(sock.as_fd())) {
-            Ok(request) => request,
-            Err(_) => {
-                hangup(&mut input, pidfd);
-                return;
-            }
+/// Run the child workload setup and exec without returning.
+///
+/// # Safety
+///
+/// The plan must point to valid prepared strings, pointer arrays, and open
+/// descriptors inherited from the parent. The caller must be the forked
+/// workload child.
+unsafe fn setup_workload(plan: ChildPlan) -> ! {
+    if let Some(slave) = plan.terminal_slave {
+        let _session = unsafe {
+            // SAFETY: the workload child is single-threaded and raw terminal
+            // setup is required before controlling-terminal acquisition.
+            libc::setsid()
         };
-        match request {
-            Request::Stdin(data) if !stdin_eof => {
-                if pending.len() + data.len() > STDIN_WINDOW {
-                    hangup(&mut input, pidfd);
-                    return;
-                }
-                pending.extend(data);
+        let _ctty = unsafe {
+            // SAFETY: `slave` is the open PTY slave descriptor assigned to
+            // this workload.
+            libc::ioctl(slave, libc::TIOCSCTTY, 0)
+        };
+    }
+
+    let _stdin = unsafe {
+        // SAFETY: `child_stdin` is an open descriptor prepared for this child.
+        libc::dup2(plan.child_stdin, libc::STDIN_FILENO)
+    };
+    let _stdout = unsafe {
+        // SAFETY: `child_stdout` is an open descriptor prepared for this child.
+        libc::dup2(plan.child_stdout, libc::STDOUT_FILENO)
+    };
+    let _stderr = unsafe {
+        // SAFETY: `child_stderr` is an open descriptor prepared for this child.
+        libc::dup2(plan.child_stderr, libc::STDERR_FILENO)
+    };
+
+    let _pipe_signal = unsafe {
+        // SAFETY: `signal` is an async-signal-safe libc call in this child.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL)
+    };
+
+    // SAFETY: `sigset_t` is a plain C data structure and an all-zero value is
+    // a valid empty signal set before `sigemptyset` fills it.
+    let mut mask: libc::sigset_t = unsafe { mem::zeroed() };
+    let _empty = unsafe {
+        // SAFETY: `mask` is valid writable storage for `sigemptyset`.
+        libc::sigemptyset(&mut mask)
+    };
+    let _masked = unsafe {
+        // SAFETY: `mask` is an initialized empty signal set.
+        libc::sigprocmask(libc::SIG_SETMASK, &mask, ptr::null_mut())
+    };
+
+    if !plan.cwd.is_null() {
+        let result = unsafe {
+            // SAFETY: the non-null `cwd` pointer is a valid NUL-terminated
+            // string from the prepared plan.
+            libc::chdir(plan.cwd)
+        };
+        if result < 0 {
+            let errno = current_errno();
+            unsafe {
+                // SAFETY: the report descriptor is open in this child.
+                report_exec_error(plan.report_write, 1, errno);
             }
-            Request::StdinEof if !stdin_eof => {
-                stdin_eof = true;
-                if matches!(input, Input::Pty(_)) {
-                    pending.clear();
-                    hangup(&mut input, pidfd);
-                    stdin_eof_delivered = true;
-                }
-            }
-            Request::Resize(size) => {
-                if let Input::Pty(master) = &input {
-                    let winsize = libc::winsize {
-                        ws_row: size.rows,
-                        ws_col: size.cols,
-                        ws_xpixel: 0,
-                        ws_ypixel: 0,
-                    };
-                    // SAFETY: `master` is a valid pty descriptor and
-                    // `winsize` is a valid initialized terminal size.
-                    unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &winsize) };
-                }
-            }
-            Request::Signal { signal } => {
-                let _ = pidfd_send_signal(pidfd.as_fd(), signal);
-            }
-            _ => {}
         }
     }
+
+    if let Some(mode) = plan.umask {
+        let _previous = unsafe {
+            // SAFETY: `umask` is an async-signal-safe libc call.
+            libc::umask(mode)
+        };
+    }
+
+    if plan.identity_changes {
+        let groups_result = unsafe {
+            // SAFETY: `groups` points to `groups_len` valid gid values from
+            // the prepared plan.
+            libc::setgroups(plan.groups_len, plan.groups)
+        };
+        if groups_result < 0 {
+            let errno = current_errno();
+            unsafe {
+                // SAFETY: the report descriptor is open in this child.
+                report_exec_error(plan.report_write, 2, errno);
+            }
+        }
+
+        if let Some(gid) = plan.gid {
+            let gid_result = unsafe {
+                // SAFETY: `setresgid` takes three gid values.
+                libc::setresgid(gid, gid, gid)
+            };
+            if gid_result < 0 {
+                let errno = current_errno();
+                unsafe {
+                    // SAFETY: the report descriptor is open in this child.
+                    report_exec_error(plan.report_write, 2, errno);
+                }
+            }
+        }
+
+        if let Some(uid) = plan.uid {
+            let uid_result = unsafe {
+                // SAFETY: `setresuid` takes three uid values.
+                libc::setresuid(uid, uid, uid)
+            };
+            if uid_result < 0 {
+                let errno = current_errno();
+                unsafe {
+                    // SAFETY: the report descriptor is open in this child.
+                    report_exec_error(plan.report_write, 2, errno);
+                }
+            }
+        }
+    }
+
+    let _exec = unsafe {
+        // SAFETY: the program, argv, and envp pointers are prepared
+        // NUL-terminated C data from the parent.
+        libc::execve(plan.program, plan.argv, plan.envp)
+    };
+    let errno = current_errno();
+    unsafe {
+        // SAFETY: the report descriptor is open in this child.
+        report_exec_error(plan.report_write, 3, errno);
+    }
+}
+
+/// Write the five-byte step report and exit the child with status 127.
+///
+/// # Safety
+///
+/// `report_fd` must be an open writable descriptor from the prepared plan.
+unsafe fn report_exec_error(report_fd: RawFd, step: u8, errno: i32) -> ! {
+    let mut report = [0_u8; ERROR_REPORT_BYTES];
+    let errno_bytes = errno.to_ne_bytes();
+    unsafe {
+        // SAFETY: both writes stay inside the five-byte stack array.
+        *report.as_mut_ptr() = step;
+        ptr::copy_nonoverlapping(
+            errno_bytes.as_ptr(),
+            report.as_mut_ptr().add(1),
+            size_of::<c_int>(),
+        );
+        let _written = libc::write(report_fd, report.as_ptr().cast::<c_void>(), report.len());
+        // SAFETY: `_exit` ends the workload without destructors.
+        libc::_exit(127);
+    }
+}
+
+/// The size of the aligned `cmsghdr` prefix in the control buffer.
+const CMSG_DATA_OFFSET: usize = align_usize(size_of::<libc::cmsghdr>());
+
+/// The control length for one `SCM_RIGHTS` descriptor.
+const CMSG_LEN_PIDFD: usize = CMSG_DATA_OFFSET + size_of::<RawFd>();
+
+/// The control buffer space for one `SCM_RIGHTS` descriptor.
+const CMSG_SPACE_PIDFD: usize = CMSG_DATA_OFFSET + align_usize(size_of::<RawFd>());
+
+/// Round `value` up to the alignment of `usize`, matching Linux `CMSG_ALIGN`.
+const fn align_usize(value: usize) -> usize {
+    let alignment = size_of::<usize>();
+    (value + alignment - 1) & !(alignment - 1)
 }
 
 #[cfg(test)]
 mod tests {
     #![expect(
         clippy::unwrap_used,
+        clippy::expect_used,
         clippy::panic,
-        reason = "the tests use known-good fixtures, child processes, and test assertions"
+        reason = "tests fail with a panic when a fixture or assertion breaks"
     )]
 
     use super::*;
-    #[cfg(feature = "client")]
-    use crate::client::{ControlError, Controller};
-    #[cfg(feature = "client")]
-    use std::fs::File;
-    #[cfg(feature = "client")]
-    use std::os::fd::FromRawFd;
-    #[cfg(feature = "client")]
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::ErrorKind;
     use std::os::fd::IntoRawFd;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::ExitStatusExt;
-    #[cfg(feature = "client")]
-    use std::path::PathBuf;
-    use std::process::Command;
-    #[cfg(feature = "client")]
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Instant;
 
     #[cfg(feature = "client")]
-    static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
+    use crate::client::{ControlError, Controller};
 
-    #[cfg(feature = "client")]
-    struct Connection {
-        path: PathBuf,
-    }
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-    #[cfg(feature = "client")]
-    struct Session {
-        path: PathBuf,
-        spec: ExecSpec,
-    }
+    static LOG_GUARD: Mutex<()> = Mutex::new(());
 
-    #[cfg(feature = "client")]
-    enum SessionIo {
-        Pipes {
-            stdin: Option<OwnedFd>,
-            stdout: OwnedFd,
-            stderr: OwnedFd,
-        },
-        Tty(OwnedFd),
-    }
-
-    #[cfg(feature = "client")]
-    type SessionStreams = (
-        Option<Box<dyn Read + Send>>,
-        Box<dyn Write + Send>,
-        Box<dyn Write + Send>,
-    );
-
-    #[cfg(feature = "client")]
-    fn connect(workload: Option<i32>) -> Connection {
-        let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
+    fn temp_root(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cakwe-protocol-test-{}-{id}.sock",
+            "cakwe-protocol-test-{}-{tag}-{id}",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
-        let workload = workload.map(|pid| Arc::new(pidfd_open(pid).unwrap()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            Self(temp_root(tag))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_thread<T: Send + 'static>(handle: thread::JoinHandle<T>, timeout: Duration) -> T {
+        let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { break };
-                // SAFETY: `stream` is a valid owned Unix stream descriptor.
-                let fd = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
-                let workload = workload.clone();
-                thread::spawn(move || {
-                    let _ = handle_connection(fd, workload);
-                });
-            }
+            let result = handle.join();
+            let _ = tx.send(result);
         });
-        Connection { path }
+        rx.recv_timeout(timeout)
+            .expect("thread did not finish before the timeout")
+            .expect("thread panicked")
     }
 
-    #[cfg(feature = "client")]
-    impl Connection {
-        fn controller(&self) -> Result<Controller, ControlError> {
-            let path = self.path.to_str().unwrap_or_default();
-            Controller::open(path, 2000)
+    fn wait_until<F>(timeout: Duration, mut condition: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if condition() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-
-        fn signal_entrypoint(self, signal: i32) -> Result<(), ControlError> {
-            self.controller()?.signal_entrypoint(signal)
-        }
-
-        fn exec(self, spec: &ExecSpec) -> Result<Session, ControlError> {
-            Ok(Session {
-                path: self.path,
-                spec: spec.clone(),
-            })
-        }
+        condition()
     }
 
-    #[cfg(feature = "client")]
-    impl Session {
-        fn run(self, io: SessionIo, signals: Option<OwnedFd>) -> Result<ExitStatus, ControlError> {
-            let path = self.path.to_str().unwrap_or_default();
-            let controller = Controller::open(path, 2000)?;
-            let (stdin, stdout, stderr): SessionStreams = match io {
-                SessionIo::Pipes {
-                    stdin,
-                    stdout,
-                    stderr,
-                } => (
-                    stdin.map(|fd| Box::new(File::from(fd)) as Box<dyn Read + Send>),
-                    Box::new(File::from(stdout)),
-                    Box::new(File::from(stderr)),
-                ),
-                SessionIo::Tty(fd) => {
-                    let input = fd.try_clone().unwrap();
-                    let output = fd.try_clone().unwrap();
-                    (
-                        Some(Box::new(File::from(input))),
-                        Box::new(File::from(output)),
-                        Box::new(File::from(fd)),
-                    )
-                }
-            };
-            let mut process = controller.exec_pipes(&self.spec, stdin, stdout, stderr)?;
-            let signal_rx = signals.map(|fd| {
-                let (tx, rx) = mpsc::channel::<u8>();
-                thread::spawn(move || {
-                    let mut file = File::from(fd);
-                    let mut buffer = [0_u8; 64];
-                    loop {
-                        match file.read(&mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                for &signal in &buffer[..n] {
-                                    if tx.send(signal).is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-                rx
-            });
-            process.wait_status(signal_rx)
+    fn existing_program(candidates: &[&str]) -> String {
+        candidates
+            .iter()
+            .find(|path| Path::new(path).exists())
+            .copied()
+            .expect("a required system program must exist")
+            .to_owned()
+    }
+
+    fn client_pair() -> (UnixStream, OwnedFd) {
+        let (client_fd, server_fd) = allocate_socketpair().unwrap();
+        let stream = UnixStream::from(client_fd);
+        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        (stream, server_fd)
+    }
+
+    fn serve_pair(
+        workload: Option<Arc<OwnedFd>>,
+    ) -> (UnixStream, thread::JoinHandle<io::Result<()>>) {
+        let (stream, server_fd) = client_pair();
+        let connection = Arc::new(Connection::new(server_fd));
+        let handle = thread::spawn(move || serve_connection(connection, workload));
+        (stream, handle)
+    }
+
+    fn send_request(stream: &mut UnixStream, request: &Request) {
+        protocol::write(stream, request).unwrap();
+    }
+
+    fn recv_response(stream: &mut UnixStream) -> io::Result<Response> {
+        protocol::read(stream)
+    }
+
+    fn expect_response(stream: &mut UnixStream) -> Response {
+        recv_response(stream).unwrap()
+    }
+
+    fn hello(stream: &mut UnixStream) {
+        send_request(
+            stream,
+            &Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        );
+        match expect_response(stream) {
+            Response::Hello { version } => assert_eq!(version, PROTOCOL_VERSION),
+            other => panic!("expected hello response, got {other:?}"),
         }
     }
 
-    #[cfg(feature = "client")]
-    fn exec_error(spec: &ExecSpec) -> Result<(), ControlError> {
-        let connection = connect(None);
-        let controller = connection.controller()?;
-        let _process = controller.exec_pipes(
-            spec,
-            None,
-            Box::new(Vec::<u8>::new()),
-            Box::new(Vec::<u8>::new()),
-        )?;
-        Ok(())
-    }
-
-    fn pipe_pair() -> (OwnedFd, OwnedFd) {
-        pipe().unwrap()
-    }
-
-    #[cfg(feature = "client")]
-    fn read_all(fd: OwnedFd) -> Vec<u8> {
-        let mut out = Vec::new();
-        File::from(fd).read_to_end(&mut out).unwrap();
-        out
-    }
-
-    fn sh(script: &str) -> ExecSpec {
+    fn program_spec(program: &str, args: &[&str]) -> ExecSpec {
         ExecSpec {
-            program: "/bin/sh".into(),
-            args: vec!["sh".into(), "-c".into(), script.into()],
+            program: program.as_bytes().to_vec(),
+            args: args.iter().map(|argument| (*argument).to_owned()).collect(),
             ..ExecSpec::default()
         }
     }
 
-    /// Run `session` with piped stdio and return the status, stdout, and stderr.
-    #[cfg(feature = "client")]
-    fn run_piped(session: Session, stdin: Option<OwnedFd>) -> (ExitStatus, Vec<u8>, Vec<u8>) {
-        let (out_r, out_w) = pipe_pair();
-        let (err_r, err_w) = pipe_pair();
-        let status = session
-            .run(
-                SessionIo::Pipes {
-                    stdin,
-                    stdout: out_w,
-                    stderr: err_w,
-                },
-                None,
-            )
-            .unwrap();
-        (status, read_all(out_r), read_all(err_r))
+    fn shell_spec(script: &str) -> ExecSpec {
+        program_spec("/bin/sh", &["sh", "-c", script])
     }
+
+    fn with_tty(mut spec: ExecSpec, rows: u16, cols: u16) -> ExecSpec {
+        spec.tty = Some(WindowSize { rows, cols });
+        spec
+    }
+
+    fn start_direct_server(
+        spec: ExecSpec,
+    ) -> (UnixStream, thread::JoinHandle<io::Result<()>>, i32) {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        send_request(&mut stream, &Request::Exec(spec));
+        match expect_response(&mut stream) {
+            Response::Started { pid } => (stream, handle, pid),
+            other => panic!("expected started response, got {other:?}"),
+        }
+    }
+
+    #[derive(Default)]
+    struct Captured {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        credits: u64,
+        exit: Option<ExitStatus>,
+    }
+
+    fn collect_until_exit(stream: &mut UnixStream) -> Captured {
+        let mut captured = Captured::default();
+        loop {
+            match recv_response(stream).unwrap() {
+                Response::Stdout(bytes) => {
+                    assert!(!bytes.is_empty(), "an empty stdout response is not allowed");
+                    captured.stdout.extend_from_slice(&bytes);
+                }
+                Response::Stderr(bytes) => {
+                    assert!(!bytes.is_empty(), "an empty stderr response is not allowed");
+                    captured.stderr.extend_from_slice(&bytes);
+                }
+                Response::StdinCredit(amount) => {
+                    captured.credits += u64::from(amount);
+                }
+                Response::Exited(status) => {
+                    captured.exit = Some(status);
+                    break;
+                }
+                other => panic!("unexpected session response: {other:?}"),
+            }
+        }
+        captured
+    }
+
+    fn finish_ok(stream: UnixStream, handle: thread::JoinHandle<io::Result<()>>) {
+        drop(stream);
+        wait_thread(handle, TEST_TIMEOUT).unwrap();
+    }
+
+    fn run_exec_to_exit(spec: ExecSpec) -> Captured {
+        let (mut stream, handle, pid) = start_direct_server(spec);
+        assert!(pid > 0, "started pid must be positive");
+        let captured = collect_until_exit(&mut stream);
+        finish_ok(stream, handle);
+        captured
+    }
+
+    fn exec_failure(spec: ExecSpec) -> Failure {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        send_request(&mut stream, &Request::Exec(spec));
+        let failure = match expect_response(&mut stream) {
+            Response::Failed(failure) => failure,
+            other => panic!("expected failed response, got {other:?}"),
+        };
+        finish_ok(stream, handle);
+        failure
+    }
+
+    fn os_message(errno: i32) -> String {
+        os_error_text(errno)
+    }
+
+    fn duplicate_fd(fd: RawFd) -> OwnedFd {
+        let duplicate = unsafe {
+            // SAFETY: `fd` is a live descriptor and `F_DUPFD_CLOEXEC` returns
+            // a fresh descriptor or a negative value.
+            libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0)
+        };
+        assert!(
+            duplicate >= 0,
+            "duplicate failed: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `F_DUPFD_CLOEXEC` returned a fresh descriptor owned here.
+        unsafe { OwnedFd::from_raw_fd(duplicate) }
+    }
+
+    fn wait_status_fd(fd: RawFd, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("status socket did not become readable");
+            }
+            let millis = c_int::try_from(remaining.as_millis()).unwrap_or(c_int::MAX);
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let result = unsafe {
+                // SAFETY: `pollfd` is one initialized poll entry.
+                libc::poll(&mut pollfd, 1, millis)
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("status poll failed: {error}");
+            }
+            if result == 0 {
+                panic!("status socket timed out");
+            }
+            return read_wait_status(fd);
+        }
+    }
+
+    struct ExternalChild {
+        child: Child,
+        reaped: bool,
+    }
+
+    impl ExternalChild {
+        fn spawn(program: &str, args: &[&str]) -> Self {
+            let child = Command::new(program).args(args).spawn().unwrap();
+            Self {
+                child,
+                reaped: false,
+            }
+        }
+
+        fn pid(&self) -> i32 {
+            self.child.id() as i32
+        }
+
+        fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+            let status = self.child.try_wait().unwrap();
+            if status.is_some() {
+                self.reaped = true;
+            }
+            status
+        }
+
+        fn wait_timeout(&mut self, timeout: Duration) -> std::process::ExitStatus {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(status) = self.try_wait() {
+                    return status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "external child did not exit before the timeout"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for ExternalChild {
+        fn drop(&mut self) {
+            if !self.reaped && self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    fn nonblocking_listener_owned(listener: UnixListener) -> OwnedFd {
+        let raw = listener.into_raw_fd();
+        // SAFETY: `into_raw_fd` transfers ownership of the listener fd.
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    }
+
+    fn test_vsock_port(offset: u32) -> u32 {
+        0x4341_0000 | (((std::process::id() & 0x3fff) as u32) << 2) | offset
+    }
+
+    // ---- Listener, accept loop, and API ----
 
     #[test]
     fn accept_loop_keeps_listening_after_transient_error() {
-        let path = std::env::temp_dir().join(format!("krun-accept-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let _log_guard = LOG_GUARD.lock().unwrap();
+        let _ = take_test_logs();
+        let dir = TempDir::new("a1");
+        let path = dir.path().join("listener.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        // With nothing to accept, accept4() fails with EAGAIN.
         listener.set_nonblocking(true).unwrap();
-        let (_unused, workload) = pipe_pair();
-        // Detached on purpose: a loop that keeps its listener never returns.
-        let accepting = thread::spawn(move || {
-            accept_loop(OwnedFd::from(listener), Arc::new(workload));
+        let listener_fd = nonblocking_listener_owned(listener);
+        let workload = Some(Arc::new(open_pidfd(std::process::id() as i32).unwrap()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            accept_loop_until(
+                listener_fd,
+                workload,
+                |_| true,
+                move || stop_flag.load(Ordering::SeqCst),
+            );
         });
-        thread::sleep(3 * ACCEPT_RETRY_DELAY);
-        let alive = !accepting.is_finished();
-        std::fs::remove_file(&path).unwrap();
-        assert!(alive, "the accept loop gave up and freed the port");
+        thread::sleep(ACCEPT_RETRY_INTERVAL * 3);
+        assert!(
+            !handle.is_finished(),
+            "the accept loop must survive transient EAGAIN errors"
+        );
+        stop.store(true, Ordering::SeqCst);
+        wait_thread(handle, Duration::from_secs(2));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn accept_loop_stops_when_listener_is_unusable() {
-        // accept4() on a pipe fails with ENOTSOCK, which retrying cannot fix.
-        let (not_a_socket, workload) = pipe_pair();
-        let (done, stopped) = mpsc::channel();
-        thread::spawn(move || {
-            accept_loop(not_a_socket, Arc::new(workload));
-            let _ = done.send(());
+        let _log_guard = LOG_GUARD.lock().unwrap();
+        let _ = take_test_logs();
+        let (pipe_read, _pipe_write) = allocate_pipe().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            accept_loop_until(pipe_read, None, |_| true, || false);
+            let _ = tx.send(());
         });
-        assert!(stopped.recv_timeout(Duration::from_secs(3)).is_ok());
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("the accept loop must return promptly on a non-socket listener");
+        wait_thread(handle, Duration::from_secs(2));
     }
 
-    #[cfg(feature = "client")]
+    #[test]
+    fn accepted_peer_cid_admission_admits_host_and_drops_others() {
+        let _log_guard = LOG_GUARD.lock().unwrap();
+        let _ = take_test_logs();
+        let dir = TempDir::new("a3");
+        let path = dir.path().join("listener.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let listener_fd = nonblocking_listener_owned(listener);
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let admitted_counter = Arc::clone(&admitted);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            accept_loop_until(
+                listener_fd,
+                None,
+                move |_| admitted_counter.fetch_add(1, Ordering::SeqCst) == 0,
+                move || stop_flag.load(Ordering::SeqCst),
+            );
+        });
+
+        let mut host_peer = UnixStream::connect(&path).unwrap();
+        host_peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        hello(&mut host_peer);
+        drop(host_peer);
+
+        let mut dropped_peer = UnixStream::connect(&path).unwrap();
+        dropped_peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut byte = [0_u8; 1];
+        let result = dropped_peer.read(&mut byte);
+        assert!(
+            matches!(result, Ok(0)) || result.is_err(),
+            "a non-host peer must be dropped without a response"
+        );
+        drop(dropped_peer);
+
+        stop.store(true, Ordering::SeqCst);
+        let _unblock = UnixStream::connect(&path);
+        wait_thread(handle, Duration::from_secs(2));
+
+        let mut family = unsafe {
+            // SAFETY: `sockaddr_vm` is a plain C structure where all-zero is
+            // valid before the fields fill.
+            mem::zeroed::<libc::sockaddr_vm>()
+        };
+        family.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        family.svm_cid = libc::VMADDR_CID_HOST;
+        assert!(is_host_peer(&family), "host CID must be admitted");
+        family.svm_cid = libc::VMADDR_CID_HOST + 1;
+        assert!(!is_host_peer(&family), "a non-host CID must be rejected");
+        family.svm_family = libc::AF_UNIX as libc::sa_family_t;
+        assert!(
+            !is_host_peer(&family),
+            "a non-vsock family must be rejected"
+        );
+    }
+
+    #[test]
+    fn bind_and_start_errors_keep_raw_os_errors() {
+        let port = test_vsock_port(1);
+        match Server::bind(port) {
+            Ok(server) => {
+                let second = Server::bind(port).expect_err("the port must be occupied");
+                assert_eq!(
+                    second.raw_os_error(),
+                    Some(libc::EADDRINUSE),
+                    "a second bind must fail with EADDRINUSE"
+                );
+                drop(server);
+                let server = Server::bind(port).unwrap();
+                let error = server.start(-1).expect_err("an invalid pid must fail");
+                assert!(error.raw_os_error().is_some(), "start must keep raw errno");
+                let rebound = Server::bind(port).expect("a failed start must release the port");
+                drop(rebound);
+            }
+            Err(error) => {
+                assert!(
+                    error.raw_os_error().is_some(),
+                    "bind must return a raw OS error: {error}"
+                );
+            }
+        }
+
+        let dir = TempDir::new("a4");
+        let path = dir.path().join("listener.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let listener_fd = nonblocking_listener_owned(listener);
+        let server = Server {
+            listener: listener_fd,
+        };
+        let error = server.start(-1).expect_err("an invalid pid must fail");
+        assert!(error.raw_os_error().is_some(), "start must keep raw errno");
+        assert!(
+            UnixStream::connect(&path).is_err(),
+            "a failed start must drop the listener"
+        );
+
+        let mut dead = ExternalChild::spawn("/bin/true", &[]);
+        let dead_pid = dead.pid();
+        let _ = dead.wait_timeout(TEST_TIMEOUT);
+        let path2 = dir.path().join("listener2.sock");
+        let listener2 = UnixListener::bind(&path2).unwrap();
+        let server2 = Server {
+            listener: nonblocking_listener_owned(listener2),
+        };
+        let dead_error = server2.start(dead_pid).expect_err("a dead pid must fail");
+        assert_eq!(
+            dead_error.raw_os_error(),
+            Some(libc::ESRCH),
+            "a reaped pid must return ESRCH"
+        );
+    }
+
+    #[test]
+    fn start_names_the_accept_thread_and_keeps_it_detached() {
+        let dir = TempDir::new("a5");
+        let path = dir.path().join("listener.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = Server {
+            listener: nonblocking_listener_owned(listener),
+        };
+        server.start(std::process::id() as i32).unwrap();
+        let found = wait_until(Duration::from_secs(2), || {
+            let Ok(entries) = fs::read_dir("/proc/self/task") else {
+                return false;
+            };
+            entries.flatten().any(|entry| {
+                fs::read_to_string(entry.path().join("comm"))
+                    .is_ok_and(|name| name.trim() == "cakwe-protocol")
+            })
+        });
+        assert!(found, "the accept thread must be named cakwe-protocol");
+    }
+
+    #[test]
+    fn bind_before_start_queues_early_host_connections() {
+        let _log_guard = LOG_GUARD.lock().unwrap();
+        let _ = take_test_logs();
+        let dir = TempDir::new("a6");
+        let path = dir.path().join("listener.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let listener_fd = nonblocking_listener_owned(listener);
+
+        let mut early_client = UnixStream::connect(&path).unwrap();
+        early_client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        send_request(
+            &mut early_client,
+            &Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            accept_loop_until(
+                listener_fd,
+                None,
+                |_| true,
+                move || stop_flag.load(Ordering::SeqCst),
+            );
+        });
+        match expect_response(&mut early_client) {
+            Response::Hello { version } => assert_eq!(version, PROTOCOL_VERSION),
+            other => panic!("early connection must complete hello, got {other:?}"),
+        }
+        drop(early_client);
+        stop.store(true, Ordering::SeqCst);
+        let _unblock = UnixStream::connect(&path);
+        wait_thread(handle, Duration::from_secs(2));
+    }
+
+    // ---- Hello and invalid sequences ----
+
+    #[test]
+    fn successful_hello_replies_with_protocol_version() {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn wrong_protocol_version_is_rejected() {
+        let (mut stream, handle) = serve_pair(None);
+        send_request(
+            &mut stream,
+            &Request::Hello {
+                version: PROTOCOL_VERSION + 1,
+            },
+        );
+        match expect_response(&mut stream) {
+            Response::Failed(failure) => {
+                assert_eq!(failure.errno, libc::EPROTONOSUPPORT);
+                assert_eq!(
+                    failure.message,
+                    format!("protocol version: {}", os_message(libc::EPROTONOSUPPORT))
+                );
+            }
+            other => panic!("expected failed response, got {other:?}"),
+        }
+        let mut byte = [0_u8; 1];
+        let result = stream.read(&mut byte);
+        assert!(
+            matches!(result, Ok(0)) || result.is_err(),
+            "the wrong-version connection must close"
+        );
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn a_non_hello_first_request_is_an_error() {
+        let (mut stream, handle) = serve_pair(None);
+        send_request(&mut stream, &Request::StdinEof);
+        drop(stream);
+        let error =
+            wait_thread(handle, TEST_TIMEOUT).expect_err("a non-hello first request must fail");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "expected hello");
+    }
+
+    #[test]
+    fn hanging_up_after_hello_is_not_an_error() {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        drop(stream);
+        wait_thread(handle, TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn truncated_or_malformed_first_frames_propagate_protocol_errors() {
+        let cases: Vec<(Vec<u8>, ErrorKind)> = vec![
+            (Vec::new(), ErrorKind::UnexpectedEof),
+            (vec![0], ErrorKind::UnexpectedEof),
+            (
+                u32::try_from(crate::protocol::MAX_MESSAGE_LEN + 1)
+                    .unwrap()
+                    .to_be_bytes()
+                    .to_vec(),
+                ErrorKind::InvalidData,
+            ),
+            (0_u32.to_be_bytes().to_vec(), ErrorKind::InvalidData),
+            (
+                {
+                    let mut bytes = 1_u32.to_be_bytes().to_vec();
+                    bytes.push(0xff);
+                    bytes
+                },
+                ErrorKind::InvalidData,
+            ),
+        ];
+        for (bytes, expected_kind) in cases {
+            let (mut stream, handle) = serve_pair(None);
+            stream.write_all(&bytes).unwrap();
+            drop(stream);
+            let error = wait_thread(handle, TEST_TIMEOUT).expect_err("a bad first frame must fail");
+            assert_eq!(error.kind(), expected_kind, "bytes {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_second_requests_are_rejected_without_a_response() {
+        let invalid_requests = [
+            Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
+            Request::Stdin(b"data".to_vec()),
+            Request::StdinEof,
+            Request::Resize(WindowSize { rows: 24, cols: 80 }),
+            Request::Signal { signal: 15 },
+        ];
+        for request in invalid_requests {
+            let (mut stream, handle) = serve_pair(None);
+            hello(&mut stream);
+            send_request(&mut stream, &request);
+            drop(stream);
+            let error =
+                wait_thread(handle, TEST_TIMEOUT).expect_err("an invalid second request must fail");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "expected an exec or signal request");
+        }
+    }
+
+    #[test]
+    fn clean_eof_and_truncated_second_frames_after_hello_are_clean_hangs() {
+        for truncated in [false, true] {
+            let (mut stream, handle) = serve_pair(None);
+            hello(&mut stream);
+            if truncated {
+                stream.write_all(&[0, 0]).unwrap();
+            }
+            drop(stream);
+            wait_thread(handle, TEST_TIMEOUT).unwrap();
+        }
+    }
+
+    // ---- Exec core behavior ----
+
     #[test]
     fn exec_relays_output_env_cwd_and_exit_code() {
-        let mut spec = sh("pwd; echo $FOO; echo err >&2; exit 7");
-        spec.env = vec!["FOO=bar".into()];
-        spec.cwd = Some("/tmp".into());
-        let session = connect(None).exec(&spec).unwrap();
-        let (status, out, err) = run_piped(session, None);
-        assert_eq!(status, ExitStatus::Exited(7));
-        assert_eq!(out, b"/tmp\nbar\n");
-        assert_eq!(err, b"err\n");
+        let mut spec = shell_spec("pwd; echo $FOO; echo err >&2; exit 7");
+        spec.env = vec!["FOO=bar".to_owned()];
+        spec.cwd = Some(b"/tmp".to_vec());
+        let captured = run_exec_to_exit(spec);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(7)));
+        assert_eq!(captured.stdout, b"/tmp\nbar\n");
+        assert_eq!(captured.stderr, b"err\n");
     }
 
     #[test]
-    fn relay_keeps_the_read_side_open_until_the_host_closes() {
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_connection(OwnedFd::from(guest), None));
-        control::write(
-            &mut host,
-            &Request::Hello {
-                version: PROTOCOL_VERSION,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Hello { .. }
-        ));
-        control::write(&mut host, &Request::Exec(sh("exit 0"))).unwrap();
-        loop {
-            match control::read::<Response>(&mut host).unwrap() {
-                Response::Started { .. }
-                | Response::Stdout(_)
-                | Response::Stderr(_)
-                | Response::StdinCredit(_) => {}
-                Response::Exited(status) => {
-                    assert_eq!(status, ExitStatus::Exited(0));
-                    break;
-                }
-                response => panic!("unexpected response: {response:?}"),
-            }
-        }
-        // The host can still send data after the exit response. It closes
-        // the socket after it reads that response.
-        control::write(&mut host, &Request::StdinEof).unwrap();
-        thread::sleep(Duration::from_millis(50));
-        assert!(
-            !server.is_finished(),
-            "the relay must keep the read side open until the host closes"
+    fn exec_uses_non_utf8_program_and_working_directory() {
+        let dir = TempDir::new("e2");
+        let work_name = OsString::from_vec(b"work-\xff".to_vec());
+        let work_path = dir.path().join(work_name);
+        fs::create_dir(&work_path).unwrap();
+        let shell_name = OsString::from_vec(b"sh-\xfe".to_vec());
+        let shell_path = dir.path().join(shell_name);
+        std::os::unix::fs::symlink("/bin/sh", &shell_path).unwrap();
+        let expected = fs::canonicalize(&work_path).unwrap();
+        let mut spec = program_spec(
+            shell_path.to_str().unwrap_or("/bin/sh"),
+            &["sh", "-c", "pwd -P"],
         );
-        drop(host);
-        server.join().unwrap().unwrap();
+        spec.program = shell_path.as_os_str().as_bytes().to_vec();
+        spec.cwd = Some(work_path.as_os_str().as_bytes().to_vec());
+        let captured = run_exec_to_exit(spec);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert!(captured.stderr.is_empty());
+        let without_newline = captured
+            .stdout
+            .strip_suffix(b"\n")
+            .expect("pwd output ends with newline");
+        assert_eq!(without_newline, expected.as_os_str().as_bytes());
     }
 
-    #[cfg(feature = "client")]
-    #[test]
-    fn exec_uses_non_utf8_executable_and_working_directory() {
-        use std::env;
-        use std::ffi::OsStr;
-        use std::fs;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-        use std::process;
-
-        let dir = env::temp_dir()
-            .join(format!("krun-exec-{}", process::id()))
-            .with_extension(OsStr::from_bytes(b"work-\xff"));
-        fs::create_dir(&dir).unwrap();
-        let executable = dir.join(OsStr::from_bytes(b"sh-\xfe"));
-        symlink("/bin/sh", &executable).unwrap();
-        let mut spec = sh("pwd -P");
-        spec.program = executable.as_os_str().as_bytes().to_vec();
-        spec.cwd = Some(dir.as_os_str().as_bytes().to_vec());
-        let session = connect(None).exec(&spec).unwrap();
-        let (status, out, _) = run_piped(session, None);
-        let expected = dir.canonicalize().unwrap();
-        fs::remove_file(executable).unwrap();
-        fs::remove_dir(&dir).unwrap();
-        assert_eq!(status, ExitStatus::Exited(0));
-        assert_eq!(
-            out.strip_suffix(b"\n").unwrap(),
-            expected.as_os_str().as_bytes()
-        );
-    }
-
-    #[cfg(feature = "client")]
     #[test]
     fn exec_relays_all_output_to_nonblocking_pipe() {
-        let session = connect(None).exec(&sh("printf '%131072s' x")).unwrap();
-        let (out_r, out_w) = pipe_pair();
-        // SAFETY: `out_w` is a valid pipe descriptor and F_SETPIPE_SZ reads only the size value.
-        assert!(unsafe { libc::fcntl(out_w.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } > 0);
-        let reader = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            read_all(out_r)
-        });
-        let (_err_r, err_w) = pipe_pair();
-
-        let status = session
-            .run(
-                SessionIo::Pipes {
-                    stdin: None,
-                    stdout: out_w,
-                    stderr: err_w,
-                },
-                None,
+        let (mut stream, handle, pid) = start_direct_server(shell_spec("printf '%131072s' x"));
+        assert!(pid > 0);
+        let size: c_int = 4096;
+        let result = unsafe {
+            // SAFETY: the socket option buffer points to a valid `c_int`.
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                ptr::addr_of!(size).cast::<c_void>(),
+                size_of::<c_int>() as libc::socklen_t,
             )
-            .unwrap();
-        let output = reader.join().unwrap();
-        assert_eq!(status, ExitStatus::Exited(0));
-        assert_eq!(output.len(), 131072);
-        assert_eq!(output.last(), Some(&b'x'));
+        };
+        assert_eq!(result, 0, "shrinking the receive buffer must succeed");
+        thread::sleep(Duration::from_millis(100));
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout.len(), 131_072);
+        assert_eq!(captured.stdout.last(), Some(&b'x'));
+        assert!(captured.stderr.is_empty());
+        finish_ok(stream, handle);
     }
 
-    #[cfg(feature = "client")]
     #[test]
     fn exec_forwards_stdin_until_eof() {
-        let (in_r, in_w) = pipe_pair();
-        FdIo(in_w.as_fd()).write_all(b"ping").unwrap();
-        drop(in_w);
-        let spec = ExecSpec {
-            program: "/bin/cat".into(),
-            ..ExecSpec::default()
-        };
-        let session = connect(None).exec(&spec).unwrap();
-        let (status, out, _) = run_piped(session, Some(in_r));
-        assert_eq!(status, ExitStatus::Exited(0));
-        assert_eq!(out, b"ping");
+        let (mut stream, handle, _) = start_direct_server(program_spec("/bin/cat", &["cat"]));
+        send_request(&mut stream, &Request::Stdin(b"ping".to_vec()));
+        send_request(&mut stream, &Request::StdinEof);
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout, b"ping");
+        assert!(captured.stderr.is_empty());
+        assert!(captured.credits > 0 && captured.credits <= 4);
+        finish_ok(stream, handle);
     }
 
-    #[cfg(feature = "client")]
     #[test]
     fn exec_without_stdin_receives_eof() {
-        let session = connect(None).exec(&sh("cat")).unwrap();
-        let (sig_r, sig_w) = pipe_pair();
-        let signaller = thread::spawn(move || {
+        let (mut stream, handle, _) = start_direct_server(program_spec("/bin/cat", &["cat"]));
+        send_request(&mut stream, &Request::StdinEof);
+        let mut signal_stream = stream.try_clone().unwrap();
+        signal_stream.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let signal_thread = thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
-            let _ = FdIo(sig_w.as_fd()).write_all(&[libc::SIGTERM as u8]);
-        });
-        let (out_r, out_w) = pipe_pair();
-        let (_err_r, err_w) = pipe_pair();
-        let status = session
-            .run(
-                SessionIo::Pipes {
-                    stdin: None,
-                    stdout: out_w,
-                    stderr: err_w,
+            let _ = protocol::write(
+                &mut signal_stream,
+                &Request::Signal {
+                    signal: libc::SIGTERM,
                 },
-                Some(sig_r),
-            )
-            .unwrap();
-        signaller.join().unwrap();
-        assert_eq!(status, ExitStatus::Exited(0));
-        assert!(read_all(out_r).is_empty());
-    }
-
-    #[test]
-    fn tty_stdin_eof_hangs_up_child() {
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_connection(OwnedFd::from(guest), None));
-
-        control::write(
-            &mut host,
-            &Request::Hello {
-                version: PROTOCOL_VERSION,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Hello { .. }
-        ));
-
-        let spec = ExecSpec {
-            program: "/bin/cat".into(),
-            tty: Some(WindowSize { rows: 24, cols: 80 }),
-            ..ExecSpec::default()
-        };
-        control::write(&mut host, &Request::Exec(spec)).unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Started { .. }
-        ));
-        control::write(&mut host, &Request::StdinEof).unwrap();
-
-        loop {
-            let mut ready = pollfd(host.as_fd(), READABLE);
-            // SAFETY: `ready` is one initialized pollfd entry and the length is one.
-            assert_eq!(unsafe { libc::poll(&mut ready, 1, 5000) }, 1);
-            match control::read::<Response>(&mut host).unwrap() {
-                Response::Exited(status) => {
-                    assert_eq!(status, ExitStatus::Signaled(libc::SIGHUP));
-                    break;
-                }
-                Response::Stdout(_) | Response::Stderr(_) | Response::StdinCredit(_) => {}
-                response => panic!("unexpected response: {response:?}"),
-            }
-        }
-
-        drop(host);
-        server.join().unwrap().unwrap();
-    }
-
-    #[test]
-    fn tty_stdin_eof_hangs_up_with_pending_input() {
-        let mut workload = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let pidfd = pidfd_open(workload.id() as i32).unwrap();
-        let (master, _slave) = openpty(&WindowSize::default()).unwrap();
-        set_nonblocking(master.as_fd()).unwrap();
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || {
-            host_to_guest(
-                &OwnedFd::from(guest),
-                Input::Pty(Arc::new(master)),
-                &pidfd,
-                &Mutex::new(()),
             );
         });
-
-        control::write(&mut host, &Request::Stdin(vec![b'x'; STDIN_WINDOW / 2])).unwrap();
-        control::write(&mut host, &Request::StdinEof).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let status = loop {
-            if let Some(status) = workload.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = workload.kill();
-                let _ = workload.wait();
-                drop(host);
-                server.join().unwrap();
-                panic!("terminal EOF did not hang up the child");
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        drop(host);
-        server.join().unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGHUP));
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert!(captured.stdout.is_empty());
+        assert!(captured.stderr.is_empty());
+        signal_thread.join().unwrap();
+        finish_ok(stream, handle);
     }
 
-    #[test]
-    fn tty_write_error_stops_polling_input() {
-        let mut workload = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let pidfd = pidfd_open(workload.id() as i32).unwrap();
-        let (master, slave) = openpty(&WindowSize::default()).unwrap();
-        set_nonblocking(master.as_fd()).unwrap();
-        drop(slave);
-        let master = Arc::new(master);
-        let weak = Arc::downgrade(&master);
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || {
-            host_to_guest(
-                &OwnedFd::from(guest),
-                Input::Pty(master),
-                &pidfd,
-                &Mutex::new(()),
-            );
-        });
-        control::write(&mut host, &Request::Stdin(b"x".to_vec())).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while weak.upgrade().is_some() {
-            if Instant::now() >= deadline {
-                drop(host);
-                server.join().unwrap();
-                let _ = workload.kill();
-                let _ = workload.wait();
-                panic!("closed terminal input remained in the poll loop");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        drop(host);
-        server.join().unwrap();
-        workload.wait().unwrap();
-    }
-
-    #[cfg(feature = "client")]
     #[test]
     fn exec_rejects_setresuid_and_setresgid_sentinels() {
-        for (uid, gid) in [(Some(u32::MAX), None), (None, Some(u32::MAX))] {
-            let spec = ExecSpec {
-                uid,
-                gid,
-                ..sh("id -u")
-            };
-            match exec_error(&spec) {
-                Err(ControlError::SpawnFailed(message)) => {
-                    assert!(message.contains("Invalid argument"), "{message}");
+        for spec in [
+            {
+                let mut spec = program_spec("/bin/sh", &["sh", "-c", "id -u"]);
+                spec.uid = Some(u32::MAX);
+                spec
+            },
+            {
+                let mut spec = program_spec("/bin/sh", &["sh", "-c", "id -u"]);
+                spec.gid = Some(u32::MAX);
+                spec
+            },
+        ] {
+            let failure = exec_failure(spec);
+            assert_eq!(failure.errno, libc::EINVAL);
+            assert_eq!(failure.message, "uid or gid: Invalid argument");
+        }
+    }
+
+    #[test]
+    fn exec_reports_a_missing_executable() {
+        let failure = exec_failure(program_spec("/nonexistent/binary", &["missing"]));
+        assert_eq!(failure.errno, libc::ENOENT);
+        assert_eq!(
+            failure.message,
+            format!("execve: {}", os_message(libc::ENOENT))
+        );
+    }
+
+    #[test]
+    fn invalid_exec_inputs_report_exact_failures() {
+        let nul_program = ExecSpec {
+            program: b"/bin/sh\0".to_vec(),
+            ..ExecSpec::default()
+        };
+        let failure = exec_failure(nul_program);
+        assert_eq!(failure.errno, libc::EINVAL);
+        assert_eq!(failure.message, "program path: Invalid argument");
+
+        let nul_argument = ExecSpec {
+            program: b"/bin/sh".to_vec(),
+            args: vec!["sh\0".to_owned()],
+            ..ExecSpec::default()
+        };
+        let failure = exec_failure(nul_argument);
+        assert_eq!(failure.errno, libc::EINVAL);
+        assert_eq!(failure.message, "argument: Invalid argument");
+
+        let nul_env = ExecSpec {
+            program: b"/bin/sh".to_vec(),
+            args: vec!["sh".to_owned()],
+            env: vec!["A=B\0".to_owned()],
+            ..ExecSpec::default()
+        };
+        let failure = exec_failure(nul_env);
+        assert_eq!(failure.errno, libc::EINVAL);
+        assert_eq!(failure.message, "environment variable: Invalid argument");
+
+        let nul_cwd = ExecSpec {
+            program: b"/bin/sh".to_vec(),
+            cwd: Some(b"/tmp\0".to_vec()),
+            ..ExecSpec::default()
+        };
+        let failure = exec_failure(nul_cwd);
+        assert_eq!(failure.errno, libc::EINVAL);
+        assert_eq!(failure.message, "working directory: Invalid argument");
+
+        let mut missing_cwd = shell_spec("true");
+        missing_cwd.cwd = Some(b"/nonexistent-cakwe-cwd".to_vec());
+        let failure = exec_failure(missing_cwd);
+        assert_eq!(failure.errno, libc::ENOENT);
+        assert_eq!(
+            failure.message,
+            format!("chdir: {}", os_message(libc::ENOENT))
+        );
+
+        let dir = TempDir::new("e8");
+        let file_path = dir.path().join("not-a-dir");
+        fs::write(&file_path, b"content").unwrap();
+        let mut not_dir_cwd = shell_spec("true");
+        not_dir_cwd.cwd = Some(file_path.as_os_str().as_bytes().to_vec());
+        let failure = exec_failure(not_dir_cwd);
+        assert_eq!(failure.errno, libc::ENOTDIR);
+        assert_eq!(
+            failure.message,
+            format!("chdir: {}", os_message(libc::ENOTDIR))
+        );
+
+        let directory_program = ExecSpec {
+            program: dir.path().as_os_str().as_bytes().to_vec(),
+            ..ExecSpec::default()
+        };
+        let failure = exec_failure(directory_program);
+        assert_eq!(failure.errno, libc::EACCES);
+        assert_eq!(
+            failure.message,
+            format!("execve: {}", os_message(libc::EACCES))
+        );
+
+        let non_exec = dir.path().join("plain");
+        fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        let failure = exec_failure(ExecSpec {
+            program: non_exec.as_os_str().as_bytes().to_vec(),
+            ..ExecSpec::default()
+        });
+        assert_eq!(failure.errno, libc::EACCES);
+        assert_eq!(
+            failure.message,
+            format!("execve: {}", os_message(libc::EACCES))
+        );
+
+        let malformed = dir.path().join("malformed");
+        fs::write(&malformed, b"not an executable format\n").unwrap();
+        fs::set_permissions(&malformed, fs::Permissions::from_mode(0o755)).unwrap();
+        let failure = exec_failure(ExecSpec {
+            program: malformed.as_os_str().as_bytes().to_vec(),
+            ..ExecSpec::default()
+        });
+        assert_eq!(failure.errno, libc::ENOEXEC);
+        assert_eq!(
+            failure.message,
+            format!("execve: {}", os_message(libc::ENOEXEC))
+        );
+
+        let child_under_file = file_path.join("child");
+        let failure = exec_failure(ExecSpec {
+            program: child_under_file.as_os_str().as_bytes().to_vec(),
+            ..ExecSpec::default()
+        });
+        assert_eq!(failure.errno, libc::ENOTDIR);
+        assert_eq!(
+            failure.message,
+            format!("execve: {}", os_message(libc::ENOTDIR))
+        );
+    }
+
+    #[test]
+    fn exec_argv_env_and_cwd_semantics_match_the_spec() {
+        let dir = TempDir::new("e9");
+        let link = dir.path().join("shell-link");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        let shell_program = link.as_os_str().as_bytes().to_vec();
+        let (mut stream, handle, _) = start_direct_server(ExecSpec {
+            program: shell_program,
+            ..ExecSpec::default()
+        });
+        send_request(&mut stream, &Request::Stdin(b"echo \"$0\"\n".to_vec()));
+        send_request(&mut stream, &Request::StdinEof);
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        let mut expected = link.as_os_str().as_bytes().to_vec();
+        expected.push(b'\n');
+        assert_eq!(captured.stdout, expected);
+        finish_ok(stream, handle);
+
+        let captured = run_exec_to_exit(program_spec(
+            "/bin/sh",
+            &["custom-name", "-c", "echo \"$0\""],
+        ));
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout, b"custom-name\n");
+
+        let env_program = existing_program(&["/usr/bin/env", "/bin/env"]);
+        let env_spec = ExecSpec {
+            program: env_program.as_bytes().to_vec(),
+            args: vec!["env".to_owned()],
+            env: vec!["ONLY=one".to_owned(), "SECOND=two".to_owned()],
+            cwd: Some(dir.path().as_os_str().as_bytes().to_vec()),
+            ..ExecSpec::default()
+        };
+        let captured = run_exec_to_exit(env_spec);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout, b"ONLY=one\nSECOND=two\n");
+        assert!(captured.stderr.is_empty());
+
+        let empty_env_spec = ExecSpec {
+            program: env_program.as_bytes().to_vec(),
+            args: vec!["env".to_owned()],
+            ..ExecSpec::default()
+        };
+        let captured = run_exec_to_exit(empty_env_spec);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert!(captured.stdout.is_empty());
+
+        let mut cwd_spec = shell_spec("pwd -P");
+        cwd_spec.cwd = Some(dir.path().as_os_str().as_bytes().to_vec());
+        let captured = run_exec_to_exit(cwd_spec);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        let mut expected = fs::canonicalize(dir.path())
+            .unwrap()
+            .as_os_str()
+            .as_bytes()
+            .to_vec();
+        expected.push(b'\n');
+        assert_eq!(captured.stdout, expected);
+    }
+
+    #[test]
+    fn exec_reports_exit_codes_and_signals() {
+        for code in [0, 7, 255] {
+            let captured = run_exec_to_exit(shell_spec(&format!("exit {code}")));
+            assert_eq!(captured.exit, Some(ExitStatus::Exited(code)));
+        }
+        for signal in [libc::SIGTERM, libc::SIGKILL, libc::SIGHUP] {
+            let script = format!("kill -{signal} $$");
+            let captured = run_exec_to_exit(shell_spec(&script));
+            assert_eq!(captured.exit, Some(ExitStatus::Signaled(signal)));
+        }
+
+        assert_eq!(decode_wait_status(0), ExitStatus::Exited(0));
+        assert_eq!(decode_wait_status(7 << 8), ExitStatus::Exited(7));
+        assert_eq!(decode_wait_status(255 << 8), ExitStatus::Exited(255));
+        assert_eq!(
+            decode_wait_status(libc::SIGTERM),
+            ExitStatus::Signaled(libc::SIGTERM)
+        );
+        assert_eq!(
+            decode_wait_status((libc::SIGSTOP << 8) | 0x7f),
+            ExitStatus::Exited(125)
+        );
+        assert_eq!(decode_wait_status(0xffff), ExitStatus::Exited(125));
+
+        for prefix in [&[][..], &[0, 0][..]] {
+            let (server, helper) = allocate_socketpair().unwrap();
+            let mut helper = UnixStream::from(helper);
+            helper.write_all(prefix).unwrap();
+            drop(helper);
+            assert_eq!(
+                read_wait_status(server.as_raw_fd()),
+                ExitStatus::Exited(125)
+            );
+        }
+        let (server, helper) = allocate_socketpair().unwrap();
+        let mut helper = UnixStream::from(helper);
+        helper.write_all(&(7_i32 << 8).to_ne_bytes()).unwrap();
+        drop(helper);
+        assert_eq!(read_wait_status(server.as_raw_fd()), ExitStatus::Exited(7));
+    }
+
+    #[test]
+    fn concurrent_connections_run_independently() {
+        let mut sessions = Vec::new();
+        for index in 1..=3 {
+            let script = format!("printf 'stream-{index}\\n'; sleep 0.3; exit {index}");
+            sessions.push(start_direct_server(shell_spec(&script)));
+        }
+        let pids: BTreeSet<i32> = sessions.iter().map(|(_, _, pid)| *pid).collect();
+        assert_eq!(pids.len(), 3, "each connection must have its own process");
+        for (index, (mut stream, handle, _)) in sessions.into_iter().enumerate() {
+            let expected_code = (index + 1) as i32;
+            let captured = collect_until_exit(&mut stream);
+            assert_eq!(captured.exit, Some(ExitStatus::Exited(expected_code)));
+            assert_eq!(
+                captured.stdout,
+                format!("stream-{}\n", index + 1).as_bytes()
+            );
+            assert!(captured.stderr.is_empty());
+            finish_ok(stream, handle);
+        }
+    }
+
+    // ---- Stdin, credit, EOF, and blocking behavior ----
+
+    fn exec_streaming_input(spec: ExecSpec, input: Vec<u8>, chunk_size: usize) -> Captured {
+        let (mut stream, handle, _) = start_direct_server(spec);
+        let mut writer = stream.try_clone().unwrap();
+        writer.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let (credit_tx, credit_rx) = mpsc::channel::<usize>();
+        let input_len = input.len();
+        let writer_handle = thread::spawn(move || {
+            let mut available = STDIN_WINDOW;
+            let mut offset = 0_usize;
+            while offset < input_len {
+                while available == 0 {
+                    match credit_rx.recv() {
+                        Ok(amount) => available += amount,
+                        Err(_) => return,
+                    }
                 }
-                other => panic!("unexpected result: {other:?}"),
+                let take = chunk_size.min(available).min(input_len - offset);
+                let request = Request::Stdin(input[offset..offset + take].to_vec());
+                if protocol::write(&mut writer, &request).is_err() {
+                    return;
+                }
+                offset += take;
+                available -= take;
+            }
+            let _ = protocol::write(&mut writer, &Request::StdinEof);
+        });
+        let mut captured = Captured::default();
+        loop {
+            match recv_response(&mut stream).unwrap() {
+                Response::Stdout(bytes) => {
+                    assert!(!bytes.is_empty());
+                    captured.stdout.extend_from_slice(&bytes);
+                }
+                Response::Stderr(bytes) => {
+                    assert!(!bytes.is_empty());
+                    captured.stderr.extend_from_slice(&bytes);
+                }
+                Response::StdinCredit(amount) => {
+                    captured.credits += u64::from(amount);
+                    let _ = credit_tx.send(amount as usize);
+                }
+                Response::Exited(status) => {
+                    captured.exit = Some(status);
+                    break;
+                }
+                other => panic!("unexpected session response: {other:?}"),
             }
         }
+        drop(credit_tx);
+        writer_handle.join().unwrap();
+        finish_ok(stream, handle);
+        captured
     }
 
     #[test]
     fn exec_rejects_stdin_beyond_credit_window() {
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_connection(OwnedFd::from(guest), None));
-        control::write(
-            &mut host,
-            &Request::Hello {
-                version: PROTOCOL_VERSION,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Hello { .. }
-        ));
-        control::write(&mut host, &Request::Exec(sh("exec sleep 30"))).unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Started { .. }
-        ));
-        control::write(&mut host, &Request::Stdin(vec![b'x'; STDIN_WINDOW + 1])).unwrap();
-        loop {
-            match control::read::<Response>(&mut host).unwrap() {
-                Response::Exited(status) => {
-                    assert_eq!(status, ExitStatus::Signaled(libc::SIGHUP));
-                    break;
-                }
-                Response::StdinCredit(_) => {}
-                response => panic!("unexpected response: {response:?}"),
-            }
-        }
-        drop(host);
-        server.join().unwrap().unwrap();
-    }
-
-    #[test]
-    fn failed_started_response_hangs_up_process() {
-        let child = spawn(&sh("exec sleep 30")).unwrap();
-        let status = child.status.try_clone().unwrap();
-        let (host, guest) = socketpair().unwrap();
-        drop(host);
-
-        let error = start_relay(Arc::new(guest), child).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
-        let mut raw = [0u8; 4];
-        FdIo(status.as_fd()).read_exact(&mut raw).unwrap();
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let (mut stream, handle, _) = start_direct_server(program_spec(&sleep, &["sleep", "30"]));
+        send_request(&mut stream, &Request::Stdin(vec![b'x'; STDIN_WINDOW + 1]));
+        let captured = collect_until_exit(&mut stream);
         assert_eq!(
-            exit_status(libc::c_int::from_ne_bytes(raw)),
-            ExitStatus::Signaled(libc::SIGHUP)
+            captured.exit,
+            Some(ExitStatus::Signaled(libc::SIGHUP)),
+            "overflowing the stdin window must hang up the workload"
         );
+        finish_ok(stream, handle);
     }
 
-    #[test]
-    fn failed_stdin_credit_hangs_up_process() {
-        let mut workload = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let pidfd = pidfd_open(workload.id() as i32).unwrap();
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let (input_read, input_write) = pipe_pair();
-        control::write(&mut host, &Request::Stdin(b"x".to_vec())).unwrap();
-        drop(host);
-
-        host_to_guest(
-            &OwnedFd::from(guest),
-            Input::Pipe(Some(input_write)),
-            &pidfd,
-            &Mutex::new(()),
-        );
-        drop(input_read);
-        let status = workload.wait().unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGHUP));
-    }
-
-    #[cfg(feature = "client")]
     #[test]
     fn exec_forwards_stdin_larger_than_window() {
-        let (in_r, in_w) = pipe_pair();
-        let writer = thread::spawn(move || File::from(in_w).write_all(&vec![b'x'; 1024 * 1024]));
-        let session = connect(None).exec(&sh("wc -c")).unwrap();
-        let (status, out, err) = run_piped(session, Some(in_r));
-        writer.join().unwrap().unwrap();
-        assert_eq!(status, ExitStatus::Exited(0));
-        assert_eq!(out, b"1048576\n");
-        assert!(err.is_empty());
+        let wc = existing_program(&["/usr/bin/wc", "/bin/wc"]);
+        let spec = program_spec(&wc, &["wc", "-c"]);
+        let input = vec![b'x'; 1024 * 1024];
+        let captured = exec_streaming_input(spec, input, IO_CHUNK_LEN);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout, b"1048576\n");
+        assert!(captured.stderr.is_empty());
+        assert_eq!(captured.credits, 1024 * 1024);
     }
 
     #[test]
     fn exec_flushes_queued_stdin_before_eof() {
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_connection(OwnedFd::from(guest), None));
-        control::write(
-            &mut host,
-            &Request::Hello {
-                version: PROTOCOL_VERSION,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Hello { .. }
-        ));
-        control::write(&mut host, &Request::Exec(sh("sleep 0.2; cat"))).unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Started { .. }
-        ));
-
-        let input = vec![b'x'; 128 * 1024];
-        control::write(&mut host, &Request::Stdin(input.clone())).unwrap();
-        control::write(&mut host, &Request::StdinEof).unwrap();
-
-        let mut output = Vec::new();
-        loop {
-            match control::read::<Response>(&mut host).unwrap() {
-                Response::Stdout(data) => output.extend(data),
-                Response::StdinCredit(_) => {}
-                Response::Exited(status) => {
-                    assert_eq!(status, ExitStatus::Exited(0));
-                    break;
-                }
-                response => panic!("unexpected response: {response:?}"),
-            }
-        }
-        assert_eq!(output, input);
-        drop(host);
-        server.join().unwrap().unwrap();
+        let (mut stream, handle, _) = start_direct_server(shell_spec("sleep 0.2; cat"));
+        let input = vec![b'q'; 128 * 1024];
+        send_request(&mut stream, &Request::Stdin(input.clone()));
+        send_request(&mut stream, &Request::StdinEof);
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout, input);
+        assert!(captured.credits > 0);
+        assert!(captured.credits <= input.len() as u64);
+        finish_ok(stream, handle);
     }
 
-    #[cfg(feature = "client")]
     #[test]
-    fn exec_reports_a_missing_executable() {
-        let spec = ExecSpec {
-            program: "/nonexistent/binary".into(),
-            ..ExecSpec::default()
-        };
-        match exec_error(&spec) {
-            Err(ControlError::ExecutableNotFound(message)) => {
-                assert!(message.contains("No such file"), "{message}");
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
+    fn stdin_eof_duplicates_after_eof_and_full_window_are_handled() {
+        let (mut stream, handle, _) = start_direct_server(shell_spec("sleep 0.3; cat"));
+        let input = vec![b'z'; STDIN_WINDOW];
+        send_request(&mut stream, &Request::Stdin(Vec::new()));
+        send_request(&mut stream, &Request::Stdin(input.clone()));
+        send_request(&mut stream, &Request::StdinEof);
+        send_request(&mut stream, &Request::StdinEof);
+        send_request(&mut stream, &Request::Stdin(b"ignored".to_vec()));
+        send_request(&mut stream, &Request::Signal { signal: 0 });
+        send_request(
+            &mut stream,
+            &Request::Resize(WindowSize { rows: 24, cols: 80 }),
+        );
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout, input);
+        assert!(captured.stderr.is_empty());
+        assert_eq!(captured.credits, input.len() as u64);
+        finish_ok(stream, handle);
     }
 
-    #[cfg(feature = "client")]
-    #[test]
-    fn exec_forwards_signals_from_the_signal_fd() {
-        let (sig_r, sig_w) = pipe_pair();
-        FdIo(sig_w.as_fd())
-            .write_all(&[libc::SIGTERM as u8])
-            .unwrap();
-        let spec = ExecSpec {
-            program: "/bin/sleep".into(),
-            args: vec!["sleep".into(), "30".into()],
-            ..ExecSpec::default()
-        };
-        let session = connect(None).exec(&spec).unwrap();
-        let (out_r, out_w) = pipe_pair();
-        let (_err_r, err_w) = pipe_pair();
-        let status = session
-            .run(
-                SessionIo::Pipes {
-                    stdin: None,
-                    stdout: out_w,
-                    stderr: err_w,
-                },
-                Some(sig_r),
-            )
-            .unwrap();
-        drop(out_r);
-        assert_eq!(status, ExitStatus::Signaled(libc::SIGTERM));
-    }
-
-    #[cfg(feature = "client")]
     #[test]
     fn exec_forwards_signal_while_stdin_is_blocked() {
-        let session = connect(None).exec(&sh("exec sleep 3")).unwrap();
-        let (in_r, in_w) = pipe_pair();
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let spec = shell_spec(&format!("exec {sleep} 3"));
+        let (mut stream, handle, _) = start_direct_server(spec);
+        let mut writer_stream = stream.try_clone().unwrap();
+        writer_stream.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut signal_stream = stream.try_clone().unwrap();
+        signal_stream.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let filled = Arc::new(AtomicBool::new(false));
+        let filled_writer = Arc::clone(&filled);
         let (filled_tx, filled_rx) = mpsc::channel();
-        let writer = thread::spawn(move || {
-            let mut input = File::from(in_w);
-            let chunk = vec![b'x'; IO_CHUNK_LEN];
-            let filled = (0..STDIN_WINDOW / IO_CHUNK_LEN).all(|_| input.write_all(&chunk).is_ok());
-            filled_tx.send(filled).unwrap();
-            if filled {
-                let _ = input.write_all(&vec![b'x'; 1024 * 1024]);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer_handle = thread::spawn(move || {
+            for _ in 0..(STDIN_WINDOW / IO_CHUNK_LEN) {
+                let request = Request::Stdin(vec![b'w'; IO_CHUNK_LEN]);
+                protocol::write(&mut writer_stream, &request).unwrap();
             }
+            filled_writer.store(true, Ordering::SeqCst);
+            let _ = filled_tx.send(());
+            let _ = release_rx.recv();
         });
-        let (sig_r, sig_w) = pipe_pair();
-        let signaller = thread::spawn(move || {
-            assert!(filled_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        let signal_handle = thread::spawn(move || {
+            filled_rx.recv().unwrap();
             thread::sleep(Duration::from_millis(100));
-            FdIo(sig_w.as_fd())
-                .write_all(&[libc::SIGTERM as u8])
-                .unwrap();
-        });
-        let (out_r, out_w) = pipe_pair();
-        let (err_r, err_w) = pipe_pair();
-        let status = session
-            .run(
-                SessionIo::Pipes {
-                    stdin: Some(in_r),
-                    stdout: out_w,
-                    stderr: err_w,
+            protocol::write(
+                &mut signal_stream,
+                &Request::Signal {
+                    signal: libc::SIGTERM,
                 },
-                Some(sig_r),
             )
             .unwrap();
-        writer.join().unwrap();
-        signaller.join().unwrap();
-        drop(out_r);
-        drop(err_r);
-        assert_eq!(status, ExitStatus::Signaled(libc::SIGTERM));
+        });
+        assert!(
+            wait_until(Duration::from_secs(2), || filled.load(Ordering::SeqCst)),
+            "the stdin writer must fill the window"
+        );
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(
+            captured.exit,
+            Some(ExitStatus::Signaled(libc::SIGTERM)),
+            "SIGTERM must reach the process while stdin is blocked"
+        );
+        drop(release_tx);
+        writer_handle.join().unwrap();
+        signal_handle.join().unwrap();
+        finish_ok(stream, handle);
     }
 
-    #[cfg(feature = "client")]
+    #[test]
+    fn exec_forwards_signals_from_the_signal_fd() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let (mut stream, handle, _) = start_direct_server(program_spec(&sleep, &["sleep", "30"]));
+        send_request(
+            &mut stream,
+            &Request::Signal {
+                signal: libc::SIGTERM,
+            },
+        );
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Signaled(libc::SIGTERM)));
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn failed_stdin_credit_hangs_up_process() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let spawned = spawn_process(program_spec(&sleep, &["sleep", "30"])).unwrap();
+        let SpawnedProcess {
+            pidfd,
+            status_socket,
+            input,
+            stdout,
+            stderr,
+            ..
+        } = spawned;
+        drop(stdout);
+        drop(stderr);
+        let (host_fd, server_fd) = allocate_socketpair().unwrap();
+        let mut host = UnixStream::from(host_fd);
+        host.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        send_request(&mut host, &Request::Stdin(b"x".to_vec()));
+        drop(host);
+        let connection = Arc::new(Connection::new(server_fd));
+        let relay_pidfd = Arc::clone(&pidfd);
+        let relay_handle = thread::spawn(move || {
+            run_stdin_relay(connection, relay_pidfd, input);
+        });
+        wait_thread(relay_handle, TEST_TIMEOUT);
+        let status = wait_status_fd(status_socket.as_raw_fd(), TEST_TIMEOUT);
+        assert_eq!(status, ExitStatus::Signaled(libc::SIGHUP));
+    }
+
+    #[test]
+    fn failed_started_response_hangs_up_process() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let spawned = spawn_process(program_spec(&sleep, &["sleep", "30"])).unwrap();
+        let status_inspect = duplicate_fd(spawned.status_socket.as_raw_fd());
+        let (host_fd, server_fd) = allocate_socketpair().unwrap();
+        drop(host_fd);
+        let connection = Arc::new(Connection::new(server_fd));
+        let error = run_exec_session(connection, spawned)
+            .expect_err("writing started to a closed peer must fail");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EPIPE),
+            "a closed host must yield EPIPE"
+        );
+        let status = wait_status_fd(status_inspect.as_raw_fd(), TEST_TIMEOUT);
+        assert_eq!(status, ExitStatus::Signaled(libc::SIGHUP));
+    }
+
+    #[test]
+    fn host_disconnect_during_session_hangs_up_process() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let spec = program_spec(&sleep, &["sleep", "30"]);
+
+        let spawned = spawn_process(spec.clone()).unwrap();
+        let SpawnedProcess {
+            pidfd,
+            status_socket,
+            input,
+            stdout,
+            stderr,
+            ..
+        } = spawned;
+        drop(stdout);
+        drop(stderr);
+        let (host_fd, server_fd) = allocate_socketpair().unwrap();
+        let host = UnixStream::from(host_fd);
+        let connection = Arc::new(Connection::new(server_fd));
+        let relay_pidfd = Arc::clone(&pidfd);
+        let relay_handle = thread::spawn(move || {
+            run_stdin_relay(connection, relay_pidfd, input);
+        });
+        drop(host);
+        wait_thread(relay_handle, TEST_TIMEOUT);
+        let status = wait_status_fd(status_socket.as_raw_fd(), TEST_TIMEOUT);
+        assert_eq!(status, ExitStatus::Signaled(libc::SIGHUP));
+
+        let spawned = spawn_process(spec).unwrap();
+        let (host_fd, server_fd) = allocate_socketpair().unwrap();
+        let mut host = UnixStream::from(host_fd);
+        host.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let connection = Arc::new(Connection::new(server_fd));
+        let session_handle = thread::spawn(move || run_exec_session(connection, spawned));
+        match expect_response(&mut host) {
+            Response::Started { pid } => assert!(pid > 0),
+            other => panic!("expected started, got {other:?}"),
+        }
+        drop(host);
+        let result = wait_thread(session_handle, TEST_TIMEOUT);
+        assert!(
+            result.is_err(),
+            "a disconnected host must end the connection in an error"
+        );
+    }
+
+    #[test]
+    fn malformed_session_frames_hang_up_the_workload() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let spec = program_spec(&sleep, &["sleep", "30"]);
+        let mut stream_session = start_direct_server(spec.clone());
+        let oversized = u32::try_from(crate::protocol::MAX_MESSAGE_LEN + 1)
+            .unwrap()
+            .to_be_bytes();
+        stream_session.0.write_all(&oversized).unwrap();
+        let captured = collect_until_exit(&mut stream_session.0);
+        assert_eq!(captured.exit, Some(ExitStatus::Signaled(libc::SIGHUP)));
+        finish_ok(stream_session.0, stream_session.1);
+
+        let (mut stream, handle, _) = start_direct_server(spec);
+        let partial = [0_u8, 0, 0, 10, 0x08, 0x01];
+        stream.write_all(&partial).unwrap();
+        let result = unsafe {
+            // SAFETY: `stream` is a live socket descriptor.
+            libc::shutdown(stream.as_raw_fd(), libc::SHUT_WR)
+        };
+        assert_eq!(result, 0, "host half-close must succeed");
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Signaled(libc::SIGHUP)));
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn input_write_error_and_poll_hup_do_not_signal_hangup() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        for use_full_device in [false, true] {
+            let mut child = ExternalChild::spawn(&sleep, &["30"]);
+            let pidfd = Arc::new(open_pidfd(child.pid()).unwrap());
+            let input = if use_full_device {
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap();
+                InputChannel::Pipe(file.into())
+            } else {
+                let (pipe_read, pipe_write) = allocate_pipe().unwrap();
+                drop(pipe_read);
+                InputChannel::Pipe(pipe_write)
+            };
+            let (mut host, server_fd) = client_pair();
+            let connection = Arc::new(Connection::new(server_fd));
+            let relay_handle = thread::spawn(move || {
+                run_stdin_relay(connection, pidfd, input);
+            });
+            send_request(&mut host, &Request::Stdin(b"x".to_vec()));
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                child.try_wait().is_none(),
+                "an input sink failure must not send SIGHUP"
+            );
+            send_request(
+                &mut host,
+                &Request::Signal {
+                    signal: libc::SIGTERM,
+                },
+            );
+            let status = child.wait_timeout(TEST_TIMEOUT);
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+            drop(host);
+            wait_thread(relay_handle, TEST_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn receive_status_handshake_errors_are_invalid_data() {
+        let (server, helper) = allocate_socketpair().unwrap();
+        let mut helper_stream = UnixStream::from(helper);
+        helper_stream.write_all(&[1, 2]).unwrap();
+        drop(helper_stream);
+        let error = receive_status_message(server.as_raw_fd()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "helper exited before starting the process"
+        );
+        let failure = failure_from_io("receive pidfd", &error);
+        assert_eq!(failure.errno, libc::EIO);
+        assert_eq!(failure.message, "receive pidfd: Input/output error");
+
+        let (server, helper) = allocate_socketpair().unwrap();
+        let mut helper_stream = UnixStream::from(helper);
+        helper_stream.write_all(&42_i32.to_ne_bytes()).unwrap();
+        drop(helper_stream);
+        let error = receive_status_message(server.as_raw_fd()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "helper sent no pidfd");
+        let failure = failure_from_io("receive pidfd", &error);
+        assert_eq!(failure.errno, libc::EIO);
+        assert_eq!(failure.message, "receive pidfd: Input/output error");
+    }
+
+    #[test]
+    fn poisoned_writer_lock_and_post_exit_writes_become_io_errors() {
+        let (server, peer) = allocate_socketpair().unwrap();
+        let connection = Arc::new(Connection::new(server));
+        let poison_connection = Arc::clone(&connection);
+        let poison_thread = thread::spawn(move || {
+            let _guard = poison_connection.writer.lock().unwrap();
+            panic!("poison the writer lock");
+        });
+        let _ = poison_thread.join();
+        let error = connection.write_response(&Response::Ok).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert_eq!(error.to_string(), "the control writer lock is poisoned");
+        let error = connection.write_exited(ExitStatus::Exited(0)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert_eq!(error.to_string(), "the control writer lock is poisoned");
+        drop(peer);
+
+        let (server, peer) = allocate_socketpair().unwrap();
+        let connection = Connection::new(server);
+        connection.write_exited(ExitStatus::Exited(0)).unwrap();
+        let error = connection.write_response(&Response::Ok).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        drop(peer);
+    }
+
+    // ---- TTY behavior ----
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TermiosSnapshot {
+        iflag: libc::tcflag_t,
+        oflag: libc::tcflag_t,
+        cflag: libc::tcflag_t,
+        lflag: libc::tcflag_t,
+        cc: [libc::cc_t; libc::NCCS],
+    }
+
+    fn termios_snapshot(fd: RawFd) -> TermiosSnapshot {
+        let mut termios = unsafe {
+            // SAFETY: `termios` is plain data and all-zero is valid before
+            // `tcgetattr` fills it.
+            mem::zeroed::<libc::termios>()
+        };
+        let result = unsafe {
+            // SAFETY: `termios` is a valid writable pointer and `fd` is open.
+            libc::tcgetattr(fd, &mut termios)
+        };
+        assert_eq!(
+            result,
+            0,
+            "tcgetattr failed: {}",
+            io::Error::last_os_error()
+        );
+        TermiosSnapshot {
+            iflag: termios.c_iflag,
+            oflag: termios.c_oflag,
+            cflag: termios.c_cflag,
+            lflag: termios.c_lflag,
+            cc: termios.c_cc,
+        }
+    }
+
     #[test]
     fn exec_on_a_tty_gets_the_requested_size() {
-        let mut spec = sh("tty >/dev/null && stty size");
-        spec.tty = Some(WindowSize { rows: 24, cols: 80 });
-        let session = connect(None).exec(&spec).unwrap();
-        let (master, slave) = openpty(&WindowSize { rows: 1, cols: 1 }).unwrap();
-        // SAFETY: `termios` is plain data and all zero bytes are valid.
-        let mut before: libc::termios = unsafe { mem::zeroed() };
-        // SAFETY: `slave` is a valid pty descriptor and `before` is a valid writable termios buffer.
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut before) },
-            0
-        );
-        let status = session.run(SessionIo::Tty(slave), None).unwrap();
-        assert_eq!(status, ExitStatus::Exited(0));
-        // SAFETY: `termios` is plain data and all zero bytes are valid.
-        let mut after: libc::termios = unsafe { mem::zeroed() };
-        // SAFETY: `master` is a valid pty descriptor and `after` is a valid writable termios buffer.
-        assert_eq!(
-            unsafe { libc::tcgetattr(master.as_raw_fd(), &mut after) },
-            0
-        );
-        assert_eq!(after.c_iflag, before.c_iflag);
-        assert_eq!(after.c_oflag, before.c_oflag);
-        assert_eq!(after.c_cflag, before.c_cflag);
-        assert_eq!(after.c_lflag, before.c_lflag);
-        assert_eq!(after.c_cc, before.c_cc);
-        let mut out = vec![0u8; 64];
-        let n = FdIo(master.as_fd()).read(&mut out).unwrap();
-        assert_eq!(String::from_utf8_lossy(&out[..n]).trim_end(), "24 80");
+        let (local_master, local_slave) = allocate_pty(WindowSize { rows: 1, cols: 1 }).unwrap();
+        let before = termios_snapshot(local_slave.as_raw_fd());
+        let spec = with_tty(shell_spec("tty >/dev/null && stty size"), 24, 80);
+        let captured = run_exec_to_exit(spec);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert!(captured.stderr.is_empty());
+        assert_eq!(String::from_utf8_lossy(&captured.stdout).trim(), "24 80");
+        let after = termios_snapshot(local_slave.as_raw_fd());
+        assert_eq!(before, after, "the local PTY termios must not change");
+        drop(local_master);
+        drop(local_slave);
     }
 
-    #[cfg(feature = "client")]
+    #[test]
+    fn tty_stdin_eof_hangs_up_child() {
+        let spec = with_tty(program_spec("/bin/cat", &["cat"]), 24, 80);
+        let (mut stream, handle, _) = start_direct_server(spec);
+        send_request(&mut stream, &Request::StdinEof);
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Signaled(libc::SIGHUP)));
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn tty_stdin_eof_hangs_up_with_pending_input() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let mut child = ExternalChild::spawn(&sleep, &["30"]);
+        let pidfd = Arc::new(open_pidfd(child.pid()).unwrap());
+        let (master, _slave) = allocate_pty(WindowSize { rows: 24, cols: 80 }).unwrap();
+        set_nonblocking(master.as_raw_fd()).unwrap();
+        let input = InputChannel::Terminal(Arc::new(master));
+        let (mut host, server_fd) = client_pair();
+        let connection = Arc::new(Connection::new(server_fd));
+        let relay_handle = thread::spawn(move || {
+            run_stdin_relay(connection, pidfd, input);
+        });
+        send_request(&mut host, &Request::Stdin(vec![b't'; STDIN_WINDOW / 2]));
+        send_request(&mut host, &Request::StdinEof);
+        let status = child.wait_timeout(Duration::from_secs(3));
+        assert_eq!(status.signal(), Some(libc::SIGHUP));
+        drop(host);
+        wait_thread(relay_handle, TEST_TIMEOUT);
+    }
+
+    #[test]
+    fn tty_write_error_stops_polling_input() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let mut child = ExternalChild::spawn(&sleep, &["30"]);
+        let pidfd = Arc::new(open_pidfd(child.pid()).unwrap());
+        let (master, slave) = allocate_pty(WindowSize { rows: 24, cols: 80 }).unwrap();
+        set_nonblocking(master.as_raw_fd()).unwrap();
+        let master = Arc::new(master);
+        let weak = Arc::downgrade(&master);
+        let input = InputChannel::Terminal(master);
+        drop(slave);
+        let (mut host, server_fd) = client_pair();
+        let connection = Arc::new(Connection::new(server_fd));
+        let relay_handle = thread::spawn(move || {
+            run_stdin_relay(connection, pidfd, input);
+        });
+        send_request(&mut host, &Request::Stdin(b"x".to_vec()));
+        assert!(
+            wait_until(Duration::from_secs(3), || weak.upgrade().is_none()),
+            "the input channel must drop its terminal reference on write error"
+        );
+        assert!(
+            child.try_wait().is_none(),
+            "a terminal write error must not send SIGHUP"
+        );
+        drop(host);
+        wait_thread(relay_handle, TEST_TIMEOUT);
+        let status = child.wait_timeout(TEST_TIMEOUT);
+        assert_eq!(status.signal(), Some(libc::SIGHUP));
+    }
+
+    #[test]
+    fn resize_updates_the_pty_window() {
+        let spec = with_tty(shell_spec("read line; stty size"), 24, 80);
+        let (mut stream, handle, _) = start_direct_server(spec);
+        send_request(
+            &mut stream,
+            &Request::Resize(WindowSize { rows: 33, cols: 99 }),
+        );
+        send_request(&mut stream, &Request::Stdin(b"x\n".to_vec()));
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert!(captured.stderr.is_empty());
+        assert!(captured.credits > 0);
+        let text = String::from_utf8_lossy(&captured.stdout);
+        assert!(
+            text.contains("33 99"),
+            "the resized size must show in output: {text:?}"
+        );
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn tty_output_is_relayed_once_and_eio_is_eof() {
+        let spec = with_tty(shell_spec("printf hello-out"), 24, 80);
+        let captured = run_exec_to_exit(spec);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout, b"hello-out");
+        assert!(captured.stderr.is_empty());
+    }
+
+    #[test]
+    fn tty_stdin_after_child_exit_has_no_credit_or_hangup() {
+        let spec = with_tty(shell_spec("sleep 0.2"), 24, 80);
+        let (mut stream, handle, _) = start_direct_server(spec);
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        send_request(&mut stream, &Request::Stdin(b"late".to_vec()));
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !handle.is_finished(),
+            "the connection must remain until the host closes"
+        );
+        drop(stream);
+        wait_thread(handle, TEST_TIMEOUT).unwrap();
+    }
+
+    // ---- SignalEntrypoint and workload pidfd behavior ----
+
     #[test]
     fn signal_entrypoint_targets_the_workload_pid() {
-        let mut workload = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        connect(Some(workload.id() as i32))
-            .signal_entrypoint(libc::SIGTERM)
-            .unwrap();
-        let status = workload.wait().unwrap();
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let mut child = ExternalChild::spawn(&sleep, &["30"]);
+        let pidfd = Arc::new(open_pidfd(child.pid()).unwrap());
+        let (mut stream, handle) = serve_pair(Some(pidfd));
+        hello(&mut stream);
+        send_request(
+            &mut stream,
+            &Request::SignalEntrypoint {
+                signal: libc::SIGTERM,
+            },
+        );
+        match expect_response(&mut stream) {
+            Response::Ok => {}
+            other => panic!("expected ok, got {other:?}"),
+        }
+        finish_ok(stream, handle);
+        let status = child.wait_timeout(TEST_TIMEOUT);
         assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 
     #[test]
     fn signal_entrypoint_rejects_exited_workload() {
-        let mut workload = Command::new("/bin/true").spawn().unwrap();
-        let pidfd = Arc::new(pidfd_open(workload.id() as i32).unwrap());
-        assert!(workload.wait().unwrap().success());
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        thread::spawn(move || handle_connection(OwnedFd::from(guest), Some(pidfd)));
-        control::write(
-            &mut host,
-            &Request::Hello {
-                version: PROTOCOL_VERSION,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Hello { .. }
-        ));
-        control::write(
-            &mut host,
+        let mut child = ExternalChild::spawn("/bin/true", &[]);
+        let pid = child.pid();
+        let pidfd = Arc::new(open_pidfd(pid).unwrap());
+        let status = child.wait_timeout(TEST_TIMEOUT);
+        assert!(status.success());
+        let (mut stream, handle) = serve_pair(Some(pidfd));
+        hello(&mut stream);
+        send_request(
+            &mut stream,
             &Request::SignalEntrypoint {
                 signal: libc::SIGTERM,
             },
-        )
-        .unwrap();
-        match control::read::<Response>(&mut host).unwrap() {
-            Response::Failed(failure) => assert_eq!(failure.errno, libc::ESRCH),
-            other => panic!("unexpected result: {other:?}"),
+        );
+        match expect_response(&mut stream) {
+            Response::Failed(failure) => {
+                assert_eq!(failure.errno, libc::ESRCH);
+                assert_eq!(
+                    failure.message,
+                    format!("signal workload: {}", os_message(libc::ESRCH))
+                );
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn signal_entrypoint_without_workload_is_rejected() {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        send_request(
+            &mut stream,
+            &Request::SignalEntrypoint {
+                signal: libc::SIGTERM,
+            },
+        );
+        match expect_response(&mut stream) {
+            Response::Failed(failure) => {
+                assert_eq!(failure.errno, libc::ESRCH);
+                assert_eq!(
+                    failure.message,
+                    format!("workload pid unknown: {}", os_message(libc::ESRCH))
+                );
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn signal_entrypoint_signal_zero_and_invalid_signals() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let mut child = ExternalChild::spawn(&sleep, &["30"]);
+        let pidfd = Arc::new(open_pidfd(child.pid()).unwrap());
+        let (mut stream, handle) = serve_pair(Some(Arc::clone(&pidfd)));
+        hello(&mut stream);
+        send_request(&mut stream, &Request::SignalEntrypoint { signal: 0 });
+        match expect_response(&mut stream) {
+            Response::Ok => {}
+            other => panic!("expected ok, got {other:?}"),
+        }
+        finish_ok(stream, handle);
+        assert!(
+            child.try_wait().is_none(),
+            "signal zero must leave the workload alive"
+        );
+        for signal in [-1, 9999] {
+            let (mut stream, handle) = serve_pair(Some(Arc::clone(&pidfd)));
+            hello(&mut stream);
+            send_request(&mut stream, &Request::SignalEntrypoint { signal });
+            match expect_response(&mut stream) {
+                Response::Failed(failure) => {
+                    assert_eq!(failure.errno, libc::EINVAL);
+                    assert_eq!(
+                        failure.message,
+                        format!("signal workload: {}", os_message(libc::EINVAL))
+                    );
+                }
+                other => panic!("expected failure, got {other:?}"),
+            }
+            finish_ok(stream, handle);
         }
     }
 
     #[test]
-    fn hanging_up_after_hello_is_not_an_error() {
-        let (mut host, guest) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_connection(OwnedFd::from(guest), None));
-        control::write(
-            &mut host,
-            &Request::Hello {
-                version: PROTOCOL_VERSION,
+    fn signal_entrypoint_probe_and_send_failure_do_not_panic() {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        drop(stream);
+        wait_thread(handle, TEST_TIMEOUT).unwrap();
+
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        send_request(
+            &mut stream,
+            &Request::SignalEntrypoint {
+                signal: libc::SIGTERM,
             },
+        );
+        drop(stream);
+        if let Err(error) = wait_thread(handle, TEST_TIMEOUT) {
+            assert!(error.raw_os_error().is_some());
+        }
+    }
+
+    // ---- Lifecycle, shutdown, and logging ----
+
+    #[test]
+    fn relay_keeps_the_read_side_open_until_the_host_closes() {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        send_request(&mut stream, &Request::Exec(shell_spec("exit 0")));
+        match expect_response(&mut stream) {
+            Response::Started { .. } => {}
+            other => panic!("expected started, got {other:?}"),
+        }
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        send_request(&mut stream, &Request::StdinEof);
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !handle.is_finished(),
+            "the server must stay open until the host closes"
+        );
+        drop(stream);
+        wait_thread(handle, TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn signal_connection_sends_only_ok_and_closes() {
+        let pidfd = Arc::new(open_pidfd(std::process::id() as i32).unwrap());
+        let (mut stream, handle) = serve_pair(Some(pidfd));
+        hello(&mut stream);
+        send_request(&mut stream, &Request::SignalEntrypoint { signal: 0 });
+        match expect_response(&mut stream) {
+            Response::Ok => {}
+            other => panic!("expected ok, got {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(50));
+        let mut byte = [0_u8; 1];
+        assert!(matches!(stream.read(&mut byte), Ok(0) | Err(_)));
+        wait_thread(handle, TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn half_close_keeps_read_side_usable_without_reset() {
+        let (mut stream, handle) = serve_pair(None);
+        hello(&mut stream);
+        send_request(&mut stream, &Request::Exec(shell_spec("exit 0")));
+        match expect_response(&mut stream) {
+            Response::Started { .. } => {}
+            other => panic!("expected started, got {other:?}"),
+        }
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            stream.read(&mut byte).unwrap(),
+            0,
+            "SHUT_WR must make host reads return clean EOF"
+        );
+        send_request(&mut stream, &Request::StdinEof);
+        thread::sleep(Duration::from_millis(50));
+        assert!(!handle.is_finished());
+        drop(stream);
+        wait_thread(handle, TEST_TIMEOUT).unwrap();
+    }
+
+    fn wait_log_line<F>(predicate: F, timeout: Duration) -> Option<String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let started = Instant::now();
+        loop {
+            {
+                let lines = super::TEST_LOG_LINES.lock().unwrap();
+                if let Some(line) = lines.iter().find(|line| predicate(line)) {
+                    return Some(line.clone());
+                }
+            }
+            if started.elapsed() >= timeout {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn logging_formats_and_normal_cases_match_the_contract() {
+        let _log_guard = LOG_GUARD.lock().unwrap();
+        let _ = take_test_logs();
+        log_accept_error(&io::Error::from_raw_os_error(libc::EMFILE));
+        assert_eq!(
+            take_test_logs(),
+            [format!(
+                "cakwe-agent: control server: accept: {}",
+                io::Error::from_raw_os_error(libc::EMFILE)
+            )]
+        );
+        log_connection_error(&io::Error::new(ErrorKind::InvalidData, "expected hello"));
+        assert_eq!(
+            take_test_logs(),
+            ["cakwe-agent: control server: expected hello"]
+        );
+
+        let dir = TempDir::new("l4");
+        let nonblocking_path = dir.path().join("nonblocking.sock");
+        let listener = UnixListener::bind(&nonblocking_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let accept_handle = thread::spawn(move || {
+            accept_loop_until(
+                nonblocking_listener_owned(listener),
+                None,
+                |_| true,
+                move || stop_flag.load(Ordering::SeqCst),
+            );
+        });
+        let line = wait_log_line(
+            |line| line.starts_with("cakwe-agent: control server: accept: "),
+            Duration::from_secs(2),
         )
-        .unwrap();
-        assert!(matches!(
-            control::read::<Response>(&mut host).unwrap(),
-            Response::Hello { .. }
-        ));
-        drop(host);
-        server.join().unwrap().unwrap();
+        .expect("a transient accept error must log");
+        assert!(line.starts_with("cakwe-agent: control server: accept: "));
+        stop.store(true, Ordering::SeqCst);
+        wait_thread(accept_handle, Duration::from_secs(2));
+        let _ = take_test_logs();
+
+        let invalid_path = dir.path().join("invalid.sock");
+        let listener = UnixListener::bind(&invalid_path).unwrap();
+        let first = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let accept_handle = thread::spawn(move || {
+            accept_loop_until(
+                nonblocking_listener_owned(listener),
+                None,
+                move |_| first.swap(false, Ordering::SeqCst),
+                move || stop_flag.load(Ordering::SeqCst),
+            );
+        });
+        let mut client = UnixStream::connect(&invalid_path).unwrap();
+        send_request(&mut client, &Request::StdinEof);
+        drop(client);
+        assert_eq!(
+            wait_log_line(
+                |line| line == "cakwe-agent: control server: expected hello",
+                Duration::from_secs(2)
+            ),
+            Some("cakwe-agent: control server: expected hello".to_owned())
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _unblock = UnixStream::connect(&invalid_path);
+        wait_thread(accept_handle, Duration::from_secs(2));
+        let _ = take_test_logs();
+
+        let normal_path = dir.path().join("normal.sock");
+        let listener = UnixListener::bind(&normal_path).unwrap();
+        let first = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let accept_handle = thread::spawn(move || {
+            accept_loop_until(
+                nonblocking_listener_owned(listener),
+                None,
+                move |_| first.swap(false, Ordering::SeqCst),
+                move || stop_flag.load(Ordering::SeqCst),
+            );
+        });
+        let mut client = UnixStream::connect(&normal_path).unwrap();
+        client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        hello(&mut client);
+        drop(client);
+        thread::sleep(Duration::from_millis(100));
+        assert!(take_test_logs().is_empty(), "a normal probe must not log");
+        stop.store(true, Ordering::SeqCst);
+        let _unblock = UnixStream::connect(&normal_path);
+        wait_thread(accept_handle, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn large_output_drain_precedes_exit_under_backpressure() {
+        let (mut stream, handle, _) = start_direct_server(shell_spec("printf '%300000s' m"));
+        let size: c_int = 4096;
+        let result = unsafe {
+            // SAFETY: the socket option buffer points to a valid `c_int`.
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                ptr::addr_of!(size).cast::<c_void>(),
+                size_of::<c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0);
+        thread::sleep(Duration::from_millis(50));
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert_eq!(captured.stdout.len(), 300_000);
+        assert!(captured.stdout[..299_999].iter().all(|byte| *byte == b' '));
+        assert_eq!(captured.stdout.last(), Some(&b'm'));
+        let mut byte = [0_u8; 1];
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+        finish_ok(stream, handle);
+    }
+
+    #[test]
+    fn exit_does_not_wait_for_a_descendant_holding_stdout() {
+        let started = Instant::now();
+        let (mut stream, handle, _) = start_direct_server(shell_spec("sleep 2 & exit 0"));
+        let captured = collect_until_exit(&mut stream);
+        assert_eq!(captured.exit, Some(ExitStatus::Exited(0)));
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the session must not wait for the background descendant"
+        );
+        finish_ok(stream, handle);
+    }
+
+    // ---- Host client integration (requires the client feature) ----
+
+    #[cfg(feature = "client")]
+    fn serve_unix_connections(
+        listener: UnixListener,
+        count: usize,
+        workload: Option<Arc<OwnedFd>>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..count {
+                let (stream, _) = listener.accept().unwrap();
+                let raw = stream.into_raw_fd();
+                // SAFETY: `into_raw_fd` transfers ownership of the accepted
+                // descriptor.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+                let connection = Arc::new(Connection::new(owned));
+                let workload_for_connection = workload.as_ref().map(Arc::clone);
+                handles.push(thread::spawn(move || {
+                    let _ = serve_connection(connection, workload_for_connection);
+                }));
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        })
+    }
+
+    #[cfg(feature = "client")]
+    #[derive(Clone)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "client")]
+    impl SharedBuffer {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        fn contents(&self) -> Vec<u8> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(feature = "client")]
+    impl Write for SharedBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "client")]
+    fn path_text(path: &Path) -> &str {
+        path.to_str().expect("test paths must be UTF-8")
     }
 
     #[cfg(feature = "client")]
     #[test]
-    fn signal_entrypoint_without_workload_is_rejected() {
-        match connect(None).signal_entrypoint(libc::SIGTERM) {
-            Err(ControlError::Rejected(message)) => {
+    fn client_hello_opens_a_controller() {
+        let dir = TempDir::new("client-h1");
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 1, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        drop(controller);
+        wait_thread(server, TEST_TIMEOUT);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_exec_relays_output_env_cwd_and_exit_code() {
+        let dir = TempDir::new("client-e1");
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        let mut spec = shell_spec("pwd; echo $FOO; echo err >&2; exit 7");
+        spec.env = vec!["FOO=bar".to_owned()];
+        spec.cwd = Some(b"/tmp".to_vec());
+        let stdout = SharedBuffer::new();
+        let stderr = SharedBuffer::new();
+        let mut process = controller
+            .exec_pipes(
+                &spec,
+                None,
+                Box::new(stdout.clone()),
+                Box::new(stderr.clone()),
+            )
+            .unwrap();
+        assert!(process.pid() > 0);
+        assert_eq!(process.wait(None).unwrap(), 7);
+        assert_eq!(stdout.contents(), b"/tmp\nbar\n");
+        assert_eq!(stderr.contents(), b"err\n");
+        wait_thread(server, TEST_TIMEOUT);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_exec_maps_spawn_failures() {
+        let dir = TempDir::new("client-e6");
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        let failure = controller
+            .exec_pipes(
+                &program_spec("/nonexistent/binary", &["missing"]),
+                None,
+                Box::new(SharedBuffer::new()),
+                Box::new(SharedBuffer::new()),
+            )
+            .expect_err("missing executable must fail");
+        match failure {
+            ControlError::ExecutableNotFound(message) => {
+                assert!(message.contains("No such file"), "{message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        wait_thread(server, TEST_TIMEOUT);
+
+        let path = dir.path().join("control-sentinel.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        let mut spec = program_spec("/bin/sh", &["sh", "-c", "id -u"]);
+        spec.uid = Some(u32::MAX);
+        let failure = controller
+            .exec_pipes(
+                &spec,
+                None,
+                Box::new(SharedBuffer::new()),
+                Box::new(SharedBuffer::new()),
+            )
+            .expect_err("sentinel credentials must fail");
+        match failure {
+            ControlError::SpawnFailed(message) => {
+                assert!(message.contains("Invalid argument"), "{message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        wait_thread(server, TEST_TIMEOUT);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_signal_entrypoint_targets_workload_and_rejects_without_one() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let mut child = ExternalChild::spawn(&sleep, &["30"]);
+        let pidfd = Arc::new(open_pidfd(child.pid()).unwrap());
+        let dir = TempDir::new("client-g1");
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, Some(Arc::clone(&pidfd)));
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        controller.signal_entrypoint(libc::SIGTERM).unwrap();
+        wait_thread(server, TEST_TIMEOUT);
+        let status = child.wait_timeout(TEST_TIMEOUT);
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        let path = dir.path().join("control-empty.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        let error = controller
+            .signal_entrypoint(libc::SIGTERM)
+            .expect_err("signaling without a workload must fail");
+        match error {
+            ControlError::Rejected(message) => {
                 assert!(message.contains("No such process"), "{message}");
             }
-            other => panic!("unexpected result: {other:?}"),
+            other => panic!("unexpected error: {other:?}"),
         }
+        wait_thread(server, TEST_TIMEOUT);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_exec_relays_output_through_a_small_host_pipe() {
+        let dir = TempDir::new("client-e3");
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        let (pipe_read, pipe_write) = allocate_pipe().unwrap();
+        let resized = unsafe {
+            // SAFETY: `pipe_write` is a valid pipe write descriptor and
+            // `F_SETPIPE_SZ` takes an integer size.
+            libc::fcntl(pipe_write.as_raw_fd(), libc::F_SETPIPE_SZ, 4096)
+        };
+        assert!(resized >= 0, "shrinking the host pipe must succeed");
+        let reader_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            let mut file = std::fs::File::from(pipe_read);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let spec = shell_spec("printf '%131072s' x");
+        let mut process = controller
+            .exec_pipes(
+                &spec,
+                None,
+                Box::new(std::fs::File::from(pipe_write)),
+                Box::new(SharedBuffer::new()),
+            )
+            .unwrap();
+        assert_eq!(process.wait(None).unwrap(), 0);
+        let bytes = reader_handle.join().unwrap();
+        assert_eq!(bytes.len(), 131_072);
+        assert_eq!(bytes.last(), Some(&b'x'));
+        wait_thread(server, TEST_TIMEOUT);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_signal_receiver_forwards_a_signal() {
+        let sleep = existing_program(&["/bin/sleep", "/usr/bin/sleep"]);
+        let dir = TempDir::new("client-s6");
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        let spec = program_spec(&sleep, &["sleep", "30"]);
+        let mut process = controller
+            .exec_pipes(
+                &spec,
+                None,
+                Box::new(SharedBuffer::new()),
+                Box::new(SharedBuffer::new()),
+            )
+            .unwrap();
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let signal_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            let _ = signal_tx.send(libc::SIGTERM as u8);
+        });
+        let status = process.wait_status(Some(signal_rx)).unwrap();
+        assert_eq!(status, ExitStatus::Signaled(libc::SIGTERM));
+        signal_thread.join().unwrap();
+        wait_thread(server, TEST_TIMEOUT);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_exec_on_a_tty_preserves_the_host_pty_termios() {
+        let (master, slave) = allocate_pty(WindowSize { rows: 1, cols: 1 }).unwrap();
+        let before = termios_snapshot(slave.as_raw_fd());
+        let stdin_file = std::fs::File::from(duplicate_fd(slave.as_raw_fd()));
+        let stdout_file = std::fs::File::from(duplicate_fd(slave.as_raw_fd()));
+        let stderr_file = std::fs::File::from(duplicate_fd(slave.as_raw_fd()));
+        let dir = TempDir::new("client-t1");
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = serve_unix_connections(listener, 2, None);
+        let controller = Controller::open(path_text(&path), 2000).unwrap();
+        let spec = with_tty(shell_spec("tty >/dev/null && stty size"), 24, 80);
+        let mut process = controller
+            .exec_pipes(
+                &spec,
+                Some(Box::new(stdin_file)),
+                Box::new(stdout_file),
+                Box::new(stderr_file),
+            )
+            .unwrap();
+        assert_eq!(process.wait(None).unwrap(), 0);
+        let mut master_file = std::fs::File::from(master);
+        let mut buffer = [0_u8; 256];
+        let count = master_file.read(&mut buffer).unwrap();
+        let text = String::from_utf8_lossy(&buffer[..count]);
+        assert_eq!(text.trim(), "24 80");
+        let after = termios_snapshot(slave.as_raw_fd());
+        assert_eq!(before, after, "the local PTY termios must not change");
+        drop(master_file);
+        drop(slave);
+        wait_thread(server, TEST_TIMEOUT);
     }
 }

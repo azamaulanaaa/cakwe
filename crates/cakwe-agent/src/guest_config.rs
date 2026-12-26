@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 
 /// The guest configuration path on the initial root.
-pub(crate) const CONFIG_PATH: &str = "/.krun_config.json";
+pub(crate) const CONFIG_PATH: &str = "/.cakwe_config.json";
 
 /// The guest configuration values for the PID 1 personality.
 ///
@@ -148,7 +148,7 @@ mod tests {
                     "env": ["FOO=bar", "HOME=/root"]
                 },
                 "dhcp": true,
-                "control_server": {"vsock_port": 1263686990}
+                "control_server": {"vsock_port": 1128352599}
             }"#,
         );
         assert_eq!(
@@ -157,7 +157,7 @@ mod tests {
                 args: vec!["/.cakwe/agent".to_owned(), "idle".to_owned()],
                 env: vec!["FOO=bar".to_owned(), "HOME=/root".to_owned()],
                 dhcp: true,
-                control_vsock_port: Some(1263686990),
+                control_vsock_port: Some(1128352599),
             }
         );
     }

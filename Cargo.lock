@@ -396,6 +396,9 @@ name = "cakwe-protocol"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
  "socket2",
  "thiserror",
 ]

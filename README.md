@@ -415,7 +415,7 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 - RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
 - The standalone builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
 - Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError in cakwe-disk, Error in cakwe-config; cakwe-image has ResolveError and PullError, and cakwe-store has DigestError and StoreError). Each type's rustdoc lists its stable code strings.
-- `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.krun`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts a bundled agent payload when `bundle-agent` is enabled, or uses `CAKWE_AGENT_BIN` or an executable-adjacent `cakwe-agent` file otherwise, and passes the path to `CakweBuilder::agent_bin`; the manager forwards the same path to `VmBuilder::agent_bin` for each VM.
+- `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.cakwe`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts a bundled agent payload when `bundle-agent` is enabled, or uses `CAKWE_AGENT_BIN` or an executable-adjacent `cakwe-agent` file otherwise, and passes the path to `CakweBuilder::agent_bin`; the manager forwards the same path to `VmBuilder::agent_bin` for each VM.
 - Debug output shows environment keys only, never values.
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.
 - with_progress returns a manager with another progress sink.
@@ -679,6 +679,6 @@ CC_aarch64_unknown_linux_gnu=$PWD/tools/clang-linkers/aarch64-linux-gnu \
 - gvproxy is Apache-2.0:
   - The CLI bundles one pinned gvproxy binary for the build target when `bundle-gvproxy` is enabled.
 - The CLI bundles the guest agent built from the `cakwe-agent` source when `bundle-agent` is enabled. `cakwe-agent` is MIT OR Apache-2.0.
-- `cakwe-protocol`, including the guest control protocol, the host client, and the guest server file, is Apache-2.0 only. The guest server file is an adaptation of the libkrun init server.
+- `cakwe-protocol`, including the guest control protocol, the host client, and the guest server, is MIT OR Apache-2.0. The guest control protocol uses a protobuf schema and a cakwe-owned guest server.
 - The cakwe-vm and cakwe-core libraries do not bundle libkrunfw, the guest kernel, qemu, gvproxy, or the guest agent.
 - See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

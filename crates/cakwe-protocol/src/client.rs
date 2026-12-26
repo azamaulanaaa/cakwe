@@ -1,18 +1,18 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Host-side guest control client for every host.
 //!
-//! The client speaks the cakwe guest control protocol over a `socket2`
-//! AF_UNIX stream. Unix hosts connect to the libkrun vsock-to-socket mapping
-//! directly. Windows hosts reach the same mapping through libkrun's
-//! Windows vsock proxy. WinSock has had AF_UNIX since Windows 10 1809.
+//! The client opens an AF_UNIX stream with `socket2`. On Unix hosts the path
+//! is the libkrun vsock mapping. On Windows hosts libkrun's vsock proxy
+//! exposes the same mapping over WinSock AF_UNIX.
 //!
-//! Stdio relay differs from a `poll(2)` loop: Windows cannot poll
-//! arbitrary pipe and file handles, so stdin, signal, and
-//! socket-write each get a thread and the response reader runs on
-//! the calling thread. The same threaded relay runs on Unix hosts.
+//! Stdio relay uses threads on every host, so Windows does not need poll.
+//! One thread writes queued frames. One thread reads stdin with credit. One
+//! thread forwards signal bytes when present. The calling thread reads guest
+//! responses.
 //!
-//! The error messages are lowercase problem statements with no trailing
-//! period. A wrapped I/O error keeps its own text. A guest failure message
-//! keeps the guest text.
+//! Error messages use lowercase problem text with no trailing period. A
+//! wrapped I/O error keeps its own text. A guest failure keeps the guest
+//! message.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,8 +30,7 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// An error from the guest control channel.
 ///
-/// The variants mirror upstream's `ControlError` so callers see the same
-/// shapes on every host. Each variant has one stable [`code`](Self::code).
+/// Each variant has one stable [`code`](Self::code).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ControlError {
@@ -191,10 +190,9 @@ impl Controller {
     /// Connect to the guest control server and complete the Hello exchange.
     ///
     /// The whole attempt (AF_UNIX connect plus Hello) retries until the
-    /// deadline while the guest is still booting: the VMM accepts the
+    /// deadline while the guest is still booting. The VMM accepts the
     /// AF_UNIX connection at once, so until the guest listens the reset
-    /// surfaces during Hello, not during connect. Mirrors upstream
-    /// `Connection::open`.
+    /// appears during Hello, not during connect.
     fn connect(&self) -> Result<Socket, ControlError> {
         let deadline = Instant::now() + self.timeout;
         loop {
@@ -213,7 +211,7 @@ impl Controller {
         }
     }
 
-    /// One connect attempt: AF_UNIX connect plus the Hello exchange.
+    /// Make one connect attempt with the AF_UNIX connect and Hello exchange.
     fn try_connect(&self, deadline: Instant) -> std::result::Result<Socket, TryConnectError> {
         if Instant::now() >= deadline {
             return Err(ControlError::Timeout.into());
@@ -234,10 +232,9 @@ impl Controller {
 
 /// Why one connect attempt failed.
 ///
-/// `Io` keeps the raw `io::Error` so the caller can classify it
-/// before `ControlError::Io` flattens it to a message. `Control`
-/// holds a complete control error (deadline, protocol reply, guest
-/// refusal) that a retry cannot fix.
+/// `Io` keeps the raw `io::Error` so the caller can classify it before
+/// [`ControlError::Io`] flattens it to a message. `Control` holds a complete
+/// control error that a retry cannot fix.
 #[derive(Debug)]
 enum TryConnectError {
     Io(std::io::Error),
@@ -273,7 +270,7 @@ fn hello(stream: &mut Socket) -> std::result::Result<(), TryConnectError> {
     }
 }
 
-/// One connect attempt with a deadline-bounded wait.
+/// Make one AF_UNIX connect attempt with a deadline-bounded wait.
 fn connect_once(path: &Path, deadline: Instant) -> std::io::Result<Socket> {
     let addr = SockAddr::unix(path)?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
@@ -288,10 +285,10 @@ const WSAECONNRESET: i32 = 10054;
 
 /// Return `true` when the error means the guest is not listening yet.
 ///
-/// Mirrors upstream's `not_ready_yet` set, plus the absent-socket kinds
-/// a failed AF_UNIX connect reports. `WSAECONNRESET` is also checked as
-/// a raw OS error because a reset during Hello can arrive with a kind
-/// the set above does not cover on every WinSock version.
+/// The set covers absent-socket errors and reset errors from a failed Hello.
+/// `WSAECONNRESET` is also checked as a raw OS error because a reset during
+/// Hello can arrive with a kind the set does not cover on every WinSock
+/// version.
 fn not_ready_yet(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -578,10 +575,8 @@ mod tests {
 
     #[test]
     fn not_ready_yet_covers_absent_socket_and_hello_reset() {
-        // AF_UNIX connect failures while the VMM socket does not exist yet.
         let error = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert!(not_ready_yet(&error), "missing socket must be retryable");
-        // Hello failures after the VMM accepted and reset the connection.
         for kind in [
             std::io::ErrorKind::ConnectionReset,
             std::io::ErrorKind::BrokenPipe,

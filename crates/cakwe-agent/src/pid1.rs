@@ -1,9 +1,9 @@
 //! The PID 1 personality of the agent.
 //!
 //! The kernel runs this binary as PID 1 only when the host sets
-//! `init=/init.krun` and supplies this binary as the init program.
+//! `init=/init.cakwe` and supplies this binary as the init program.
 //! The worker supplies this binary as the init program. The worker
-//! sets `init=/init.krun` at boot.
+//! sets `init=/init.cakwe` at boot.
 //!
 //! This module contains unsafe code.
 //! The crate lint set denies unsafe code. The inner attribute
@@ -14,8 +14,7 @@
 //! the renewer fork, the workload fork, the exec, the stdio
 //! redirects, and the sync and reboot calls in this file.
 //!
-//! The personality does not read `KRUN_INIT`. The host never sets
-//! `KRUN_INIT`. The personality does not set the hostname. The
+//! The personality does not set the hostname. The
 //! personality does not apply rlimits. The personality does not
 //! switch the working directory. The personality mounts no tmpfs
 //! from the configuration. The host sets none of these today.

@@ -346,7 +346,7 @@ impl VmBuilder {
     /// Set the static guest agent file.
     ///
     /// The worker reads this file at VM start and adds its bytes at
-    /// `/init.krun`. The path is required. [`VmBuilder::build`] returns
+    /// `/init.cakwe`. The path is required. [`VmBuilder::build`] returns
     /// [`ConfigError::MissingAgentBin`] when the path is unset.
     /// The default is no value. The last call wins.
     pub fn agent_bin(mut self, path: impl Into<PathBuf>) -> Self {

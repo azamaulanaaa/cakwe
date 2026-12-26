@@ -55,8 +55,8 @@ exceptions = [
 
 [licenses.private]
 # Check licenses for workspace crates too. Each workspace crate uses
-# MIT OR Apache-2.0 except `cakwe-protocol`, which uses Apache-2.0 only,
-# and `cakwe-clang` and `cakwe-libkrunfw`, which use LGPL-2.1-only.
+# MIT OR Apache-2.0 except `cakwe-clang` and `cakwe-libkrunfw`, which use
+# LGPL-2.1-only.
 ignore = false
 
 [bans]

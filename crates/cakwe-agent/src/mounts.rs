@@ -179,12 +179,12 @@ fn try_mount(
 
 /// Mount the block root device and pivot into it.
 ///
-/// The function reads the `KRUN_BLOCK_ROOT_DEVICE` environment
+/// The function reads the `CAKWE_BLOCK_ROOT_DEVICE` environment
 /// variable. An unset variable returns success without a mount.
 /// The variable names the block device, for example `/dev/vda`.
-/// `KRUN_BLOCK_ROOT_FSTYPE` sets the filesystem type. An unset type
+/// `CAKWE_BLOCK_ROOT_FSTYPE` sets the filesystem type. An unset type
 /// probes the types in `/proc/filesystems`.
-/// `KRUN_BLOCK_ROOT_OPTIONS` sets the mount data. The probe path
+/// `CAKWE_BLOCK_ROOT_OPTIONS` sets the mount data. The probe path
 /// reads `/proc/filesystems` before the pivot. The file must be
 /// readable at that point. The function mounts the device on
 /// `/newroot`. The function moves `/newroot` onto `/`. The
@@ -193,15 +193,15 @@ fn try_mount(
 /// filesystems again in the new root.
 #[must_use = "the mount result must not be discarded"]
 pub(crate) fn mount_block_root() -> io::Result<()> {
-    let Some(device) = std::env::var_os("KRUN_BLOCK_ROOT_DEVICE") else {
+    let Some(device) = std::env::var_os("CAKWE_BLOCK_ROOT_DEVICE") else {
         return Ok(());
     };
     let device = device.to_string_lossy().into_owned();
 
     crate::step("create /newroot", std::fs::create_dir_all("/newroot"))?;
 
-    let file_system_type = std::env::var("KRUN_BLOCK_ROOT_FSTYPE").ok();
-    let options = std::env::var("KRUN_BLOCK_ROOT_OPTIONS").ok();
+    let file_system_type = std::env::var("CAKWE_BLOCK_ROOT_FSTYPE").ok();
+    let options = std::env::var("CAKWE_BLOCK_ROOT_OPTIONS").ok();
     try_mount(
         &device,
         "/newroot",

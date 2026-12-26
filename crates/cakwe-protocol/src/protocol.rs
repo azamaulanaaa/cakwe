@@ -1,12 +1,12 @@
-//! Wire protocol between the cakwe host client and guest server.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Guest control protocol types and frame codec.
 //!
-//! Every message is a big-endian `u32` payload length followed by the
-//! payload. The length must not exceed [`MAX_MESSAGE_LEN`]. Integers are
-//! big-endian and fixed width. Byte strings and UTF-8 strings carry a `u32`
-//! length. An optional value is one tag byte (`0` or `1`) followed by the
-//! value when present.
+//! Each payload is a protobuf message from package `cakwe.guest.v1` in
+//! `proto/cakwe_guest.proto`. A frame is a big-endian `u32` payload length
+//! followed by the payload. The payload length must not exceed
+//! [`MAX_MESSAGE_LEN`].
 //!
-//! A connection starts with a [`Request::Hello`] / [`Response::Hello`]
+//! A connection starts with a [`Request::Hello`] and [`Response::Hello`]
 //! exchange. It then carries one of:
 //!
 //! - a [`Request::Exec`] followed by stdin, resize, and signal requests,
@@ -14,17 +14,17 @@
 //! - a [`Request::SignalEntrypoint`], answered by [`Response::Ok`] or
 //!   [`Response::Failed`].
 //!
-//! The message and data types use public fields on purpose. They are
-//! protocol data types that cross the crate boundary. Every one of them
-//! is `#[non_exhaustive]`, so the crate can add a field or variant later.
+//! Public message and data types have public fields because they are protocol
+//! data types that cross the crate boundary. Each one is `#[non_exhaustive]`,
+//! so the crate can add a field or variant later.
 
 use std::io::{self, Read, Write};
 
 /// The control protocol version both sides send in the hello exchange.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Default guest vsock port of the control server.
-pub const DEFAULT_VSOCK_PORT: u32 = 0x4b52_554e;
+/// Default guest vsock port of the control server (ASCII `CAKW`).
+pub const DEFAULT_VSOCK_PORT: u32 = 0x4341_4b57;
 
 /// Upper bound for one message payload.
 pub const MAX_MESSAGE_LEN: usize = 1 << 20;
@@ -35,16 +35,23 @@ pub const IO_CHUNK_LEN: usize = 64 * 1024;
 /// Maximum outstanding stdin bytes in the guest.
 pub const STDIN_WINDOW: usize = 256 * 1024;
 
+/// Generated protobuf types for package `cakwe.guest.v1`.
+#[allow(missing_docs)]
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/cakwe.guest.v1.rs"));
+}
+
 /// One message that can be encoded and decoded on the wire.
 pub trait Message: Sized {
-    /// Append the payload bytes for this message.
+    /// Append the protobuf payload bytes for this message.
     fn encode_body(&self, out: &mut Vec<u8>);
 
     /// Decode one complete payload.
     ///
     /// # Errors
     ///
-    /// Returns an error when the payload is malformed or has trailing bytes.
+    /// Returns an error when the payload is not a valid protobuf message for
+    /// this type.
     fn decode_body(data: &[u8]) -> io::Result<Self>;
 }
 
@@ -171,399 +178,196 @@ pub enum Response {
     Ok,
 }
 
-const REQUEST_HELLO: u8 = 1;
-const REQUEST_EXEC: u8 = 2;
-const REQUEST_SIGNAL_ENTRYPOINT: u8 = 3;
-const REQUEST_STDIN: u8 = 4;
-const REQUEST_STDIN_EOF: u8 = 5;
-const REQUEST_RESIZE: u8 = 6;
-const REQUEST_SIGNAL: u8 = 7;
-
-const RESPONSE_HELLO: u8 = 1;
-const RESPONSE_STARTED: u8 = 2;
-const RESPONSE_STDOUT: u8 = 3;
-const RESPONSE_STDERR: u8 = 4;
-const RESPONSE_STDIN_CREDIT: u8 = 5;
-const RESPONSE_EXITED: u8 = 6;
-const RESPONSE_FAILED: u8 = 7;
-const RESPONSE_OK: u8 = 8;
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn put_u8(out: &mut Vec<u8>, value: u8) {
-    out.push(value);
+fn encode_wire<M: prost::Message>(value: &M, out: &mut Vec<u8>) {
+    out.extend_from_slice(&value.encode_to_vec());
 }
 
-fn put_u16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_be_bytes());
+fn decode_wire<M: prost::Message + Default>(data: &[u8]) -> io::Result<M> {
+    <M as prost::Message>::decode(data).map_err(|_| invalid("control message is malformed"))
 }
 
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_be_bytes());
+fn window_from_parts(rows: u32, cols: u32) -> io::Result<WindowSize> {
+    let rows = u16::try_from(rows).map_err(|_| invalid("terminal row count exceeds 65535"))?;
+    let cols = u16::try_from(cols).map_err(|_| invalid("terminal column count exceeds 65535"))?;
+    Ok(WindowSize { rows, cols })
 }
 
-fn put_i32(out: &mut Vec<u8>, value: i32) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_bytes(out: &mut Vec<u8>, value: &[u8]) {
-    let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
-    put_u32(out, len);
-    out.extend_from_slice(value);
-}
-
-fn put_string(out: &mut Vec<u8>, value: &str) {
-    put_bytes(out, value.as_bytes());
-}
-
-fn put_strings(out: &mut Vec<u8>, values: &[String]) {
-    let count = u32::try_from(values.len()).unwrap_or(u32::MAX);
-    put_u32(out, count);
-    for value in values {
-        put_string(out, value);
+fn window_to_wire(size: WindowSize) -> wire::WindowSize {
+    wire::WindowSize {
+        rows: u32::from(size.rows),
+        cols: u32::from(size.cols),
     }
 }
 
-fn put_u32s(out: &mut Vec<u8>, values: &[u32]) {
-    let count = u32::try_from(values.len()).unwrap_or(u32::MAX);
-    put_u32(out, count);
-    for value in values {
-        put_u32(out, *value);
+fn window_from_wire(size: wire::WindowSize) -> io::Result<WindowSize> {
+    window_from_parts(size.rows, size.cols)
+}
+
+fn exec_spec_to_wire(spec: &ExecSpec) -> wire::ExecSpec {
+    wire::ExecSpec {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        env: spec.env.clone(),
+        cwd: spec.cwd.clone(),
+        uid: spec.uid,
+        gid: spec.gid,
+        additional_gids: spec.additional_gids.clone(),
+        umask: spec.umask,
+        tty: spec.tty.map(window_to_wire),
     }
 }
 
-fn put_option_u32(out: &mut Vec<u8>, value: Option<u32>) {
-    match value {
-        Some(value) => {
-            put_u8(out, 1);
-            put_u32(out, value);
+fn exec_spec_from_wire(spec: wire::ExecSpec) -> io::Result<ExecSpec> {
+    Ok(ExecSpec {
+        program: spec.program,
+        args: spec.args,
+        env: spec.env,
+        cwd: spec.cwd,
+        uid: spec.uid,
+        gid: spec.gid,
+        additional_gids: spec.additional_gids,
+        umask: spec.umask,
+        tty: spec.tty.map(window_from_wire).transpose()?,
+    })
+}
+
+fn exit_status_to_wire(status: ExitStatus) -> wire::ExitStatus {
+    let kind = match status {
+        ExitStatus::Exited(code) => wire::exit_status::Kind::ExitCode(code),
+        ExitStatus::Signaled(signal) => wire::exit_status::Kind::Signal(signal),
+    };
+    wire::ExitStatus { kind: Some(kind) }
+}
+
+fn exit_status_from_wire(status: wire::ExitStatus) -> io::Result<ExitStatus> {
+    match status.kind {
+        Some(wire::exit_status::Kind::ExitCode(code)) => Ok(ExitStatus::Exited(code)),
+        Some(wire::exit_status::Kind::Signal(signal)) => Ok(ExitStatus::Signaled(signal)),
+        None => Err(invalid("control message has no exit status")),
+    }
+}
+
+fn failure_to_wire(failure: &Failure) -> wire::Failure {
+    wire::Failure {
+        errno: failure.errno,
+        message: failure.message.clone(),
+    }
+}
+
+fn failure_from_wire(failure: wire::Failure) -> Failure {
+    Failure {
+        errno: failure.errno,
+        message: failure.message,
+    }
+}
+
+fn request_to_wire(request: &Request) -> wire::Request {
+    use wire::request::Body;
+
+    let body = match request {
+        Request::Hello { version } => Body::Hello(wire::Hello { version: *version }),
+        Request::Exec(spec) => Body::Exec(exec_spec_to_wire(spec)),
+        Request::SignalEntrypoint { signal } => {
+            Body::SignalEntrypoint(wire::SignalEntrypoint { signal: *signal })
         }
-        None => put_u8(out, 0),
+        Request::Stdin(bytes) => Body::Stdin(wire::Stdin {
+            data: bytes.clone(),
+        }),
+        Request::StdinEof => Body::StdinEof(wire::StdinEof {}),
+        Request::Resize(size) => Body::Resize(wire::Resize {
+            rows: u32::from(size.rows),
+            cols: u32::from(size.cols),
+        }),
+        Request::Signal { signal } => Body::Signal(wire::Signal { signal: *signal }),
+    };
+    wire::Request { body: Some(body) }
+}
+
+fn request_from_wire(request: wire::Request) -> io::Result<Request> {
+    let Some(body) = request.body else {
+        return Err(invalid("control message has no request"));
+    };
+    match body {
+        wire::request::Body::Hello(hello) => Ok(Request::Hello {
+            version: hello.version,
+        }),
+        wire::request::Body::Exec(spec) => Ok(Request::Exec(exec_spec_from_wire(spec)?)),
+        wire::request::Body::SignalEntrypoint(request) => Ok(Request::SignalEntrypoint {
+            signal: request.signal,
+        }),
+        wire::request::Body::Stdin(request) => Ok(Request::Stdin(request.data)),
+        wire::request::Body::StdinEof(_) => Ok(Request::StdinEof),
+        wire::request::Body::Resize(request) => Ok(Request::Resize(window_from_parts(
+            request.rows,
+            request.cols,
+        )?)),
+        wire::request::Body::Signal(request) => Ok(Request::Signal {
+            signal: request.signal,
+        }),
     }
 }
 
-fn put_option_bytes(out: &mut Vec<u8>, value: Option<&[u8]>) {
-    match value {
-        Some(value) => {
-            put_u8(out, 1);
-            put_bytes(out, value);
-        }
-        None => put_u8(out, 0),
-    }
+fn response_to_wire(response: &Response) -> wire::Response {
+    use wire::response::Body;
+
+    let body = match response {
+        Response::Hello { version } => Body::Hello(wire::Hello { version: *version }),
+        Response::Started { pid } => Body::Started(wire::Started { pid: *pid }),
+        Response::Stdout(bytes) => Body::Stdout(wire::Stdout {
+            data: bytes.clone(),
+        }),
+        Response::Stderr(bytes) => Body::Stderr(wire::Stderr {
+            data: bytes.clone(),
+        }),
+        Response::StdinCredit(amount) => Body::StdinCredit(wire::StdinCredit { amount: *amount }),
+        Response::Exited(status) => Body::Exited(exit_status_to_wire(*status)),
+        Response::Failed(failure) => Body::Failed(failure_to_wire(failure)),
+        Response::Ok => Body::Ok(wire::Ok {}),
+    };
+    wire::Response { body: Some(body) }
 }
 
-fn put_window_size(out: &mut Vec<u8>, size: WindowSize) {
-    put_u16(out, size.rows);
-    put_u16(out, size.cols);
-}
-
-fn put_option_window(out: &mut Vec<u8>, size: Option<WindowSize>) {
-    match size {
-        Some(size) => {
-            put_u8(out, 1);
-            put_window_size(out, size);
+fn response_from_wire(response: wire::Response) -> io::Result<Response> {
+    let Some(body) = response.body else {
+        return Err(invalid("control message has no response"));
+    };
+    match body {
+        wire::response::Body::Hello(hello) => Ok(Response::Hello {
+            version: hello.version,
+        }),
+        wire::response::Body::Started(started) => Ok(Response::Started { pid: started.pid }),
+        wire::response::Body::Stdout(stdout) => Ok(Response::Stdout(stdout.data)),
+        wire::response::Body::Stderr(stderr) => Ok(Response::Stderr(stderr.data)),
+        wire::response::Body::StdinCredit(credit) => Ok(Response::StdinCredit(credit.amount)),
+        wire::response::Body::Exited(status) => {
+            Ok(Response::Exited(exit_status_from_wire(status)?))
         }
-        None => put_u8(out, 0),
-    }
-}
-
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| invalid("message length overflow"))?;
-        if end > self.data.len() {
-            return Err(invalid("truncated control message"));
-        }
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> io::Result<u8> {
-        let bytes = self.take(1)?;
-        Ok(bytes[0])
-    }
-
-    fn u16(&mut self) -> io::Result<u16> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn u32(&mut self) -> io::Result<u32> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn i32(&mut self) -> io::Result<i32> {
-        let bytes = self.take(4)?;
-        Ok(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn bytes(&mut self) -> io::Result<Vec<u8>> {
-        let len = self.u32()? as usize;
-        if len > MAX_MESSAGE_LEN {
-            return Err(invalid("control message field is too large"));
-        }
-        Ok(self.take(len)?.to_vec())
-    }
-
-    fn string(&mut self) -> io::Result<String> {
-        let bytes = self.bytes()?;
-        String::from_utf8(bytes).map_err(|_| invalid("control message string is not UTF-8"))
-    }
-
-    fn strings(&mut self) -> io::Result<Vec<String>> {
-        let count = self.u32()? as usize;
-        if count > self.remaining() / 4 {
-            return Err(invalid("truncated string list"));
-        }
-        let mut values = Vec::with_capacity(count);
-        for _ in 0..count {
-            values.push(self.string()?);
-        }
-        Ok(values)
-    }
-
-    fn u32s(&mut self) -> io::Result<Vec<u32>> {
-        let count = self.u32()? as usize;
-        if count > self.remaining() / 4 {
-            return Err(invalid("truncated integer list"));
-        }
-        let mut values = Vec::with_capacity(count);
-        for _ in 0..count {
-            values.push(self.u32()?);
-        }
-        Ok(values)
-    }
-
-    fn option_u32(&mut self) -> io::Result<Option<u32>> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.u32()?)),
-            _ => Err(invalid("invalid option tag")),
-        }
-    }
-
-    fn option_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.bytes()?)),
-            _ => Err(invalid("invalid option tag")),
-        }
-    }
-
-    fn window_size(&mut self) -> io::Result<WindowSize> {
-        Ok(WindowSize {
-            rows: self.u16()?,
-            cols: self.u16()?,
-        })
-    }
-
-    fn option_window(&mut self) -> io::Result<Option<WindowSize>> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.window_size()?)),
-            _ => Err(invalid("invalid option tag")),
-        }
-    }
-
-    fn finish(self) -> io::Result<()> {
-        if self.remaining() == 0 {
-            Ok(())
-        } else {
-            Err(invalid("trailing bytes in control message"))
-        }
-    }
-}
-
-impl ExecSpec {
-    fn encode(&self, out: &mut Vec<u8>) {
-        put_bytes(out, &self.program);
-        put_strings(out, &self.args);
-        put_strings(out, &self.env);
-        put_option_bytes(out, self.cwd.as_deref());
-        put_option_u32(out, self.uid);
-        put_option_u32(out, self.gid);
-        put_u32s(out, &self.additional_gids);
-        put_option_u32(out, self.umask);
-        put_option_window(out, self.tty);
-    }
-
-    fn decode(reader: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            program: reader.bytes()?,
-            args: reader.strings()?,
-            env: reader.strings()?,
-            cwd: reader.option_bytes()?,
-            uid: reader.option_u32()?,
-            gid: reader.option_u32()?,
-            additional_gids: reader.u32s()?,
-            umask: reader.option_u32()?,
-            tty: reader.option_window()?,
-        })
-    }
-}
-
-impl ExitStatus {
-    fn encode(self, out: &mut Vec<u8>) {
-        match self {
-            ExitStatus::Exited(code) => {
-                put_u8(out, 1);
-                put_i32(out, code);
-            }
-            ExitStatus::Signaled(signal) => {
-                put_u8(out, 2);
-                put_i32(out, signal);
-            }
-        }
-    }
-
-    fn decode(reader: &mut Reader<'_>) -> io::Result<Self> {
-        match reader.u8()? {
-            1 => Ok(ExitStatus::Exited(reader.i32()?)),
-            2 => Ok(ExitStatus::Signaled(reader.i32()?)),
-            _ => Err(invalid("invalid exit status tag")),
-        }
-    }
-}
-
-impl Failure {
-    fn encode(&self, out: &mut Vec<u8>) {
-        put_i32(out, self.errno);
-        put_string(out, &self.message);
-    }
-
-    fn decode(reader: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            errno: reader.i32()?,
-            message: reader.string()?,
-        })
+        wire::response::Body::Failed(failure) => Ok(Response::Failed(failure_from_wire(failure))),
+        wire::response::Body::Ok(_) => Ok(Response::Ok),
     }
 }
 
 impl Message for Request {
     fn encode_body(&self, out: &mut Vec<u8>) {
-        match self {
-            Request::Hello { version } => {
-                put_u8(out, REQUEST_HELLO);
-                put_u32(out, *version);
-            }
-            Request::Exec(spec) => {
-                put_u8(out, REQUEST_EXEC);
-                spec.encode(out);
-            }
-            Request::SignalEntrypoint { signal } => {
-                put_u8(out, REQUEST_SIGNAL_ENTRYPOINT);
-                put_i32(out, *signal);
-            }
-            Request::Stdin(bytes) => {
-                put_u8(out, REQUEST_STDIN);
-                put_bytes(out, bytes);
-            }
-            Request::StdinEof => put_u8(out, REQUEST_STDIN_EOF),
-            Request::Resize(size) => {
-                put_u8(out, REQUEST_RESIZE);
-                put_window_size(out, *size);
-            }
-            Request::Signal { signal } => {
-                put_u8(out, REQUEST_SIGNAL);
-                put_i32(out, *signal);
-            }
-        }
+        encode_wire(&request_to_wire(self), out);
     }
 
     fn decode_body(data: &[u8]) -> io::Result<Self> {
-        let mut reader = Reader::new(data);
-        let request = match reader.u8()? {
-            REQUEST_HELLO => Request::Hello {
-                version: reader.u32()?,
-            },
-            REQUEST_EXEC => Request::Exec(ExecSpec::decode(&mut reader)?),
-            REQUEST_SIGNAL_ENTRYPOINT => Request::SignalEntrypoint {
-                signal: reader.i32()?,
-            },
-            REQUEST_STDIN => Request::Stdin(reader.bytes()?),
-            REQUEST_STDIN_EOF => Request::StdinEof,
-            REQUEST_RESIZE => Request::Resize(reader.window_size()?),
-            REQUEST_SIGNAL => Request::Signal {
-                signal: reader.i32()?,
-            },
-            _ => return Err(invalid("unknown request tag")),
-        };
-        reader.finish()?;
-        Ok(request)
+        request_from_wire(decode_wire(data)?)
     }
 }
 
 impl Message for Response {
     fn encode_body(&self, out: &mut Vec<u8>) {
-        match self {
-            Response::Hello { version } => {
-                put_u8(out, RESPONSE_HELLO);
-                put_u32(out, *version);
-            }
-            Response::Started { pid } => {
-                put_u8(out, RESPONSE_STARTED);
-                put_i32(out, *pid);
-            }
-            Response::Stdout(bytes) => {
-                put_u8(out, RESPONSE_STDOUT);
-                put_bytes(out, bytes);
-            }
-            Response::Stderr(bytes) => {
-                put_u8(out, RESPONSE_STDERR);
-                put_bytes(out, bytes);
-            }
-            Response::StdinCredit(amount) => {
-                put_u8(out, RESPONSE_STDIN_CREDIT);
-                put_u32(out, *amount);
-            }
-            Response::Exited(status) => {
-                put_u8(out, RESPONSE_EXITED);
-                status.encode(out);
-            }
-            Response::Failed(failure) => {
-                put_u8(out, RESPONSE_FAILED);
-                failure.encode(out);
-            }
-            Response::Ok => put_u8(out, RESPONSE_OK),
-        }
+        encode_wire(&response_to_wire(self), out);
     }
 
     fn decode_body(data: &[u8]) -> io::Result<Self> {
-        let mut reader = Reader::new(data);
-        let response = match reader.u8()? {
-            RESPONSE_HELLO => Response::Hello {
-                version: reader.u32()?,
-            },
-            RESPONSE_STARTED => Response::Started { pid: reader.i32()? },
-            RESPONSE_STDOUT => Response::Stdout(reader.bytes()?),
-            RESPONSE_STDERR => Response::Stderr(reader.bytes()?),
-            RESPONSE_STDIN_CREDIT => Response::StdinCredit(reader.u32()?),
-            RESPONSE_EXITED => Response::Exited(ExitStatus::decode(&mut reader)?),
-            RESPONSE_FAILED => Response::Failed(Failure::decode(&mut reader)?),
-            RESPONSE_OK => Response::Ok,
-            _ => return Err(invalid("unknown response tag")),
-        };
-        reader.finish()?;
-        Ok(response)
+        response_from_wire(decode_wire(data)?)
     }
 }
 
@@ -623,8 +427,17 @@ pub fn read<M: Message>(reader: &mut impl Read) -> io::Result<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(body.len() + 4);
+        let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
 
     #[test]
     fn roundtrip_through_a_stream() -> TestResult<()> {
@@ -669,7 +482,9 @@ mod tests {
     #[test]
     fn every_request_roundtrips_through_write_and_read() -> TestResult<()> {
         let requests = [
-            Request::Hello { version: 3 },
+            Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
             Request::Exec(ExecSpec {
                 program: b"/bin/echo".to_vec(),
                 args: vec!["echo".into(), "hello".into()],
@@ -681,8 +496,13 @@ mod tests {
                 umask: Some(0o22),
                 tty: Some(WindowSize { rows: 24, cols: 80 }),
             }),
+            Request::Exec(ExecSpec {
+                program: b"/bin/true".to_vec(),
+                ..ExecSpec::default()
+            }),
             Request::SignalEntrypoint { signal: 15 },
             Request::Stdin(b"abc".to_vec()),
+            Request::Stdin(Vec::new()),
             Request::StdinEof,
             Request::Resize(WindowSize { rows: 24, cols: 80 }),
             Request::Signal { signal: 9 },
@@ -699,9 +519,12 @@ mod tests {
     #[test]
     fn every_response_roundtrips_through_write_and_read() -> TestResult<()> {
         let responses = [
-            Response::Hello { version: 3 },
+            Response::Hello {
+                version: PROTOCOL_VERSION,
+            },
             Response::Started { pid: 42 },
             Response::Stdout(vec![1, 2, 3]),
+            Response::Stdout(Vec::new()),
             Response::Stderr(vec![4, 5]),
             Response::StdinCredit(1024),
             Response::Exited(ExitStatus::Exited(7)),
@@ -761,53 +584,102 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tag_returns_invalid_data() {
-        let mut frame = Vec::new();
-        let body = vec![0xff_u8];
-        frame.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_be_bytes());
-        frame.extend_from_slice(&body);
-        let request = read::<Request>(&mut frame.as_slice()).err();
+    fn malformed_payload_returns_invalid_data() {
+        for body in [vec![0xff_u8], vec![0x0f_u8], vec![0x0a, 0x05, 0x08]] {
+            let encoded = frame(&body);
+            let request = read::<Request>(&mut encoded.as_slice()).err();
+            assert!(
+                request.is_some_and(|error| error.kind() == io::ErrorKind::InvalidData),
+                "malformed request body {body:?} must return InvalidData"
+            );
+            let response = read::<Response>(&mut encoded.as_slice()).err();
+            assert!(
+                response.is_some_and(|error| error.kind() == io::ErrorKind::InvalidData),
+                "malformed response body {body:?} must return InvalidData"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_body_returns_invalid_data() {
+        let encoded = frame(&[]);
+        let request = read::<Request>(&mut encoded.as_slice()).err();
         assert!(
             request.is_some_and(|error| error.kind() == io::ErrorKind::InvalidData),
-            "unknown request tag must return InvalidData"
+            "empty request body must return InvalidData"
         );
-        let response = read::<Response>(&mut frame.as_slice()).err();
+        let response = read::<Response>(&mut encoded.as_slice()).err();
         assert!(
             response.is_some_and(|error| error.kind() == io::ErrorKind::InvalidData),
-            "unknown response tag must return InvalidData"
+            "empty response body must return InvalidData"
         );
     }
 
     #[test]
-    fn trailing_payload_byte_returns_invalid_data() {
-        let mut body = Vec::new();
-        Response::Ok.encode_body(&mut body);
-        body.push(0);
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_be_bytes());
-        frame.extend_from_slice(&body);
-        let error = read::<Response>(&mut frame.as_slice()).err();
+    fn unknown_fields_are_ignored() -> TestResult<()> {
+        let mut request_body = Vec::new();
+        encode_wire(
+            &request_to_wire(&Request::Hello {
+                version: PROTOCOL_VERSION,
+            }),
+            &mut request_body,
+        );
+        request_body.extend_from_slice(&[0x78, 0x01]);
+        let decoded = read::<Request>(&mut frame(&request_body).as_slice())?;
+        assert_eq!(
+            decoded,
+            Request::Hello {
+                version: PROTOCOL_VERSION
+            }
+        );
+
+        let mut response_body = Vec::new();
+        encode_wire(&response_to_wire(&Response::Ok), &mut response_body);
+        response_body.extend_from_slice(&[0x78, 0x01]);
+        let decoded = read::<Response>(&mut frame(&response_body).as_slice())?;
+        assert_eq!(decoded, Response::Ok);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_exit_status_returns_invalid_data() {
+        let message = wire::Response {
+            body: Some(wire::response::Body::Exited(wire::ExitStatus {
+                kind: None,
+            })),
+        };
+        let encoded = frame(&message.encode_to_vec());
+        let error = read::<Response>(&mut encoded.as_slice()).err();
         assert!(
             error.is_some_and(|error| error.kind() == io::ErrorKind::InvalidData),
-            "trailing payload byte must return InvalidData"
+            "missing exit status must return InvalidData"
         );
     }
 
     #[test]
-    fn invalid_option_tag_returns_invalid_data() {
-        let mut body = Vec::new();
-        body.push(REQUEST_EXEC);
-        put_bytes(&mut body, b"/bin/true");
-        put_u32(&mut body, 0);
-        put_u32(&mut body, 0);
-        body.push(2);
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_be_bytes());
-        frame.extend_from_slice(&body);
-        let error = read::<Request>(&mut frame.as_slice()).err();
+    fn out_of_range_terminal_size_returns_invalid_data() {
+        let message = wire::Request {
+            body: Some(wire::request::Body::Resize(wire::Resize {
+                rows: 70_000,
+                cols: 80,
+            })),
+        };
+        let encoded = frame(&message.encode_to_vec());
+        let error = read::<Request>(&mut encoded.as_slice()).err();
         assert!(
             error.is_some_and(|error| error.kind() == io::ErrorKind::InvalidData),
-            "invalid option tag must return InvalidData"
+            "out-of-range terminal size must return InvalidData"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_failure_message_returns_invalid_data() {
+        // Response.failed (field 7), Failure.message (field 2), byte 0xff.
+        let encoded = frame(&[0x3a, 0x03, 0x12, 0x01, 0xff]);
+        let error = read::<Response>(&mut encoded.as_slice()).err();
+        assert!(
+            error.is_some_and(|error| error.kind() == io::ErrorKind::InvalidData),
+            "invalid UTF-8 failure message must return InvalidData"
         );
     }
 
@@ -818,23 +690,32 @@ mod tests {
     }
 
     #[test]
+    fn default_vsock_port_spells_cakw() {
+        assert_eq!(DEFAULT_VSOCK_PORT.to_be_bytes(), *b"CAKW");
+    }
+
+    #[test]
     fn golden_encoding_is_stable() {
         assert_eq!(
             encode(&Request::Hello {
                 version: PROTOCOL_VERSION
             }),
-            [0, 0, 0, 5, 1, 0, 0, 0, 3]
+            [0, 0, 0, 4, 0x0a, 0x02, 0x08, 0x01]
         );
         assert_eq!(
             encode(&Response::Hello {
                 version: PROTOCOL_VERSION
             }),
-            [0, 0, 0, 5, 1, 0, 0, 0, 3]
+            [0, 0, 0, 4, 0x0a, 0x02, 0x08, 0x01]
         );
-        assert_eq!(encode(&Response::Ok), [0, 0, 0, 1, 8]);
+        assert_eq!(encode(&Response::Ok), [0, 0, 0, 2, 0x42, 0x00]);
         assert_eq!(
             encode(&Response::Started { pid: 42 }),
-            [0, 0, 0, 5, 2, 0, 0, 0, 42]
+            [0, 0, 0, 4, 0x12, 0x02, 0x08, 0x2a]
+        );
+        assert_eq!(
+            encode(&Response::Stdout(b"hi".to_vec())),
+            [0, 0, 0, 6, 0x1a, 0x04, 0x0a, 0x02, b'h', b'i']
         );
     }
 }

@@ -45,10 +45,10 @@ const VSOCK_CID: u64 = 3;
 const ROOT_DEVICE: &str = "/dev/vda";
 
 /// The guest init path inside the initial root.
-const INIT_PATH: &str = "/init.krun";
+const INIT_PATH: &str = "/init.cakwe";
 
 /// The kernel command line argument that selects the guest init.
-const KERNEL_INIT_ARG: &str = "init=/init.krun";
+const KERNEL_INIT_ARG: &str = "init=/init.cakwe";
 
 /// Return `true` when the current process should run as a worker.
 pub fn is_worker() -> bool {
@@ -378,7 +378,7 @@ fn apply_init<'a>(
 ) -> Result<()> {
     vsock.add_unix_port(cakwe_protocol::DEFAULT_VSOCK_PORT, socket, true);
     overlay.add_file(INIT_PATH.as_bytes(), agent, 0o755, true)?;
-    overlay.add_file(b"/.krun_config.json", guest_config, 0o644, true)?;
+    overlay.add_file(b"/.cakwe_config.json", guest_config, 0o644, true)?;
     payload.append_cmdline(KERNEL_INIT_ARG);
     #[cfg(windows)]
     payload.append_cmdline("loglevel=8");
@@ -399,8 +399,8 @@ fn guest_config_json(
     dhcp: bool,
 ) -> Result<Vec<u8>> {
     let mut env = vec![
-        format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
-        "KRUN_BLOCK_ROOT_FSTYPE=ext4".to_owned(),
+        format!("CAKWE_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
+        "CAKWE_BLOCK_ROOT_FSTYPE=ext4".to_owned(),
     ];
     if !dns_servers.is_empty() {
         let joined = dns_servers
@@ -623,11 +623,11 @@ mod tests {
         );
         assert_eq!(
             value["process"]["env"][0],
-            format!("KRUN_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
+            format!("CAKWE_BLOCK_ROOT_DEVICE={ROOT_DEVICE}"),
             "root disk remount env names the root device"
         );
         assert_eq!(
-            value["process"]["env"][1], "KRUN_BLOCK_ROOT_FSTYPE=ext4",
+            value["process"]["env"][1], "CAKWE_BLOCK_ROOT_FSTYPE=ext4",
             "root disk remount env names the filesystem"
         );
         assert_eq!(
