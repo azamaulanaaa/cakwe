@@ -11,8 +11,10 @@
 //! the stdio constructor, the environment application, the
 //! controlling-terminal ioctl, the interface ioctls, the
 //! device-bound socket option, the netlink socket and messages,
-//! the renewer fork, the workload fork, the exec, the stdio
-//! redirects, and the sync and reboot calls in this file.
+//! the `pipe2` pipe setup, the helper, renewer, and workload
+//! forks, the pipe reads and writes, the descriptor close, the
+//! `_exit` calls, the exec, the stdio redirects, and the sync and
+//! reboot calls in this file.
 //!
 //! The personality does not set the hostname. The
 //! personality does not apply rlimits. The personality does not
@@ -33,7 +35,7 @@
 
 use std::ffi::{CString, c_char};
 use std::io::{self, Read as _};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 use crate::mounts;
 use cakwe_protocol::server::Server;
@@ -131,10 +133,12 @@ pub(crate) fn run() -> ! {
 /// The function mounts the boot filesystems. The function reads
 /// the guest configuration. The function applies the configuration
 /// environment. The function mounts the block root and pivots into
-/// it. The function sets up the guest network. The function binds
-/// the control server. The function forks
-/// the workload. The function starts the control server with the
-/// workload pid. The function reaps children until the workload
+/// it. The function starts the guest network setup, binds the control
+/// server, forks the workload behind a gate, waits for the network
+/// setup, releases the workload, and starts the control server with
+/// the workload pid. The control server starts only after the network
+/// setup finishes, so a step cannot reach the network before DHCP
+/// readiness. The function reaps children until the workload
 /// exits. The function returns the workload exit code. A workload
 /// that ends by signal gives `128 + signal`. A fork failure gives
 /// code 125. No configured control port uses the default vsock
@@ -161,12 +165,18 @@ fn boot_and_serve() -> io::Result<i32> {
     // the controlling terminal for the session.
     let _ctty = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) };
 
-    setup_network(&config);
-
     let args = workload_args(&config.args, &command_line_args());
     let port = config
         .control_vsock_port
         .unwrap_or(cakwe_protocol::DEFAULT_VSOCK_PORT);
+
+    // Run the blocking DHCP setup in a helper process while the
+    // parent binds the control listener and forks the workload. The
+    // workload waits on a gate and the control server starts only
+    // after the network helper finishes, so a step cannot reach the
+    // network before DHCP readiness. Both forks happen while the
+    // parent has no threads, so forking stays safe.
+    let network = begin_network_setup(&config);
     let server = match Server::bind(port) {
         Ok(server) => Some(server),
         Err(error) => {
@@ -175,20 +185,23 @@ fn boot_and_serve() -> io::Result<i32> {
         }
     };
 
-    let child = match fork_workload(&args) {
-        Ok(child) => child,
+    let mut workload = match fork_workload(&args) {
+        Ok(workload) => workload,
         Err(error) => {
+            network.wait();
             eprintln!("cakwe-agent: cannot fork the workload: {error}");
             return Ok(125);
         }
     };
+    network.wait();
+    workload.release();
     if let Some(server) = server
-        && let Err(error) = server.start(child)
+        && let Err(error) = server.start(workload.pid())
     {
         eprintln!("cakwe-agent: cannot start the control server: {error}");
     }
 
-    Ok(wait_for_workload(child))
+    Ok(wait_for_workload(workload.pid()))
 }
 
 /// Apply the selected configuration environment entries.
@@ -232,6 +245,223 @@ fn workload_args(config_args: &[String], command_line_args: &[String]) -> Vec<St
     vec!["/bin/sh".to_owned()]
 }
 
+/// Create one close-on-exec pipe.
+fn allocate_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0_i32; 2];
+    // SAFETY: `fds` is a valid two-element writable array.
+    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors are fresh and exclusively owned here.
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: both descriptors are fresh and exclusively owned here.
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read, write))
+}
+
+/// Run the network setup in a helper child and return its completion.
+///
+/// A non-DHCP configuration runs inline and returns a completed setup.
+/// A DHCP configuration forks a single-threaded helper that runs
+/// [`setup_network`], including the renewer fork, and writes one status
+/// byte when it returns. The helper passes the completion write
+/// descriptor to the renewer fork. The renewer closes that descriptor
+/// before it starts its loop, so a killed helper still gives the parent
+/// end-of-file on the completion pipe. A failed helper fork logs the
+/// failure and falls back to inline setup.
+fn begin_network_setup(config: &crate::guest_config::GuestConfig) -> NetworkSetup {
+    if !config.dhcp {
+        setup_network(config, None);
+        return NetworkSetup::completed();
+    }
+    let (read, write) = match allocate_pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            eprintln!("cakwe-agent: cannot create the network readiness pipe: {error}");
+            setup_network(config, None);
+            return NetworkSetup::completed();
+        }
+    };
+    // SAFETY: no thread runs at this point. The caller runs single
+    // threaded before the control server starts. The child only calls
+    // the network setup, writes one byte, and exits. The calling
+    // thread holds no allocator, environment, or stderr lock.
+    let pid = unsafe { libc::fork() };
+    match pid {
+        0 => {
+            drop(read);
+            let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                setup_network(config, Some(write.as_raw_fd()));
+            }));
+            let byte = [1_u8];
+            // SAFETY: `write` is open in this child and holds one byte
+            // for the call.
+            let _written = unsafe { libc::write(write.as_raw_fd(), byte.as_ptr().cast(), 1) };
+            drop(write);
+            // SAFETY: `_exit` takes no pointers and never returns.
+            unsafe { libc::_exit(0) };
+        }
+        -1 => {
+            let error = io::Error::last_os_error();
+            drop(write);
+            drop(read);
+            eprintln!("cakwe-agent: cannot fork the DHCP setup: {error}");
+            setup_network(config, None);
+            NetworkSetup::completed()
+        }
+        child => {
+            drop(write);
+            NetworkSetup {
+                signal: Some(wait_signal_handle(read)),
+                child: Some(child),
+            }
+        }
+    }
+}
+
+/// Wait for one completion byte on `fd`.
+fn wait_for_signal(fd: i32) {
+    let mut byte = [0_u8; 1];
+    loop {
+        // SAFETY: `byte` is a valid one-byte writable buffer and `fd`
+        // stays open for the call.
+        let count = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if count >= 0 {
+            return;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+/// A completion signal backed by one pipe read end.
+struct CompletionSignal(Option<OwnedFd>);
+
+impl CompletionSignal {
+    /// Create a completion signal from one read end.
+    fn new(read: OwnedFd) -> Self {
+        Self(Some(read))
+    }
+
+    /// Wait until the signal byte arrives or the pipe closes.
+    fn wait(mut self) {
+        if let Some(read) = self.0.take() {
+            wait_for_signal(read.as_raw_fd());
+        }
+    }
+}
+
+/// Wrap one pipe read end as a completion signal.
+fn wait_signal_handle(read: OwnedFd) -> CompletionSignal {
+    CompletionSignal::new(read)
+}
+
+/// The overlapped network setup for one guest boot.
+struct NetworkSetup {
+    signal: Option<CompletionSignal>,
+    child: Option<i32>,
+}
+
+impl NetworkSetup {
+    /// Return a setup that already completed inline.
+    fn completed() -> Self {
+        Self {
+            signal: None,
+            child: None,
+        }
+    }
+
+    /// Wait for the network helper and reap it.
+    fn wait(mut self) {
+        if let Some(signal) = self.signal.take() {
+            signal.wait();
+        }
+        if let Some(child) = self.child.take() {
+            reap_child(child);
+        }
+    }
+}
+
+/// Reap one known helper child.
+fn reap_child(child: i32) {
+    let Some(pid) = rustix::process::Pid::from_raw(child) else {
+        return;
+    };
+    loop {
+        match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()) {
+            Ok(Some(_)) => return,
+            Ok(None) => continue,
+            Err(error) if error == rustix::io::Errno::INTR => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// One started workload child and its readiness gate.
+struct Workload {
+    pid: i32,
+    gate: Option<OwnedFd>,
+}
+
+impl Workload {
+    /// Return the workload process id.
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    /// Open the gate so the workload can enter its program.
+    fn release(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            let byte = [1_u8];
+            let _written = write_gate(gate.as_raw_fd(), &byte);
+        }
+    }
+}
+
+impl Drop for Workload {
+    fn drop(&mut self) {
+        // Dropping the write end closes the gate. The child then sees
+        // end of file and starts instead of blocking forever.
+        self.release();
+    }
+}
+
+/// Write one readiness byte to the gate descriptor.
+fn write_gate(fd: i32, byte: &[u8; 1]) -> io::Result<()> {
+    loop {
+        // SAFETY: `byte` is a valid one-byte readable buffer and `fd`
+        // stays open for the call.
+        let count = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+        if count >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Wait for the parent workload gate before executing the workload.
+fn wait_for_gate(fd: i32) {
+    let mut byte = [0_u8; 1];
+    loop {
+        // SAFETY: `byte` is a valid one-byte writable buffer and `fd`
+        // stays open for the call.
+        let count = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if count >= 0 {
+            return;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
 /// The cap of the lease renewal backoff.
 const RENEW_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -267,26 +497,30 @@ const IFA_RT_PRIORITY: u16 = 9;
 /// configuration stops there. A `dhcp` true configuration runs
 /// DHCP on `eth0`. A missing `eth0` interface is silent. A DHCP
 /// failure does not stop the boot. The guest still boots.
+/// `completion_write` is the helper completion write descriptor. A
+/// forked renewer closes it before the renew loop.
 /// A failure before the address add leaves no configuration. A
 /// failure during the apply can leave the address and earlier
 /// routes installed.
-fn setup_network(config: &crate::guest_config::GuestConfig) {
+fn setup_network(config: &crate::guest_config::GuestConfig, completion_write: Option<RawFd>) {
     set_interface_up("lo");
     if !config.dhcp {
         return;
     }
-    if let Err(error) = configure_dhcp() {
+    if let Err(error) = configure_dhcp(completion_write) {
         eprintln!("cakwe-agent: DHCP configuration for `eth0` failed: {error}");
     }
 }
 
 /// Run DHCP on `eth0` and apply the lease.
 ///
+/// `completion_write` is the helper completion write descriptor. A
+/// forked renewer closes it before the renew loop.
 /// # Errors
 ///
 /// Returns an error when the hardware address read, the DHCP
 /// socket setup, the transaction, or a netlink apply step fails.
-fn configure_dhcp() -> io::Result<()> {
+fn configure_dhcp(completion_write: Option<RawFd>) -> io::Result<()> {
     if !interface_exists("eth0") {
         return Ok(());
     }
@@ -299,7 +533,7 @@ fn configure_dhcp() -> io::Result<()> {
     };
     apply_dhcp_config("eth0", &lease)?;
     if lease_is_finite(&lease) {
-        spawn_renewer(socket, mac, lease);
+        let _renewer = spawn_renewer(socket, mac, lease, completion_write);
     }
     Ok(())
 }
@@ -381,31 +615,52 @@ fn lease_is_finite(lease: &crate::dhcp::LeaseConfig) -> bool {
 ///
 /// The child never returns to the boot flow. The child renews
 /// the lease until the guest reboots or the server rejects it.
-/// PID 1 reaps the child when it exits. The parent copy of the
-/// socket drops when this function returns. The child is the
-/// sole owner of the bound socket after the fork. A failed fork
-/// only loses the renewal. The lease still expires on schedule.
-fn spawn_renewer(socket: std::net::UdpSocket, mac: [u8; 6], lease: crate::dhcp::LeaseConfig) {
-    // SAFETY: no thread runs at this point. The caller runs single
-    // threaded before the control bind and before the workload
-    // fork. The child only calls the renew loop below. Allocations
-    // in the child are safe for the same reason as the workload
-    // fork. The calling thread holds no allocator, environment,
-    // or stderr lock at the fork call.
+/// The network helper does not reap the renewer. The helper exits
+/// after it writes the completion byte. PID 1 then reaps the
+/// reparented renewer in [`wait_for_workload`]. The child closes
+/// `completion_write` before the renew loop when the helper has a
+/// completion pipe. The parent copy of the socket drops when this
+/// function returns. The child is the sole owner of the bound
+/// socket after the fork. A failed fork only loses the renewal. The
+/// lease still expires on schedule.
+///
+/// Returns the renewer process id in the helper parent. Returns
+/// `None` when the fork fails.
+fn spawn_renewer(
+    socket: std::net::UdpSocket,
+    mac: [u8; 6],
+    lease: crate::dhcp::LeaseConfig,
+    completion_write: Option<RawFd>,
+) -> Option<i32> {
+    // SAFETY: no thread runs inside the network helper at this point.
+    // The helper is single threaded. The parent process has started no
+    // server thread before the workload fork. Allocations in the child
+    // are safe for the same reason as the workload fork. The calling
+    // thread holds no allocator, environment, or stderr lock at the
+    // fork call.
     let pid = unsafe { libc::fork() };
     match pid {
         0 => {
+            if let Some(fd) = completion_write {
+                // SAFETY: the renewer child inherited `fd` from the
+                // helper. The child never returns to the helper stack,
+                // so it closes the inherited copy before the loop.
+                let _closed = unsafe { libc::close(fd) };
+            }
             let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 renew_loop(&socket, mac, lease);
             }));
             // SAFETY: `_exit` takes no pointers and never returns.
             unsafe { libc::_exit(0) };
         }
-        -1 => eprintln!(
-            "cakwe-agent: cannot fork the DHCP renewer: {}",
-            io::Error::last_os_error()
-        ),
-        _ => {}
+        -1 => {
+            eprintln!(
+                "cakwe-agent: cannot fork the DHCP renewer: {}",
+                io::Error::last_os_error()
+            );
+            None
+        }
+        child => Some(child),
     }
 }
 
@@ -1009,8 +1264,10 @@ fn check_netlink_ack(buf: &[u8], len: usize) -> io::Result<()> {
 ///
 /// `args` must be non-empty. The caller guarantees the
 /// precondition through [`workload_args`]. The child never
-/// returns from this function. The child redirects the standard
-/// descriptors and executes the workload. A missing virtio-ports
+/// returns from this function. The child waits on a readiness gate,
+/// then redirects the standard descriptors and executes the
+/// workload. The parent releases the gate after the network setup
+/// completes. A missing virtio-ports
 /// directory exits the child with code 125. A failed exec exits
 /// the child with code 126 or 127.
 ///
@@ -1022,7 +1279,8 @@ fn check_netlink_ack(buf: &[u8], len: usize) -> io::Result<()> {
 ///
 /// The child exec path indexes the first argument. An empty
 /// `args` list panics in the child.
-fn fork_workload(args: &[String]) -> io::Result<i32> {
+fn fork_workload(args: &[String]) -> io::Result<Workload> {
+    let (gate_read, gate_write) = allocate_pipe()?;
     // SAFETY: no thread runs at this point. The control listener
     // exists but no server thread started yet. `Server::start`
     // spawns the server thread and the caller runs it only after
@@ -1033,8 +1291,19 @@ fn fork_workload(args: &[String]) -> io::Result<i32> {
     let pid = unsafe { libc::fork() };
     match pid {
         -1 => Err(io::Error::last_os_error()),
-        0 => exec_workload(args),
-        pid => Ok(pid),
+        0 => {
+            drop(gate_write);
+            wait_for_gate(gate_read.as_raw_fd());
+            drop(gate_read);
+            exec_workload(args)
+        }
+        pid => {
+            drop(gate_read);
+            Ok(Workload {
+                pid,
+                gate: Some(gate_write),
+            })
+        }
     }
 }
 
@@ -1162,10 +1431,199 @@ fn wait_for_workload(child: i32) -> i32 {
 #[expect(clippy::unwrap_used, reason = "the tests check known error replies")]
 mod tests {
     use super::{
-        add_attribute, build_address_message, build_mtu_message, build_route_message,
-        check_netlink_ack, lease_is_finite, workload_args, write_netlink_header,
+        add_attribute, allocate_pipe, build_address_message, build_mtu_message,
+        build_route_message, check_netlink_ack, lease_is_finite, wait_for_gate, wait_signal_handle,
+        workload_args, write_gate, write_netlink_header,
     };
     use crate::guest_config::GuestConfig;
+
+    #[test]
+    fn the_workload_gate_blocks_until_release() {
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (read, write) = allocate_pipe().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _sent = ready_tx.send(());
+            wait_for_gate(read.as_raw_fd());
+            drop(read);
+            let _sent = done_tx.send(());
+        });
+        let ready = ready_rx.recv_timeout(Duration::from_secs(5));
+        assert!(ready.is_ok(), "the gate reader did not start: {ready:?}");
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the workload must stay gated before release"
+        );
+
+        let written = write_gate(write.as_raw_fd(), &[1]);
+        assert!(written.is_ok(), "the gate write failed: {written:?}");
+        let done = done_rx.recv_timeout(Duration::from_secs(5));
+        assert!(done.is_ok(), "the gate reader did not wake: {done:?}");
+        let joined = handle.join();
+        assert!(joined.is_ok(), "the gate reader thread failed");
+    }
+
+    #[test]
+    fn the_network_completion_signal_waits_for_the_helper_byte() {
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (read, write) = allocate_pipe().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _sent = ready_tx.send(());
+            wait_signal_handle(read).wait();
+            let _sent = done_tx.send(());
+        });
+        let ready = ready_rx.recv_timeout(Duration::from_secs(5));
+        assert!(
+            ready.is_ok(),
+            "the completion reader did not start: {ready:?}"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the network setup must stay pending before the helper writes"
+        );
+
+        let written = write_gate(write.as_raw_fd(), &[1]);
+        assert!(written.is_ok(), "the signal write failed: {written:?}");
+        let done = done_rx.recv_timeout(Duration::from_secs(5));
+        assert!(done.is_ok(), "the completion reader did not wake: {done:?}");
+        let joined = handle.join();
+        assert!(joined.is_ok(), "the completion reader thread failed");
+    }
+
+    #[test]
+    fn the_network_completion_signal_ends_when_the_helper_closes_the_pipe() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (read, write) = allocate_pipe().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _sent = ready_tx.send(());
+            wait_signal_handle(read).wait();
+            let _sent = done_tx.send(());
+        });
+        let ready = ready_rx.recv_timeout(Duration::from_secs(5));
+        assert!(
+            ready.is_ok(),
+            "the completion reader did not start: {ready:?}"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the network setup must wait while the helper pipe stays open"
+        );
+        drop(write);
+        let done = done_rx.recv_timeout(Duration::from_secs(5));
+        assert!(
+            done.is_ok(),
+            "the completion reader did not wake on close: {done:?}"
+        );
+        let joined = handle.join();
+        assert!(joined.is_ok(), "the completion reader thread failed");
+    }
+
+    #[test]
+    fn the_renewer_closes_the_completion_pipe_before_the_helper_is_killed() {
+        use std::io::Read as _;
+        use std::net::{Ipv4Addr, UdpSocket};
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ChildKiller(i32);
+
+        impl Drop for ChildKiller {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a child pid in this test.
+                let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+
+        let (completion_read, completion_write) = allocate_pipe().unwrap();
+        let (ready_read, ready_write) = allocate_pipe().unwrap();
+        let lease = crate::dhcp::LeaseConfig {
+            address: Ipv4Addr::new(192, 0, 2, 10),
+            prefix_len: 24,
+            routes: Vec::new(),
+            mtu: 1500,
+            lease_secs: 3600,
+            server_id: Ipv4Addr::new(192, 0, 2, 1),
+            renew_secs: 3600,
+            rebind_secs: 3150,
+        };
+        // SAFETY: the test process has no thread that uses the helper
+        // resources at this fork. The helper only forks the renewer,
+        // writes one pid, and pauses.
+        let helper = unsafe { libc::fork() };
+        if helper == 0 {
+            drop(completion_read);
+            drop(ready_read);
+            let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
+                // SAFETY: `_exit` takes no pointers and never returns.
+                unsafe { libc::_exit(2) }
+            };
+            let Some(renewer) =
+                super::spawn_renewer(socket, [0; 6], lease, Some(completion_write.as_raw_fd()))
+            else {
+                // SAFETY: `_exit` takes no pointers and never returns.
+                unsafe { libc::_exit(3) }
+            };
+            let bytes = renewer.to_ne_bytes();
+            // SAFETY: `bytes` is readable and `ready_write` stays open.
+            let _written =
+                unsafe { libc::write(ready_write.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+            loop {
+                // SAFETY: `pause` takes no pointers and only waits.
+                let _paused = unsafe { libc::pause() };
+            }
+        }
+        assert!(helper > 0, "the helper fork failed: {helper}");
+        let helper_killer = ChildKiller(helper);
+        drop(completion_write);
+        drop(ready_write);
+
+        let mut ready = std::fs::File::from(ready_read);
+        let mut bytes = [0_u8; 4];
+        let read = ready.read_exact(&mut bytes);
+        assert!(
+            read.is_ok(),
+            "the helper did not report the renewer: {read:?}"
+        );
+        let renewer = i32::from_ne_bytes(bytes);
+        let renewer_killer = ChildKiller(renewer);
+
+        // SAFETY: `helper` is the child pid from the fork above.
+        let killed = unsafe { libc::kill(helper, libc::SIGKILL) };
+        assert_eq!(
+            killed, 0,
+            "the helper must be killed before it writes status"
+        );
+        super::reap_child(helper);
+        drop(helper_killer);
+
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            wait_signal_handle(completion_read).wait();
+            let _sent = done_tx.send(());
+        });
+        let done = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(renewer_killer);
+        assert!(
+            done.is_ok(),
+            "the completion pipe must reach end-of-file without the renewer"
+        );
+        let joined = handle.join();
+        assert!(joined.is_ok(), "the completion reader thread failed");
+    }
 
     #[test]
     fn workload_args_prefers_the_configuration_list() {
