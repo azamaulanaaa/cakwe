@@ -147,7 +147,7 @@ pub const PROGRESS_STEP_INTERVAL: Duration = Duration::from_secs(1);
 /// The time step bounds the silence for a slow transfer.
 /// A small transfer reports no periodic progress. The start report
 /// and the finish report still show.
-/// The gate does not detect the finish. The caller suppresses a
+/// The gate does not detect the finish. The caller emits one final
 /// progress report at the total. The finish report follows.
 /// The time step counts from construction or the last report.
 #[derive(Clone, Debug)]
@@ -167,6 +167,14 @@ impl ProgressThrottle {
     #[must_use]
     pub fn new() -> Self {
         Self::new_with_steps_at(PROGRESS_STEP_BYTES, PROGRESS_STEP_INTERVAL, Instant::now())
+    }
+
+    /// Create a gate with custom byte and time steps.
+    ///
+    /// The time step counts from the current time.
+    #[must_use]
+    pub fn with_steps(step_bytes: u64, step_interval: Duration) -> Self {
+        Self::new_with_steps_at(step_bytes, step_interval, Instant::now())
     }
 
     /// Create a gate with one byte step and one time step.
@@ -265,6 +273,10 @@ pub enum ProgressEvent {
     },
 
     /// The download of one layer made progress.
+    ///
+    /// Intermediate reports use a 16 MiB byte step and a one second
+    /// time step. One final report at the layer size still fires
+    /// before [`Self::LayerDownloaded`]. This includes a zero-byte layer.
     LayerDownloadProgress {
         /// The zero-based layer index.
         index: usize,
@@ -339,6 +351,11 @@ pub enum ProgressEvent {
     },
 
     /// The rootfs merge made progress for one layer.
+    ///
+    /// Intermediate reports use a 16 MiB byte step and a one second
+    /// time step. One final report at the stored layer size still
+    /// fires before [`Self::LayerExtracted`]. This includes a zero-byte
+    /// layer.
     LayerExtractProgress {
         /// The zero-based layer index.
         index: usize,
@@ -381,6 +398,11 @@ pub enum ProgressEvent {
     },
 
     /// The archive export wrote more file data.
+    ///
+    /// Intermediate reports use a 16 MiB byte step and a one second
+    /// time step. One final report at the total regular file bytes
+    /// still fires before [`Self::ExportFinished`]. This includes a
+    /// zero-byte total.
     ExportProgress {
         /// The file bytes written so far.
         done_bytes: u64,

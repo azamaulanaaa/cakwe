@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use cakwe_progress::{Progress, ProgressEvent};
+use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use cakwe_store::{Digest, Store};
 use sha2::Digest as _;
 use tar::Archive;
@@ -561,14 +561,14 @@ pub fn files_layer(files: &[LayerFile<'_>]) -> Result<(Digest, Vec<u8>)> {
     Ok((digest, archive))
 }
 
-/// The byte count between two extract progress events.
-const REPORT_STEP_BYTES: u64 = 1024 * 1024;
-
-/// A reader that reports each accepted byte count.
+/// A reader that reports byte progress through a throttle.
 ///
 /// The wrapper counts bytes only. It does not change the bytes.
-/// It reports at most one event per [`REPORT_STEP_BYTES`] chunk.
-/// It always reports the chunk that reaches the file size.
+/// It reports progress through a [`ProgressThrottle`] with the default
+/// 16 MiB byte step and one second time step. It always reports one
+/// final event at the file size, including a zero-byte file. It reports
+/// no event after the final event. The reported values increase
+/// strictly.
 struct CountingRead<R> {
     inner: R,
     progress: Progress,
@@ -578,6 +578,8 @@ struct CountingRead<R> {
     total_bytes: u64,
     done_bytes: u64,
     last_reported: u64,
+    final_reported: bool,
+    throttle: ProgressThrottle,
 }
 
 impl<R> CountingRead<R> {
@@ -590,7 +592,28 @@ impl<R> CountingRead<R> {
         digest: String,
         total_bytes: u64,
     ) -> Self {
-        Self {
+        Self::with_throttle(
+            inner,
+            progress,
+            index,
+            total,
+            digest,
+            total_bytes,
+            ProgressThrottle::new(),
+        )
+    }
+
+    /// Create a counting reader with one progress throttle.
+    fn with_throttle(
+        inner: R,
+        progress: Progress,
+        index: usize,
+        total: usize,
+        digest: String,
+        total_bytes: u64,
+        throttle: ProgressThrottle,
+    ) -> Self {
+        let mut reader = Self {
             inner,
             progress,
             index,
@@ -599,22 +622,52 @@ impl<R> CountingRead<R> {
             total_bytes,
             done_bytes: 0,
             last_reported: 0,
+            final_reported: false,
+            throttle,
+        };
+        if total_bytes == 0 {
+            reader.report_final(0);
         }
+        reader
     }
 
-    /// Report progress when the byte step or the end is reached.
+    /// Report progress when the throttle is due or the end is reached.
     fn report_if_due(&mut self) {
-        let due = self.done_bytes.saturating_sub(self.last_reported) >= REPORT_STEP_BYTES
-            || (self.total_bytes > 0 && self.done_bytes >= self.total_bytes);
-        if !due {
+        if self.final_reported {
+            return;
+        }
+        if self.total_bytes > 0 && self.done_bytes >= self.total_bytes {
+            self.report_final(self.total_bytes);
+            return;
+        }
+        if self.done_bytes <= self.last_reported {
+            return;
+        }
+        if !self.throttle.should_report(self.done_bytes) {
             return;
         }
         self.last_reported = self.done_bytes;
+        self.report_event(self.done_bytes);
+    }
+
+    /// Report the final event at most one time.
+    fn report_final(&mut self, done_bytes: u64) {
+        if self.final_reported {
+            return;
+        }
+        self.final_reported = true;
+        let done_bytes = done_bytes.max(self.last_reported);
+        self.last_reported = done_bytes;
+        self.report_event(done_bytes);
+    }
+
+    /// Send one progress event at `done_bytes`.
+    fn report_event(&self, done_bytes: u64) {
         self.progress.report(&ProgressEvent::LayerExtractProgress {
             index: self.index,
             total: self.total,
             digest: self.digest.clone(),
-            done_bytes: self.done_bytes,
+            done_bytes,
             total_bytes: self.total_bytes,
         });
     }
@@ -885,6 +938,115 @@ mod tests {
         assert_eq!(entry.header().mode()?, 0o755);
         assert_eq!(entry.header().uid()?, 0);
         assert_eq!(entry.header().mtime()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_extract_progress_throttles_and_keeps_the_final_total() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        use cakwe_progress::Progress;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+        let total = 20 * 1024 * 1024_u64;
+        let mut reader = super::CountingRead::with_throttle(
+            Cursor::new(vec![0_u8; 20 * 1024 * 1024]),
+            progress,
+            0,
+            1,
+            "sha256:test".to_owned(),
+            total,
+            cakwe_progress::ProgressThrottle::with_steps(
+                cakwe_progress::PROGRESS_STEP_BYTES,
+                Duration::from_secs(3600),
+            ),
+        );
+        let mut sink = Vec::new();
+        std::io::copy(&mut reader, &mut sink)?;
+
+        let events = events
+            .lock()
+            .map_err(|_| OciError::Io(std::io::Error::other("test lock poisoned")))?;
+        let done: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                cakwe_progress::ProgressEvent::LayerExtractProgress { done_bytes, .. } => {
+                    Some(*done_bytes)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done,
+            [16 * 1024 * 1024, total],
+            "20 MiB must report at the 16 MiB step and at the total"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_extract_progress_reports_one_final_event_for_over_total_and_zero_total() -> Result<()>
+    {
+        use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
+
+        let collect = |data: Vec<u8>, total: u64| -> Result<Vec<(u64, u64)>> {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let recorded = events.clone();
+            let progress = Progress::from_closure(move |event| {
+                if let Ok(mut list) = recorded.lock() {
+                    list.push(event.clone());
+                }
+            });
+            let mut reader = super::CountingRead::with_throttle(
+                Cursor::new(data),
+                progress,
+                0,
+                1,
+                "sha256:test".to_owned(),
+                total,
+                ProgressThrottle::with_steps(4, Duration::from_secs(3600)),
+            );
+            let mut buffer = [0_u8; 2];
+            loop {
+                let count = reader.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+            }
+            let events = events
+                .lock()
+                .map_err(|_| OciError::Io(std::io::Error::other("test lock poisoned")))?;
+            Ok(events
+                .iter()
+                .filter_map(|event| match event {
+                    ProgressEvent::LayerExtractProgress {
+                        done_bytes,
+                        total_bytes,
+                        ..
+                    } => Some((*done_bytes, *total_bytes)),
+                    _ => None,
+                })
+                .collect())
+        };
+
+        let over = collect(vec![0_u8; 13], 10)?;
+        assert_eq!(
+            over,
+            [(4, 10), (8, 10), (10, 10)],
+            "over-total data must report the declared total one time"
+        );
+        let zero = collect(Vec::new(), 0)?;
+        assert_eq!(
+            zero,
+            [(0, 0)],
+            "a zero-byte layer must report one final event at zero"
+        );
         Ok(())
     }
 

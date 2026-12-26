@@ -19,7 +19,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use cakwe_ext4::{FileStorage, Inode, Reader, decode_extra_time};
-use cakwe_progress::{Progress, ProgressEvent};
+use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 
 /// A result with [`ExportError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, ExportError>;
@@ -281,10 +281,16 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
         progress: progress.clone(),
         total_bytes,
         done_bytes: 0,
+        last_reported_bytes: 0,
+        final_reported: false,
+        throttle: ProgressThrottle::new(),
         entries: 0,
         skipped: 0,
         seen: HashMap::new(),
     };
+    if total_bytes == 0 {
+        writer.report_final(0);
+    }
     let mut file = write_archive(file, &mut writer, root_inode_number, &root_inode)?;
     file.flush()?;
     file.sync_all()?;
@@ -324,6 +330,12 @@ struct ArchiveWriter<'a> {
     total_bytes: u64,
     /// The regular file bytes written so far.
     done_bytes: u64,
+    /// The regular file bytes of the last progress event.
+    last_reported_bytes: u64,
+    /// True after the final progress event fires.
+    final_reported: bool,
+    /// The gate for intermediate progress events.
+    throttle: ProgressThrottle,
     /// The number of entries written, apart from the root entry.
     entries: u64,
     /// The number of special files skipped.
@@ -434,11 +446,46 @@ impl ArchiveWriter<'_> {
         };
         builder.append_data(&mut header, entry, data)?;
         self.done_bytes = self.done_bytes.saturating_add(inode.size());
+        self.report_progress();
+        Ok(())
+    }
+
+    /// Report archive progress when the throttle is due or the end is reached.
+    fn report_progress(&mut self) {
+        if self.final_reported {
+            return;
+        }
+        if self.total_bytes > 0 && self.done_bytes >= self.total_bytes {
+            self.report_final(self.total_bytes);
+            return;
+        }
+        if self.done_bytes <= self.last_reported_bytes {
+            return;
+        }
+        if !self.throttle.should_report(self.done_bytes) {
+            return;
+        }
+        self.last_reported_bytes = self.done_bytes;
+        self.report_bytes(self.done_bytes);
+    }
+
+    /// Report the final progress event at most one time.
+    fn report_final(&mut self, done_bytes: u64) {
+        if self.final_reported {
+            return;
+        }
+        self.final_reported = true;
+        let done_bytes = done_bytes.max(self.last_reported_bytes);
+        self.last_reported_bytes = done_bytes;
+        self.report_bytes(done_bytes);
+    }
+
+    /// Send one archive progress event at `done_bytes`.
+    fn report_bytes(&self, done_bytes: u64) {
         self.progress.report(&ProgressEvent::ExportProgress {
-            done_bytes: self.done_bytes,
+            done_bytes,
             total_bytes: self.total_bytes,
         });
-        Ok(())
     }
 }
 
@@ -1082,6 +1129,147 @@ mod tests {
             "entry names"
         );
         assert_eq!(tar_file(&archive, "hello.txt")?, "hello\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_small_export_keeps_start_and_finish_without_intermediate_progress() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let qcow2 = volume_qcow2(directory.path())?;
+        let archive = directory.path().join("small.tar");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = cakwe_progress::Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+
+        let exported = write_tar(&qcow2, &archive, &progress)?;
+
+        let events = events
+            .lock()
+            .map_err(|_| ExportError::Io(std::io::Error::other("test event lock poisoned")))?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, cakwe_progress::ProgressEvent::ExportStarted { .. })),
+            "the export start event must fire: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, cakwe_progress::ProgressEvent::ExportFinished { .. })),
+            "the export finish event must fire: {events:?}"
+        );
+        let progress: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                cakwe_progress::ProgressEvent::ExportProgress { done_bytes, .. } => {
+                    Some(*done_bytes)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            progress,
+            [exported.bytes()],
+            "a small export must emit only the final progress at the total: {events:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn export_progress_reports_one_final_event_for_zero_and_over_total_bytes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let empty = volume_qcow2_with(directory.path(), |_| Ok(()))?;
+        let target = directory.path().join("empty.tar");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+
+        write_tar(&empty, &target, &progress)?;
+
+        let events = events
+            .lock()
+            .map_err(|_| ExportError::Io(std::io::Error::other("test event lock poisoned")))?;
+        let done: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                cakwe_progress::ProgressEvent::ExportProgress {
+                    done_bytes,
+                    total_bytes,
+                } => Some((*done_bytes, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done,
+            [(0, 0)],
+            "a zero-byte export must report one final progress event at zero"
+        );
+        drop(events);
+
+        let over_directory = tempfile::tempdir()?;
+        let _over = volume_qcow2_with(over_directory.path(), |writer| {
+            for name in ["/a", "/b", "/c"] {
+                let mut file = writer.create_file(name.as_bytes(), Meta::new(0o644))?;
+                file.write_all(b"12345678")?;
+                file.finish()?;
+            }
+            Ok(())
+        })?;
+        let raw = over_directory.path().join("volume.ext4");
+        let storage = FileStorage::open(&raw)?;
+        let mut reader = super::ImageReader::open(storage)
+            .map_err(|error| ExportError::Read(error.into_parts().1))?;
+        let root = reader.read_inode(2).map_err(ExportError::Read)?;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+        let mut writer = super::ArchiveWriter {
+            reader: &mut reader,
+            progress,
+            total_bytes: 10,
+            done_bytes: 0,
+            last_reported_bytes: 0,
+            final_reported: false,
+            throttle: cakwe_progress::ProgressThrottle::with_steps(
+                cakwe_progress::PROGRESS_STEP_BYTES,
+                std::time::Duration::from_secs(3600),
+            ),
+            entries: 0,
+            skipped: 0,
+            seen: std::collections::HashMap::new(),
+        };
+        super::write_archive(std::io::sink(), &mut writer, 2, &root)?;
+
+        let events = events
+            .lock()
+            .map_err(|_| ExportError::Io(std::io::Error::other("test event lock poisoned")))?;
+        let done: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                cakwe_progress::ProgressEvent::ExportProgress {
+                    done_bytes,
+                    total_bytes,
+                } => Some((*done_bytes, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done,
+            [(10, 10)],
+            "an over-total export must report the declared total one time"
+        );
         Ok(())
     }
 

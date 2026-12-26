@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use cakwe_progress::{Progress, ProgressEvent};
+use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use cakwe_store::{Digest, Store};
 use oci_client::Reference;
 use oci_client::secrets::RegistryAuth;
@@ -584,14 +584,14 @@ where
     Ok((downloaded, cached))
 }
 
-/// The byte count between two download progress events.
-const REPORT_STEP_BYTES: u64 = 1024 * 1024;
-
-/// A writer that reports each accepted chunk count.
+/// A writer that reports accepted byte progress through a throttle.
 ///
 /// The wrapper counts bytes only. It does not change the bytes.
-/// It reports at most one event per [`REPORT_STEP_BYTES`] chunk.
-/// It always reports the chunk that reaches the layer size.
+/// It reports progress through a [`ProgressThrottle`] with the default
+/// 16 MiB byte step and one second time step. It always reports one
+/// final event at the layer size, including a zero-byte layer. It
+/// reports no event after the final event. The reported values
+/// increase strictly.
 struct CountingWriter<W> {
     inner: W,
     progress: Progress,
@@ -601,6 +601,8 @@ struct CountingWriter<W> {
     total_bytes: u64,
     done_bytes: u64,
     last_reported: u64,
+    final_reported: bool,
+    throttle: ProgressThrottle,
 }
 
 impl<W> CountingWriter<W> {
@@ -613,7 +615,28 @@ impl<W> CountingWriter<W> {
         digest: String,
         total_bytes: u64,
     ) -> Self {
-        Self {
+        Self::with_throttle(
+            inner,
+            progress,
+            index,
+            total,
+            digest,
+            total_bytes,
+            ProgressThrottle::new(),
+        )
+    }
+
+    /// Create a counting writer with one progress throttle.
+    fn with_throttle(
+        inner: W,
+        progress: Progress,
+        index: usize,
+        total: usize,
+        digest: String,
+        total_bytes: u64,
+        throttle: ProgressThrottle,
+    ) -> Self {
+        let mut writer = Self {
             inner,
             progress,
             index,
@@ -622,7 +645,13 @@ impl<W> CountingWriter<W> {
             total_bytes,
             done_bytes: 0,
             last_reported: 0,
+            final_reported: false,
+            throttle,
+        };
+        if total_bytes == 0 {
+            writer.report_final(0);
         }
+        writer
     }
 
     /// Return the inner writer.
@@ -630,19 +659,43 @@ impl<W> CountingWriter<W> {
         self.inner
     }
 
-    /// Report progress when the byte step or the end is reached.
+    /// Report progress when the throttle is due or the end is reached.
     fn report_if_due(&mut self) {
-        let due = self.done_bytes.saturating_sub(self.last_reported) >= REPORT_STEP_BYTES
-            || (self.total_bytes > 0 && self.done_bytes >= self.total_bytes);
-        if !due {
+        if self.final_reported {
+            return;
+        }
+        if self.total_bytes > 0 && self.done_bytes >= self.total_bytes {
+            self.report_final(self.total_bytes);
+            return;
+        }
+        if self.done_bytes <= self.last_reported {
+            return;
+        }
+        if !self.throttle.should_report(self.done_bytes) {
             return;
         }
         self.last_reported = self.done_bytes;
+        self.report_event(self.done_bytes);
+    }
+
+    /// Report the final event at most one time.
+    fn report_final(&mut self, done_bytes: u64) {
+        if self.final_reported {
+            return;
+        }
+        self.final_reported = true;
+        let done_bytes = done_bytes.max(self.last_reported);
+        self.last_reported = done_bytes;
+        self.report_event(done_bytes);
+    }
+
+    /// Send one progress event at `done_bytes`.
+    fn report_event(&self, done_bytes: u64) {
         self.progress.report(&ProgressEvent::LayerDownloadProgress {
             index: self.index,
             total: self.total,
             digest: self.digest.clone(),
-            done_bytes: self.done_bytes,
+            done_bytes,
             total_bytes: self.total_bytes,
         });
     }
@@ -1428,6 +1481,142 @@ mod tests {
             canned.manifest_digest
         );
         Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the test event lock is not poisoned by the test thread"
+    )]
+    fn layer_download_progress_throttles_and_keeps_the_final_total() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        use tokio::io::AsyncWrite;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = cakwe_progress::Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+        let total = 20 * 1024 * 1024_u64;
+        let mut writer = super::CountingWriter::with_throttle(
+            tokio::io::sink(),
+            progress,
+            0,
+            1,
+            "sha256:test".to_owned(),
+            total,
+            cakwe_progress::ProgressThrottle::with_steps(
+                cakwe_progress::PROGRESS_STEP_BYTES,
+                std::time::Duration::from_secs(3600),
+            ),
+        );
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let chunk = vec![0_u8; 1024 * 1024];
+        for _ in 0..20 {
+            match Pin::new(&mut writer).poll_write(&mut context, &chunk) {
+                Poll::Ready(Ok(count)) => assert_eq!(count, chunk.len()),
+                other => {
+                    assert!(
+                        matches!(other, Poll::Ready(Ok(_))),
+                        "the sink write must complete at once"
+                    );
+                }
+            }
+        }
+        let _sink = writer.into_inner();
+
+        let events = events.lock().expect("the test event lock stays valid");
+        let done: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                cakwe_progress::ProgressEvent::LayerDownloadProgress { done_bytes, .. } => {
+                    Some(*done_bytes)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done,
+            [16 * 1024 * 1024, total],
+            "20 MiB must report at the 16 MiB step and at the total"
+        );
+    }
+
+    #[test]
+    fn layer_download_progress_reports_one_final_event_for_over_total_and_zero_total() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        use tokio::io::AsyncWrite;
+
+        let collect = |data: &[u8], total: u64| -> Vec<(u64, u64)> {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let recorded = events.clone();
+            let progress = cakwe_progress::Progress::from_closure(move |event| {
+                if let Ok(mut list) = recorded.lock() {
+                    list.push(event.clone());
+                }
+            });
+            let mut writer = super::CountingWriter::with_throttle(
+                tokio::io::sink(),
+                progress,
+                0,
+                1,
+                "sha256:test".to_owned(),
+                total,
+                cakwe_progress::ProgressThrottle::with_steps(
+                    4,
+                    std::time::Duration::from_secs(3600),
+                ),
+            );
+            let waker = Waker::noop();
+            let mut context = Context::from_waker(waker);
+            for chunk in data.chunks(2) {
+                match Pin::new(&mut writer).poll_write(&mut context, chunk) {
+                    Poll::Ready(Ok(count)) => assert_eq!(count, chunk.len()),
+                    other => {
+                        assert!(
+                            matches!(other, Poll::Ready(Ok(_))),
+                            "the sink write must complete at once"
+                        );
+                    }
+                }
+            }
+            let _sink = writer.into_inner();
+            let events = match events.lock() {
+                Ok(events) => events,
+                Err(_) => return Vec::new(),
+            };
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    cakwe_progress::ProgressEvent::LayerDownloadProgress {
+                        done_bytes,
+                        total_bytes,
+                        ..
+                    } => Some((*done_bytes, *total_bytes)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            collect(&[0_u8; 13], 10),
+            [(4, 10), (8, 10), (10, 10)],
+            "over-total data must report the declared total one time"
+        );
+        assert_eq!(
+            collect(&[], 0),
+            [(0, 0)],
+            "a zero-byte layer must report one final event at zero"
+        );
     }
 
     #[test]
