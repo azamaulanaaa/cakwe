@@ -775,43 +775,78 @@ impl VmSession {
     /// The function serves the manager recipe. The recipe calls it
     /// after a successful stop, whatever the job outcome. It
     /// requires a stopped or paused VM so that every volume is
-    /// quiescent. Each volume lock and cache moves to one sync
-    /// task. The registry tracks the sync state of each volume.
+    /// quiescent. For each volume that moves to a sync, the function
+    /// tries to remove the session hard link first. When the removal
+    /// succeeds, the stable local copy has one link only. A compaction
+    /// replacement can then release the old inode at once and lower
+    /// the peak temporary disk use. A missing link is safe. A failed
+    /// link removal logs a warning and the sync still runs. The link
+    /// stays until the session tempdir cleanup. Each volume lock and
+    /// cache moves to one sync task. The registry tracks the sync state
+    /// of each volume.
     pub(crate) fn begin_volume_syncs(
         &mut self,
         registry: &VolumeRegistry,
         handle: &tokio::runtime::Handle,
     ) {
-        for volume in &mut self.volumes {
-            let (Some(cache), Some(lock)) = (volume.take_cache(), volume.take_lock()) else {
-                continue;
-            };
-            registry.begin_sync(
-                handle,
-                volume.name.clone(),
-                cache,
-                volume.stable_path.clone(),
-                lock,
-            );
-        }
+        begin_volume_syncs_for(&mut self.volumes, registry, handle);
     }
 
     /// Discard the attached volumes after a failed stop.
     ///
     /// The function forgets the registry state of each volume. The
-    /// function removes the stable local copy and its dirty marker.
-    /// The next attach loads the volume from the store. The local
-    /// copy may hold torn guest writes. No sync uploads it.
+    /// function tries to remove each session hard link first, then
+    /// removes the stable local copy and its dirty marker, best effort.
+    /// A missing link is safe and a failed link removal logs a warning.
+    /// The next attach loads the volume from the store. The local copy
+    /// may hold torn guest writes. No sync uploads it.
     pub(crate) fn discard_volumes(&mut self, registry: &VolumeRegistry) {
-        for volume in &mut self.volumes {
-            let _lock = volume.take_lock();
-            // Best effort. A failed removal leaves the probe and
-            // the store load as the next attach fallback.
-            if let Err(error) = volume::remove_copy_files(&volume.stable_path) {
-                tracing::warn!(volume = %volume.name, path = %volume.stable_path.display(), error = %error, "the discarded local volume copy could not be removed");
-            }
-            registry.forget(&volume.name);
+        discard_volume_files(&mut self.volumes, registry);
+    }
+}
+
+/// Hand `volumes` to background sync tasks.
+///
+/// The function tries to remove the session hard link of each volume
+/// that moves to a sync before the task starts. A failed link removal
+/// logs a warning and never stops the sync. The sync reads the stable
+/// local copy only.
+fn begin_volume_syncs_for(
+    volumes: &mut [AttachedVolume],
+    registry: &VolumeRegistry,
+    handle: &tokio::runtime::Handle,
+) {
+    for volume in volumes {
+        let (Some(cache), Some(lock)) = (volume.take_cache(), volume.take_lock()) else {
+            continue;
+        };
+        volume.remove_session_link();
+        registry.begin_sync(
+            handle,
+            volume.name.clone(),
+            cache,
+            volume.stable_path.clone(),
+            lock,
+        );
+    }
+}
+
+/// Remove the session hard links and local copies of `volumes`.
+///
+/// The function tries to remove each session hard link first, then
+/// removes the stable local copy and its dirty marker. A failed removal
+/// logs a warning. The function forgets the registry state of each
+/// volume.
+fn discard_volume_files(volumes: &mut [AttachedVolume], registry: &VolumeRegistry) {
+    for volume in volumes {
+        let _lock = volume.take_lock();
+        volume.remove_session_link();
+        // Best effort. A failed removal leaves the probe and
+        // the store load as the next attach fallback.
+        if let Err(error) = volume::remove_copy_files(&volume.stable_path) {
+            tracing::warn!(volume = %volume.name, path = %volume.stable_path.display(), error = %error, "the discarded local volume copy could not be removed");
         }
+        registry.forget(&volume.name);
     }
 }
 
@@ -1596,7 +1631,277 @@ fn request(command: &Command) -> ExecRequest {
 
 #[cfg(test)]
 mod tests {
+    use cakwe_disk::DiskCache;
+    use cakwe_progress::Progress;
+    use cakwe_store::Store;
+    use object_store::memory::InMemory;
+
     use super::*;
+    use crate::manager::volume_sync;
+    use crate::resource::VolumeName;
+
+    struct VolumeFixture {
+        store: Store,
+        registry: VolumeRegistry,
+        name: VolumeName,
+        _cache_dir: tempfile::TempDir,
+        _directory: tempfile::TempDir,
+        attached: Vec<AttachedVolume>,
+    }
+
+    async fn attached_volume_fixture() -> Result<VolumeFixture> {
+        let store = Store::new(InMemory::new());
+        let cache_dir = tempfile::tempdir()?;
+        let directory = tempfile::tempdir()?;
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "link-sync".parse()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: Some(cakwe_disk::MIN_IMAGE_SIZE),
+        };
+        let attached = volume::attach(
+            &store,
+            cache_dir.path(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &registry,
+            0,
+        )
+        .await?;
+        Ok(VolumeFixture {
+            store,
+            registry,
+            name,
+            _cache_dir: cache_dir,
+            _directory: directory,
+            attached,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn begin_volume_syncs_removes_the_session_link_before_the_sync() -> Result<()> {
+        let mut fixture = attached_volume_fixture().await?;
+        assert_eq!(fixture.attached.len(), 1, "one volume must attach");
+        let session_path = fixture.attached[0].path.clone();
+        let stable = fixture.attached[0].stable_path.clone();
+
+        assert!(
+            session_path.is_file(),
+            "the attach must create the session hard link"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let session_meta = std::fs::metadata(&session_path)?;
+            let stable_meta = std::fs::metadata(&stable)?;
+            assert_eq!(
+                session_meta.dev(),
+                stable_meta.dev(),
+                "the session path must sit on the stable filesystem"
+            );
+            assert_eq!(
+                session_meta.ino(),
+                stable_meta.ino(),
+                "the session path must be a hard link to the stable copy"
+            );
+            assert!(
+                stable_meta.nlink() >= 2,
+                "the stable copy must have a session hard link"
+            );
+        }
+
+        begin_volume_syncs_for(
+            &mut fixture.attached,
+            &fixture.registry,
+            &tokio::runtime::Handle::current(),
+        );
+
+        assert!(
+            !session_path.exists(),
+            "the handoff must remove the session hard link"
+        );
+        assert!(
+            stable.exists(),
+            "the stable copy must stay for the background sync"
+        );
+
+        let outcomes = fixture
+            .registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, volume_sync::SyncOutcome::Synced),
+            "the background sync must succeed after the link removal: {:?}",
+            outcomes[0].1
+        );
+        assert!(!stable.exists(), "a synced volume has no stable local copy");
+        assert!(
+            fixture.store.has_named("volumes.link-sync").await?,
+            "the sync must publish the store copy"
+        );
+
+        let restored = fixture._directory.path().join("restored.qcow2");
+        DiskCache::new(fixture.store.clone(), fixture.name.as_str())
+            .materialize(&restored)
+            .await?;
+        assert_eq!(
+            cakwe_disk::check_volume_image(&restored)?,
+            cakwe_disk::MIN_IMAGE_SIZE,
+            "the stored volume must keep its virtual size"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn begin_volume_syncs_accepts_a_missing_session_link() -> Result<()> {
+        let mut fixture = attached_volume_fixture().await?;
+        let session_path = fixture.attached[0].path.clone();
+        let stable = fixture.attached[0].stable_path.clone();
+        std::fs::remove_file(&session_path)?;
+        assert!(
+            !session_path.exists(),
+            "the fixture must remove the session link"
+        );
+
+        begin_volume_syncs_for(
+            &mut fixture.attached,
+            &fixture.registry,
+            &tokio::runtime::Handle::current(),
+        );
+
+        assert!(stable.exists(), "the stable copy must stay for the sync");
+        let outcomes = fixture
+            .registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, volume_sync::SyncOutcome::Synced),
+            "a missing session link must not stop the sync: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            fixture.store.has_named("volumes.link-sync").await?,
+            "the sync must publish the store copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn begin_volume_syncs_runs_when_the_session_link_removal_fails() -> Result<()> {
+        let mut fixture = attached_volume_fixture().await?;
+        let session_path = fixture.attached[0].path.clone();
+        let stable = fixture.attached[0].stable_path.clone();
+        std::fs::remove_file(&session_path)?;
+        std::fs::create_dir(&session_path)?;
+
+        begin_volume_syncs_for(
+            &mut fixture.attached,
+            &fixture.registry,
+            &tokio::runtime::Handle::current(),
+        );
+
+        assert!(
+            session_path.is_dir(),
+            "the failed removal must leave the session path"
+        );
+        assert!(
+            stable.exists(),
+            "the failed removal must keep the stable copy for the sync"
+        );
+
+        let outcomes = fixture
+            .registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, volume_sync::SyncOutcome::Synced),
+            "a failed link removal must not stop the sync: {:?}",
+            outcomes[0].1
+        );
+        assert!(!stable.exists(), "a synced volume has no stable local copy");
+        assert!(
+            fixture.store.has_named("volumes.link-sync").await?,
+            "the sync must publish the store copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discard_volumes_removes_the_session_link_and_the_local_copy() -> Result<()> {
+        let mut fixture = attached_volume_fixture().await?;
+        let session_path = fixture.attached[0].path.clone();
+        let stable = fixture.attached[0].stable_path.clone();
+        volume::write_dirty_marker(&stable)?;
+        fixture.registry.mark_dirty(&fixture.name);
+        assert_eq!(
+            fixture.registry.snapshot(&fixture.name),
+            Some(volume_sync::VolumeSnapshot::Dirty),
+            "the fixture must seed a visible registry state"
+        );
+
+        discard_volume_files(&mut fixture.attached, &fixture.registry);
+
+        assert!(
+            !session_path.exists(),
+            "the discard must remove the session hard link"
+        );
+        assert!(
+            !stable.exists(),
+            "the discard must remove the stable local copy"
+        );
+        assert!(
+            !volume::marker_path(&stable).exists(),
+            "the discard must remove the dirty marker"
+        );
+        assert_eq!(
+            fixture.registry.snapshot(&fixture.name),
+            None,
+            "the discard must forget the registry state"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discard_volumes_continues_when_the_session_link_removal_fails() -> Result<()> {
+        let mut fixture = attached_volume_fixture().await?;
+        let session_path = fixture.attached[0].path.clone();
+        let stable = fixture.attached[0].stable_path.clone();
+        std::fs::remove_file(&session_path)?;
+        std::fs::create_dir(&session_path)?;
+        volume::write_dirty_marker(&stable)?;
+        fixture.registry.mark_dirty(&fixture.name);
+        assert_eq!(
+            fixture.registry.snapshot(&fixture.name),
+            Some(volume_sync::VolumeSnapshot::Dirty),
+            "the fixture must seed a visible registry state"
+        );
+
+        discard_volume_files(&mut fixture.attached, &fixture.registry);
+
+        assert!(
+            session_path.is_dir(),
+            "the failed removal must leave the session path"
+        );
+        assert!(
+            !stable.exists(),
+            "the discard must remove the stable local copy"
+        );
+        assert!(
+            !volume::marker_path(&stable).exists(),
+            "the discard must remove the dirty marker"
+        );
+        assert_eq!(
+            fixture.registry.snapshot(&fixture.name),
+            None,
+            "the discard must forget the registry state"
+        );
+        Ok(())
+    }
 
     fn session_env(env: &[(&str, &str)], env_unset: &[&str]) -> SessionEnv {
         SessionEnv {

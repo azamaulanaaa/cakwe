@@ -1,15 +1,20 @@
 //! Background volume sync between jobs.
 //!
 //! The manager keeps one stable local copy per named volume. A
-//! finished job hands the copy and the volume lock to a background
-//! sync task. The task writes a dirty marker beside the copy. The
-//! task then compacts eligible standalone snapshot-free qcow2 mappings,
-//! compresses the qcow2 input, and uploads it to the store.
-//! A successful sync deletes the local copy and the marker. A
-//! failed sync keeps the local copy and the marker. The registry
-//! tracks each volume as hot, syncing, or dirty. The registry also
-//! records the last sync outcome of a syncing volume. Attach,
-//! export, and remove each cancel a running sync first.
+//! finished job tries to remove the session hard link to the copy and
+//! hands the copy and the volume lock to a background sync task. When
+//! the removal succeeds, the stable local copy is the only link to
+//! the inode. A compaction that replaces the stable path then releases
+//! the old inode at once and lowers the peak temporary disk use. A
+//! failed removal logs a warning and does not stop the sync. The link
+//! stays until the session tempdir cleanup. The task writes a dirty
+//! marker beside the copy. The task then compacts eligible standalone
+//! snapshot-free qcow2 mappings, compresses the qcow2 input, and
+//! uploads it to the store. A successful sync deletes the local copy
+//! and the marker. A failed sync keeps the local copy and the marker.
+//! The registry tracks each volume as hot, syncing, or dirty. The
+//! registry also records the last sync outcome of a syncing volume.
+//! Attach, export, and remove each cancel a running sync first.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -202,11 +207,13 @@ impl VolumeRegistry {
 
     /// Start the background sync of one volume.
     ///
-    /// The function inserts the syncing state. It spawns the task on
-    /// `handle` and stores the task handle. The task owns `lock`
+    /// The caller tries to remove the session hard link first. When the
+    /// removal succeeds, the stable local copy is the only link to the
+    /// inode. The function inserts the syncing state. It spawns the
+    /// task on `handle` and stores the task handle. The task owns `lock`
     /// until it ends. The task writes the dirty marker at its start.
-    /// The task records its outcome in the state before it returns.
-    /// A successful task deletes the local copy and the marker.
+    /// The task records its outcome in the state before it returns. A
+    /// successful task deletes the local copy and the marker.
     pub(crate) fn begin_sync(
         &self,
         handle: &Handle,

@@ -2,9 +2,16 @@
 //!
 //! The manager keeps one stable local copy per volume. The attach
 //! hardlinks the copy into the per-session directory. The directory
-//! holds the virtio device path for the guest. The store keeps one
-//! compressed image per volume name. A background sync uploads the
-//! local copy after the job stops.
+//! holds the virtio device path for the guest. The manager tries to
+//! remove the session hard link when it hands the volume to a
+//! background sync or discards the volume. When the removal succeeds,
+//! the stable local copy has one link only. A compaction can then
+//! replace the stable path and release the old inode at once. This
+//! lowers the peak and temporary disk use. A failed removal logs a
+//! warning and does not stop the sync. The link stays until the
+//! session tempdir cleanup.
+//! The store keeps one compressed image per volume name. A background
+//! sync uploads the local copy after the job stops.
 //! A successful sync deletes the local copy and its dirty marker.
 //! The next attach then loads the copy from the store.
 //!
@@ -49,9 +56,13 @@ pub(crate) struct AttachedVolume {
     pub(crate) cache: Option<DiskCache>,
     /// The local qcow2 that the VM attaches.
     ///
-    /// The path hardlinks the stable local copy.
+    /// The path hardlinks the stable local copy at attach. The manager
+    /// tries to remove the session hard link when it hands the volume
+    /// to a background sync or discards the volume.
     pub(crate) path: PathBuf,
     /// The stable local copy of the volume.
+    ///
+    /// A background sync reads this path after the handoff.
     pub(crate) stable_path: PathBuf,
     /// The lock that keeps one writer.
     ///
@@ -85,6 +96,31 @@ impl AttachedVolume {
     /// The call returns `None` after the first take.
     pub(crate) fn take_cache(&mut self) -> Option<DiskCache> {
         self.cache.take()
+    }
+
+    /// Try to remove the session hard link to the stable local copy.
+    ///
+    /// The call never removes the stable path. It skips removal when
+    /// the session path equals the stable path. A missing session path
+    /// is not an error. A failed removal logs a warning and the caller
+    /// continues.
+    pub(crate) fn remove_session_link(&self) {
+        if self.path == self.stable_path {
+            tracing::warn!(
+                volume = %self.name,
+                path = %self.path.display(),
+                "the session volume path equals the stable path: skip the link removal"
+            );
+            return;
+        }
+        if let Err(error) = remove_if_exists(&self.path) {
+            tracing::warn!(
+                volume = %self.name,
+                path = %self.path.display(),
+                error = %error,
+                "the session volume hard link could not be removed"
+            );
+        }
     }
 }
 
@@ -223,7 +259,9 @@ pub(crate) async fn attach(
 /// Return the stable local path of one volume under the cache dir.
 ///
 /// The volumes directory holds one raw copy per named volume. A
-/// hard link joins the copy to the session slot at attach time.
+/// hard link joins the copy to the session slot at attach time. The
+/// manager tries to remove the session link when it hands the volume
+/// to a background sync or discards the volume.
 pub(crate) fn stable_path(cache_dir: &Path, name: &VolumeName) -> PathBuf {
     cache_dir
         .join("volumes")
@@ -554,11 +592,92 @@ impl VolumeLock {
 mod tests {
     use super::*;
 
+    fn attached_with_paths(path: PathBuf, stable_path: PathBuf) -> Result<AttachedVolume> {
+        Ok(AttachedVolume {
+            name: "cache".parse()?,
+            id: "vdb".to_owned(),
+            cache: None,
+            path,
+            stable_path,
+            lock: None,
+            registry: VolumeRegistry::new(),
+            resume: None,
+        })
+    }
+
     #[test]
     fn names_devices_in_order() -> Result<()> {
         assert_eq!(device_id(0)?, "vdb");
         assert_eq!(device_id(1)?, "vdc");
         assert!(device_id(MAX_VOLUMES).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_session_link_keeps_the_stable_copy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stable = root.path().join("volumes").join("cache.qcow2");
+        let Some(parent) = stable.parent() else {
+            return Err(std::io::Error::other("the stable path has no parent").into());
+        };
+        std::fs::create_dir_all(parent)?;
+        std::fs::write(&stable, b"volume data")?;
+        let session = root.path().join("volume-0.qcow2");
+        std::fs::hard_link(&stable, &session)?;
+
+        let attached = attached_with_paths(session.clone(), stable.clone())?;
+        attached.remove_session_link();
+
+        assert!(!session.exists(), "the session hard link must be gone");
+        assert!(stable.exists(), "the stable copy must stay");
+        assert_eq!(
+            std::fs::read(&stable)?,
+            b"volume data",
+            "the stable copy data must stay"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remove_session_link_skips_a_missing_or_equal_path() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stable = root.path().join("cache.qcow2");
+        std::fs::write(&stable, b"volume data")?;
+
+        let equal = attached_with_paths(stable.clone(), stable.clone())?;
+        equal.remove_session_link();
+        assert_eq!(
+            std::fs::read(&stable)?,
+            b"volume data",
+            "the stable path must not be removed"
+        );
+
+        let missing = root.path().join("missing.qcow2");
+        let missing_attached = attached_with_paths(missing.clone(), stable.clone())?;
+        missing_attached.remove_session_link();
+        assert!(stable.exists(), "the stable copy must stay");
+        assert!(!missing.exists(), "the missing path must stay absent");
+        Ok(())
+    }
+
+    #[test]
+    fn remove_session_link_keeps_the_stable_copy_on_a_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stable = root.path().join("stable.qcow2");
+        std::fs::write(&stable, b"volume data")?;
+        let session = root.path().join("session.qcow2");
+        std::fs::create_dir(&session)?;
+
+        let attached = attached_with_paths(session.clone(), stable.clone())?;
+        attached.remove_session_link();
+
+        assert!(session.is_dir(), "the failed removal must leave the path");
+        assert!(stable.exists(), "the stable copy must stay");
+        assert_eq!(
+            std::fs::read(&stable)?,
+            b"volume data",
+            "the stable copy data must stay"
+        );
         Ok(())
     }
 
