@@ -6,6 +6,8 @@
 //! A holder releases all resources on drop.
 
 use std::collections::{HashSet, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -72,28 +74,55 @@ pub(crate) type QueuedSink = Arc<Mutex<Option<Box<dyn FnMut(QueuedNotice) + Send
 /// waits end, the running guest step is killed, and the run
 /// returns [`Error::Cancelled`]. Clones share one flag.
 #[derive(Clone, Debug)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<CancelState>);
+
+/// The shared state behind one [`CancelToken`].
+#[derive(Debug)]
+struct CancelState {
+    /// The cancel flag.
+    cancelled: AtomicBool,
+    /// Wakes admission waiters that hold the token.
+    notify: Notify,
+}
 
 impl CancelToken {
     /// Create a token with the flag cleared.
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self(Arc::new(CancelState {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }))
     }
 
     /// Set the flag. Every clone observes the cancellation.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
     }
 
     /// Return `true` when a holder set the flag.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Wait until a holder sets the flag.
+    async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
     }
 
     /// Return the shared flag for the guest exec wait.
     pub(crate) fn atomic(&self) -> &AtomicBool {
-        &self.0
+        &self.0.cancelled
     }
 }
 
@@ -263,6 +292,25 @@ pub(crate) struct AdmissionRequest {
 /// `host_under_pressure` applies one configured check.
 pub(crate) type PressureCheck = Arc<dyn Fn(&AdmissionRequest) -> bool + Send + Sync>;
 
+/// Wait for a scheduler release notify or a cancel notify.
+async fn wait_for_wake<F>(mut notified: std::pin::Pin<&mut F>, cancel: Option<&CancelToken>)
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        _ = notified.as_mut() => {}
+        _ = wait_for_cancel(cancel) => {}
+    }
+}
+
+/// Wait for a cancel notify when a token exists.
+async fn wait_for_cancel(cancel: Option<&CancelToken>) {
+    match cancel {
+        Some(token) => token.wait_cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// The result of one wait scan.
 enum WaitStep {
     /// The scan granted this waiter.
@@ -291,6 +339,8 @@ pub(crate) struct AdmissionScheduler {
     state: Mutex<AdmissionState>,
     notify: Notify,
     pressure: Option<PressureCheck>,
+    #[cfg(test)]
+    scans: AtomicUsize,
 }
 
 /// The mutable scheduler state.
@@ -349,6 +399,8 @@ impl AdmissionScheduler {
             state: Mutex::new(AdmissionState::default()),
             notify: Notify::new(),
             pressure,
+            #[cfg(test)]
+            scans: AtomicUsize::new(0),
         }
     }
 
@@ -428,8 +480,8 @@ impl AdmissionScheduler {
     /// `cancel` is set first.
     ///
     /// A set flag returns [`Error::Cancelled`] at once in FailFast
-    /// mode, and at the next poll in Wait mode. The queued waiter
-    /// leaves the queue when the call returns the error.
+    /// mode, and from the cancel notify wakeup in Wait mode. The queued
+    /// waiter leaves the queue when the call returns the error.
     /// # Errors
     ///
     /// Returns [`crate::Error`] when the job exceeds the host budget.
@@ -501,7 +553,8 @@ impl AdmissionScheduler {
     /// The first scan grants a job that fits at once.
     /// Later scans apply the live pressure check.
     /// The check does not block a grant when no job runs.
-    /// The loop polls with a timeout and wakes on a release.
+    /// The loop wakes on a release, on a cancel notify, and on the
+    /// pressure timer only while a live pressure check can block a grant.
     async fn acquire_wait(
         self: &Arc<Self>,
         request: AdmissionRequest,
@@ -514,6 +567,8 @@ impl AdmissionScheduler {
         let mut last_reported: Option<(QueuedReason, u32)> = None;
 
         loop {
+            #[cfg(test)]
+            self.scans.fetch_add(1, Ordering::SeqCst);
             // Dropping the guard on this return removes the waiter
             // and releases a granted reservation.
             if cancel.is_some_and(|token| token.is_cancelled()) {
@@ -521,7 +576,9 @@ impl AdmissionScheduler {
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
+            notified.as_mut().enable();
             let low_pressure = waited && self.host_under_pressure(&request);
+            let mut poll_pressure = false;
 
             // The lock scope ends before the await.
             // The scope keeps the acquire future Send.
@@ -634,6 +691,10 @@ impl AdmissionScheduler {
                             notice,
                         };
                     }
+                    // A live pressure probe can change while another job
+                    // runs. With no pressure probe, or with no job running,
+                    // a release or cancel notify is the only wakeup.
+                    poll_pressure = self.pressure.is_some() && state.running_jobs > 0;
                 }
                 step
             };
@@ -663,7 +724,13 @@ impl AdmissionScheduler {
                 }
             }
             waited = true;
-            let _elapsed = tokio::time::timeout(POLL_INTERVAL, notified.as_mut()).await;
+            if poll_pressure {
+                let _elapsed =
+                    tokio::time::timeout(POLL_INTERVAL, wait_for_wake(notified.as_mut(), cancel))
+                        .await;
+            } else {
+                wait_for_wake(notified.as_mut(), cancel).await;
+            }
         }
     }
 
@@ -967,6 +1034,7 @@ pub(crate) fn pressure_blocks(request: &AdmissionRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use super::{
@@ -1571,6 +1639,83 @@ mod tests {
         drop(second);
         let permit = tokio::time::timeout(Duration::from_secs(5), waiter).await???;
         drop(permit);
+        assert_eq!(scheduler.counts(), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_without_pressure_arms_no_timer_wakeup() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let scheduler = Arc::new(AdmissionScheduler::from_budgets(
+            AdmissionPolicy::new(),
+            Some(4),
+            Some(8192),
+            None,
+        ));
+        let holder = scheduler.acquire(request(4, 8192, &[]), None).await?;
+        let waiting = Arc::clone(&scheduler);
+        let waiter =
+            tokio::spawn(async move { waiting.acquire(request(2, 2048, &[]), None).await });
+        for _ in 0..100 {
+            if scheduler.counts().1 == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(scheduler.counts(), (1, 1));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let scans = scheduler.scans.load(Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            scheduler.scans.load(Ordering::SeqCst),
+            scans,
+            "a wait without a pressure probe must not poll on a timer"
+        );
+
+        drop(holder);
+        let permit = tokio::time::timeout(Duration::from_millis(50), waiter).await???;
+        drop(permit);
+        assert_eq!(scheduler.counts(), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_notify_wakes_the_waiter_without_a_timer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scheduler = Arc::new(AdmissionScheduler::from_budgets(
+            AdmissionPolicy::new(),
+            Some(4),
+            Some(8192),
+            None,
+        ));
+        let holder = scheduler.acquire(request(4, 8192, &[]), None).await?;
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let waiting = Arc::clone(&scheduler);
+        let waiter = tokio::spawn(async move {
+            waiting
+                .acquire_cancellable(request(2, 2048, &[]), None, Some(&token))
+                .await
+        });
+        for _ in 0..100 {
+            if scheduler.counts().1 == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(scheduler.counts(), (1, 1));
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(50), waiter)
+            .await
+            .map_err(|_| "the cancelled waiter did not wake promptly")??;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(scheduler.counts(), (1, 0));
+        drop(holder);
         assert_eq!(scheduler.counts(), (0, 0));
         Ok(())
     }
