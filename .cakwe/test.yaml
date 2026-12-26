@@ -36,7 +36,7 @@ env:
   PATH: "/root/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 resources:
   vcpus: 0
-  memory: 12GiB
+  memory: 4GiB
   disk: 4GiB
   network: true
 data:
