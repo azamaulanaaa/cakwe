@@ -92,6 +92,34 @@ fn config_check_rejects_an_invalid_configuration() -> TestResult {
 }
 
 #[test]
+fn config_check_accepts_human_resource_sizes() -> TestResult {
+    let yaml = "version: \"1\"\nimage: alpine:3.20\nresources:\n  memory: 2GiB\n  disk: 4GiB\nsteps:\n  - name: test\n    run: \"true\"\n";
+    let output = run_cakwe(&["config", "check", "-"], Some(yaml))?;
+
+    assert!(output.status.success(), "stderr: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(": valid cakwe configuration"),
+        "stdout: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn config_check_rejects_an_invalid_resource_size() -> TestResult {
+    let yaml = "version: \"1\"\nimage: alpine:3.20\nresources:\n  memory: 512KiB\nsteps:\n  - name: test\n    run: \"true\"\n";
+    let output = run_cakwe(&["config", "check", "-"], Some(yaml))?;
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config.invalid_memory_size"),
+        "stderr: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
 fn validate_fails_as_an_unknown_command() -> TestResult {
     let yaml = "version: \"1\"\nimage: alpine:3.20\nsteps:\n  - name: test\n    run: \"true\"\n";
     let output = run_cakwe(&["validate", "-"], Some(yaml))?;

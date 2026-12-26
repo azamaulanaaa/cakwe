@@ -20,6 +20,8 @@ env:
 # One CPU is plenty for this example.
 resources:
   vcpus: 1
+  memory: 2GiB
+  disk: 4GiB
 data:
   - dir: .
     path: /work

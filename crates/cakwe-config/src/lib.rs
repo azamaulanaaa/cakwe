@@ -43,16 +43,24 @@
 //!
 //! The job-level `volumes` list mounts volumes for the whole job. A step
 //! `volumes` list mounts volumes for that step only. Each entry sets `name`
-//! and `path`. The optional `size` sets the virtual disk size in bytes. The
-//! size must be a multiple of 128 MiB. `cakwe` creates a missing volume and
-//! rejects a stored volume with a different size.
+//! and `path`. The optional `size` sets the virtual disk size as a byte size
+//! string or an integer byte count. The size must be a multiple of 128 MiB.
+//! `cakwe` creates a missing volume and rejects a stored volume with a
+//! different size.
 //!
 //! # Resources
 //!
 //! The `resources` field sets the VM limits. `vcpus` sets the number of
-//! virtual CPUs. `memory_mib` sets the guest memory in MiB. `network`
-//! sets guest network access. A VM gets network access only if the job
-//! and the manager both enable it.
+//! virtual CPUs. `memory` and `disk` accept a byte size string in the
+//! [`parse_size`] syntax or an integer byte count. A string uses `Ki`, `Mi`,
+//! `Gi`, or `Ti`, with an optional `B`, such as `4GiB`. The size must be a
+//! whole number of MiB. A string must be greater than zero. `memory`
+//! defaults to 2048 MiB and must be positive. `disk` defaults to zero and
+//! sets the minimum writable upper disk size. Use the integer `0` for an
+//! unset disk.
+//! The Rust fields [`Resources::memory_mib`] and [`Resources::disk_mib`]
+//! store the values in MiB. `network` sets guest network access. A VM gets
+//! network access only if the job and the manager both enable it.
 
 pub(crate) mod error;
 

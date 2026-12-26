@@ -4,6 +4,29 @@ use std::time::Duration;
 
 use cakwe_config::{CakweConfig, ConfigError, Error, Resources};
 
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// Build a configuration with the resource fields indented under `resources`.
+fn resources_yaml(fields: &str) -> String {
+    let mut yaml = String::from("version: \"1\"\nimage: alpine\nresources:\n");
+    for line in fields.lines() {
+        yaml.push_str("  ");
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    yaml.push_str("steps: []\n");
+    yaml
+}
+
+/// Parse one configuration and return its resource limits.
+fn resources_from_fields(fields: &str) -> Result<Resources, Box<dyn std::error::Error>> {
+    let yaml = resources_yaml(fields);
+    match CakweConfig::from_yaml(&yaml)? {
+        CakweConfig::V1 { resources, .. } => Ok(resources),
+        _ => Err("the test expects version 1".into()),
+    }
+}
+
 #[test]
 fn deserialize_v1_config() -> Result<(), Error> {
     let yaml = r#"
@@ -419,11 +442,11 @@ resources:
   vcpus: 0
 steps: []
 "#;
-    let memory_mib = r#"
+    let memory = r#"
 version: "1"
 image: alpine
 resources:
-  memory_mib: 0
+  memory: 0
 steps: []
 "#;
 
@@ -433,9 +456,192 @@ steps: []
         "zero vCPUs must parse for host-budget resolution: {zero_parsed:?}"
     );
     assert!(matches!(
-        CakweConfig::from_yaml(memory_mib),
+        CakweConfig::from_yaml(memory),
         Err(Error::Config(ConfigError::ZeroMemoryMib))
     ));
+}
+
+#[test]
+fn resources_accept_human_size_strings() -> TestResult {
+    for memory in ["4Gi", "4gib", "4GiB", "4gi", "4096MiB", "4096Mi"] {
+        let resources = resources_from_fields(&format!("memory: {memory}"))?;
+        assert_eq!(resources.memory_mib, 4096, "memory: {memory}");
+    }
+    for disk in ["8Gi", "8gib", "8GiB", "8gi", "8192MiB", "8192Mi"] {
+        let resources = resources_from_fields(&format!("disk: {disk}"))?;
+        assert_eq!(resources.disk_mib, 8192, "disk: {disk}");
+    }
+
+    let quoted = resources_from_fields("memory: \"4GiB\"\ndisk: \"8GiB\"")?;
+    assert_eq!(quoted.memory_mib, 4096);
+    assert_eq!(quoted.disk_mib, 8192);
+
+    let large = resources_from_fields("memory: 1TiB")?;
+    assert_eq!(large.memory_mib, 1024 * 1024);
+    Ok(())
+}
+
+#[test]
+fn resources_accept_integer_byte_counts() -> TestResult {
+    let resources = resources_from_fields("memory: 4294967296\ndisk: 8589934592")?;
+    assert_eq!(resources.memory_mib, 4096);
+    assert_eq!(resources.disk_mib, 8192);
+
+    let quoted = resources_from_fields("memory: \"4294967296\"\ndisk: \"8589934592\"")?;
+    assert_eq!(quoted.memory_mib, 4096);
+    assert_eq!(quoted.disk_mib, 8192);
+    Ok(())
+}
+
+#[test]
+fn resources_fill_omitted_defaults() -> TestResult {
+    let resources = resources_from_fields("vcpus: 1")?;
+    assert_eq!(resources.memory_mib, 2048);
+    assert_eq!(resources.disk_mib, 0);
+    assert!(resources.network);
+    Ok(())
+}
+
+#[test]
+fn resources_accept_zero_disk_and_reject_zero_memory() -> TestResult {
+    let resources = resources_from_fields("memory: 4Gi\ndisk: 0")?;
+    assert_eq!(resources.memory_mib, 4096);
+    assert_eq!(resources.disk_mib, 0);
+
+    let memory_zero = CakweConfig::from_yaml(&resources_yaml("memory: 0"))
+        .err()
+        .ok_or("zero memory must fail")?;
+    assert_eq!(memory_zero.code(), "config.zero_memory_mib");
+    assert!(matches!(
+        memory_zero,
+        Error::Config(ConfigError::ZeroMemoryMib)
+    ));
+
+    let memory_string_zero = CakweConfig::from_yaml(&resources_yaml("memory: \"0\""))
+        .err()
+        .ok_or("the zero memory string must fail")?;
+    assert_eq!(memory_string_zero.code(), "config.invalid_memory_size");
+
+    let disk_string_zero = CakweConfig::from_yaml(&resources_yaml("disk: \"0\""))
+        .err()
+        .ok_or("the zero disk string must fail")?;
+    assert_eq!(disk_string_zero.code(), "config.invalid_disk_size");
+    Ok(())
+}
+
+#[test]
+fn resources_reject_invalid_sizes_with_typed_errors() -> TestResult {
+    let memory_message = |value: &str| {
+        format!(
+            "`{value}` is not a valid memory size. Use a positive byte count in whole MiB such as `4294967296` or a size string such as `4GiB`."
+        )
+    };
+    let disk_message = |value: &str| {
+        format!(
+            "`{value}` is not a valid disk size. Use a byte count in whole MiB such as `8589934592` or a size string such as `8GiB`."
+        )
+    };
+
+    for (scalar, text) in [
+        ("512KiB", "512KiB"),
+        ("1.5GiB", "1.5GiB"),
+        ("\"4096\"", "4096"),
+        ("-1", "-1"),
+        ("1.5", "1.5"),
+        ("4096TiB", "4096TiB"),
+        ("4503599627370496", "4503599627370496"),
+        ("4194305", "4194305"),
+        ("\"0\"", "0"),
+    ] {
+        let error = CakweConfig::from_yaml(&resources_yaml(&format!("memory: {scalar}")))
+            .err()
+            .ok_or("the invalid memory size must fail")?;
+        assert_eq!(
+            error.code(),
+            "config.invalid_memory_size",
+            "memory: {scalar}"
+        );
+        assert_eq!(error.to_string(), memory_message(text), "memory: {scalar}");
+    }
+
+    for (scalar, text) in [
+        ("512KiB", "512KiB"),
+        ("1.5GiB", "1.5GiB"),
+        ("-1", "-1"),
+        ("1.5", "1.5"),
+        ("4096TiB", "4096TiB"),
+        ("4503599627370496", "4503599627370496"),
+        ("4194305", "4194305"),
+        ("\"0\"", "0"),
+    ] {
+        let error = CakweConfig::from_yaml(&resources_yaml(&format!("disk: {scalar}")))
+            .err()
+            .ok_or("the invalid disk size must fail")?;
+        assert_eq!(error.code(), "config.invalid_disk_size", "disk: {scalar}");
+        assert_eq!(error.to_string(), disk_message(text), "disk: {scalar}");
+    }
+    Ok(())
+}
+
+#[test]
+fn resources_reject_old_field_names_as_unknown_fields() -> TestResult {
+    for key in ["memory_mib", "disk_mib"] {
+        let yaml = format!("version: \"1\"\nimage: alpine\nresources:\n  {key}: 4096\nsteps: []\n");
+        let error = CakweConfig::from_yaml(&yaml)
+            .err()
+            .ok_or("the old resource field must fail")?;
+        assert_eq!(error.code(), "config.yaml", "the field: {key}");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown field") && message.contains(key),
+            "the error names the unknown field `{key}`: {message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resources_reject_duplicate_fields() -> TestResult {
+    for fields in ["memory: 4Gi\nmemory: 8Gi", "disk: 4Gi\ndisk: 8Gi"] {
+        let error = CakweConfig::from_yaml(&resources_yaml(fields))
+            .err()
+            .ok_or("the duplicate resource field must fail")?;
+        assert_eq!(error.code(), "config.yaml", "the fields: {fields}");
+    }
+    Ok(())
+}
+
+#[test]
+fn volumes_accept_short_size_suffix() -> TestResult {
+    let yaml = r#"
+version: "1"
+image: alpine
+volumes:
+  - name: cache
+    path: /cache
+    size: 1Gi
+steps: []
+"#;
+    let config = CakweConfig::from_yaml(yaml)?;
+    if let CakweConfig::V1 { volumes, .. } = config {
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].size, Some(1024 * 1024 * 1024));
+    }
+
+    let unaligned = r#"
+version: "1"
+image: alpine
+volumes:
+  - name: cache
+    path: /cache
+    size: 200Mi
+steps: []
+"#;
+    assert!(matches!(
+        CakweConfig::from_yaml(unaligned),
+        Err(Error::Config(ConfigError::InvalidVolumeSize(_)))
+    ));
+    Ok(())
 }
 
 #[test]

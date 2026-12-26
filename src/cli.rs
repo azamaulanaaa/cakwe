@@ -412,9 +412,9 @@ pub(crate) enum VolumeCommand {
         /// The volume name.
         name: String,
 
-        /// The volume size. Use a number with `KiB`, `MiB`, or `GiB`. Use
-        /// a plain number for bytes. The size must be a multiple of
-        /// 128 MiB. The default is `1GiB`.
+        /// The volume size. Use a number with a `Ki`, `KiB`, `Mi`, `MiB`,
+        /// `Gi`, `GiB`, `Ti`, or `TiB` suffix. Use a plain number for bytes.
+        /// The size must be a multiple of 128 MiB. The default is `1GiB`.
         #[arg(long = "size", value_name = "SIZE")]
         size: Option<String>,
     },

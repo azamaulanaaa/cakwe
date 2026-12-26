@@ -571,6 +571,18 @@ mod tests {
     }
 
     #[test]
+    fn format_yaml_keeps_human_resource_sizes() -> TestResult {
+        let text = "version: \"1\"\nimage: alpine:3.20\nresources:\n  memory: 4Gi\n  disk: 8GiB\nsteps:\n  - name: test\n    run: \"true\"\n";
+        let formatted = format_yaml(text, &FormatOptions::default())?;
+        assert_eq!(formatted, text);
+        let config = CakweConfig::from_yaml(&formatted)?;
+        let CakweConfig::V1 { resources, .. } = config;
+        assert_eq!(resources.memory_mib, 4096);
+        assert_eq!(resources.disk_mib, 8192);
+        Ok(())
+    }
+
+    #[test]
     fn format_yaml_preserves_anchors_aliases_and_tags() -> TestResult {
         let text = "version: \"1\"\nimage: &img alpine:3.20\nenv:\n  FOO: &foo !!str 123\n  BAR: !mytag hello\nsteps:\n  - name: test\n    run: \"true\"\n    env:\n      BAZ: *foo\n";
         let formatted = format_yaml(text, &FormatOptions::default())?;

@@ -45,8 +45,8 @@ env:
   CAKWE_GVPROXY_CACHE_DIR: "/payload/gvproxy"
 resources:
   vcpus: 0
-  memory_mib: 12288
-  disk_mib: 16384
+  memory: 12GiB
+  disk: 16GiB
   network: true
 data:
   - dir: ..

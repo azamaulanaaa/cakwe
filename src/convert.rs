@@ -565,8 +565,8 @@ fn validate_mount_path(path: &str) -> Result<()> {
 
 /// Read a size text as a number of bytes.
 ///
-/// The text is a plain number for bytes, or a number with a `KiB`, `MiB`,
-/// or `GiB` suffix. The suffix match ignores case.
+/// The text is a plain byte count or a number with a `Ki`, `KiB`, `Mi`,
+/// `MiB`, `Gi`, `GiB`, `Ti`, or `TiB` suffix. Suffix matching ignores case.
 pub(crate) fn parse_size(spec: &str) -> Result<u64> {
     cakwe_config::parse_size(spec).map_err(|error| Error::Config(error.into()))
 }
@@ -808,8 +808,8 @@ version: "1"
 image: alpine
 resources:
   vcpus: 4
-  memory_mib: 4096
-  disk_mib: 8192
+  memory: 4Gi
+  disk: 8GiB
   network: false
 steps:
   - name: test
@@ -1480,8 +1480,8 @@ version: "1"
 image: alpine
 resources:
   vcpus: 4
-  memory_mib: 4096
-  disk_mib: 8192
+  memory: 4GiB
+  disk: 8GiB
   network: false
 steps:
   - name: test
@@ -1517,7 +1517,7 @@ version: "1"
 image: alpine
 resources:
   vcpus: 4
-  memory_mib: 4096
+  memory: 4GiB
 steps:
   - name: test
     cmd: ["true"]
@@ -1626,14 +1626,23 @@ steps:
     fn sizes_parse_and_require_a_multiple() {
         assert!(matches!(parse_size("1024"), Ok(1024)));
         assert!(matches!(parse_size("1KiB"), Ok(1024)));
+        assert!(matches!(parse_size("1Ki"), Ok(1024)));
         assert!(matches!(parse_size("128MiB"), Ok(134_217_728)));
+        assert!(matches!(parse_size("512Mi"), Ok(536_870_912)));
         assert!(matches!(parse_size("1gib"), Ok(1_073_741_824)));
+        assert_eq!(parse_size("4Gi").ok(), Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size("1TiB").ok(), Some(1024 * 1024 * 1024 * 1024));
         for spec in ["", "0", "-1", "1.5GiB", "large", "1KB", "1g", "1m", "1b"] {
             assert!(parse_size(spec).is_err(), "the size must fail: {spec}");
         }
         assert!(matches!(parse_volume_size("128MiB"), Ok(134_217_728)));
+        assert!(matches!(parse_volume_size("1Gi"), Ok(1_073_741_824)));
         assert!(matches!(
             parse_volume_size("1KiB"),
+            Err(Error::SizeNotMultiple(_))
+        ));
+        assert!(matches!(
+            parse_volume_size("200Mi"),
             Err(Error::SizeNotMultiple(_))
         ));
     }

@@ -50,6 +50,8 @@ env:
 # One CPU is plenty for this example.
 resources:
   vcpus: 1
+  memory: 2GiB
+  disk: 4GiB
 data:
   - dir: .
     path: /work
@@ -146,11 +148,11 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 - The `--env`, `--env-file`, `--env-unset`, `--vcpus`, `--memory-mib`, and `--disk-mib` options override the matching file values in file mode.
 - The image name, the command, the `--run` option, and the other run options conflict with file mode.
 - resources.network works in file mode.
-- resources.vcpus, resources.memory_mib, and resources.disk_mib set the VM limits.
-- resources.vcpus: 0 uses the executing host's vCPU budget, clamped to 255. An omitted value defaults to 2. A zero `--vcpus` flag is an error.
-- disk_mib is the minimum writable upper-disk size in MiB:
-  - 0 uses the rootfs base size.
-  - A nonzero value rounds up to a whole 128 MiB group.
+- resources.vcpus sets the vCPU count. An omitted value defaults to 2. A zero value uses the executing host's vCPU budget, clamped to 255. A zero `--vcpus` flag is an error.
+- resources.memory sets the guest memory and resources.disk sets the minimum writable upper disk. Each accepts a human byte size such as `4GiB` (`Ki`, `Mi`, `Gi`, or `Ti` with an optional `B`) or an integer byte count. The size must be a whole number of MiB. A string must be greater than zero. The `--memory-mib` and `--disk-mib` CLI options override these values in MiB.
+  - `memory` defaults to 2048 MiB and must be positive.
+  - `disk` defaults to 0, and `disk: 0` uses the rootfs base size.
+  - A nonzero disk value rounds up to a whole 128 MiB group.
   - The larger of the base size and that minimum wins.
   - It never changes the cached base disk — see [Base disk cache](#base-disk-cache).
   - Before volume attach and VM start, the manager checks the cache filesystem free space against the upper disk size. A job fails with `core.insufficient_disk_space` when the filesystem has too little free space. A failed free-space check logs a warning and skips the check.

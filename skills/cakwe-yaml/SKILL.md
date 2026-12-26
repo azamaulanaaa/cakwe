@@ -79,8 +79,8 @@ env:
   CI: "true"
 resources:
   vcpus: 4
-  memory_mib: 8192
-  disk_mib: 4096
+  memory: 8GiB
+  disk: 4GiB
   network: true
 data:
   - dir: .

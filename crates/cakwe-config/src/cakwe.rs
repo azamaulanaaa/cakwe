@@ -112,12 +112,22 @@ pub enum ConfigError {
     /// One list has a duplicate mount path.
     #[error("`{0}` is a duplicate mount path. Give each mount a different path.")]
     DuplicateMountPath(String),
-    /// The `memory_mib` value is zero.
-    #[error("the `memory_mib` value is zero. Set `memory_mib` to a value greater than zero.")]
+    /// The `memory` value is zero.
+    #[error("the `memory` value is zero. Set `memory` to a value greater than zero.")]
     ZeroMemoryMib,
-    /// The size text is not a valid size.
+    /// The `memory` value is not a valid size.
     #[error(
-        "`{0}` is not a valid size. Use a number with `KiB`, `MiB`, or `GiB`, or a plain byte count."
+        "`{0}` is not a valid memory size. Use a positive byte count in whole MiB such as `4294967296` or a size string such as `4GiB`."
+    )]
+    InvalidMemorySize(String),
+    /// The `disk` value is not a valid size.
+    #[error(
+        "`{0}` is not a valid disk size. Use a byte count in whole MiB such as `8589934592` or a size string such as `8GiB`."
+    )]
+    InvalidDiskSize(String),
+    /// The size text is not a valid size or is zero.
+    #[error(
+        "`{0}` is not a valid size. Use a number with `Ki`, `KiB`, `Mi`, `MiB`, `Gi`, `GiB`, `Ti`, or `TiB`, or a plain byte count."
     )]
     InvalidSize(String),
     /// The timeout text is not a valid timeout.
@@ -152,6 +162,8 @@ impl ConfigError {
             Self::InvalidMountPath(_) => "config.invalid_mount_path",
             Self::DuplicateMountPath(_) => "config.duplicate_mount_path",
             Self::ZeroMemoryMib => "config.zero_memory_mib",
+            Self::InvalidMemorySize(_) => "config.invalid_memory_size",
+            Self::InvalidDiskSize(_) => "config.invalid_disk_size",
             Self::InvalidSize(_) => "config.invalid_size",
             Self::InvalidTimeout(_) => "config.invalid_timeout",
         }
@@ -167,8 +179,20 @@ const DEFAULT_VCPUS: u8 = 2;
 /// The default memory limit, in MiB.
 ///
 /// The value matches the `cakwe-vm` default. A caller that does not set
-/// `resources.memory_mib` receives the same limit that `cakwe-vm` uses today.
+/// `resources.memory` receives the same limit that `cakwe-vm` uses today.
 const DEFAULT_MEMORY_MIB: u32 = 2048;
+
+/// The number of bytes in one kibibyte.
+const KIB: u64 = 1024;
+
+/// The number of bytes in one mebibyte.
+const MIB: u64 = 1024 * KIB;
+
+/// The number of bytes in one gibibyte.
+const GIB: u64 = 1024 * MIB;
+
+/// The number of bytes in one tebibyte.
+const TIB: u64 = 1024 * GIB;
 
 /// The maximum length of a volume name, in bytes.
 ///
@@ -324,7 +348,7 @@ struct V1Fields {
     timeout: Option<Duration>,
     /// The VM resource limits.
     #[serde(default)]
-    resources: Resources,
+    resources: RawResources,
     /// The directory snapshots to mount for the whole job.
     #[serde(default)]
     data: Vec<SnapshotMount>,
@@ -336,7 +360,14 @@ struct V1Fields {
     steps: Vec<CakweConfigStep>,
 }
 
-impl<'de> Deserialize<'de> for CakweConfig {
+/// A parsed configuration with a typed resource size error kept separate.
+///
+/// `from_yaml` uses this wrapper to return [`ConfigError`] for an invalid
+/// resource size, while the public [`Deserialize`] impl maps it to the
+/// serde error type.
+struct ParsedConfig(std::result::Result<CakweConfig, ConfigError>);
+
+impl<'de> Deserialize<'de> for ParsedConfig {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -344,7 +375,7 @@ impl<'de> Deserialize<'de> for CakweConfig {
         struct ConfigVisitor;
 
         impl<'de> Visitor<'de> for ConfigVisitor {
-            type Value = CakweConfig;
+            type Value = std::result::Result<CakweConfig, ConfigError>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a cakwe configuration with a `version` field")
@@ -407,8 +438,12 @@ impl<'de> Deserialize<'de> for CakweConfig {
                     volumes,
                     steps,
                 } = fields;
+                let resources = match resources.into_resources() {
+                    Ok(resources) => resources,
+                    Err(error) => return Ok(Err(error)),
+                };
 
-                Ok(CakweConfig::V1 {
+                Ok(Ok(CakweConfig::V1 {
                     image: image.unwrap_or_default(),
                     platform,
                     env,
@@ -419,11 +454,23 @@ impl<'de> Deserialize<'de> for CakweConfig {
                     data,
                     volumes,
                     steps,
-                })
+                }))
             }
         }
 
-        deserializer.deserialize_map(ConfigVisitor)
+        deserializer
+            .deserialize_map(ConfigVisitor)
+            .map(ParsedConfig)
+    }
+}
+
+impl<'de> Deserialize<'de> for CakweConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let ParsedConfig(result) = ParsedConfig::deserialize(deserializer)?;
+        result.map_err(D::Error::custom)
     }
 }
 
@@ -438,8 +485,9 @@ impl CakweConfig {
     /// Returns another [`crate::Error`] variant when a value in the
     /// configuration is not valid.
     pub fn from_yaml(text: &str) -> ComposedResult<Self> {
-        let config: Self =
+        let ParsedConfig(result) =
             serde_norway::from_str(text).map_err(crate::format::FormatError::from)?;
+        let config = result?;
         config.validate()?;
         Ok(config)
     }
@@ -486,8 +534,14 @@ impl CakweConfig {
 }
 
 /// The VM resource limits for a job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+///
+/// The YAML fields `memory` and `disk` accept a byte size string in the
+/// [`parse_size`] syntax or a YAML integer byte count. The byte count must
+/// be an exact multiple of 1 MiB and fit in `u32` MiB. A string must be
+/// greater than zero. Use the integer `0` for an unset disk. The Rust
+/// fields [`Resources::memory_mib`] and [`Resources::disk_mib`] store whole
+/// MiB. A string without a suffix is a byte count, not MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Resources {
     /// The number of virtual CPUs.
@@ -496,6 +550,9 @@ pub struct Resources {
     /// zero at run time. An omitted value defaults to 2.
     pub vcpus: u8,
     /// The guest memory size, in MiB.
+    ///
+    /// The YAML field `memory` sets this value. The default is 2048 MiB.
+    /// A zero value fails validation.
     pub memory_mib: u32,
     /// Set to `true` to enable guest network access.
     ///
@@ -505,11 +562,11 @@ pub struct Resources {
     pub network: bool,
     /// The minimum upper disk size, in MiB.
     ///
-    /// The upper disk is the writable root disk of the job. Zero uses
-    /// the rootfs base size (image payload plus slack). A nonzero value
-    /// rounds up to a whole 128 MiB group. The larger of the base size
-    /// and this minimum wins. The value never changes the cached
-    /// rootfs disk.
+    /// The YAML field `disk` sets this value. The upper disk is the
+    /// writable root disk of the job. The default is 0. Zero uses the
+    /// rootfs base size (image payload plus slack). A nonzero value rounds
+    /// up to a whole 128 MiB group. The larger of the base size and this
+    /// minimum wins. The value never changes the cached rootfs disk.
     pub disk_mib: u32,
 }
 
@@ -521,6 +578,120 @@ impl Default for Resources {
             network: true,
             disk_mib: 0,
         }
+    }
+}
+
+/// One parsed size field before the final MiB conversion.
+enum ParsedMib {
+    /// The value converted to whole MiB.
+    Mib(u32),
+    /// The original value text that did not convert to whole MiB.
+    Invalid(String),
+}
+
+/// The deserialized form of [`Resources`]. The YAML field names differ
+/// from the Rust field names.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawResources {
+    /// The number of virtual CPUs.
+    vcpus: u8,
+    /// The guest memory size as a byte size string or byte count.
+    #[serde(deserialize_with = "deserialize_resource_mib")]
+    memory: ParsedMib,
+    /// Enable guest network access.
+    network: bool,
+    /// The minimum upper disk size as a byte size string or byte count.
+    #[serde(deserialize_with = "deserialize_resource_mib")]
+    disk: ParsedMib,
+}
+
+impl Default for RawResources {
+    fn default() -> Self {
+        let defaults = Resources::default();
+        Self {
+            vcpus: defaults.vcpus,
+            memory: ParsedMib::Mib(defaults.memory_mib),
+            network: defaults.network,
+            disk: ParsedMib::Mib(defaults.disk_mib),
+        }
+    }
+}
+
+impl RawResources {
+    /// Convert the parsed YAML fields to [`Resources`].
+    fn into_resources(self) -> std::result::Result<Resources, ConfigError> {
+        let memory_mib = match self.memory {
+            ParsedMib::Mib(memory_mib) => memory_mib,
+            ParsedMib::Invalid(value) => return Err(ConfigError::InvalidMemorySize(value)),
+        };
+        let disk_mib = match self.disk {
+            ParsedMib::Mib(disk_mib) => disk_mib,
+            ParsedMib::Invalid(value) => return Err(ConfigError::InvalidDiskSize(value)),
+        };
+        Ok(Resources {
+            vcpus: self.vcpus,
+            memory_mib,
+            network: self.network,
+            disk_mib,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for Resources {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawResources::deserialize(deserializer)?;
+        raw.into_resources().map_err(D::Error::custom)
+    }
+}
+
+/// Read one resource size as a YAML byte count or byte size string.
+fn deserialize_resource_mib<'de, D>(deserializer: D) -> std::result::Result<ParsedMib, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_norway::Value::deserialize(deserializer)?;
+    Ok(parse_resource_mib(&value))
+}
+
+/// Parse one resource value into whole MiB or keep its invalid text.
+fn parse_resource_mib(value: &serde_norway::Value) -> ParsedMib {
+    match value {
+        serde_norway::Value::Number(number) => match number.as_u64().and_then(bytes_to_mib) {
+            Some(mib) => ParsedMib::Mib(mib),
+            None => ParsedMib::Invalid(number.to_string()),
+        },
+        serde_norway::Value::String(text) => match parse_size(text).ok().and_then(bytes_to_mib) {
+            Some(mib) => ParsedMib::Mib(mib),
+            None => ParsedMib::Invalid(text.clone()),
+        },
+        other => ParsedMib::Invalid(resource_value_text(other)),
+    }
+}
+
+/// Convert a byte count to whole MiB when the count is exact and fits `u32`.
+fn bytes_to_mib(bytes: u64) -> Option<u32> {
+    if bytes.is_multiple_of(MIB) {
+        u32::try_from(bytes / MIB).ok()
+    } else {
+        None
+    }
+}
+
+/// Return a short text for a YAML value that is not a size scalar.
+fn resource_value_text(value: &serde_norway::Value) -> String {
+    match value {
+        serde_norway::Value::String(text) => text.clone(),
+        serde_norway::Value::Number(number) => number.to_string(),
+        serde_norway::Value::Bool(flag) => flag.to_string(),
+        serde_norway::Value::Null => "null".to_owned(),
+        other => serde_norway::to_string(other)
+            .unwrap_or_else(|_| "value".to_owned())
+            .trim()
+            .to_owned(),
     }
 }
 
@@ -560,9 +731,10 @@ pub struct VolumeMount {
     pub path: String,
     /// The virtual disk size in bytes.
     ///
-    /// The value must be a multiple of 128 MiB. A missing value keeps the
-    /// size of an existing volume. A missing value uses the default size
-    /// for a new volume.
+    /// A string uses the [`parse_size`] syntax. A YAML integer is a byte
+    /// count. The value must be a multiple of 128 MiB. A missing value
+    /// keeps the size of an existing volume. A missing value uses the
+    /// default size for a new volume.
     #[serde(default, deserialize_with = "deserialize_size")]
     pub size: Option<u64>,
     /// Wipe the volume contents at mount time.
@@ -733,22 +905,33 @@ where
 
 /// Read a size text as a number of bytes.
 ///
-/// The text is a plain number for bytes, or a number with a `KiB`, `MiB`,
-/// or `GiB` suffix. The suffix match ignores case.
+/// The text is a plain byte count or a number with a size suffix. The
+/// suffixes are `Ki`, `KiB`, `Mi`, `MiB`, `Gi`, `GiB`, `Ti`, and `TiB`.
+/// Suffix matching ignores case. The value must be greater than zero.
 ///
 /// # Errors
 ///
 /// Returns [`ConfigError::InvalidSize`] when the text is not a size,
-/// or when the size is zero.
+/// when the value is zero, or when the value overflows `u64`.
 pub fn parse_size(text: &str) -> Result<u64> {
     let trimmed = text.trim();
     let lower = trimmed.to_ascii_lowercase();
     let (digits, multiplier) = if let Some(digits) = lower.strip_suffix("kib") {
-        (digits, 1024)
+        (digits, KIB)
+    } else if let Some(digits) = lower.strip_suffix("ki") {
+        (digits, KIB)
     } else if let Some(digits) = lower.strip_suffix("mib") {
-        (digits, 1024 * 1024)
+        (digits, MIB)
+    } else if let Some(digits) = lower.strip_suffix("mi") {
+        (digits, MIB)
     } else if let Some(digits) = lower.strip_suffix("gib") {
-        (digits, 1024 * 1024 * 1024)
+        (digits, GIB)
+    } else if let Some(digits) = lower.strip_suffix("gi") {
+        (digits, GIB)
+    } else if let Some(digits) = lower.strip_suffix("tib") {
+        (digits, TIB)
+    } else if let Some(digits) = lower.strip_suffix("ti") {
+        (digits, TIB)
     } else {
         (lower.as_str(), 1)
     };
@@ -1036,7 +1219,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        CakweConfig, CakweConfigStep, ConfigError, parse_size, parse_timeout, validate_mount_path,
+        CakweConfig, CakweConfigStep, ConfigError, GIB, KIB, MIB, TIB, parse_size, parse_timeout,
+        validate_mount_path,
     };
 
     fn all_config_errors() -> Vec<ConfigError> {
@@ -1076,6 +1260,8 @@ mod tests {
             ConfigError::InvalidMountPath("relative".to_owned()),
             ConfigError::DuplicateMountPath("/data".to_owned()),
             ConfigError::ZeroMemoryMib,
+            ConfigError::InvalidMemorySize("512KiB".to_owned()),
+            ConfigError::InvalidDiskSize("512KiB".to_owned()),
             ConfigError::InvalidSize("nope".to_owned()),
             ConfigError::InvalidTimeout("nope".to_owned()),
         ]
@@ -1090,7 +1276,7 @@ mod tests {
     #[test]
     fn config_codes_are_unique() {
         let errors = all_config_errors();
-        assert_eq!(errors.len(), 22);
+        assert_eq!(errors.len(), 24);
         let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
         assert_eq!(codes.len(), errors.len());
     }
@@ -1183,6 +1369,58 @@ mod tests {
             ConfigError::DuplicateStepName("test".to_owned()).to_string(),
             "step name `test` is a duplicate. Give each step a different name."
         );
+        assert_eq!(
+            ConfigError::ZeroMemoryMib.to_string(),
+            "the `memory` value is zero. Set `memory` to a value greater than zero."
+        );
+        assert_eq!(
+            ConfigError::InvalidMemorySize("512KiB".to_owned()).to_string(),
+            "`512KiB` is not a valid memory size. \
+             Use a positive byte count in whole MiB such as `4294967296` or a size string such as `4GiB`."
+        );
+        assert_eq!(
+            ConfigError::InvalidDiskSize("512KiB".to_owned()).to_string(),
+            "`512KiB` is not a valid disk size. \
+             Use a byte count in whole MiB such as `8589934592` or a size string such as `8GiB`."
+        );
+    }
+
+    #[test]
+    fn parse_size_accepts_human_suffixes() -> Result<(), Box<dyn std::error::Error>> {
+        for (text, bytes) in [
+            ("1024", 1024),
+            ("1Ki", KIB),
+            ("1KiB", KIB),
+            ("1ki", KIB),
+            ("1kiB", KIB),
+            ("512Mi", 512 * MIB),
+            ("512MiB", 512 * MIB),
+            ("4Gi", 4 * GIB),
+            ("4gi", 4 * GIB),
+            ("4gib", 4 * GIB),
+            ("4GiB", 4 * GIB),
+            ("1Ti", TIB),
+            ("1tib", TIB),
+            ("1TiB", TIB),
+        ] {
+            assert_eq!(parse_size(text)?, bytes, "the size must parse: {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_size_rejects_malformed_text() -> Result<(), Box<dyn std::error::Error>> {
+        for text in [
+            "", "0", "-1", "1.5GiB", "large", "1KB", "1g", "1m", "1b", "1GiBB",
+        ] {
+            let error = parse_size(text).err().ok_or("the invalid size must fail")?;
+            assert_eq!(error.code(), "config.invalid_size", "the size: {text}");
+            assert!(
+                matches!(error, ConfigError::InvalidSize(value) if value == text),
+                "the error keeps the input: {text}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1194,7 +1432,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "`18446744073709551615GiB` is not a valid size. \
-             Use a number with `KiB`, `MiB`, or `GiB`, or a plain byte count."
+             Use a number with `Ki`, `KiB`, `Mi`, `MiB`, `Gi`, `GiB`, `Ti`, or `TiB`, or a plain byte count."
         );
         Ok(())
     }

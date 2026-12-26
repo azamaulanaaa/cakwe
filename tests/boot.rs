@@ -259,7 +259,7 @@ fn upper_size_gives_capacity_without_a_rootfs_rebuild() -> TestResult<()> {
         r#"version: "1"
 image: alpine:3.22
 resources:
-  disk_mib: 4096
+  disk: 4GiB
 steps:
   - name: big-write
     run: |
@@ -277,7 +277,7 @@ steps:
         r#"version: "1"
 image: alpine:3.22
 resources:
-  disk_mib: 8192
+  disk: 8GiB
 steps:
   - name: small
     run: echo SECOND_OK
