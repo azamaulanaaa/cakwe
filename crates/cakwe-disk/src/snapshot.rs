@@ -50,11 +50,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
-use cakwe_store::Digest;
 use tar::{Builder, EntryType, Header};
 
 use crate::ext4::{Ext4Disk, Ext4Error};
-use crate::oci::{TarMeasure, measure_file};
+use crate::oci::{TarMeasure, measure_and_digest_file};
 use crate::size::{GROUP_ALIGN, plan_size};
 
 /// A result with [`SnapshotError`] as the error type.
@@ -272,9 +271,11 @@ pub fn spool_dir_with_progress(
 /// Build one snapshot qcow2 file at `qcow_path` from the tar file at
 /// `tar_path`.
 ///
-/// The function reuses the ext4 and qcow2 machinery. The function writes
-/// the qcow2 file directly to `qcow_path`. The function stores no bytes
-/// in the object store. The parent directory of `qcow_path` must exist.
+/// The function measures and hashes the tar file in one pass before it adds
+/// the tar entries to the new filesystem. The function reuses the ext4 and
+/// qcow2 machinery. The function writes the qcow2 file directly to
+/// `qcow_path`. The function stores no bytes in the object store. The parent
+/// directory of `qcow_path` must exist.
 /// `guest_path` names the snapshot in an overflow error. The caller
 /// passes the guest mount path of the snapshot. `guest_path` must
 /// not be empty. The tar file must list each directory as an entry.
@@ -311,11 +312,10 @@ pub fn build_snapshot_qcow2(
     guest_path: &str,
     progress: &Progress,
 ) -> Result<u64> {
-    let measured = measure_file(tar_path)?;
+    let (measured, digest) = measure_and_digest_file(tar_path)?;
     let size = plan_snapshot_size(&measured);
 
-    let tar_file = File::open(tar_path)?;
-    let mut seed = Digest::hash_reader(tar_file)?.hex().as_bytes().to_vec();
+    let mut seed = digest.hex().as_bytes().to_vec();
     seed.push(0);
     seed.extend_from_slice(qcow_path.to_string_lossy().as_bytes());
 

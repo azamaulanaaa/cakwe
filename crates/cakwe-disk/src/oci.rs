@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
+use sha2::Digest as _;
 use tar::Archive;
 
 use crate::ext4::Ext4Disk;
@@ -535,6 +536,38 @@ pub(crate) struct TarMeasure {
     pub(crate) directory_bytes: u64,
 }
 
+/// A reader that hashes every byte it returns.
+struct HashingReader<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+}
+
+impl<R> HashingReader<R> {
+    /// Create a reader that wraps `inner`.
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+        }
+    }
+
+    /// Return the digest of every byte that the wrapper returned.
+    fn finish(self) -> Digest {
+        let Self { hasher, .. } = self;
+        Digest::from_sha256(&hasher.finalize().into())
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        if read > 0 {
+            self.hasher.update(&buffer[..read]);
+        }
+        Ok(read)
+    }
+}
+
 /// Return the measured footprint of the tar file at `path`.
 ///
 /// The function counts the footprint of each entry. The function also
@@ -552,7 +585,38 @@ pub(crate) struct TarMeasure {
 /// Returns [`OciError::Zstd`] when a zstd stream is not valid.
 pub(crate) fn measure_file(path: &Path) -> Result<TarMeasure> {
     let file = File::open(path)?;
-    let mut archive = Archive::new(decompressed(file)?);
+    measure_reader(file)
+}
+
+/// Measure the tar file at `path` and hash its bytes in one pass.
+///
+/// The function returns the same measurement as [`measure_file`] and the
+/// digest of every byte of the file.
+///
+/// # Errors
+///
+/// Returns [`OciError::Io`] when a file operation fails.
+/// Returns [`OciError::Zstd`] when a zstd stream is not valid.
+pub(crate) fn measure_and_digest_file(path: &Path) -> Result<(TarMeasure, Digest)> {
+    let file = File::open(path)?;
+    measure_and_digest_reader(file)
+}
+
+/// Measure one tar reader and hash every byte in one pass.
+///
+/// The function returns the same measurement as [`measure_reader`] and the
+/// digest of every byte that the reader returns. It reads any bytes after
+/// the tar end marker before it returns.
+fn measure_and_digest_reader(reader: impl Read) -> Result<(TarMeasure, Digest)> {
+    let mut hashing = HashingReader::new(reader);
+    let measure = measure_reader(&mut hashing)?;
+    std::io::copy(&mut hashing, &mut std::io::sink())?;
+    Ok((measure, hashing.finish()))
+}
+
+/// Return the measured footprint of one tar reader.
+fn measure_reader(reader: impl Read) -> Result<TarMeasure> {
+    let mut archive = Archive::new(decompressed(reader)?);
     let mut measure = TarMeasure::default();
     let mut entry_bytes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut directory_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -620,12 +684,16 @@ const _: () = {
 };
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Read, Write};
     use std::path::{Path, PathBuf};
 
     use tar::Archive;
 
     use super::{LayerFile, file_layer, files_layer};
-    use super::{OciError, Result};
+    use super::{
+        OciError, Result, measure_and_digest_file, measure_and_digest_reader, measure_file,
+        measure_reader,
+    };
     use cakwe_store::Digest;
 
     #[test]
@@ -763,6 +831,259 @@ mod tests {
             5 * 4096,
             "1000 short names need four blocks in wide and one in the root"
         );
+        Ok(())
+    }
+
+    fn error_signature(error: &OciError) -> (String, String, Option<std::io::ErrorKind>) {
+        let kind = match error {
+            OciError::Io(source) => Some(source.kind()),
+            _ => None,
+        };
+        (error.code().to_owned(), error.to_string(), kind)
+    }
+
+    fn assert_file_matches_separate_passes(path: &Path) -> Result<()> {
+        let separate_measure = measure_file(path);
+        let separate_digest = Digest::hash_reader(std::fs::File::open(path)?)?;
+        let combined = measure_and_digest_file(path);
+        match (separate_measure, combined) {
+            (Ok(expected), Ok((measure, digest))) => {
+                assert_eq!(
+                    measure,
+                    expected,
+                    "the combined measure must match for {}",
+                    path.display()
+                );
+                assert_eq!(
+                    digest,
+                    separate_digest,
+                    "the combined digest must match for {}",
+                    path.display()
+                );
+            }
+            (Err(expected), Err(actual)) => {
+                assert_eq!(
+                    error_signature(&actual),
+                    error_signature(&expected),
+                    "the combined error must match the separate error for {}",
+                    path.display()
+                );
+            }
+            (expected, actual) => {
+                return Err(OciError::Io(std::io::Error::other(format!(
+                    "the separate and combined results must agree for {}: separate={expected:?} combined={actual:?}",
+                    path.display()
+                ))));
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_bytes_match_separate_passes(
+        directory: &Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let path = directory.join(name);
+        std::fs::write(&path, bytes)?;
+        assert_file_matches_separate_passes(&path)
+    }
+
+    #[test]
+    fn measure_and_digest_matches_separate_passes() -> Result<()> {
+        use tar::EntryType;
+
+        let directory = tempfile::tempdir()?;
+        let path = tar_with_entries(
+            directory.path(),
+            &[
+                ("a.txt", EntryType::Regular, b"hello"),
+                ("sub", EntryType::Directory, b""),
+                ("sub/b.txt", EntryType::Regular, b"world"),
+            ],
+        )?;
+        let measure = measure_file(&path)?;
+        let expected = Digest::hash_reader(std::fs::File::open(&path)?)?;
+
+        let (combined, digest) = measure_and_digest_file(&path)?;
+
+        assert_eq!(combined, measure, "the combined pass keeps the measurement");
+        assert_eq!(digest, expected, "the combined pass hashes the file bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn measure_and_digest_matches_separate_passes_for_trailing_and_short_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (_, tar_bytes) = file_layer("/a.txt", 0o644, b"hello world")?;
+        let mut trailing = tar_bytes.clone();
+        trailing.extend_from_slice(b"trailing bytes after the tar end marker");
+        let fixtures: [(&str, Vec<u8>); 6] = [
+            ("trailing.tar", trailing),
+            ("empty.tar", Vec::new()),
+            ("one-byte.tar", vec![b'a']),
+            ("short-header.tar", vec![0_u8; 100]),
+            (
+                "short.tar",
+                tar_bytes[..tar_bytes.len().saturating_div(2)].to_vec(),
+            ),
+            (
+                "header-only.tar",
+                tar_bytes[..512.min(tar_bytes.len())].to_vec(),
+            ),
+        ];
+
+        for (name, bytes) in fixtures {
+            assert_bytes_match_separate_passes(directory.path(), name, &bytes)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn measure_and_digest_matches_separate_passes_for_compressed_tar() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (_, tar_bytes) = file_layer("/a.txt", 0o644, b"compressed hello")?;
+
+        let mut zstd = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+        zstd.write_all(&tar_bytes)?;
+        let compressed = zstd.finish()?;
+        assert_bytes_match_separate_passes(directory.path(), "layer.tar.zst", &compressed)?;
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&tar_bytes)?;
+        let compressed = gzip.finish()?;
+        assert_bytes_match_separate_passes(directory.path(), "layer.tar.gz", &compressed)?;
+        Ok(())
+    }
+
+    /// A reader that returns `data` up to `fail_at` bytes and then fails.
+    struct FailingReader {
+        data: Vec<u8>,
+        offset: usize,
+        fail_at: usize,
+        kind: std::io::ErrorKind,
+    }
+
+    impl FailingReader {
+        /// Create a reader that fails after `fail_at` bytes.
+        fn new(data: Vec<u8>, fail_at: usize, kind: std::io::ErrorKind) -> Self {
+            Self {
+                data,
+                offset: 0,
+                fail_at,
+                kind,
+            }
+        }
+
+        /// Return the injected read error.
+        fn error(&self) -> std::io::Error {
+            std::io::Error::new(
+                self.kind,
+                format!("injected read failure at {}", self.fail_at),
+            )
+        }
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.offset >= self.fail_at {
+                return Err(self.error());
+            }
+            let limit = self.fail_at.min(self.data.len());
+            let take = (limit - self.offset).min(buffer.len());
+            if take == 0 {
+                return Err(self.error());
+            }
+            buffer[..take].copy_from_slice(&self.data[self.offset..self.offset + take]);
+            self.offset += take;
+            Ok(take)
+        }
+    }
+
+    /// Return the kind and message of one I/O error.
+    fn io_signature(error: &std::io::Error) -> (std::io::ErrorKind, String) {
+        (error.kind(), error.to_string())
+    }
+
+    #[test]
+    fn measure_and_digest_matches_separate_errors_for_injected_read_failures() -> Result<()> {
+        let (_, tar_bytes) = file_layer("/a.txt", 0o644, b"error fixture")?;
+
+        let fail_at = 128.min(tar_bytes.len());
+        let separate = measure_reader(FailingReader::new(
+            tar_bytes.clone(),
+            fail_at,
+            std::io::ErrorKind::PermissionDenied,
+        ));
+        let combined = measure_and_digest_reader(FailingReader::new(
+            tar_bytes.clone(),
+            fail_at,
+            std::io::ErrorKind::PermissionDenied,
+        ));
+        match (separate, combined) {
+            (Err(expected), Err(actual)) => assert_eq!(
+                error_signature(&actual),
+                error_signature(&expected),
+                "the measure read error must match"
+            ),
+            (expected, actual) => {
+                return Err(OciError::Io(std::io::Error::other(format!(
+                    "both passes must fail during measure: separate={expected:?} combined={actual:?}"
+                ))));
+            }
+        }
+
+        let mut with_trailing = tar_bytes.clone();
+        with_trailing.extend(std::iter::repeat_n(0xa5_u8, 256 * 1024));
+        let fail_at = tar_bytes.len() + 64 * 1024;
+        let expected_measure = measure_reader(Cursor::new(with_trailing.clone()))?;
+        let separate_measure = match measure_reader(FailingReader::new(
+            with_trailing.clone(),
+            fail_at,
+            std::io::ErrorKind::BrokenPipe,
+        )) {
+            Ok(measure) => measure,
+            Err(error) => {
+                return Err(OciError::Io(std::io::Error::other(format!(
+                    "the separate measure must finish before the trailing read error: {error}"
+                ))));
+            }
+        };
+        assert_eq!(
+            separate_measure, expected_measure,
+            "the separate measure must ignore the trailing read error"
+        );
+
+        let separate_digest_error = match Digest::hash_reader(FailingReader::new(
+            with_trailing.clone(),
+            fail_at,
+            std::io::ErrorKind::BrokenPipe,
+        )) {
+            Err(cakwe_store::DigestError::Io(error)) => error,
+            other => {
+                return Err(OciError::Io(std::io::Error::other(format!(
+                    "the separate digest must fail with an I/O error: {other:?}"
+                ))));
+            }
+        };
+        let combined_error = match measure_and_digest_reader(FailingReader::new(
+            with_trailing,
+            fail_at,
+            std::io::ErrorKind::BrokenPipe,
+        )) {
+            Err(OciError::Io(error)) => error,
+            other => {
+                return Err(OciError::Io(std::io::Error::other(format!(
+                    "the combined pass must fail with an I/O error: {other:?}"
+                ))));
+            }
+        };
+        assert_eq!(
+            io_signature(&combined_error),
+            io_signature(&separate_digest_error),
+            "the trailing read error must match the separate digest error"
+        );
+        assert_eq!(combined_error.kind(), std::io::ErrorKind::BrokenPipe);
         Ok(())
     }
 
