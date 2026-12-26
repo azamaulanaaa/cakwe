@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use imago::file::File as ImagoFile;
 use imago::qcow2::Qcow2;
-use imago::raw::Raw;
 use imago::{
     DenyImplicitOpenGate, FormatAccess, FormatCreateBuilder, FormatDriverBuilder, Mapping,
     StorageExt,
@@ -157,10 +156,130 @@ pub fn check_volume_image(path: &Path) -> Result<u64> {
     Ok(size)
 }
 
+/// One data range in a raw source file.
+#[derive(Debug)]
+enum DataRange {
+    /// A range of allocated data in the source file.
+    Range {
+        /// The first byte of the range.
+        start: u64,
+        /// The first byte after the range.
+        end: u64,
+    },
+    /// The source has no more data at or after the offset.
+    Empty,
+}
+
+/// Return the next range of allocated data at or after `offset`.
+///
+/// A filesystem without sparse extent support reads the remaining range. A
+/// file with no further data returns [`DataRange::Empty`].
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+fn next_data_range(file: &File, offset: u64, size: u64) -> std::io::Result<DataRange> {
+    use rustix::fs::{SeekFrom, seek};
+
+    if offset >= size {
+        return Ok(DataRange::Empty);
+    }
+    let start = match seek(file, SeekFrom::Data(offset)) {
+        Ok(start) => start,
+        Err(error) if error == rustix::io::Errno::NXIO => return Ok(DataRange::Empty),
+        Err(error) if is_unsupported_seek(error) => {
+            return Ok(DataRange::Range {
+                start: offset,
+                end: size,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if start >= size {
+        return Ok(DataRange::Empty);
+    }
+    let end = match seek(file, SeekFrom::Hole(start)) {
+        Ok(end) => end.min(size),
+        Err(error) if error == rustix::io::Errno::NXIO || is_unsupported_seek(error) => size,
+        Err(error) => return Err(error.into()),
+    };
+    if end <= start {
+        return Ok(DataRange::Range { start, end: size });
+    }
+    Ok(DataRange::Range { start, end })
+}
+
+/// Return `true` when the filesystem rejects sparse extent seeks.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+fn is_unsupported_seek(error: rustix::io::Errno) -> bool {
+    error == rustix::io::Errno::INVAL
+        || error == rustix::io::Errno::OPNOTSUPP
+        || error == rustix::io::Errno::NOTSUP
+}
+
+/// Return the whole remaining range on a host without sparse extent seeks.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "illumos",
+    target_os = "solaris"
+)))]
+fn next_data_range(_file: &File, offset: u64, size: u64) -> std::io::Result<DataRange> {
+    if offset >= size {
+        Ok(DataRange::Empty)
+    } else {
+        Ok(DataRange::Range {
+            start: offset,
+            end: size,
+        })
+    }
+}
+
+/// Report one convert progress value when it advances.
+fn report_convert_progress(
+    progress: &Progress,
+    last_reported: &mut u64,
+    done_bytes: u64,
+    total_bytes: u64,
+) {
+    let done_bytes = done_bytes.min(total_bytes);
+    if done_bytes <= *last_reported {
+        return;
+    }
+    *last_reported = done_bytes;
+    progress.report(&ProgressEvent::DiskConvertProgress {
+        done_bytes,
+        total_bytes,
+    });
+}
+
 /// Convert a raw image to a standalone qcow2 image.
 ///
 /// The function copies only non-zero chunks, so a sparse raw image stays
-/// sparse. The qcow2 image has no backing file.
+/// sparse. On Unix filesystems that support sparse extents, the function
+/// skips holes without reading them. The qcow2 image has no backing file.
 /// # Errors
 ///
 /// Returns [`Qcow2Error::Io`] when a file operation fails.
@@ -171,7 +290,9 @@ pub fn convert(source: &Path, target: &Path) -> Result<QcowImage> {
 /// Convert a raw image to a standalone qcow2 image. Report each chunk.
 ///
 /// The function copies only non-zero chunks, so a sparse raw image stays
-/// sparse. The qcow2 image has no backing file.
+/// sparse. On Unix filesystems that support sparse extents, the function
+/// skips holes without reading them. Progress advances monotonically and
+/// ends at the raw image size. The qcow2 image has no backing file.
 /// # Errors
 ///
 /// Returns [`Qcow2Error::Io`] when a file operation fails.
@@ -182,10 +303,7 @@ pub fn convert_with_progress(
 ) -> Result<QcowImage> {
     let size = std::fs::metadata(source)?.len();
 
-    let source_file = OpenOptions::new().read(true).open(source)?;
-    let source_storage = ImagoFile::try_from(source_file)?;
-    let source = Raw::<ImagoFile>::builder(source_storage).open(DenyImplicitOpenGate::default())?;
-    let source = FormatAccess::new(source);
+    let mut source_file = OpenOptions::new().read(true).open(source)?;
 
     let parent = crate::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
@@ -203,18 +321,29 @@ pub fn convert_with_progress(
 
     let mut buffer = vec![0_u8; CHUNK];
     let mut offset = 0_u64;
+    let mut last_reported = 0_u64;
 
     while offset < size {
-        let length = ((size - offset).min(CHUNK as u64)) as usize;
-        source.read(&mut buffer[..length], offset)?;
-        if buffer[..length].iter().any(|byte| *byte != 0) {
-            target_driver.write(&buffer[..length], offset)?;
+        let DataRange::Range { start, end } = next_data_range(&source_file, offset, size)? else {
+            break;
+        };
+        if start > offset {
+            report_convert_progress(progress, &mut last_reported, start, size);
         }
-        offset += length as u64;
-        progress.report(&ProgressEvent::DiskConvertProgress {
-            done_bytes: offset,
-            total_bytes: size,
-        });
+        source_file.seek(SeekFrom::Start(start))?;
+        offset = start;
+        while offset < end {
+            let length = ((end - offset).min(CHUNK as u64)) as usize;
+            source_file.read_exact(&mut buffer[..length])?;
+            if buffer[..length].iter().any(|byte| *byte != 0) {
+                target_driver.write(&buffer[..length], offset)?;
+            }
+            offset += length as u64;
+            report_convert_progress(progress, &mut last_reported, offset, size);
+        }
+    }
+    if size > 0 {
+        report_convert_progress(progress, &mut last_reported, size, size);
     }
 
     drop(target_driver);
@@ -824,10 +953,12 @@ fn compact_open_source(
 
 /// Convert a qcow2 image to a raw image. Report each chunk.
 ///
-/// The function writes only non-zero chunks. Unwritten areas stay as holes
-/// in the raw file. The raw image has the virtual size of the qcow2 image.
-/// The export path uses the raw image as a scratch file. It is not a
-/// public conversion result.
+/// The function walks the qcow2 mappings. It skips zero mappings and
+/// unallocated ranges without a read. It copies only non-zero chunks, so
+/// unwritten areas stay as holes in the raw file. Progress advances
+/// monotonically and ends at the virtual size. The raw image has the virtual
+/// size of the qcow2 image. The export path uses the raw image as a scratch
+/// file. It is not a public conversion result.
 /// # Errors
 ///
 /// Returns [`Qcow2Error::Io`] when a file operation fails.
@@ -854,18 +985,55 @@ pub(crate) fn convert_to_raw_with_progress(
 
     let mut buffer = vec![0_u8; CHUNK];
     let mut offset = 0_u64;
+    let mut last_reported = 0_u64;
     while offset < size {
-        let length = ((size - offset).min(CHUNK as u64)) as usize;
-        source.read(&mut buffer[..length], offset)?;
-        if buffer[..length].iter().any(|byte| *byte != 0) {
-            target_file.seek(SeekFrom::Start(offset))?;
-            target_file.write_all(&buffer[..length])?;
+        let (mapping, mapping_length) = source.get_mapping(offset, size - offset)?;
+        let mapping_length = mapping_length.min(size - offset);
+        if matches!(&mapping, Mapping::Eof { .. }) {
+            break;
         }
-        offset += length as u64;
-        progress.report(&ProgressEvent::DiskConvertProgress {
-            done_bytes: offset,
-            total_bytes: size,
-        });
+        if mapping_length == 0 {
+            return Err(Qcow2Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the qcow2 mapping has zero length before the end of the image",
+            )));
+        }
+        if matches!(&mapping, Mapping::Zero { .. }) {
+            offset += mapping_length;
+            report_convert_progress(progress, &mut last_reported, offset, size);
+            continue;
+        }
+
+        let mut done = 0_u64;
+        while done < mapping_length {
+            let length = (mapping_length - done).min(CHUNK as u64) as usize;
+            let chunk_offset = offset + done;
+            match &mapping {
+                Mapping::Raw {
+                    storage,
+                    offset: raw_offset,
+                    ..
+                } => {
+                    let storage = *storage;
+                    storage.read(&mut buffer[..length], *raw_offset + done)?;
+                }
+                // Special mappings, such as compressed clusters, and future
+                // mapping kinds read through the format layer. Imago 0.2.6
+                // cannot write compressed clusters, so tests do not cover
+                // this branch.
+                _ => source.read(&mut buffer[..length], chunk_offset)?,
+            }
+            if buffer[..length].iter().any(|byte| *byte != 0) {
+                target_file.seek(SeekFrom::Start(chunk_offset))?;
+                target_file.write_all(&buffer[..length])?;
+            }
+            done += length as u64;
+            report_convert_progress(progress, &mut last_reported, offset + done, size);
+        }
+        offset += mapping_length;
+    }
+    if size > 0 {
+        report_convert_progress(progress, &mut last_reported, size, size);
     }
 
     Ok(())
@@ -926,7 +1094,7 @@ mod error_tests {
 #[cfg(test)]
 mod compact_tests {
     use std::fs::OpenOptions;
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read as _, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -940,7 +1108,8 @@ mod compact_tests {
 
     use super::{
         CompactError, CompactOutcome, CompactPreflight, check_compact_preflight,
-        compact_with_cancel, convert, is_standalone_header,
+        compact_with_cancel, convert, convert_to_raw_with_progress, convert_with_progress,
+        is_standalone_header,
     };
     use crate::size::MIN_IMAGE_SIZE;
 
@@ -1851,6 +2020,160 @@ mod compact_tests {
             "a missing target parent must return a target error: {error:?}"
         );
         assert!(!target.exists(), "a target error must leave no target");
+        Ok(())
+    }
+
+    #[test]
+    fn convert_skips_raw_holes_and_keeps_data() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let raw = directory.path().join("sparse.ext4");
+        let size = 8 * MIB;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&raw)?;
+        file.set_len(size)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&chunk_pattern(0))?;
+        file.seek(SeekFrom::Start(6 * MIB))?;
+        file.write_all(&chunk_pattern(7))?;
+        file.flush()?;
+        drop(file);
+        let qcow2 = directory.path().join("sparse.qcow2");
+        let (progress, seen) = collect_progress();
+
+        let image = convert_with_progress(&raw, &qcow2, &progress)?;
+
+        assert_eq!(image.size(), size, "the image keeps the raw virtual size");
+        assert_eq!(read_qcow2(&qcow2, 0, MIB as usize)?, chunk_pattern(0));
+        assert_eq!(read_qcow2(&qcow2, 6 * MIB, MIB as usize)?, chunk_pattern(7));
+        let hole = read_qcow2(&qcow2, 3 * MIB, 4096)?;
+        assert!(
+            hole.iter().all(|byte| *byte == 0),
+            "the raw hole must read as zero from the qcow2 image"
+        );
+        assert!(
+            !is_raw_mapping(&qcow2, 3 * MIB, MIB)?,
+            "the raw hole must stay unallocated in the qcow2 image"
+        );
+        let events = recorded_events(&seen)?;
+        let progress_events: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::DiskConvertProgress {
+                    done_bytes,
+                    total_bytes,
+                } => Some((*done_bytes, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !progress_events.is_empty(),
+            "the conversion must report progress"
+        );
+        assert_eq!(
+            progress_events.last(),
+            Some(&(size, size)),
+            "the final progress must cover the raw size: {progress_events:?}"
+        );
+        assert!(
+            progress_events.windows(2).all(|pair| pair[1].0 > pair[0].0),
+            "progress must grow monotonically: {progress_events:?}"
+        );
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "illumos",
+            target_os = "solaris"
+        ))]
+        assert!(
+            progress_events
+                .windows(2)
+                .any(|pair| pair[1].0 - pair[0].0 > MIB),
+            "the conversion must skip the raw hole without per-chunk events: {progress_events:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn convert_to_raw_skips_zero_mappings_and_keeps_data() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (raw, source) = create_source(directory.path())?;
+        let size = std::fs::metadata(&raw)?.len();
+        let target = directory.path().join("restored.ext4");
+        let (progress, seen) = collect_progress();
+
+        convert_to_raw_with_progress(&source, &target, &progress)?;
+
+        assert_eq!(
+            std::fs::metadata(&target)?.len(),
+            size,
+            "the raw output keeps the virtual size"
+        );
+        let mut file = OpenOptions::new().read(true).open(&target)?;
+        for chunk in 0..DATA_CHUNKS {
+            let mut data = vec![0_u8; MIB as usize];
+            file.seek(SeekFrom::Start(chunk * MIB))?;
+            file.read_exact(&mut data)?;
+            if (DISCARD_START_CHUNK..DISCARD_END_CHUNK).contains(&chunk) {
+                assert!(
+                    data.iter().all(|byte| *byte == 0),
+                    "the discarded chunk {chunk} must read as zero"
+                );
+            } else {
+                assert_eq!(
+                    data,
+                    chunk_pattern(chunk),
+                    "the data chunk {chunk} must be restored"
+                );
+            }
+        }
+        let events = recorded_events(&seen)?;
+        let progress_events: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::DiskConvertProgress {
+                    done_bytes,
+                    total_bytes,
+                } => Some((*done_bytes, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !progress_events.is_empty(),
+            "the conversion must report progress"
+        );
+        assert_eq!(
+            progress_events.last(),
+            Some(&(size, size)),
+            "the final progress must cover the virtual size: {progress_events:?}"
+        );
+        assert!(
+            progress_events.windows(2).all(|pair| pair[1].0 > pair[0].0),
+            "progress must grow monotonically: {progress_events:?}"
+        );
+        assert!(
+            progress_events
+                .windows(2)
+                .any(|pair| pair[1].0 - pair[0].0 > MIB),
+            "the conversion must skip zero mappings without per-chunk events: {progress_events:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let blocks = std::fs::metadata(&target)?.blocks();
+            assert!(
+                blocks.saturating_mul(512) < size,
+                "the raw output must stay sparse: {blocks} blocks for {size} bytes"
+            );
+        }
         Ok(())
     }
 }
