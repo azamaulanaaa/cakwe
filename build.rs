@@ -1094,6 +1094,14 @@ fn build_agent_from_source(guest_target: &str, out_dir: &Path) -> Result<Vec<u8>
         .env(&ar_env, &ar)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env("RUSTFLAGS", rustflags)
+        // A small static guest agent is injected into every base image.
+        // Thin LTO and one codegen unit shrink the binary with a bounded
+        // build cost. Stripping symbols and optimizing for size keep the
+        // payload small for musl and GNU static cross builds alike.
+        .env("CARGO_PROFILE_RELEASE_LTO", "thin")
+        .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+        .env("CARGO_PROFILE_RELEASE_STRIP", "symbols")
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
         .status()
         .map_err(|source| BuildError::RunAgentBuild { source })?;
 

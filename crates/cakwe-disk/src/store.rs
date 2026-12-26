@@ -133,6 +133,29 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 /// for disk saves.
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
+/// The input size from which zstd compression uses worker threads.
+///
+/// Small archives stay single threaded, so they avoid worker setup cost.
+const ZSTD_MULTITHREAD_MIN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The maximum zstd worker count for one archive.
+const ZSTD_MAX_WORKERS: u32 = 4;
+
+/// Return the zstd worker count for one input size.
+///
+/// An input below [`ZSTD_MULTITHREAD_MIN_BYTES`] uses one worker. A
+/// larger input uses up to [`ZSTD_MAX_WORKERS`] workers, bounded by
+/// the available parallelism.
+fn compression_workers(source_bytes: u64) -> u32 {
+    if source_bytes < ZSTD_MULTITHREAD_MIN_BYTES {
+        return 1;
+    }
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    u32::try_from(available.min(ZSTD_MAX_WORKERS as usize))
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// The first four bytes of a zstd frame.
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
@@ -283,9 +306,11 @@ pub(crate) fn compress(
     report: &mut impl FnMut(u64),
     cancelled: Option<&AtomicBool>,
 ) -> Result<(u64, Digest)> {
-    let input = BufReader::new(File::open(source)?);
+    let file = File::open(source)?;
+    let source_bytes = file.metadata()?.len();
+    let input = BufReader::new(file);
     let mut output = File::create(target)?;
-    compress_reader_into(input, &mut output, report, cancelled)
+    compress_reader_into(input, source_bytes, &mut output, report, cancelled)
 }
 
 /// Compress `source` into `writer` with streaming zstd level 3.
@@ -305,19 +330,28 @@ pub(crate) fn compress_into<W: Write>(
     report: &mut impl FnMut(u64),
     cancelled: Option<&AtomicBool>,
 ) -> Result<(u64, Digest)> {
-    let input = BufReader::new(File::open(source)?);
-    compress_reader_into(input, writer, report, cancelled)
+    let file = File::open(source)?;
+    let source_bytes = file.metadata()?.len();
+    let input = BufReader::new(file);
+    compress_reader_into(input, source_bytes, writer, report, cancelled)
 }
 
 /// Compress `input` into `writer` and return the compressed count and raw digest.
 fn compress_reader_into<W: Write>(
     mut input: impl Read,
+    source_bytes: u64,
     writer: &mut W,
     report: &mut impl FnMut(u64),
     cancelled: Option<&AtomicBool>,
 ) -> Result<(u64, Digest)> {
     let mut output = CountingWriter::new(writer);
     let mut encoder = ZstdEncoder::new(&mut output, ZSTD_COMPRESSION_LEVEL)?;
+    let workers = compression_workers(source_bytes);
+    if workers > 1 {
+        encoder
+            .multithread(workers)
+            .map_err(|error| stream_error(error, cancelled))?;
+    }
     let mut hasher = sha2::Sha256::new();
 
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
@@ -1164,6 +1198,64 @@ mod tests {
             stored,
             std::fs::metadata(&archive)?.len(),
             "the stored count covers the compressed bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compression_workers_stay_single_below_the_threshold_and_are_bounded() {
+        assert_eq!(
+            super::compression_workers(0),
+            1,
+            "an empty input stays single threaded"
+        );
+        assert_eq!(
+            super::compression_workers(super::ZSTD_MULTITHREAD_MIN_BYTES - 1),
+            1,
+            "a small archive stays single threaded"
+        );
+        let workers = super::compression_workers(super::ZSTD_MULTITHREAD_MIN_BYTES);
+        assert!(
+            (1..=super::ZSTD_MAX_WORKERS).contains(&workers),
+            "the worker count must stay bounded: {workers}"
+        );
+        assert_eq!(
+            super::compression_workers(u64::MAX),
+            workers,
+            "a huge input must not exceed the worker cap"
+        );
+    }
+
+    #[test]
+    fn large_compress_round_trips_through_the_worker_path()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("large.bin");
+        let size = super::ZSTD_MULTITHREAD_MIN_BYTES + 1024 * 1024;
+        let pattern = test_bytes(1024 * 1024);
+        let mut content = Vec::with_capacity(usize::try_from(size)?);
+        while content.len() < usize::try_from(size)? {
+            content.extend_from_slice(&pattern);
+        }
+        content.truncate(usize::try_from(size)?);
+        std::fs::write(&source, &content)?;
+        let archive = directory.path().join("large.zst");
+        let target = directory.path().join("large.out");
+
+        let (stored, digest) = super::compress(&source, &archive, &mut |_done| {}, None)?;
+        let decoded = decompress(&archive, &target)?;
+
+        assert_eq!(
+            digest,
+            cakwe_store::Digest::hash_bytes(&content),
+            "the raw digest must cover the large input"
+        );
+        assert!(stored > 0, "the large archive must hold bytes");
+        assert_eq!(decoded, size, "the large archive must decode to its size");
+        assert_eq!(
+            std::fs::read(&target)?.len(),
+            content.len(),
+            "the decoded bytes must keep their length"
         );
         Ok(())
     }
