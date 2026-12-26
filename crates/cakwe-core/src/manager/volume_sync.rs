@@ -26,8 +26,8 @@ use cakwe_disk::{DiskCache, DiskError};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::INTERRUPT_CONFIRM_WINDOW;
 use super::volume::{VolumeLock, marker_path, remove_if_exists, write_dirty_marker};
+use super::{INTERRUPT_CONFIRM_WINDOW, InterruptAction, InterruptSignal, InterruptStage};
 use crate::resource::VolumeName;
 
 /// The wait step between two checks for a taken sync handle.
@@ -352,14 +352,31 @@ impl VolumeRegistry {
     /// Wait for the running syncs with interrupt control.
     ///
     /// The wait has no deadline. The saves run to their end. The
-    /// first interrupt only warns. A second interrupt within the
-    /// confirmation window cancels each save that still runs. A closed
-    /// interrupt channel counts as no further interrupt.
+    /// first interrupt warns. A second interrupt within the
+    /// confirmation window cancels each save that still runs. An
+    /// interrupt at or after the window warns again and starts a new
+    /// window. A terminate signal cancels each save at once with no
+    /// warning. A closed interrupt channel counts as no further
+    /// signal.
     pub(crate) async fn join_syncs_with_interrupts(
+        &self,
+        interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<InterruptSignal>,
+    ) -> Vec<(VolumeName, SyncOutcome)> {
+        self.join_syncs_inner(None, Some(InterruptReceiver::Signals(interrupts)))
+            .await
+    }
+
+    /// Wait for the running syncs with legacy unit interrupt control.
+    ///
+    /// Each unit value counts as [`InterruptSignal::Interrupt`]. See
+    /// [`VolumeRegistry::join_syncs_with_interrupts`] for the wait
+    /// contract.
+    pub(crate) async fn join_syncs_with_unit_interrupts(
         &self,
         interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
     ) -> Vec<(VolumeName, SyncOutcome)> {
-        self.join_syncs_inner(None, Some(interrupts)).await
+        self.join_syncs_inner(None, Some(InterruptReceiver::Units(interrupts)))
+            .await
     }
 
     /// Wait for the running syncs and return the outcomes.
@@ -369,7 +386,7 @@ impl VolumeRegistry {
     async fn join_syncs_inner(
         &self,
         deadline: Option<tokio::time::Instant>,
-        mut interrupts: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
+        mut interrupts: Option<InterruptReceiver<'_>>,
     ) -> Vec<(VolumeName, SyncOutcome)> {
         let mut outcomes = Vec::new();
         let recorded: Vec<VolumeName> = {
@@ -400,7 +417,7 @@ impl VolumeRegistry {
             }
         }
         let mut unfinished: Vec<(VolumeName, Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
-        let mut warned_at: Option<std::time::Instant> = None;
+        let mut stage = InterruptStage::new();
         let mut grace_active = deadline.is_some();
         let mut force_cancel = false;
         for (name, cancelled, mut task) in tasks {
@@ -409,37 +426,27 @@ impl VolumeRegistry {
                 continue;
             }
             let joined: Option<Result<(), tokio::task::JoinError>> = loop {
-                if grace_active && let Some(deadline) = deadline {
+                let received = if grace_active && let Some(deadline) = deadline {
                     tokio::select! {
                         joined = tokio::time::timeout_at(deadline, &mut task) => {
                             break joined.ok();
                         }
-                        signal = recv_interrupt(&mut interrupts) => {
-                            if signal {
-                                match note_interrupt(&mut warned_at, std::time::Instant::now()) {
-                                    InterruptEffect::Extended => grace_active = false,
-                                    InterruptEffect::Force => {
-                                        force_cancel = true;
-                                        break None;
-                                    }
-                                }
-                            }
-                        }
+                        signal = recv_interrupt(&mut interrupts) => signal,
                     }
                 } else {
                     tokio::select! {
                         joined = &mut task => break Some(joined),
-                        signal = recv_interrupt(&mut interrupts) => {
-                            if signal {
-                                match note_interrupt(&mut warned_at, std::time::Instant::now()) {
-                                    InterruptEffect::Extended => grace_active = false,
-                                    InterruptEffect::Force => {
-                                        force_cancel = true;
-                                        break None;
-                                    }
-                                }
-                            }
-                        }
+                        signal = recv_interrupt(&mut interrupts) => signal,
+                    }
+                };
+                let Some(signal) = received else {
+                    continue;
+                };
+                match note_interrupt_signal(&mut stage, signal, &mut grace_active) {
+                    InterruptAction::Warn => {}
+                    InterruptAction::Confirm => {
+                        force_cancel = true;
+                        break None;
                     }
                 }
             };
@@ -536,57 +543,58 @@ impl VolumeRegistry {
     }
 }
 
+/// One interrupt channel that feeds the save wait.
+enum InterruptReceiver<'a> {
+    /// Explicit interrupt signal values.
+    Signals(&'a mut tokio::sync::mpsc::UnboundedReceiver<InterruptSignal>),
+    /// Legacy unit values. Each unit value counts as [`InterruptSignal::Interrupt`].
+    Units(&'a mut tokio::sync::mpsc::UnboundedReceiver<()>),
+}
+
 /// Wait for one interrupt signal.
 ///
-/// Return `true` for a signal. Return `false` when the channel
-/// closes. The function then drops the receiver. A missing
-/// receiver waits forever.
-async fn recv_interrupt(
-    interrupts: &mut Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
-) -> bool {
+/// Return `None` when the channel closes. The function then drops the
+/// receiver. A missing receiver waits forever.
+async fn recv_interrupt(interrupts: &mut Option<InterruptReceiver<'_>>) -> Option<InterruptSignal> {
     match interrupts {
-        Some(receiver) => match receiver.recv().await {
-            Some(()) => true,
-            None => {
+        Some(InterruptReceiver::Signals(receiver)) => {
+            let signal = receiver.recv().await;
+            if signal.is_none() {
                 *interrupts = None;
-                false
             }
-        },
-        None => std::future::pending::<bool>().await,
+            signal
+        }
+        Some(InterruptReceiver::Units(receiver)) => {
+            let signal = receiver.recv().await;
+            if signal.is_none() {
+                *interrupts = None;
+                return None;
+            }
+            Some(InterruptSignal::Interrupt)
+        }
+        None => std::future::pending::<Option<InterruptSignal>>().await,
     }
 }
 
-/// The effect of one interrupt during the grace join.
-#[derive(Debug, PartialEq, Eq)]
-enum InterruptEffect {
-    /// Remove the grace deadline. The saves continue.
-    Extended,
-    /// Cancel each save that still runs at once.
-    Force,
-}
-
-/// Record one interrupt during the grace join.
+/// Apply one interrupt signal to the save wait.
 ///
-/// The first interrupt removes the grace deadline. A second interrupt
-/// less than [`INTERRUPT_CONFIRM_WINDOW`] after the last warning forces
-/// cancellation. An interrupt at or after that limit warns again and
-/// starts a new window.
-fn note_interrupt(
-    warned_at: &mut Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> InterruptEffect {
-    if let Some(first) = *warned_at
-        && now.saturating_duration_since(first) < INTERRUPT_CONFIRM_WINDOW
-    {
-        return InterruptEffect::Force;
+/// A warning signal removes the grace deadline and logs the warning.
+/// A confirming signal forces cancellation.
+fn note_interrupt_signal(
+    stage: &mut InterruptStage,
+    signal: InterruptSignal,
+    grace_active: &mut bool,
+) -> InterruptAction {
+    let action = stage.on_signal(signal);
+    if action == InterruptAction::Warn {
+        *grace_active = false;
+        let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
+        tracing::warn!(
+            interrupt_window_seconds = window_seconds,
+            "interrupt received, press Ctrl+C again within {window_seconds}s to cancel volume saves"
+        );
     }
-    *warned_at = Some(now);
-    let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
-    tracing::warn!(
-        interrupt_window_seconds = window_seconds,
-        "interrupt received, press Ctrl+C again within {window_seconds}s to cancel volume saves"
-    );
-    InterruptEffect::Extended
+    action
 }
 
 const _: () = {
@@ -608,50 +616,6 @@ mod tests {
         let file = std::fs::File::create(&path)?;
         file.set_len(bytes)?;
         Ok(path)
-    }
-
-    #[test]
-    fn note_interrupt_confirms_within_the_window() {
-        let start = std::time::Instant::now();
-        let mut warned_at = None;
-        assert_eq!(
-            note_interrupt(&mut warned_at, start),
-            InterruptEffect::Extended,
-            "the first interrupt must only warn"
-        );
-        assert_eq!(
-            note_interrupt(
-                &mut warned_at,
-                start + INTERRUPT_CONFIRM_WINDOW - Duration::from_millis(1)
-            ),
-            InterruptEffect::Force,
-            "the second interrupt inside the window must force cancellation"
-        );
-    }
-
-    #[test]
-    fn note_interrupt_warns_again_after_the_window_expires() {
-        let start = std::time::Instant::now();
-        let mut warned_at = None;
-        assert_eq!(
-            note_interrupt(&mut warned_at, start),
-            InterruptEffect::Extended,
-            "the first interrupt must only warn"
-        );
-        let after_window = start + INTERRUPT_CONFIRM_WINDOW;
-        assert_eq!(
-            note_interrupt(&mut warned_at, after_window),
-            InterruptEffect::Extended,
-            "an interrupt at the window limit must warn again"
-        );
-        assert_eq!(
-            note_interrupt(
-                &mut warned_at,
-                after_window + INTERRUPT_CONFIRM_WINDOW - Duration::from_millis(1)
-            ),
-            InterruptEffect::Force,
-            "a second interrupt inside the new window must force cancellation"
-        );
     }
 
     #[test]
@@ -998,8 +962,8 @@ mod tests {
                 outcome: None,
             }),
         );
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let _sent = sender.send(());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
+        let _sent = sender.send(InterruptSignal::Interrupt);
 
         let outcomes = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1038,7 +1002,7 @@ mod tests {
                 outcome: None,
             }),
         );
-        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
 
         let outcomes = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1073,9 +1037,9 @@ mod tests {
                 outcome: None,
             }),
         );
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let _sent = sender.send(());
-        let _sent = sender.send(());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
+        let _sent = sender.send(InterruptSignal::Interrupt);
+        let _sent = sender.send(InterruptSignal::Interrupt);
 
         let outcomes = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1103,7 +1067,92 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn join_syncs_with_interrupts_completes_when_the_channel_closes() -> Result<()> {
+    async fn join_syncs_with_interrupts_cancels_at_once_on_terminate() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
+        let _sent = sender.send(InterruptSignal::Terminate);
+
+        let outcomes = tokio::time::timeout(
+            Duration::from_secs(5),
+            registry.join_syncs_with_interrupts(&mut receiver),
+        )
+        .await;
+
+        assert!(
+            outcomes.is_ok(),
+            "one terminate signal must cancel the wait at once"
+        );
+        let outcomes = outcomes.unwrap_or_default();
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "a terminate signal must cancel the sync: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "a terminate signal must set the cancel flag"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_unit_interrupts_maps_units_to_interrupts() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let _sent = sender.send(());
+        let _sent = sender.send(());
+
+        let outcomes = tokio::time::timeout(
+            Duration::from_secs(5),
+            registry.join_syncs_with_unit_interrupts(&mut receiver),
+        )
+        .await;
+
+        assert!(
+            outcomes.is_ok(),
+            "two unit interrupts must cancel the wait at once"
+        );
+        let outcomes = outcomes.unwrap_or_default();
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "two unit interrupts must cancel the sync: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "two unit interrupts must set the cancel flag"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_unit_interrupts_warns_once_and_ignores_close() -> Result<()> {
         let registry = VolumeRegistry::new();
         let name: VolumeName = "fixture".parse()?;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1122,6 +1171,51 @@ mod tests {
             }),
         );
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let _sent = sender.send(());
+        drop(sender);
+
+        let outcomes = tokio::time::timeout(
+            Duration::from_secs(5),
+            registry.join_syncs_with_unit_interrupts(&mut receiver),
+        )
+        .await;
+
+        assert!(outcomes.is_ok(), "the sync must run to its end");
+        let outcomes = outcomes.unwrap_or_default();
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Synced),
+            "one unit interrupt and a close must not cancel the sync: {:?}",
+            outcomes[0].1
+        );
+        assert!(
+            !cancelled.load(Ordering::SeqCst),
+            "one unit interrupt and a close must not set the cancel flag"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_with_interrupts_completes_when_the_channel_closes() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task_registry = registry.clone();
+        let task_name = name.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            task_registry.complete_sync(&task_name, SyncOutcome::Synced);
+        });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
         drop(sender);
 
         let outcomes = tokio::time::timeout(

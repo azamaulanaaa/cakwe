@@ -226,8 +226,8 @@ pub use job::{
     StepOutputChunk, StepResult, VolumeMount,
 };
 pub use manager::{
-    AsyncVmSession, Cakwe, CakweBuilder, INTERRUPT_CONFIRM_WINDOW, PullOptions, RunOptions,
-    StoreSource, VmSession,
+    AsyncVmSession, Cakwe, CakweBuilder, INTERRUPT_CONFIRM_WINDOW, InterruptAction,
+    InterruptSignal, InterruptStage, PullOptions, RunOptions, StoreSource, VmSession,
 };
 pub use monitoring::{
     CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,

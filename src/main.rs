@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
 use cakwe_core::{
-    Cakwe, CakweBuilder, CancelToken, ImageId, ObjectSweep, PullOptions, ResourceError, RunOptions,
-    StoreSource, VolumeName,
+    Cakwe, CakweBuilder, CancelToken, ImageId, InterruptAction, InterruptSignal, InterruptStage,
+    ObjectSweep, PullOptions, ResourceError, RunOptions, StoreSource, VolumeName,
 };
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
@@ -582,16 +582,16 @@ pub(crate) fn ensure_job_payloads(
 /// A warning interrupt starts or restarts the countdown. A confirming
 /// signal clears the countdown at once. The core still decides the
 /// volume-save cancellation from the forwarded signal.
-fn apply_shutdown_countdown(
-    renderer: &progress::TerminalProgress,
-    action: server::InterruptAction,
-) {
+fn apply_shutdown_countdown(renderer: &progress::TerminalProgress, action: InterruptAction) {
     match action {
-        server::InterruptAction::Warn => renderer.start_interrupt_countdown(
+        InterruptAction::Warn => renderer.start_interrupt_countdown(
             progress::InterruptTarget::CancelVolumeSaves,
             cakwe_core::INTERRUPT_CONFIRM_WINDOW,
         ),
-        server::InterruptAction::Confirm => renderer.clear_interrupt_countdown(),
+        InterruptAction::Confirm => renderer.clear_interrupt_countdown(),
+        // `InterruptAction` is non-exhaustive. A future action needs no
+        // countdown change until a caller handles it.
+        _ => {}
     }
 }
 
@@ -675,7 +675,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     });
     // The run phase handles interrupts in the select loop below.
     // The first interrupt only warns and starts the countdown.
-    // The confirming interrupt clears the countdown and cancels the
+    // The confirming signal clears the countdown and cancels the
     // run through this token. The save wait after the run gets a
     // fresh interrupt channel and a fresh countdown stage.
     let cancel = CancelToken::new();
@@ -773,7 +773,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             .instrument(task_span)
             .await
     });
-    let mut stage = server::InterruptStage::new();
+    let mut stage = InterruptStage::new();
     let outcome_result = loop {
         tokio::select! {
             joined = &mut run_task => {
@@ -786,9 +786,9 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                     ))),
                 };
             }
-            kind = server::wait_for_shutdown_signal() => {
-                match stage.on_signal(kind) {
-                    server::InterruptAction::Warn => {
+            signal = server::wait_for_shutdown_signal() => {
+                match stage.on_signal(signal) {
+                    InterruptAction::Warn => {
                         let window_seconds =
                             cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs();
                         tracing::warn!(
@@ -800,10 +800,13 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
                             cakwe_core::INTERRUPT_CONFIRM_WINDOW,
                         );
                     }
-                    server::InterruptAction::Confirm => {
+                    InterruptAction::Confirm => {
                         interrupt_renderer.clear_interrupt_countdown();
                         cancel.cancel();
                     }
+                    // `InterruptAction` is non-exhaustive. A future action
+                    // has no handling here yet, so the run stays active.
+                    _ => {}
                 }
             }
         }
@@ -818,27 +821,19 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // only warns and starts the countdown. A second interrupt within
     // the confirmation window clears the countdown and cancels the
     // saves. A terminate signal clears the countdown and confirms at
-    // once.
-    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // once with no warning.
+    let (interrupt_tx, mut interrupt_rx) =
+        tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
     let shutdown_renderer = interrupt_renderer.clone();
     let signal_task = tokio::spawn(async move {
-        let mut stage = server::InterruptStage::new();
+        let mut stage = InterruptStage::new();
         loop {
-            let kind = server::wait_for_shutdown_signal().await;
-            apply_shutdown_countdown(&shutdown_renderer, stage.on_signal(kind));
-            match kind {
-                server::ShutdownSignalKind::Interrupt => {
-                    let _sent = interrupt_tx.send(());
-                }
-                #[cfg(unix)]
-                server::ShutdownSignalKind::Terminate => {
-                    let _first = interrupt_tx.send(());
-                    let _second = interrupt_tx.send(());
-                }
-            }
+            let signal = server::wait_for_shutdown_signal().await;
+            apply_shutdown_countdown(&shutdown_renderer, stage.on_signal(signal));
+            let _sent = interrupt_tx.send(signal);
         }
     });
-    let shutdown_result = manager.shutdown_with_interrupts(&mut interrupt_rx).await;
+    let shutdown_result = manager.shutdown_with_signals(&mut interrupt_rx).await;
     signal_task.abort();
     let _ = signal_task.await;
     interrupt_ticker.abort();
@@ -1342,7 +1337,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use crate::progress::{InterruptTarget, Mode, TerminalProgress};
-        use crate::server::{InterruptStage, ShutdownSignalKind};
+        use cakwe_core::{InterruptSignal, InterruptStage};
 
         let renderer = TerminalProgress::with_mode(Mode::Animated, false);
         let start = Instant::now();
@@ -1350,7 +1345,7 @@ mod tests {
         let mut stage = InterruptStage::new();
         apply_shutdown_countdown(
             &renderer,
-            stage.on_signal_at(ShutdownSignalKind::Interrupt, start),
+            stage.on_signal_at(InterruptSignal::Interrupt, start),
         );
         assert!(
             renderer.has_active_bars(),
@@ -1369,10 +1364,7 @@ mod tests {
 
         apply_shutdown_countdown(
             &renderer,
-            stage.on_signal_at(
-                ShutdownSignalKind::Interrupt,
-                start + Duration::from_millis(1),
-            ),
+            stage.on_signal_at(InterruptSignal::Interrupt, start + Duration::from_millis(1)),
         );
         assert!(
             !renderer.has_active_bars(),
@@ -1392,7 +1384,7 @@ mod tests {
         let mut stage = InterruptStage::new();
         apply_shutdown_countdown(
             &renderer,
-            stage.on_signal_at(ShutdownSignalKind::Interrupt, start),
+            stage.on_signal_at(InterruptSignal::Interrupt, start),
         );
         assert!(
             renderer.has_active_bars(),
@@ -1402,7 +1394,7 @@ mod tests {
         apply_shutdown_countdown(
             &renderer,
             stage.on_signal_at(
-                ShutdownSignalKind::Interrupt,
+                InterruptSignal::Interrupt,
                 start + cakwe_core::INTERRUPT_CONFIRM_WINDOW,
             ),
         );
@@ -1421,27 +1413,24 @@ mod tests {
             "the restarted countdown must show the volume-save countdown"
         );
 
-        #[cfg(unix)]
-        {
-            let mut stage = InterruptStage::new();
-            apply_shutdown_countdown(
-                &renderer,
-                stage.on_signal_at(ShutdownSignalKind::Terminate, start),
-            );
-            assert!(
-                !renderer.has_active_bars(),
-                "a terminate signal must clear the countdown"
-            );
-            assert_eq!(
-                renderer.interrupt_countdown_target(),
-                None,
-                "a terminate signal must clear the countdown target"
-            );
-            assert_eq!(
-                renderer.interrupt_countdown_line(),
-                None,
-                "a terminate signal must clear the countdown bar"
-            );
-        }
+        let mut stage = InterruptStage::new();
+        apply_shutdown_countdown(
+            &renderer,
+            stage.on_signal_at(InterruptSignal::Terminate, start),
+        );
+        assert!(
+            !renderer.has_active_bars(),
+            "a terminate signal must clear the countdown"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_target(),
+            None,
+            "a terminate signal must clear the countdown target"
+        );
+        assert_eq!(
+            renderer.interrupt_countdown_line(),
+            None,
+            "a terminate signal must clear the countdown bar"
+        );
     }
 }

@@ -47,6 +47,7 @@ mod builder;
 mod cache;
 mod emulator;
 mod image;
+mod interrupt;
 mod options;
 mod session;
 mod snapshot;
@@ -61,11 +62,20 @@ pub use async_session::AsyncVmSession;
 pub use builder::{CakweBuilder, StoreSource};
 use emulator::BinfmtRegistration;
 use image::ImageRecord;
+pub use interrupt::{INTERRUPT_CONFIRM_WINDOW, InterruptAction, InterruptSignal, InterruptStage};
 pub use options::{PullOptions, RunOptions};
 use options::{StartSink, StepSink};
 pub use session::VmSession;
 use session::{SessionDisks, SessionEnv};
 use volume_sync::{SyncOutcome, VolumeRegistry};
+
+/// The interrupt channel kind for the shutdown wait.
+enum ShutdownInterrupts<'a> {
+    /// Explicit signal values.
+    Signals(&'a mut tokio::sync::mpsc::UnboundedReceiver<InterruptSignal>),
+    /// Legacy unit values. Each unit value counts as [`InterruptSignal::Interrupt`].
+    Unit(&'a mut tokio::sync::mpsc::UnboundedReceiver<()>),
+}
 
 /// Runs jobs against one store and one cache directory.
 ///
@@ -137,15 +147,6 @@ impl std::fmt::Debug for Cakwe {
             .finish_non_exhaustive()
     }
 }
-
-/// The window in which a second interrupt confirms an active action.
-///
-/// The window starts at a warning interrupt. A second interrupt inside
-/// this window confirms the active action. The action is a server
-/// shutdown, a job cancellation, or a volume-save cancellation. An
-/// interrupt at or after this limit warns again. Change this value to
-/// change the confirmation window for every shutdown path.
-pub const INTERRUPT_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 
 /// The grace the shutdown gives a running volume save.
 ///
@@ -656,16 +657,46 @@ impl Cakwe {
     }
 
     /// Wait for the background volume syncs at the call, with
-    /// interrupt control.
+    /// explicit interrupt signals.
     ///
-    /// A standalone run calls the function after the run ends. The
-    /// function logs one info message with the volume names when a
-    /// sync still runs at the call. The wait has no deadline. The
-    /// saves run to their end. The first interrupt only warns. A
-    /// second interrupt within the confirmation window cancels
-    /// each save that still runs. See [`Cakwe::shutdown`] for the
-    /// full contract. This function replaces the grace period with
-    /// the interrupt stages.
+    /// A standalone run and the server call the function after the
+    /// run ends. The function logs one info message with the volume
+    /// names when a sync still runs at the call. The wait has no
+    /// deadline. The saves run to their end. The first interrupt
+    /// warns and starts the confirmation window. A second interrupt
+    /// within [`INTERRUPT_CONFIRM_WINDOW`] cancels each save that
+    /// still runs. An interrupt at or after the window warns again
+    /// and starts a new window. A [`InterruptSignal::Terminate`]
+    /// cancels each save at once with no warning. A closed interrupt
+    /// channel counts as no further signal. See [`Cakwe::shutdown`]
+    /// for the full contract. This function replaces the grace period
+    /// with the interrupt stages.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] with the first failed sync, when a
+    /// sync fails.
+    pub async fn shutdown_with_signals(
+        &self,
+        interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<InterruptSignal>,
+    ) -> Result<()> {
+        self.shutdown_with_grace_and_interrupts(
+            SHUTDOWN_SYNC_GRACE,
+            Some(ShutdownInterrupts::Signals(interrupts)),
+        )
+        .await
+    }
+
+    /// Wait for the background volume syncs at the call, with legacy
+    /// unit interrupt control.
+    ///
+    /// Each unit value counts as [`InterruptSignal::Interrupt`]. The
+    /// wait has no deadline. The saves run to their end. The first
+    /// unit value warns. A second unit value within
+    /// [`INTERRUPT_CONFIRM_WINDOW`] cancels each save that still runs.
+    /// The channel cannot send a terminate signal. Use
+    /// [`Cakwe::shutdown_with_signals`] to send one. See
+    /// [`Cakwe::shutdown`] for the full contract. This function
+    /// replaces the grace period with the interrupt stages.
     /// # Errors
     ///
     /// Returns [`crate::Error`] with the first failed sync, when a
@@ -674,8 +705,11 @@ impl Cakwe {
         &self,
         interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
     ) -> Result<()> {
-        self.shutdown_with_grace_and_interrupts(SHUTDOWN_SYNC_GRACE, Some(interrupts))
-            .await
+        self.shutdown_with_grace_and_interrupts(
+            SHUTDOWN_SYNC_GRACE,
+            Some(ShutdownInterrupts::Unit(interrupts)),
+        )
+        .await
     }
 
     /// Wait for the pending volume syncs, at most `grace` for the
@@ -696,16 +730,17 @@ impl Cakwe {
     async fn shutdown_with_grace_and_interrupts(
         &self,
         grace: Duration,
-        interrupts: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
+        interrupts: Option<ShutdownInterrupts<'_>>,
     ) -> Result<()> {
         let running = self.volume_registry.running_sync_names();
+        let interrupt_logging = interrupts.is_some();
         if !running.is_empty() {
             let names = running
                 .iter()
                 .map(|name| name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            if interrupts.is_some() {
+            if interrupt_logging {
                 tracing::info!(volumes = %names, "waiting for volume saves before exit");
             } else {
                 tracing::info!(
@@ -716,9 +751,14 @@ impl Cakwe {
             }
         }
         let outcomes = match interrupts {
-            Some(receiver) => {
+            Some(ShutdownInterrupts::Signals(receiver)) => {
                 self.volume_registry
                     .join_syncs_with_interrupts(receiver)
+                    .await
+            }
+            Some(ShutdownInterrupts::Unit(receiver)) => {
+                self.volume_registry
+                    .join_syncs_with_unit_interrupts(receiver)
                     .await
             }
             None => self.volume_registry.join_syncs_with_grace(grace).await,
