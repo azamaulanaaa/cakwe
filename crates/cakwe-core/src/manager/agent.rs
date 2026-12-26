@@ -2,6 +2,7 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
 use cakwe_disk::{LayerFile, file_layer, files_layer};
 use cakwe_store::Digest;
@@ -18,10 +19,12 @@ const MODE: u32 = 0o755;
 /// The agent layer and its content digest.
 ///
 /// The manager builds one value and shares it across clones, so the tar is
-/// written once and every base image uses the same digest.
+/// written once and every base image uses the same digest. The layer bytes
+/// stay behind one `Arc<[u8]>`, so each builder input shares the bytes
+/// instead of cloning the whole tar archive.
 pub(crate) struct Agent {
     digest: Digest,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
 }
 
 impl Agent {
@@ -34,7 +37,10 @@ impl Agent {
     pub(crate) fn new(path: &Path) -> Result<Self> {
         let binary = read_agent(path)?;
         let (digest, bytes) = file_layer(PATH, MODE, &binary)?;
-        Ok(Self { digest, bytes })
+        Ok(Self {
+            digest,
+            bytes: Arc::from(bytes),
+        })
     }
 
     /// Build the layer with the agent and one qemu-user binary.
@@ -53,7 +59,10 @@ impl Agent {
             LayerFile::new(PATH, MODE, &binary),
             LayerFile::new(emulator.guest_path(), MODE, emulator.bytes()),
         ])?;
-        Ok(Self { digest, bytes })
+        Ok(Self {
+            digest,
+            bytes: Arc::from(bytes),
+        })
     }
 
     /// Return the content digest of the layer.
@@ -61,9 +70,17 @@ impl Agent {
         &self.digest
     }
 
+    /// Return the layer tar bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Return the layer as a builder input.
-    pub(crate) fn layer(&self) -> (Cursor<Vec<u8>>, Digest) {
-        (Cursor::new(self.bytes.clone()), self.digest.clone())
+    ///
+    /// The cursor shares the layer bytes, so repeated calls do not copy the
+    /// archive.
+    pub(crate) fn layer(&self) -> (Cursor<Arc<[u8]>>, Digest) {
+        (Cursor::new(Arc::clone(&self.bytes)), self.digest.clone())
     }
 }
 
@@ -105,6 +122,25 @@ mod tests {
 
         assert_eq!(&digest, agent.digest());
         assert!(!bytes.into_inner().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn layer_cursors_share_the_same_bytes() -> crate::error::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("cakwe-agent");
+        std::fs::write(&path, b"shared agent bytes")?;
+        let agent = Agent::new(&path)?;
+
+        let (first, first_digest) = agent.layer();
+        let (second, second_digest) = agent.layer();
+        let first = first.into_inner();
+        let second = second.into_inner();
+
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first.as_ref(), agent.bytes());
+        assert_eq!(&first_digest, &second_digest);
+        assert_eq!(&first_digest, agent.digest());
         Ok(())
     }
 

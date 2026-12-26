@@ -1798,9 +1798,7 @@ fn check_upper_disk_space(cache_dir: &Path, base: &Path, disk_mib: u32) -> Resul
 fn build_root(prepared: &Prepared, disk_mib: u32, upper: &Path) -> Result<RootDisks> {
     let base_size = cakwe_disk::qcow2_size(&prepared.base)?;
     let size = upper_size(base_size, disk_mib);
-    let (cursor, digest) = prepared.agent.layer();
-    let agent_tar = cursor.into_inner();
-    create_blank_upper(upper, size, &agent_tar, &digest)?;
+    create_blank_upper(upper, size, prepared.agent.bytes(), prepared.agent.digest())?;
 
     let mut builder = RootBuilder::new();
     for layer in &prepared.warm_layers {
@@ -1926,9 +1924,7 @@ mod tests {
     fn test_prepared(root: &Path) -> Result<Prepared> {
         let agent = Arc::new(Agent::new(&test_agent(root)?)?);
         let base = root.join("base.qcow2");
-        let (cursor, digest) = agent.layer();
-        let agent_tar = cursor.into_inner();
-        cakwe_disk::create_blank_upper(&base, GROUP_ALIGN, &agent_tar, &digest)?;
+        cakwe_disk::create_blank_upper(&base, GROUP_ALIGN, agent.bytes(), agent.digest())?;
         Ok(Prepared {
             info: Image {
                 id: ImageId::new("0".repeat(64)),

@@ -430,16 +430,14 @@ fn compose_root(lowers: &[String]) -> std::io::Result<()> {
         mount_points.push(mount_point);
     }
 
-    // Copy the agent into the upper directory. The merged root shows
-    // the upper directory content. Later agent calls run this copy.
-    // Also copy the two files that init and idle wrote on this root.
+    // Hard link the agent into the upper directory when the boot
+    // filesystem allows it. A cross-device or unsupported link falls
+    // back to a copy. The merged root shows the upper directory
+    // content. Later agent calls run this entry. Also copy the two
+    // files that init and idle wrote on this root.
     std::fs::create_dir_all(format!("{UPPER_DIR}/.cakwe"))?;
     let agent_copy = format!("{UPPER_DIR}/.cakwe/agent");
-    std::fs::copy(std::env::current_exe()?, &agent_copy)?;
-    std::fs::set_permissions(
-        &agent_copy,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )?;
+    install_agent(&std::env::current_exe()?, std::path::Path::new(&agent_copy))?;
     for name in ["resolv.conf", "hostname"] {
         let source = format!("/etc/{name}");
         if std::path::Path::new(&source).exists() {
@@ -872,6 +870,52 @@ struct CgroupSnapshot {
     io_written_bytes: Option<u64>,
 }
 
+/// Install the agent binary at `destination`.
+///
+/// A hard link shares the executable inode when both paths are on one
+/// filesystem. A failed link falls back to a copy, so a cross-device
+/// upper root still receives the agent. The installed path keeps mode
+/// `0755`.
+fn install_agent(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    install_agent_with(source, destination, |source, destination| {
+        std::fs::hard_link(source, destination)
+    })
+}
+
+/// Install the agent binary with one link operation.
+///
+/// The link operation receives `source` and `destination`. A failed
+/// link falls back to a copy. Tests pass a failing link to pin the
+/// cross-device fallback.
+fn install_agent_with(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    link: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if link(source, destination).is_ok() {
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(destination)?.permissions());
+        if mode & 0o7777 == 0o755 {
+            return Ok(());
+        }
+        // A hard link shares the inode mode with the source. A source
+        // with another mode keeps its mode and the destination becomes
+        // a copy instead of changing the source mode.
+        std::fs::remove_file(destination)?;
+    } else {
+        match std::fs::remove_file(destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    std::fs::copy(source, destination)?;
+    std::fs::set_permissions(
+        destination,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+}
+
 /// Print one JSON monitor snapshot to standard output.
 ///
 /// A missing proc file gives empty or zero fields.
@@ -1248,10 +1292,10 @@ fn cstring(text: &str) -> std::io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, Path, dns_servers_from_env, escape_hex, ext4_mount_data, mount_from_fields,
-        mount_volume, overlay_mount_data, overlay_paths, parse_cgroup_cpu_usage, parse_cgroup_io,
-        parse_cpu_stat, parse_disk_stats, parse_mem_available, parse_net_dev, reset_peak_files,
-        valid_target, wipe_directory_contents, write_resolv_conf_at,
+        Cli, Command, Path, dns_servers_from_env, escape_hex, ext4_mount_data, install_agent_with,
+        mount_from_fields, mount_volume, overlay_mount_data, overlay_paths, parse_cgroup_cpu_usage,
+        parse_cgroup_io, parse_cpu_stat, parse_disk_stats, parse_mem_available, parse_net_dev,
+        reset_peak_files, valid_target, wipe_directory_contents, write_resolv_conf_at,
     };
     use clap::Parser;
 
@@ -1430,6 +1474,144 @@ mod tests {
                 paths: vec!["/".to_owned(), "/data".to_owned()]
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn install_agent_falls_back_to_a_copy_when_linking_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = test_dir("agent-fallback");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        let source = directory.join("source-agent");
+        let destination = directory.join("installed-agent");
+        std::fs::write(&source, b"agent payload")?;
+
+        install_agent_with(&source, &destination, |_source, _destination| {
+            Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+        })?;
+
+        assert_eq!(std::fs::read(&destination)?, b"agent payload");
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&destination)?.permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o755, "the fallback copy must be executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                std::fs::metadata(&source)?.ino(),
+                std::fs::metadata(&destination)?.ino(),
+                "the fallback copy must own a separate inode"
+            );
+        }
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_agent_links_an_identical_executable_on_one_filesystem()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = test_dir("agent-link");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        let source = directory.join("source-agent");
+        let destination = directory.join("installed-agent");
+        std::fs::write(&source, b"linked agent payload")?;
+        std::fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+
+        super::install_agent(&source, &destination)?;
+
+        assert_eq!(std::fs::read(&destination)?, b"linked agent payload");
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&destination)?.permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o755, "the linked agent must be executable");
+        assert_eq!(
+            std::fs::metadata(&source)?.ino(),
+            std::fs::metadata(&destination)?.ino(),
+            "a same-filesystem install must hard link the agent inode"
+        );
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_agent_copies_when_the_source_has_special_mode_bits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = test_dir("agent-special-mode");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        let source = directory.join("source-agent");
+        let destination = directory.join("installed-agent");
+        std::fs::write(&source, b"special mode agent payload")?;
+        std::fs::set_permissions(
+            &source,
+            std::os::unix::fs::PermissionsExt::from_mode(0o4755),
+        )?;
+
+        super::install_agent(&source, &destination)?;
+
+        let destination_mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&destination)?.permissions(),
+        );
+        assert_eq!(
+            destination_mode & 0o7777,
+            0o755,
+            "the installed agent must drop special mode bits"
+        );
+        assert_ne!(
+            std::fs::metadata(&source)?.ino(),
+            std::fs::metadata(&destination)?.ino(),
+            "a source with special mode bits must copy into a separate inode"
+        );
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn install_agent_copies_when_the_source_is_not_executable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = test_dir("agent-mode");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        let source = directory.join("source-agent");
+        let destination = directory.join("installed-agent");
+        std::fs::write(&source, b"copy agent payload")?;
+        std::fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+
+        super::install_agent(&source, &destination)?;
+
+        let source_mode =
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&source)?.permissions());
+        let destination_mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&destination)?.permissions(),
+        );
+        assert_eq!(
+            source_mode & 0o777,
+            0o644,
+            "the install must not change the source mode"
+        );
+        assert_eq!(
+            destination_mode & 0o777,
+            0o755,
+            "the installed fallback copy must be executable"
+        );
+        assert_ne!(
+            std::fs::metadata(&source)?.ino(),
+            std::fs::metadata(&destination)?.ino(),
+            "the mode fallback must copy into a separate inode"
+        );
+        std::fs::remove_dir_all(&directory)?;
         Ok(())
     }
 
