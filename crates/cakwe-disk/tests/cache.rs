@@ -858,6 +858,55 @@ async fn save_cancellation_leaves_no_object_or_temp_state() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn save_cancellation_does_not_overwrite_an_existing_object() -> Result<()> {
+    let store = Store::new(InMemory::new());
+    let workdir = tempfile::tempdir()?;
+    let source = workdir.path().join("plain.bin");
+    let size = 17 * 1024 * 1024;
+    let mut bytes = vec![0_u8; size];
+    let mut state = 0x51ea_3f27_u32;
+    for byte in &mut bytes {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+    std::fs::write(&source, &bytes)?;
+    drop(bytes);
+    let cache = DiskCache::new(store.clone(), "cancel:overwrite");
+    cache.save(&source).await?;
+    let mut before = Vec::new();
+    assert!(
+        store.get_named(cache.key(), &mut before).await?,
+        "the first save must publish an object"
+    );
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = cancelled.clone();
+    let progress = Progress::from_closure(move |event| {
+        if matches!(event, ProgressEvent::VolumeSaveProgress { .. }) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    let cache = DiskCache::new(store.clone(), "cancel:overwrite").progress(progress);
+    let result = cache.save_cancellable(&source, cancelled).await;
+
+    assert!(
+        matches!(result, Err(DiskError::Cancelled)),
+        "a cancelled save must return Cancelled: {result:?}"
+    );
+    let mut after = Vec::new();
+    assert!(
+        store.get_named(cache.key(), &mut after).await?,
+        "the existing object must stay"
+    );
+    assert_eq!(
+        after, before,
+        "a cancelled save must not replace the existing object"
+    );
+    assert_no_temporary_entries(workdir.path())?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn save_failure_leaves_no_object_or_temp_state() -> Result<()> {
     let store = Store::new(InMemory::new());
     let workdir = tempfile::tempdir()?;

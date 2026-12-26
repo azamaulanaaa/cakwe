@@ -1,13 +1,18 @@
 //! Store a disk artifact in the object store.
 
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Write};
+use std::future::Future;
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use cakwe_progress::{Progress, ProgressEvent};
-use cakwe_store::{Digest, Store};
+use cakwe_store::{Digest, Store, StoreError, StreamOperation};
 use sha2::Digest as _;
+use tokio::io::AsyncWrite;
+use tokio::sync::mpsc;
 use zstd::stream::read::Decoder as ZstdDecoder;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
@@ -31,8 +36,9 @@ pub struct StoredDisk {
 impl StoredDisk {
     /// Compress a qcow2 image and store it.
     ///
-    /// The function writes the zstd archive into `workdir`, stores it, and
-    /// returns the handle.
+    /// The function writes the zstd archive into `workdir` and stores it.
+    /// The function hashes the archive while it writes it and returns the
+    /// handle.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
@@ -43,8 +49,8 @@ impl StoredDisk {
 
     /// Compress a qcow2 image and store it. Report the stored artifact.
     ///
-    /// The function writes the zstd archive into `workdir`, stores it, and
-    /// returns the handle.
+    /// The function writes the zstd archive into `workdir`, hashes the
+    /// archive while it writes, stores it, and returns the handle.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::Io`] when a file operation fails.
@@ -56,9 +62,9 @@ impl StoredDisk {
         progress: &Progress,
     ) -> Result<Self> {
         let archive = workdir.join("base.qcow2.zst");
-        let (stored_size, _) = compress(image.path(), &archive, &mut |_done| {}, None)?;
-
-        let digest = Digest::hash_reader(BufReader::new(File::open(&archive)?))?;
+        let mut output = HashingWriter::new(File::create(&archive)?);
+        let (stored_size, _) = compress_into(image.path(), &mut output, &mut |_done| {}, None)?;
+        let digest = output.digest();
         let file = tokio::fs::File::open(&archive).await?;
         store.put(&digest, file).await?;
 
@@ -94,29 +100,24 @@ impl StoredDisk {
 
     /// Write the qcow2 image to `path`.
     ///
-    /// The function reads the artifact and decompresses the zstd archive.
-    /// It returns the number of bytes written.
+    /// The function streams the artifact from the store and decompresses
+    /// the zstd archive into a temporary file next to `path`. It checks the
+    /// compressed digest and renames the temporary file to `path` only on
+    /// success. It returns the number of bytes written.
     /// # Errors
     ///
     /// Returns [`crate::DiskError::DiskNotFound`] when the artifact is not in the store.
-    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails or the
+    /// compressed digest does not match.
     /// Returns [`crate::DiskError::Io`] when a file operation fails or the
     /// archive is not valid zstd.
     pub async fn write(&self, path: &Path) -> Result<u64> {
-        let temporary = tempfile::tempdir()?;
-        let archive = temporary.path().join("disk.qcow2.zst");
-        let file = tokio::fs::File::create(&archive).await?;
-
-        if let Err(error) = self.store.get(&self.digest, file).await {
-            return match error {
-                cakwe_store::StoreError::NotFound { .. } => {
-                    Err(DiskError::DiskNotFound(self.digest.clone()))
-                }
-                error => Err(error.into()),
-            };
+        match stream_decode_content(&self.store, &self.digest, path).await {
+            Err(DiskError::Store(StoreError::NotFound { .. })) => {
+                Err(DiskError::DiskNotFound(self.digest.clone()))
+            }
+            result => result,
         }
-
-        decompress(&archive, path)
     }
 }
 
@@ -136,10 +137,12 @@ const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// A reader that marks errors from the underlying source.
+#[cfg(test)]
 struct SourceReader<R> {
     inner: R,
 }
 
+#[cfg(test)]
 impl<R> SourceReader<R> {
     /// Wrap `inner` so its read errors keep their original kind.
     fn new(inner: R) -> Self {
@@ -147,6 +150,7 @@ impl<R> SourceReader<R> {
     }
 }
 
+#[cfg(test)]
 impl<R: Read> Read for SourceReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         match self.inner.read(buffer) {
@@ -160,20 +164,98 @@ impl<R: Read> Read for SourceReader<R> {
 }
 
 /// Marks an I/O error that came from the archive source.
+#[cfg(test)]
 #[derive(Debug)]
 struct SourceReadError {
     error: std::io::Error,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for SourceReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.error, formatter)
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for SourceReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
+    }
+}
+
+/// A writer that counts the bytes it writes.
+struct CountingWriter<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W> CountingWriter<W> {
+    /// Wrap `inner` with a byte counter.
+    fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+
+    /// Return the bytes written so far.
+    fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.written = self.written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A writer that hashes every byte it writes.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    /// Wrap `inner` with a SHA-256 hasher.
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+        }
+    }
+
+    /// Return the digest of every byte that the writer accepted.
+    fn digest(self) -> Digest {
+        let Self { hasher, .. } = self;
+        Digest::from_sha256(&hasher.finalize().into())
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        if written > 0 {
+            self.hasher.update(&buffer[..written]);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Return a cancelled error when `cancelled` is set, or the IO error.
+fn stream_error(error: std::io::Error, cancelled: Option<&AtomicBool>) -> DiskError {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        DiskError::Cancelled
+    } else {
+        DiskError::Io(error)
     }
 }
 
@@ -194,15 +276,48 @@ impl std::error::Error for SourceReadError {
 /// Returns [`crate::DiskError::Io`] when a file operation fails.
 /// Returns [`crate::DiskError::Cancelled`] when the caller sets the
 /// cancel flag.
+#[cfg(test)]
 pub(crate) fn compress(
     source: &Path,
     target: &Path,
     report: &mut impl FnMut(u64),
     cancelled: Option<&AtomicBool>,
 ) -> Result<(u64, Digest)> {
-    let mut input = BufReader::new(File::open(source)?);
-    let output = File::create(target)?;
-    let mut encoder = ZstdEncoder::new(output, ZSTD_COMPRESSION_LEVEL)?;
+    let input = BufReader::new(File::open(source)?);
+    let mut output = File::create(target)?;
+    compress_reader_into(input, &mut output, report, cancelled)
+}
+
+/// Compress `source` into `writer` with streaming zstd level 3.
+///
+/// The function returns the compressed bytes written to `writer` and the
+/// digest of the raw input. Reports and cancellation behave as in
+/// [`compress`].
+///
+/// # Errors
+///
+/// Returns [`crate::DiskError::Io`] when a file operation fails.
+/// Returns [`crate::DiskError::Cancelled`] when the caller sets the
+/// cancel flag.
+pub(crate) fn compress_into<W: Write>(
+    source: &Path,
+    writer: &mut W,
+    report: &mut impl FnMut(u64),
+    cancelled: Option<&AtomicBool>,
+) -> Result<(u64, Digest)> {
+    let input = BufReader::new(File::open(source)?);
+    compress_reader_into(input, writer, report, cancelled)
+}
+
+/// Compress `input` into `writer` and return the compressed count and raw digest.
+fn compress_reader_into<W: Write>(
+    mut input: impl Read,
+    writer: &mut W,
+    report: &mut impl FnMut(u64),
+    cancelled: Option<&AtomicBool>,
+) -> Result<(u64, Digest)> {
+    let mut output = CountingWriter::new(writer);
+    let mut encoder = ZstdEncoder::new(&mut output, ZSTD_COMPRESSION_LEVEL)?;
     let mut hasher = sha2::Sha256::new();
 
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
@@ -216,7 +331,9 @@ pub(crate) fn compress(
         if read == 0 {
             break;
         }
-        encoder.write_all(&buffer[..read])?;
+        encoder
+            .write_all(&buffer[..read])
+            .map_err(|error| stream_error(error, cancelled))?;
         hasher.update(&buffer[..read]);
         // `read` is at most COPY_BUFFER_BYTES, so the cast cannot overflow.
         done += read as u64;
@@ -225,13 +342,18 @@ pub(crate) fn compress(
             reported = done;
         }
     }
-    encoder.finish()?;
+    encoder
+        .finish()
+        .map_err(|error| stream_error(error, cancelled))?;
+    output
+        .flush()
+        .map_err(|error| stream_error(error, cancelled))?;
     if done != reported || done == 0 {
         report(done);
     }
 
     Ok((
-        std::fs::metadata(target)?.len(),
+        output.written(),
         Digest::from_sha256(&hasher.finalize().into()),
     ))
 }
@@ -247,6 +369,7 @@ pub(crate) fn compress(
 ///
 /// Returns [`crate::DiskError::Io`] when a file operation fails or the
 /// archive is not valid data.
+#[cfg(test)]
 pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
     let mut input = BufReader::new(File::open(source)?);
     let mut prefix = [0_u8; ZSTD_MAGIC.len()];
@@ -264,11 +387,15 @@ pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
             "the archive is not a zstd stream",
         )));
     }
-    let reader = SourceReader::new(Cursor::new(prefix.to_vec()).chain(input));
+    let reader = SourceReader::new(std::io::Read::chain(
+        std::io::Cursor::new(prefix.to_vec()),
+        input,
+    ));
     decode_archive(ZstdDecoder::new(reader)?, target)
 }
 
 /// Decode `decoder` into a temporary file and rename it to `target`.
+#[cfg(test)]
 fn decode_archive(mut decoder: impl Read, target: &Path) -> Result<u64> {
     let parent = crate::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
@@ -303,6 +430,7 @@ fn decode_archive(mut decoder: impl Read, target: &Path) -> Result<u64> {
 }
 
 /// Return the original source error when the decoder only relayed it.
+#[cfg(test)]
 fn unwrap_source_error(
     error: std::io::Error,
 ) -> std::result::Result<std::io::Error, std::io::Error> {
@@ -342,6 +470,330 @@ fn invalid_data_error(error: std::io::Error) -> std::io::Error {
         error
     } else {
         std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+    }
+}
+
+/// The number of compressed chunks queued between the store and decoder.
+const STREAM_QUEUE_CAPACITY: usize = 4;
+
+/// A blocking reader over chunks from an async channel.
+struct ChannelRead {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    offset: usize,
+}
+
+impl ChannelRead {
+    /// Create a blocking reader for `receiver`.
+    fn new(receiver: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            receiver,
+            chunk: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl Read for ChannelRead {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.offset < self.chunk.len() {
+                let available = self.chunk.len() - self.offset;
+                let take = available.min(buffer.len());
+                buffer[..take].copy_from_slice(&self.chunk[self.offset..self.offset + take]);
+                self.offset += take;
+                return Ok(take);
+            }
+            match self.receiver.blocking_recv() {
+                Some(chunk) => {
+                    self.chunk = chunk;
+                    self.offset = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+    }
+}
+
+/// The future type for one bounded channel send slot.
+type ReserveOwnedFuture = Pin<
+    Box<
+        dyn Future<
+                Output = std::result::Result<
+                    tokio::sync::mpsc::OwnedPermit<Vec<u8>>,
+                    tokio::sync::mpsc::error::SendError<()>,
+                >,
+            > + Send,
+    >,
+>;
+
+/// An async writer that sends chunks to a blocking decoder.
+struct ChannelSink {
+    sender: Option<mpsc::Sender<Vec<u8>>>,
+    buffer: Vec<u8>,
+    reserve: Option<ReserveOwnedFuture>,
+}
+
+impl ChannelSink {
+    /// Create a sink for `sender`.
+    fn new(sender: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            sender: Some(sender),
+            buffer: Vec::with_capacity(COPY_BUFFER_BYTES),
+            reserve: None,
+        }
+    }
+
+    /// Return the error for a decoder that stopped before the input ended.
+    fn closed_error() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "the decompression task stopped",
+        )
+    }
+
+    /// Send the buffered chunk when channel capacity is available.
+    fn poll_send_buffer(&mut self, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.buffer.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.reserve.is_none() {
+            let Some(sender) = self.sender.clone() else {
+                return Poll::Ready(Err(Self::closed_error()));
+            };
+            self.reserve = Some(Box::pin(sender.reserve_owned()));
+        }
+        let Some(reserve) = self.reserve.as_mut() else {
+            return Poll::Ready(Err(Self::closed_error()));
+        };
+        match reserve.as_mut().poll(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(permit)) => {
+                self.reserve = None;
+                let chunk = std::mem::take(&mut self.buffer);
+                self.buffer = Vec::with_capacity(COPY_BUFFER_BYTES);
+                self.sender = Some(permit.send(chunk));
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => {
+                self.reserve = None;
+                self.sender = None;
+                Poll::Ready(Err(Self::closed_error()))
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ChannelSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        loop {
+            if this.reserve.is_some() || this.buffer.len() >= COPY_BUFFER_BYTES {
+                match this.poll_send_buffer(context) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => continue,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                }
+            }
+            let space = COPY_BUFFER_BYTES - this.buffer.len();
+            let take = buffer.len().min(space);
+            this.buffer.extend_from_slice(&buffer[..take]);
+            return Poll::Ready(Ok(take));
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.buffer.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            match this.poll_send_buffer(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => continue,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_flush(context)
+    }
+}
+
+/// Drain one compressed channel reader to its end.
+fn drain_channel(reader: &mut impl Read) -> std::io::Result<()> {
+    std::io::copy(reader, &mut std::io::sink())?;
+    Ok(())
+}
+
+/// Validate the zstd magic prefix and decode a channel to `output`.
+fn decode_channel_to_file(mut source: ChannelRead, mut output: File) -> Result<u64> {
+    let mut prefix = [0_u8; ZSTD_MAGIC.len()];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        let read = source.read(&mut prefix[prefix_len..])?;
+        if read == 0 {
+            break;
+        }
+        prefix_len += read;
+    }
+    if prefix_len != ZSTD_MAGIC.len() || prefix != ZSTD_MAGIC {
+        drain_channel(&mut source)?;
+        return Err(DiskError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the archive is not a zstd stream",
+        )));
+    }
+    let reader = std::io::Cursor::new(prefix.to_vec()).chain(source);
+    let mut decoder = match ZstdDecoder::try_new(reader) {
+        Ok(decoder) => decoder,
+        Err((mut source, error)) => {
+            drain_channel(&mut source)?;
+            return Err(DiskError::Io(error));
+        }
+    };
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    let mut size: u64 = 0;
+    let mut read_error = None;
+    let mut output_error = None;
+    loop {
+        let read = match decoder.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                read_error = Some(archive_format_error(error));
+                break;
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        if let Err(error) = output.write_all(&buffer[..read]) {
+            output_error = Some(error);
+            break;
+        }
+        // `read` is at most COPY_BUFFER_BYTES, so the cast cannot overflow.
+        size += read as u64;
+    }
+    if read_error.is_none()
+        && output_error.is_none()
+        && let Err(error) = output.flush()
+    {
+        output_error = Some(error);
+    }
+    let mut remaining = decoder.into_inner();
+    drain_channel(&mut remaining)?;
+    if let Some(error) = read_error {
+        return Err(DiskError::Io(error));
+    }
+    if let Some(error) = output_error {
+        return Err(DiskError::Io(error));
+    }
+    Ok(size)
+}
+
+/// Create a decode temporary file next to `target`.
+fn decode_temp(target: &Path) -> Result<(tempfile::NamedTempFile, File)> {
+    let parent = crate::builder::parent_or_current(target);
+    let temporary = tempfile::Builder::new()
+        .prefix(".cakwe-decompress-")
+        .tempfile_in(parent)?;
+    let output = temporary.reopen()?;
+    Ok((temporary, output))
+}
+
+/// Stream a content-addressed object through the decoder into `target`.
+async fn stream_decode_content(store: &Store, digest: &Digest, target: &Path) -> Result<u64> {
+    let (temporary, output) = match decode_temp(target) {
+        Ok(value) => value,
+        Err(error) => {
+            return match store.has(digest).await {
+                Ok(false) => Err(DiskError::DiskNotFound(digest.clone())),
+                Ok(true) | Err(_) => Err(error),
+            };
+        }
+    };
+    let (sender, receiver) = mpsc::channel(STREAM_QUEUE_CAPACITY);
+    let decoding = tokio::task::spawn_blocking(move || {
+        decode_channel_to_file(ChannelRead::new(receiver), output)
+    });
+    let fetched = store.get(digest, ChannelSink::new(sender)).await;
+    let decoded = decoding
+        .await
+        .map_err(|error| DiskError::Io(std::io::Error::other(error)))?;
+    match (fetched, decoded) {
+        (Ok(()), Ok(size)) => {
+            std::fs::rename(temporary.path(), target)?;
+            Ok(size)
+        }
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Ok(_)) => Err(error.into()),
+        (Err(error), Err(decode_error)) => {
+            if matches!(
+                &error,
+                StoreError::Stream {
+                    operation: StreamOperation::Write,
+                    ..
+                }
+            ) {
+                Err(decode_error)
+            } else {
+                Err(error.into())
+            }
+        }
+    }
+}
+
+/// Stream a named object through the decoder into `target`.
+///
+/// The function returns `Ok(Some(size))` after publishing `target`.
+/// It returns `Ok(None)` when the named object is absent.
+pub(crate) async fn stream_decode_named(
+    store: &Store,
+    key: &str,
+    target: &Path,
+) -> Result<Option<u64>> {
+    let (temporary, output) = decode_temp(target)?;
+    let (sender, receiver) = mpsc::channel(STREAM_QUEUE_CAPACITY);
+    let decoding = tokio::task::spawn_blocking(move || {
+        decode_channel_to_file(ChannelRead::new(receiver), output)
+    });
+    let fetched = store.get_named(key, ChannelSink::new(sender)).await;
+    let decoded = decoding
+        .await
+        .map_err(|error| DiskError::Io(std::io::Error::other(error)))?;
+    match (fetched, decoded) {
+        (Ok(false), _) => Ok(None),
+        (Ok(true), Ok(size)) => {
+            std::fs::rename(temporary.path(), target)?;
+            Ok(Some(size))
+        }
+        (Ok(true), Err(error)) => Err(error),
+        (Err(error), Ok(_)) => Err(error.into()),
+        (Err(error), Err(decode_error)) => {
+            if matches!(
+                &error,
+                StoreError::Stream {
+                    operation: StreamOperation::Write,
+                    ..
+                }
+            ) {
+                Err(decode_error)
+            } else {
+                Err(error.into())
+            }
+        }
     }
 }
 
@@ -686,6 +1138,37 @@ mod tests {
     }
 
     #[test]
+    fn compress_into_hashes_the_archive_while_it_writes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input.bin");
+        let content = test_bytes(64 * 1024);
+        std::fs::write(&source, &content)?;
+        let archive = directory.path().join("input.zst");
+
+        let mut writer = super::HashingWriter::new(std::fs::File::create(&archive)?);
+        let (stored, digest) = super::compress_into(&source, &mut writer, &mut |_done| {}, None)?;
+        let archive_digest = writer.digest();
+
+        assert_eq!(
+            digest,
+            cakwe_store::Digest::hash_bytes(&content),
+            "the raw digest covers the input bytes"
+        );
+        assert_eq!(
+            archive_digest,
+            cakwe_store::Digest::hash_reader(std::fs::File::open(&archive)?)?,
+            "the archive digest covers the bytes written to the file"
+        );
+        assert_eq!(
+            stored,
+            std::fs::metadata(&archive)?.len(),
+            "the stored count covers the compressed bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn compress_stops_when_the_caller_cancels()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::AtomicBool;
@@ -744,6 +1227,114 @@ mod tests {
             b"keep",
             "a rejected disk write must keep the existing target"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_disk_write_rejects_a_corrupt_object_before_publishing()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStoreExt as _, PutPayload};
+
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input.bin");
+        std::fs::write(&source, test_bytes(64 * 1024))?;
+        let archive = directory.path().join("valid.zst");
+        super::compress(&source, &archive, &mut |_done| {}, None)?;
+        let archive_bytes = std::fs::read(&archive)?;
+        let digest = cakwe_store::Digest::hash_bytes(&archive_bytes);
+        let mut corrupt = archive_bytes;
+        corrupt[4] ^= 0xff;
+        let backend = InMemory::new();
+        let path = ObjectPath::from(format!("blobs/sha256/{}", digest.hex()));
+        backend.put(&path, PutPayload::from(corrupt)).await?;
+        let store = cakwe_store::Store::new(backend);
+        let disk = super::StoredDisk {
+            store,
+            digest: digest.clone(),
+            size: 16,
+            stored_size: 0,
+        };
+        let target = directory.path().join("disk.qcow2");
+        std::fs::write(&target, b"keep")?;
+
+        let result = disk.write(&target).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(crate::DiskError::Store(
+                    cakwe_store::StoreError::DigestMismatch { expected, .. }
+                )) if expected == &digest
+            ),
+            "the corrupt disk object must fail digest verification: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target)?,
+            b"keep",
+            "a corrupt disk object must keep the existing target"
+        );
+        assert_no_decompress_temp(directory.path())?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_disk_write_reports_not_found_before_a_target_error()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use cakwe_store::{Digest, Store};
+        use object_store::memory::InMemory;
+
+        let directory = tempfile::tempdir()?;
+        let blocker = directory.path().join("not-a-directory");
+        std::fs::write(&blocker, b"keep")?;
+        let target = blocker.join("disk.qcow2");
+        let digest = Digest::hash_bytes(b"missing artifact");
+        let disk = super::StoredDisk {
+            store: Store::new(InMemory::new()),
+            digest: digest.clone(),
+            size: 16,
+            stored_size: 0,
+        };
+
+        let result = disk.write(&target).await;
+
+        assert!(
+            matches!(result, Err(crate::DiskError::DiskNotFound(ref found)) if found == &digest),
+            "a missing artifact must win over the target parent failure: {result:?}"
+        );
+        assert!(blocker.is_file(), "the target parent file must stay intact");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_disk_write_keeps_a_target_error_for_a_present_object()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use cakwe_store::{Digest, Store};
+        use object_store::memory::InMemory;
+
+        let directory = tempfile::tempdir()?;
+        let blocker = directory.path().join("not-a-directory");
+        std::fs::write(&blocker, b"keep")?;
+        let target = blocker.join("disk.qcow2");
+        let archive = b"present artifact";
+        let digest = Digest::hash_bytes(archive);
+        let store = Store::new(InMemory::new());
+        store.put_bytes(&digest, archive).await?;
+        let disk = super::StoredDisk {
+            store,
+            digest,
+            size: 16,
+            stored_size: archive.len() as u64,
+        };
+
+        let result = disk.write(&target).await;
+
+        assert!(
+            matches!(result, Err(crate::DiskError::Io(_))),
+            "a present artifact must report the target failure: {result:?}"
+        );
+        assert!(blocker.is_file(), "the target parent file must stay intact");
         Ok(())
     }
 }

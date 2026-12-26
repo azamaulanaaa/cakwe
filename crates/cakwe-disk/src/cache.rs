@@ -63,7 +63,9 @@ impl CachedDisk {
 /// covers exactly that directory tree. The image is never mounted on the host.
 ///
 /// The cache has one writer. Serialize jobs that share a name, or give each
-/// slot its own name.
+/// slot its own name. A save streams the compressed zstd archive directly
+/// to the store. A load streams the stored archive through the decoder
+/// into a temporary file next to the target.
 ///
 /// ```no_run
 /// use std::path::Path;
@@ -157,12 +159,14 @@ impl DiskCache {
 
     /// Materialize the cache as a local qcow2 at `path`.
     ///
-    /// When the named image is present, the function restores it. The stored
-    /// archive format is zstd. An older gzip archive fails with invalid data
-    /// and leaves `path` and the store object unchanged. The manager treats
-    /// that failure as a corrupt store copy and replaces it with a fresh
-    /// empty volume. When the named image is absent, the function builds an
-    /// empty ext4 image, makes it qcow2, and stores it under the name.
+    /// When the named image is present, the function streams the archive from
+    /// the store through the decoder into a temporary file next to `path` and
+    /// renames it on success. The stored archive format is zstd. An older
+    /// gzip archive fails with invalid data and leaves `path` and the store
+    /// object unchanged. The manager treats that failure as a corrupt store
+    /// copy and replaces it with a fresh empty volume. When the named image is
+    /// absent, the function builds an empty ext4 image, makes it qcow2, and
+    /// stores it under the name.
     /// # Errors
     ///
     /// Returns [`crate::SizeError::InvalidSize`] when the size is not a multiple of one block group.
@@ -241,9 +245,9 @@ impl DiskCache {
     ///
     /// The function returns [`crate::DiskError::Cancelled`] when the
     /// caller sets `cancelled` during compaction, before the replacement,
-    /// during compression, or before the upload check. A flag set after
-    /// the final check can still publish the object. A cancelled call
-    /// publishes no stored object and leaves no temporary file. The
+    /// during compression, or during the upload stream. A cancelled call
+    /// publishes no stored object and leaves no temporary file. A flag
+    /// set after the upload completes does not cancel the save. The
     /// function compacts eligible standalone snapshot-free qcow2 mappings
     /// before zstd. It skips compaction when the image has no zero mapping
     /// range to reclaim. Images with a backing file, snapshots, encryption,
@@ -363,14 +367,16 @@ mod tests {
         Ok(())
     }
 
-    /// Return `true` when a `.tmp` scratch entry sits in `directory`.
+    /// Return `true` when a scratch entry sits in `directory`.
     fn scratch_entry_visible(directory: &std::path::Path) -> bool {
         let Ok(entries) = std::fs::read_dir(directory) else {
             return false;
         };
-        entries
-            .flatten()
-            .any(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            text.starts_with(".tmp") || text.starts_with(".cakwe-")
+        })
     }
 
     /// Assert that `directory` holds no temporary entry.
@@ -534,7 +540,7 @@ mod tests {
         assert!(loaded.loaded(), "the load must come from the store");
         assert!(
             load_scratch_seen,
-            "the load scratch tempdir must sit in the target parent"
+            "the load scratch file must sit in the target parent"
         );
         let loaded_path = loaded.path().to_path_buf();
         assert_eq!(

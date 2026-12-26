@@ -7,6 +7,9 @@
 //! module owns the common operations. A save compacts
 //! eligible standalone snapshot-free qcow2 mappings before zstd, so
 //! unreferenced and discarded clusters leave the stored archive. The save
+//! streams compressed bytes directly into the store while zstd encodes them.
+//! A load streams the stored zstd archive directly through the decoder into
+//! a temporary file next to the target. The save
 //! skips compaction when the source has no zero mapping range to reclaim, so
 //! a dense image needs only one metadata walk. When the compacted file is
 //! physically smaller, the save replaces the image at `path` before zstd to
@@ -20,16 +23,190 @@
 //! with `completed` equal to `false`. The wrapper in [`crate::cache`] adds the
 //! creation path.
 
+use std::io::{self, Write};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use cakwe_progress::{Progress, ProgressEvent};
-use cakwe_store::{Digest, Store};
+use cakwe_store::{Digest, Store, StoreError, StreamOperation};
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::mpsc;
 
 use crate::builder::{DiskError, Result, parent_or_current, write_error};
 use crate::qcow2;
-use crate::store::{compress, decompress};
+use crate::store::compress_into;
+
+/// The compressed chunk size for streaming uploads, in bytes.
+const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// The number of compressed chunks buffered between compression and upload.
+const STREAM_QUEUE_CHUNKS: usize = 4;
+
+/// The synchronous writer side of the compression-to-store channel.
+struct ChannelWriter {
+    sender: Option<mpsc::Sender<Vec<u8>>>,
+    buffer: Vec<u8>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl ChannelWriter {
+    /// Create a writer that sends compressed chunks to `sender`.
+    fn new(sender: mpsc::Sender<Vec<u8>>, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            sender: Some(sender),
+            buffer: Vec::with_capacity(STREAM_CHUNK_BYTES),
+            cancelled,
+        }
+    }
+
+    /// Return `true` when the caller cancelled the save.
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    /// Send the buffered chunk or report a closed upload stream.
+    fn send_buffer(&mut self) -> io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let Some(sender) = self.sender.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the upload stream closed",
+            ));
+        };
+        let chunk = std::mem::take(&mut self.buffer);
+        self.buffer = Vec::with_capacity(STREAM_CHUNK_BYTES);
+        sender.blocking_send(chunk).map_err(|_| {
+            self.sender = None;
+            io::Error::new(io::ErrorKind::BrokenPipe, "the upload stream closed")
+        })
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            if self.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "the save was cancelled",
+                ));
+            }
+            if self.buffer.len() >= STREAM_CHUNK_BYTES {
+                self.send_buffer()?;
+                continue;
+            }
+            let space = STREAM_CHUNK_BYTES - self.buffer.len();
+            let take = remaining.len().min(space);
+            self.buffer.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buffer.len() >= STREAM_CHUNK_BYTES {
+                self.send_buffer()?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the save was cancelled",
+            ));
+        }
+        self.send_buffer()
+    }
+}
+
+/// The asynchronous reader side of the compression-to-store channel.
+struct ChannelReader {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    offset: usize,
+    cancelled: Option<Arc<AtomicBool>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl ChannelReader {
+    /// Create a reader for `receiver`.
+    fn new(
+        receiver: mpsc::Receiver<Vec<u8>>,
+        cancelled: Option<Arc<AtomicBool>>,
+        failed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            receiver,
+            chunk: Vec::new(),
+            offset: 0,
+            cancelled,
+            failed,
+        }
+    }
+
+    /// Return `true` when the caller cancelled the save.
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+}
+
+impl AsyncRead for ChannelReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.is_cancelled() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "the save was cancelled",
+                )));
+            }
+            if this.offset < this.chunk.len() {
+                let start = this.offset;
+                let end = this
+                    .chunk
+                    .len()
+                    .min(start.saturating_add(buffer.remaining()));
+                buffer.put_slice(&this.chunk[start..end]);
+                this.offset = end;
+                return Poll::Ready(Ok(()));
+            }
+            match this.receiver.poll_recv(context) {
+                Poll::Ready(Some(chunk)) => {
+                    this.chunk = chunk;
+                    this.offset = 0;
+                }
+                Poll::Ready(None) => {
+                    if this.is_cancelled() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "the save was cancelled",
+                        )));
+                    }
+                    if this.failed.load(Ordering::SeqCst) {
+                        return Poll::Ready(Err(io::Error::other("the compression task failed")));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
 
 /// A named qcow2 archive in the object store.
 #[derive(Debug)]
@@ -67,8 +244,10 @@ impl NamedArchive {
     /// The function accepts a zstd archive only. An older gzip archive fails
     /// with invalid data and leaves `path` unchanged. The manager treats that
     /// failure as a corrupt store copy and replaces the volume with a fresh
-    /// empty volume. The archive tempdir sits in the parent directory of
-    /// `path`. The tempdir shares the filesystem of the target copy.
+    /// empty volume. The function streams the archive from the store and
+    /// decodes it directly into a temporary file next to `path`. The
+    /// temporary file shares the filesystem of the target copy. The function
+    /// renames the temporary file to `path` on success.
     ///
     /// Returns the virtual disk size, or `None` when the object is absent.
     ///
@@ -84,37 +263,21 @@ impl NamedArchive {
             return Ok(None);
         }
 
-        let temporary = tempfile::tempdir_in(parent_or_current(path)).map_err(|error| {
-            write_error(
-                error,
-                parent_or_current(path),
-                "creating the archive tempdir",
-            )
-        })?;
-        let archive = temporary.path().join("disk.qcow2.zst");
-        let file = tokio::fs::File::create(&archive)
-            .await
-            .map_err(|error| write_error(error, &archive, "creating the volume archive"))?;
-        match self.store.get_named(&self.key, file).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(None),
-            Err(cakwe_store::StoreError::Stream { source, .. })
+        match crate::store::stream_decode_named(&self.store, &self.key, path).await {
+            Ok(Some(_)) => Ok(Some(qcow2::size(path)?)),
+            Ok(None) => Ok(None),
+            Err(DiskError::Io(source)) => Err(write_error(
+                source,
+                path,
+                "decompressing the volume archive",
+            )),
+            Err(DiskError::Store(cakwe_store::StoreError::Stream { source, .. }))
                 if source.kind() == std::io::ErrorKind::StorageFull =>
             {
-                return Err(write_error(
-                    source,
-                    &archive,
-                    "downloading the volume archive",
-                ));
+                Err(write_error(source, path, "downloading the volume archive"))
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => Err(error),
         }
-
-        decompress(&archive, path).map_err(|error| match error {
-            DiskError::Io(source) => write_error(source, path, "decompressing the volume archive"),
-            other => other,
-        })?;
-        Ok(Some(qcow2::size(path)?))
     }
 
     /// Compact and compress `path` and store it under the key.
@@ -128,11 +291,12 @@ impl NamedArchive {
     /// `path` with the compacted file in one rename before zstd. This
     /// lowers the peak temporary disk use during compression. Otherwise
     /// the function removes the compacted file and compresses `path`
-    /// unchanged. The physical size comparison is a heuristic. It does not
-    /// predict the zstd size. The function returns the stored, compressed
-    /// size in bytes and the digest of the qcow2 input that it compressed.
-    /// If a failure occurs after the replacement, `path` stays a valid
-    /// compacted qcow2 image.
+    /// unchanged. The function streams the compressed bytes directly into
+    /// the store while it compresses them. The physical size comparison is
+    /// a heuristic. It does not predict the zstd size. The function returns
+    /// the stored, compressed size in bytes and the digest of the qcow2 input
+    /// that it compressed. If a failure occurs after the replacement, `path`
+    /// stays a valid compacted qcow2 image.
     ///
     /// # Errors
     ///
@@ -157,9 +321,10 @@ impl NamedArchive {
     /// function reports any save event. The function reports the save
     /// started event after compaction and before zstd. It reports save
     /// started, progress, and finished events with the plain volume name
-    /// `label` to `progress`. The save started and finished events use the
-    /// size of the actual qcow2 input that the function compressed after
-    /// compaction or fallback. The function compacts
+    /// `label` to `progress`. The function streams the compressed bytes to
+    /// the store while it compresses them. The save started and finished
+    /// events use the size of the actual qcow2 input that the function
+    /// compressed after compaction or fallback. The function compacts
     /// eligible standalone snapshot-free qcow2 mappings. It skips compaction
     /// when the source has no zero mapping range to reclaim. When the
     /// compacted file is physically smaller, the function replaces `path`
@@ -201,9 +366,10 @@ impl NamedArchive {
     /// function returns
     /// [`crate::DiskError::Cancelled`] when the
     /// caller sets `cancelled` during compaction, before the replacement,
-    /// during compression, or before the upload check. A flag set after
-    /// the final check can still publish the object. A cancelled call
-    /// publishes no stored object and leaves no temporary file. The
+    /// during compression, or while the compressed stream uploads. A
+    /// cancelled call publishes no stored object and leaves no temporary
+    /// file. A flag set after the upload completes does not cancel the
+    /// save. The
     /// function compacts eligible standalone snapshot-free qcow2 mappings.
     /// It skips compaction when the source has no zero mapping range to
     /// reclaim. When the compacted file is physically smaller, the function
@@ -236,15 +402,17 @@ impl NamedArchive {
             .await
     }
 
-    /// Compact `path`, compress the qcow2 input, and store the archive.
+    /// Compact `path`, compress the qcow2 input, and stream the archive to
+    /// the store.
     ///
     /// A smaller compacted file replaces `path` before zstd. The function
     /// checks `cancelled` before that replacement. Otherwise the function
     /// removes the compacted file and uses `path`. A skipped or unsupported
     /// compaction uses `path`. Report compact and save events only when
     /// `progress` holds a sink and a label. A skipped or unsupported
-    /// preflight reports no compact events. Stop only when `cancelled` holds
-    /// a flag.
+    /// preflight reports no compact events. The function stops when
+    /// `cancelled` holds a flag during compaction, compression, or the
+    /// upload stream. A failed or cancelled stream aborts the store upload.
     async fn save_inner(
         &self,
         path: &Path,
@@ -255,7 +423,7 @@ impl NamedArchive {
             write_error(
                 error,
                 parent_or_current(path),
-                "creating the archive tempdir",
+                "creating the compaction tempdir",
             )
         })?;
         let compacted_path = temporary.path().join("disk.compact.qcow2");
@@ -318,14 +486,18 @@ impl NamedArchive {
             });
         }
 
-        let archive = temporary.path().join("disk.qcow2.zst");
+        let (sender, receiver) = mpsc::channel::<Vec<u8>>(STREAM_QUEUE_CHUNKS);
+        let producer_failed = Arc::new(AtomicBool::new(false));
+        let reader = ChannelReader::new(receiver, cancelled.clone(), producer_failed.clone());
         let source = path.to_owned();
-        let target = archive.clone();
         let thread_cancelled = cancelled.clone();
         let reported = progress.map(|(progress, label)| (progress.clone(), label.to_owned()));
-        // Compress on a blocking thread. A long compression must not
-        // block a runtime worker thread.
+        let failed_flag = producer_failed;
+        // Compress on a blocking thread and stream compressed chunks to the
+        // store upload. A long compression must not block a runtime worker
+        // thread, and the bounded channel bounds the queued compressed bytes.
         let compressed = tokio::task::spawn_blocking(move || {
+            let mut writer = ChannelWriter::new(sender, thread_cancelled.clone());
             let mut report = |done_bytes: u64| {
                 if let Some((progress, label)) = &reported {
                     progress.report(&ProgressEvent::VolumeSaveProgress {
@@ -335,24 +507,65 @@ impl NamedArchive {
                     });
                 }
             };
-            compress(&source, &target, &mut report, thread_cancelled.as_deref())
-        })
-        .await;
-        let compressed =
-            compressed.map_err(|source| DiskError::Io(std::io::Error::other(source)))?;
-        let (stored, digest) = compressed.map_err(|error| match error {
-            DiskError::Io(source) => {
-                write_error(source, &archive, "compressing the volume archive")
+            let mut result = compress_into(
+                &source,
+                &mut writer,
+                &mut report,
+                thread_cancelled.as_deref(),
+            );
+            if result.is_ok()
+                && thread_cancelled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                result = Err(DiskError::Cancelled);
             }
-            other => other,
-        })?;
-
-        check_cancelled(cancelled.as_deref())?;
-        let file = tokio::fs::File::open(&archive).await?;
-        // A store backend write failure keeps the store error. The
-        // backend owns the object path. This layer cannot name the
-        // filesystem that filled.
-        self.store.put_named(&self.key, file).await?;
+            if result.is_err() {
+                failed_flag.store(true, Ordering::SeqCst);
+            }
+            drop(writer);
+            result
+        });
+        // Stream the compressed bytes into the named store object. The
+        // store publishes the object only when the stream completes without
+        // error.
+        let upload = self.store.put_named(&self.key, reader).await;
+        let compressed = compressed
+            .await
+            .map_err(|source| DiskError::Io(std::io::Error::other(source)))?;
+        let (stored, digest) = match (upload, compressed) {
+            (_, Err(DiskError::Cancelled)) => return Err(DiskError::Cancelled),
+            (Ok(()), Ok(result)) => result,
+            (Ok(()), Err(error)) => return Err(compress_error(error, path)),
+            (Err(error), Ok(_)) => {
+                if cancelled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    return Err(DiskError::Cancelled);
+                }
+                return Err(error.into());
+            }
+            (Err(error), Err(producer_error)) => {
+                if cancelled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    || matches!(&producer_error, DiskError::Cancelled)
+                {
+                    return Err(DiskError::Cancelled);
+                }
+                if matches!(
+                    &error,
+                    StoreError::Stream {
+                        operation: StreamOperation::Read,
+                        ..
+                    }
+                ) {
+                    return Err(compress_error(producer_error, path));
+                }
+                return Err(error.into());
+            }
+        };
 
         if let Some((progress, label)) = progress {
             progress.report(&ProgressEvent::VolumeSaveFinished {
@@ -377,6 +590,14 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
         Err(DiskError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+/// Map one compression failure with the source path context.
+fn compress_error(error: DiskError, path: &Path) -> DiskError {
+    match error {
+        DiskError::Io(source) => write_error(source, path, "compressing the volume archive"),
+        other => other,
     }
 }
 

@@ -77,7 +77,10 @@
 //! skips compaction when the image has no zero mapping range to reclaim, so
 //! a dense image needs only one metadata walk. When the compacted file is
 //! smaller, the save replaces the local image before zstd to lower
-//! temporary disk use. The stored archive format is zstd only. Older gzip
+//! temporary disk use. The save streams the compressed archive directly to
+//! the store. A restore streams the archive through the decoder into a
+//! temporary file next to the target. The stored archive format is zstd
+//! only. Older gzip
 //! cache archives are invalid. [`DiskCache::materialize`] returns invalid
 //! data for them and leaves the target and store unchanged. The manager
 //! replaces a corrupt stored volume copy with a fresh empty volume.
