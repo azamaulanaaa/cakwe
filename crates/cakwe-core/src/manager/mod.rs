@@ -1530,28 +1530,27 @@ impl Cakwe {
         if let Some(on_output) = &sinks.on_output {
             let on_output = on_output.clone();
             let current_step = current_step.clone();
-            session.set_output_sink(Some(Arc::new(move |stream: OutputStream, bytes: &[u8]| {
-                let chunk = StepOutputChunk::new(
-                    current_step.load(Ordering::Relaxed),
-                    stream,
-                    bytes.to_vec(),
-                );
-                let mut callback = on_output
-                    .lock()
-                    .expect("step output callback lock poisoned")
-                    .take();
-                if let Some(callback_ref) = callback.as_mut() {
-                    callback_ref(chunk);
-                }
-                if let Some(callback_inner) = callback.take() {
-                    let mut slot = on_output
+            session.set_output_sink(Some(Arc::new(
+                move |stream: OutputStream, bytes: Vec<u8>| {
+                    let chunk =
+                        StepOutputChunk::new(current_step.load(Ordering::Relaxed), stream, bytes);
+                    let mut callback = on_output
                         .lock()
-                        .expect("step output callback lock poisoned");
-                    if slot.is_none() {
-                        *slot = Some(callback_inner);
+                        .expect("step output callback lock poisoned")
+                        .take();
+                    if let Some(callback_ref) = callback.as_mut() {
+                        callback_ref(chunk);
                     }
-                }
-            })));
+                    if let Some(callback_inner) = callback.take() {
+                        let mut slot = on_output
+                            .lock()
+                            .expect("step output callback lock poisoned");
+                        if slot.is_none() {
+                            *slot = Some(callback_inner);
+                        }
+                    }
+                },
+            )));
         }
         let mut results = Vec::with_capacity(steps.len());
         let mut failed = false;

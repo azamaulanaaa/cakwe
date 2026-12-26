@@ -297,19 +297,20 @@ pub(crate) fn step_result_to_proto(result: &StepResult) -> cakwe_proto::pb::Step
     }
 }
 
-/// Convert one core output chunk to a wire output chunk.
+/// Convert one owned core output chunk to a wire output chunk.
 ///
 /// The `name` value carries the step name from the client configuration.
-/// The name can be empty.
-pub(crate) fn step_output_chunk_to_proto(
-    chunk: &StepOutputChunk,
+/// The name can be empty. The conversion moves the chunk bytes into the
+/// wire value and avoids a second copy.
+pub(crate) fn step_output_chunk_into_proto(
+    chunk: StepOutputChunk,
     name: &str,
 ) -> cakwe_proto::pb::StepOutputChunk {
     cakwe_proto::pb::StepOutputChunk {
         index: chunk.index,
         name: name.to_owned(),
         stream: output_stream_to_proto(chunk.stream) as i32,
-        data: chunk.data.clone(),
+        data: chunk.data,
     }
 }
 
@@ -1090,7 +1091,7 @@ mod tests {
         config_step_names, job_from_proto, job_queued_from_proto, job_queued_to_proto,
         job_report_from_proto, job_report_to_proto, job_to_proto, monitor_sample_from_proto,
         monitor_sample_to_proto, progress_from_proto, progress_to_proto, resources_from_proto,
-        resources_to_proto, step_output_chunk_from_proto, step_output_chunk_to_proto,
+        resources_to_proto, step_output_chunk_from_proto, step_output_chunk_into_proto,
         step_report_from_proto, step_report_to_proto, step_started_from_proto,
         step_started_to_proto,
     };
@@ -1498,6 +1499,19 @@ mod tests {
     }
 
     #[test]
+    fn step_output_chunk_into_proto_keeps_every_field() {
+        let chunk = cakwe_core::StepOutputChunk::new(3, OutputStream::Stderr, b"data\n".to_vec());
+        let actual = step_output_chunk_into_proto(chunk, "build");
+        assert_eq!(actual.index, 3);
+        assert_eq!(actual.name, "build");
+        assert_eq!(
+            actual.stream,
+            cakwe_proto::pb::StepOutputStream::Stderr as i32
+        );
+        assert_eq!(actual.data, b"data\n");
+    }
+
+    #[test]
     fn step_output_chunk_round_trips_through_the_wire() {
         use cakwe_proto::pb;
 
@@ -1528,7 +1542,7 @@ mod tests {
                 assert_eq!(chunk.stream, OutputStream::Stdout);
             }
 
-            let back = step_output_chunk_to_proto(&chunk, &name);
+            let back = step_output_chunk_into_proto(chunk, &name);
             assert_eq!(back, *wire, "chunk must round-trip: {wire:?}");
         }
     }

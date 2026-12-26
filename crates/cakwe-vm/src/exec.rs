@@ -27,6 +27,15 @@ pub enum OutputStream {
 /// The sink must not block for long. The sink must not panic.
 pub type OutputSink = Arc<dyn Fn(OutputStream, &[u8]) + Send + Sync>;
 
+/// The sink that receives owned guest output chunks during a run.
+///
+/// The sink receives the same chunks as [`OutputSink`]. Each chunk is
+/// an owned byte vector, so the caller can forward it through a channel
+/// without another copy. The order and stream rules match [`OutputSink`].
+///
+/// The sink must not block for long. The sink must not panic.
+pub type OwnedOutputSink = Arc<dyn Fn(OutputStream, Vec<u8>) + Send + Sync>;
+
 /// The size of a guest pseudo-terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowSize {

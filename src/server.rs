@@ -1410,7 +1410,7 @@ impl CakweService for Service {
                             );
                             let event = pb::RunJobEvent {
                                 event: Some(pb::run_job_event::Event::StepOutputChunk(
-                                    wire::step_output_chunk_to_proto(&chunk, &name),
+                                    wire::step_output_chunk_into_proto(chunk, &name),
                                 )),
                             };
                             let _sent = chunk_events.try_send(Ok(event));

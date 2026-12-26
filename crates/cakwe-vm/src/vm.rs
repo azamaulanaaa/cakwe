@@ -286,7 +286,7 @@ const _: () = {
     // but not Sync.
     assert_send::<Vm>();
 };
-use crate::exec::{ExecRequest, OutputSink, OutputStream};
+use crate::exec::{ExecRequest, OutputSink, OutputStream, OwnedOutputSink};
 use crate::state::VmState;
 use crate::worker::{CONFIG_ENV, STATUS_ENV, WORKER_ENV};
 
@@ -1434,6 +1434,7 @@ impl<'a> WaitOptions<'a> {
 pub struct CaptureOptions<'a> {
     wait: WaitOptions<'a>,
     sink: Option<OutputSink>,
+    owned_sink: Option<OwnedOutputSink>,
 }
 
 impl<'a> CaptureOptions<'a> {
@@ -1459,6 +1460,16 @@ impl<'a> CaptureOptions<'a> {
         self.sink = Some(sink);
         self
     }
+
+    /// Send each kept output chunk as an owned vector to `sink` during the run.
+    ///
+    /// The chunks match the chunks that [`CaptureOptions::sink`] would
+    /// receive. The owned form avoids a second copy through a forward
+    /// channel.
+    pub fn owned_sink(mut self, sink: OwnedOutputSink) -> Self {
+        self.owned_sink = Some(sink);
+        self
+    }
 }
 
 impl std::fmt::Debug for CaptureOptions<'_> {
@@ -1467,6 +1478,7 @@ impl std::fmt::Debug for CaptureOptions<'_> {
             .debug_struct("CaptureOptions")
             .field("wait", &self.wait)
             .field("sink", &self.sink.is_some())
+            .field("owned_sink", &self.owned_sink.is_some())
             .finish()
     }
 }
@@ -1511,7 +1523,11 @@ pub fn exec_capture_with_output(
     request: &ExecRequest,
     options: CaptureOptions<'_>,
 ) -> Result<ExecCapture> {
-    let CaptureOptions { wait, sink } = options;
+    let CaptureOptions {
+        wait,
+        sink,
+        owned_sink,
+    } = options;
     let (stdout_reader, stdout_writer) = std::io::pipe()?;
     let (stderr_reader, stderr_writer) = std::io::pipe()?;
 
@@ -1539,17 +1555,35 @@ pub fn exec_capture_with_output(
     let stdout = Capture::new();
     let stderr = Capture::new();
     let stdout_sink = sink.clone();
+    let stdout_owned = owned_sink.clone();
     let stdout_thread = std::thread::spawn({
         let capture = stdout.clone();
-        move || read_capture(stdout_reader, capture, OutputStream::Stdout, stdout_sink)
+        move || {
+            read_capture(
+                stdout_reader,
+                capture,
+                OutputStream::Stdout,
+                stdout_sink,
+                stdout_owned,
+            )
+        }
     });
     let stderr_thread = std::thread::spawn({
         let capture = stderr.clone();
-        move || read_capture(stderr_reader, capture, OutputStream::Stderr, sink)
+        move || {
+            read_capture(
+                stderr_reader,
+                capture,
+                OutputStream::Stderr,
+                sink,
+                owned_sink,
+            )
+        }
     });
 
     let exit = process.wait_with_options(wait)?;
-    if exit.timed_out() || exit.cancelled() {
+    let stopped = exit.timed_out() || exit.cancelled();
+    if stopped {
         // A killed process can leave descendants that hold the pipes open.
         // The readers stop at the next chunk. The call returns the prefix.
         stdout.stop();
@@ -1558,15 +1592,22 @@ pub fn exec_capture_with_output(
         join_capture(stdout_thread)?;
         join_capture(stderr_thread)?;
     }
+    let stdout_truncated = stdout.truncated();
+    let stderr_truncated = stderr.truncated();
+    let (stdout_bytes, stderr_bytes) = if stopped {
+        (stdout.snapshot()?, stderr.snapshot()?)
+    } else {
+        (stdout.into_snapshot()?, stderr.into_snapshot()?)
+    };
 
     Ok(ExecCapture {
         code: exit.code(),
         timed_out: exit.timed_out(),
         cancelled: exit.cancelled(),
-        stdout: stdout.snapshot()?,
-        stderr: stderr.snapshot()?,
-        stdout_truncated: stdout.truncated(),
-        stderr_truncated: stderr.truncated(),
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -1673,6 +1714,17 @@ impl Capture {
             .map_err(|_| VmError::Io(std::io::Error::other("the capture lock is poisoned")))
     }
 
+    /// Return the captured bytes without another copy when possible.
+    fn into_snapshot(self: std::sync::Arc<Self>) -> Result<Vec<u8>> {
+        match std::sync::Arc::try_unwrap(self) {
+            Ok(capture) => capture
+                .bytes
+                .into_inner()
+                .map_err(|_| VmError::Io(std::io::Error::other("the capture lock is poisoned"))),
+            Err(shared) => shared.snapshot(),
+        }
+    }
+
     /// Stop the reader at the next chunk.
     fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
@@ -1680,12 +1732,14 @@ impl Capture {
 }
 
 /// Read one guest stream into `capture` until the stream ends or a stop
-/// request arrives. The sink in `sink` receives each kept chunk.
+/// request arrives. Each kept chunk goes to the borrowed sink and the
+/// owned sink when either is present.
 fn read_capture(
     mut reader: impl Read,
     capture: std::sync::Arc<Capture>,
     stream: OutputStream,
     sink: Option<OutputSink>,
+    owned_sink: Option<OwnedOutputSink>,
 ) -> std::io::Result<()> {
     let mut buffer = [0_u8; 8192];
     loop {
@@ -1694,10 +1748,13 @@ fn read_capture(
             return Ok(());
         }
         let kept = capture.push(&buffer[..read])?;
-        if kept > 0
-            && let Some(sink) = &sink
-        {
-            sink(stream, &buffer[..kept]);
+        if kept > 0 {
+            if let Some(sink) = &sink {
+                sink(stream, &buffer[..kept]);
+            }
+            if let Some(owned_sink) = &owned_sink {
+                owned_sink(stream, buffer[..kept].to_vec());
+            }
         }
     }
 }
@@ -2157,7 +2214,13 @@ mod tests {
             position: 0,
         };
 
-        read_capture(reader, capture.clone(), OutputStream::Stderr, Some(sink))?;
+        read_capture(
+            reader,
+            capture.clone(),
+            OutputStream::Stderr,
+            Some(sink),
+            None,
+        )?;
 
         assert_eq!(capture.snapshot()?, b"hello");
         let chunks = chunks
@@ -2192,6 +2255,7 @@ mod tests {
             capture.clone(),
             OutputStream::Stdout,
             Some(sink),
+            None,
         )?;
 
         assert_eq!(capture.snapshot()?.len(), MAX_CAPTURE_BYTES);
@@ -2211,9 +2275,51 @@ mod tests {
             capture.clone(),
             OutputStream::Stdout,
             None,
+            None,
         )?;
 
         assert!(capture.snapshot()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn owned_sink_receives_the_same_chunks_and_capture_takes_its_bytes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+
+        let chunks = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = chunks.clone();
+        let owned_sink: crate::OwnedOutputSink = std::sync::Arc::new(move |stream, bytes| {
+            if let Ok(mut chunks) = recorded.lock() {
+                chunks.push((stream, bytes));
+            }
+        });
+        let capture = Capture::new();
+        let reader = SmallReader {
+            data: b"hello",
+            position: 0,
+        };
+
+        read_capture(
+            reader,
+            capture.clone(),
+            OutputStream::Stdout,
+            None,
+            Some(owned_sink),
+        )?;
+
+        let chunks = chunks
+            .lock()
+            .map_err(|_| "the chunk lock must stay valid")?;
+        assert_eq!(
+            *chunks,
+            [
+                (OutputStream::Stdout, b"he".to_vec()),
+                (OutputStream::Stdout, b"ll".to_vec()),
+                (OutputStream::Stdout, b"o".to_vec()),
+            ]
+        );
+        assert_eq!(capture.clone().into_snapshot()?, b"hello");
         Ok(())
     }
 }

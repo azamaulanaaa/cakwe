@@ -164,7 +164,7 @@ pub use config::{VmBuilder, VmConfig};
 pub use console::{Console, ConsoleOutput};
 pub use control::Control;
 pub use disk::DiskAttachment;
-pub use exec::{ExecRequest, OutputSink, OutputStream, WindowSize};
+pub use exec::{ExecRequest, OutputSink, OutputStream, OwnedOutputSink, WindowSize};
 pub use network_proxy::NetworkProxyError;
 pub use state::VmState;
 pub use vm::{

@@ -41,9 +41,6 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// while the step runs.
 const FORWARD_CHANNEL_CHUNKS: usize = 64;
 
-/// The poll gap in the output forward loop.
-const FORWARD_POLL: Duration = Duration::from_millis(10);
-
 /// The interval between two intra-step sampler polls.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -65,7 +62,7 @@ pub(crate) type SampleSink = Arc<dyn Fn(&VmMonitorSample) + Send + Sync>;
 ///
 /// The sink runs on the session execution thread.
 /// The sink must not block for long. The sink must not panic.
-pub(crate) type OutputSink = Arc<dyn Fn(OutputStream, &[u8]) + Send + Sync>;
+pub(crate) type OutputSink = Arc<dyn Fn(OutputStream, Vec<u8>) + Send + Sync>;
 
 /// The environment variables below one step, in layer order.
 ///
@@ -1524,14 +1521,22 @@ fn run_step(
     })
 }
 
+/// One message on the step output forward channel.
+enum ForwardMessage {
+    /// One kept guest output chunk.
+    Chunk(OutputStream, Vec<u8>),
+    /// The capture thread finished its run.
+    Finished,
+}
+
 /// Run one step and forward each kept chunk to `sink` on this thread.
 ///
 /// A scoped thread runs the capture. This thread receives the chunks
-/// from the bounded channel and calls `sink` for each chunk.
-/// The loop ends when the channel disconnects or the capture thread
-/// finishes. The capture thread finishes after a timeout kill.
-/// Detached readers can hold pipes after a timeout. The loop must
-/// not wait for the channel disconnect in that case.
+/// from the bounded channel and calls `sink` for each chunk. The
+/// capture thread sends a finish message after the capture returns,
+/// so the loop ends at once even when a timed-out capture left a
+/// reader detached on a pipe. Detached readers can hold pipes after
+/// a timeout; the finish message does not wait for them.
 fn run_step_streaming(
     vm: &Vm,
     request: &ExecRequest,
@@ -1539,20 +1544,22 @@ fn run_step_streaming(
     sink: &OutputSink,
 ) -> Result<ExecCapture> {
     let (sender, receiver) =
-        std::sync::mpsc::sync_channel::<(OutputStream, Vec<u8>)>(FORWARD_CHANNEL_CHUNKS);
-    let vm_sink: cakwe_vm::OutputSink = {
+        std::sync::mpsc::sync_channel::<ForwardMessage>(FORWARD_CHANNEL_CHUNKS);
+    let vm_sink: cakwe_vm::OwnedOutputSink = {
         let sender = sender.clone();
         Arc::new(move |stream, bytes| {
-            let sent = sender.send((core_output_stream(stream), bytes.to_vec()));
-            let _sent = sent;
+            let _sent = sender.send(ForwardMessage::Chunk(core_output_stream(stream), bytes));
         })
     };
-    drop(sender);
-
-    let options = options.sink(vm_sink);
+    let finish_sender = sender;
+    let options = options.owned_sink(vm_sink);
     std::thread::scope(|scope| -> Result<ExecCapture> {
-        let handle = scope.spawn(|| vm.exec_capture_with_output(request, options));
-        forward_output_chunks(receiver, || handle.is_finished(), sink);
+        let handle = scope.spawn(|| {
+            let result = vm.exec_capture_with_output(request, options);
+            let _sent = finish_sender.send(ForwardMessage::Finished);
+            result
+        });
+        forward_output_chunks(receiver, sink);
         match handle.join() {
             Ok(result) => Ok(result?),
             Err(_) => Err(Error::Host(HostError::ReaderPanicked)),
@@ -1562,26 +1569,20 @@ fn run_step_streaming(
 
 /// Send each received chunk to `sink` on the current thread.
 ///
-/// The loop polls the channel. The loop returns when the channel
-/// disconnects or when `finished` returns `true`. Queued chunks
-/// drain before the loop returns for a finished run.
-fn forward_output_chunks(
-    receiver: std::sync::mpsc::Receiver<(OutputStream, Vec<u8>)>,
-    finished: impl Fn() -> bool,
-    sink: &OutputSink,
-) {
+/// The loop returns when the capture thread sends [`ForwardMessage::Finished`]
+/// or the channel disconnects. Queued chunks drain before the loop
+/// returns after a finish message.
+fn forward_output_chunks(receiver: std::sync::mpsc::Receiver<ForwardMessage>, sink: &OutputSink) {
     loop {
-        match receiver.recv_timeout(FORWARD_POLL) {
-            Ok((stream, bytes)) => sink(stream, &bytes),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if finished() {
-                    while let Ok((stream, bytes)) = receiver.try_recv() {
-                        sink(stream, &bytes);
-                    }
-                    return;
+        match receiver.recv() {
+            Ok(ForwardMessage::Chunk(stream, bytes)) => sink(stream, bytes),
+            Ok(ForwardMessage::Finished) => {
+                while let Ok(ForwardMessage::Chunk(stream, bytes)) = receiver.try_recv() {
+                    sink(stream, bytes);
                 }
+                return;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(_) => return,
         }
     }
 }
@@ -2718,27 +2719,24 @@ mod tests {
     #[test]
     fn forward_output_chunks_delivers_chunks_in_order()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let (sender, receiver) = std::sync::mpsc::sync_channel(4);
-        let finished = Arc::new(AtomicBool::new(false));
-        let sent_finished = finished.clone();
         let thread = std::thread::spawn(move || {
-            let sent = sender.send((OutputStream::Stdout, b"a".to_vec()));
+            let sent = sender.send(ForwardMessage::Chunk(OutputStream::Stdout, b"a".to_vec()));
             let _sent = sent;
-            let sent = sender.send((OutputStream::Stderr, b"b".to_vec()));
+            let sent = sender.send(ForwardMessage::Chunk(OutputStream::Stderr, b"b".to_vec()));
             let _sent = sent;
-            sent_finished.store(true, Ordering::Relaxed);
+            let sent = sender.send(ForwardMessage::Finished);
+            let _sent = sent;
         });
         let received = Arc::new(Mutex::new(Vec::new()));
         let recorded = received.clone();
         let sink: OutputSink = Arc::new(move |stream, bytes| {
             if let Ok(mut chunks) = recorded.lock() {
-                chunks.push((stream, bytes.to_vec()));
+                chunks.push((stream, bytes));
             }
         });
 
-        forward_output_chunks(receiver, || finished.load(Ordering::Relaxed), &sink);
+        forward_output_chunks(receiver, &sink);
         let _joined = thread.join();
 
         let received = received
@@ -2755,18 +2753,74 @@ mod tests {
     }
 
     #[test]
-    fn forward_output_chunks_returns_when_the_run_finished()
+    fn forward_output_chunks_keeps_each_concurrent_stream_in_order()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+        let stdout_sender = sender.clone();
+        let stdout_thread = std::thread::spawn(move || {
+            for chunk in [b"a1".as_slice(), b"a2".as_slice()] {
+                let sent =
+                    stdout_sender.send(ForwardMessage::Chunk(OutputStream::Stdout, chunk.to_vec()));
+                let _sent = sent;
+            }
+        });
+        let stderr_sender = sender.clone();
+        let stderr_thread = std::thread::spawn(move || {
+            for chunk in [b"b1".as_slice(), b"b2".as_slice()] {
+                let sent =
+                    stderr_sender.send(ForwardMessage::Chunk(OutputStream::Stderr, chunk.to_vec()));
+                let _sent = sent;
+            }
+        });
+        let _joined = stdout_thread.join();
+        let _joined = stderr_thread.join();
+        let sent = sender.send(ForwardMessage::Finished);
+        let _sent = sent;
+
         let received = Arc::new(Mutex::new(Vec::new()));
         let recorded = received.clone();
         let sink: OutputSink = Arc::new(move |stream, bytes| {
             if let Ok(mut chunks) = recorded.lock() {
-                chunks.push((stream, bytes.to_vec()));
+                chunks.push((stream, bytes));
             }
         });
 
-        forward_output_chunks(receiver, || true, &sink);
+        forward_output_chunks(receiver, &sink);
+
+        let received = received
+            .lock()
+            .map_err(|_| "the chunk lock must stay valid")?;
+        let stdout: Vec<&[u8]> = received
+            .iter()
+            .filter(|(stream, _)| *stream == OutputStream::Stdout)
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        let stderr: Vec<&[u8]> = received
+            .iter()
+            .filter(|(stream, _)| *stream == OutputStream::Stderr)
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        assert_eq!(stdout, [b"a1".as_slice(), b"a2".as_slice()]);
+        assert_eq!(stderr, [b"b1".as_slice(), b"b2".as_slice()]);
+        assert_eq!(received.len(), 4, "every concurrent chunk must arrive once");
+        Ok(())
+    }
+
+    #[test]
+    fn forward_output_chunks_returns_when_the_run_finished()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = received.clone();
+        let sink: OutputSink = Arc::new(move |stream, bytes| {
+            if let Ok(mut chunks) = recorded.lock() {
+                chunks.push((stream, bytes));
+            }
+        });
+        let sent = sender.send(ForwardMessage::Finished);
+        let _sent = sent;
+
+        forward_output_chunks(receiver, &sink);
 
         let received = received
             .lock()
