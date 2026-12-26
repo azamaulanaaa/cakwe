@@ -25,6 +25,13 @@ const DEFAULT_PART_CONCURRENCY: usize = 8;
 /// that waits for a hash.
 const HASH_QUEUE_CAPACITY: usize = 4;
 
+/// The maximum number of hash buffers that one transfer allocates.
+///
+/// The pool holds the buffers in flight plus two buffers that allow the
+/// reader and the hash task to work at the same time. This bounds the
+/// transfer to six buffers of [`BUFFER_SIZE`] bytes.
+const MAX_HASH_BUFFERS: usize = HASH_QUEUE_CAPACITY + 2;
+
 /// A buffered writer for one object.
 ///
 /// The caller writes the object and calls `shutdown` to publish it. The writer
@@ -310,6 +317,194 @@ impl AsyncRead for Reader {
     }
 }
 
+/// One read buffer in flight to the hash task.
+struct HashBuffer {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+/// A bounded pool of buffers that hashes chunks on a blocking thread.
+struct HashOffloader {
+    sender: Option<tokio::sync::mpsc::Sender<HashBuffer>>,
+    recycle: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    task: Option<tokio::task::JoinHandle<Digest>>,
+    buffer: Vec<u8>,
+    allocated: usize,
+}
+
+impl HashOffloader {
+    /// Start the blocking hash task and allocate the first buffer.
+    fn start() -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<HashBuffer>(HASH_QUEUE_CAPACITY);
+        let (recycle_sender, recycle) = tokio::sync::mpsc::channel::<Vec<u8>>(MAX_HASH_BUFFERS);
+        let task = tokio::task::spawn_blocking(move || {
+            let mut hasher = sha2::Sha256::new();
+            while let Some(chunk) = receiver.blocking_recv() {
+                hasher.update(&chunk.bytes[..chunk.len]);
+                let _ = recycle_sender.blocking_send(chunk.bytes);
+            }
+            Digest::from_sha256(&hasher.finalize().into())
+        });
+        Self {
+            sender: Some(sender),
+            recycle: Some(recycle),
+            task: Some(task),
+            buffer: vec![0_u8; BUFFER_SIZE],
+            allocated: 1,
+        }
+    }
+
+    /// Wait until one reusable buffer is available.
+    async fn acquire(&mut self) -> std::result::Result<(), StoreError> {
+        if !self.buffer.is_empty() {
+            return Ok(());
+        }
+        if let Some(recycle) = &mut self.recycle
+            && let Ok(buffer) = recycle.try_recv()
+        {
+            self.buffer = buffer;
+            return Ok(());
+        }
+        if self.allocated < MAX_HASH_BUFFERS {
+            self.buffer = vec![0_u8; BUFFER_SIZE];
+            self.allocated += 1;
+            return Ok(());
+        }
+        let Some(recycle) = &mut self.recycle else {
+            return Err(hash_stopped_error());
+        };
+        match recycle.recv().await {
+            Some(buffer) => {
+                self.buffer = buffer;
+                Ok(())
+            }
+            None => Err(hash_stopped_error()),
+        }
+    }
+
+    /// Return the mutable read buffer.
+    fn buffer_mut(&mut self) -> &mut [u8] {
+        &mut self.buffer
+    }
+
+    /// Return the filled prefix of the read buffer.
+    fn data(&self, len: usize) -> &[u8] {
+        &self.buffer[..len]
+    }
+
+    /// Send the filled buffer to the hash task.
+    async fn send(&mut self, len: usize) -> std::result::Result<(), StoreError> {
+        let bytes = std::mem::take(&mut self.buffer);
+        let Some(sender) = self.sender.clone() else {
+            return Err(hash_stopped_error());
+        };
+        sender
+            .send(HashBuffer { bytes, len })
+            .await
+            .map_err(|_| hash_stopped_error())
+    }
+
+    /// Stop the hash task and return the digest.
+    async fn finish(mut self) -> std::result::Result<Digest, StoreError> {
+        self.sender = None;
+        self.recycle = None;
+        self.buffer = Vec::new();
+        let Some(task) = self.task.take() else {
+            return Err(hash_stopped_error());
+        };
+        task.await.map_err(|error| StoreError::Stream {
+            operation: StreamOperation::Hash,
+            source: std::io::Error::other(error),
+        })
+    }
+}
+
+/// Return the error for a stopped hash task.
+fn hash_stopped_error() -> StoreError {
+    StoreError::Stream {
+        operation: StreamOperation::Hash,
+        source: std::io::Error::other("the hash task stopped"),
+    }
+}
+
+/// Copy a stream and hash it on a blocking thread with reused buffers.
+async fn copy_with_offloaded_hash(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> std::result::Result<Digest, StoreError> {
+    let mut hasher = HashOffloader::start();
+    let mut outcome: std::result::Result<(), StoreError> = Ok(());
+    loop {
+        if let Err(error) = hasher.acquire().await {
+            outcome = Err(error);
+            break;
+        }
+        let read = match reader.read(hasher.buffer_mut()).await {
+            Ok(read) => read,
+            Err(source) => {
+                outcome = Err(StoreError::Stream {
+                    operation: StreamOperation::Read,
+                    source,
+                });
+                break;
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        if let Err(source) = writer.write_all(hasher.data(read)).await {
+            outcome = Err(StoreError::Stream {
+                operation: StreamOperation::Write,
+                source,
+            });
+            break;
+        }
+        if let Err(error) = hasher.send(read).await {
+            outcome = Err(error);
+            break;
+        }
+    }
+    let actual = hasher.finish().await?;
+    outcome?;
+    Ok(actual)
+}
+
+/// Copy a stream and hash it inline with one reusable buffer.
+async fn copy_with_inline_hash(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> std::result::Result<Digest, StoreError> {
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0_u8; BUFFER_SIZE];
+    let mut outcome: std::result::Result<(), StoreError> = Ok(());
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(read) => read,
+            Err(source) => {
+                outcome = Err(StoreError::Stream {
+                    operation: StreamOperation::Read,
+                    source,
+                });
+                break;
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        if let Err(source) = writer.write_all(&buffer[..read]).await {
+            outcome = Err(StoreError::Stream {
+                operation: StreamOperation::Write,
+                source,
+            });
+            break;
+        }
+    }
+    let actual = Digest::from_sha256(&hasher.finalize().into());
+    outcome?;
+    Ok(actual)
+}
+
 /// A content-addressed object store.
 ///
 /// Every object is keyed by its SHA-256 digest. The caller chooses the backend:
@@ -349,61 +544,16 @@ impl Store {
     pub async fn put(
         &self,
         digest: &Digest,
-        mut reader: impl AsyncRead + Unpin,
+        reader: impl AsyncRead + Unpin,
     ) -> std::result::Result<(), StoreError> {
         let mut writer = self.writer(digest);
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(HASH_QUEUE_CAPACITY);
-        // Hashing runs on a blocking thread. The caller task only copies
-        // bytes. Several pulls therefore hash on several workers.
-        let hashing = tokio::task::spawn_blocking(move || {
-            let mut hasher = sha2::Sha256::new();
-            while let Some(chunk) = receiver.blocking_recv() {
-                hasher.update(&chunk);
+        let actual = match copy_with_offloaded_hash(reader, &mut writer).await {
+            Ok(actual) => actual,
+            Err(error) => {
+                let _ = writer.abort().await;
+                return Err(error);
             }
-            Digest::from_sha256(&hasher.finalize().into())
-        });
-        let mut buffer = vec![0u8; BUFFER_SIZE];
-        let mut outcome: std::result::Result<(), StoreError> = Ok(());
-
-        loop {
-            let read = match reader.read(&mut buffer).await {
-                Ok(read) => read,
-                Err(source) => {
-                    outcome = Err(StoreError::Stream {
-                        operation: StreamOperation::Read,
-                        source,
-                    });
-                    break;
-                }
-            };
-            if read == 0 {
-                break;
-            }
-            if sender.send(buffer[..read].to_vec()).await.is_err() {
-                outcome = Err(StoreError::Stream {
-                    operation: StreamOperation::Hash,
-                    source: std::io::Error::other("the hash task stopped"),
-                });
-                break;
-            }
-            if let Err(source) = writer.write_all(&buffer[..read]).await {
-                outcome = Err(StoreError::Stream {
-                    operation: StreamOperation::Write,
-                    source,
-                });
-                break;
-            }
-        }
-        drop(sender);
-
-        let actual = hashing.await.map_err(|error| StoreError::Stream {
-            operation: StreamOperation::Hash,
-            source: std::io::Error::other(error),
-        })?;
-        if let Err(error) = outcome {
-            let _ = writer.abort().await;
-            return Err(error);
-        }
+        };
         if actual != *digest {
             let _ = writer.abort().await;
             return Err(StoreError::DigestMismatch {
@@ -479,66 +629,11 @@ impl Store {
         offload: bool,
     ) -> std::result::Result<(), StoreError> {
         let mut reader = self.reader(digest).await?;
-        let mut buffer = vec![0u8; BUFFER_SIZE];
-        let mut inline = sha2::Sha256::new();
-        let (sender, hashing) = if offload {
-            let (sender, mut receiver) = tokio::sync::mpsc::channel(HASH_QUEUE_CAPACITY);
-            let hashing = tokio::task::spawn_blocking(move || {
-                let mut hasher = sha2::Sha256::new();
-                while let Some(chunk) = receiver.blocking_recv() {
-                    hasher.update(&chunk);
-                }
-                Digest::from_sha256(&hasher.finalize().into())
-            });
-            (Some(sender), Some(hashing))
+        let actual = if offload {
+            copy_with_offloaded_hash(&mut reader, &mut writer).await?
         } else {
-            (None, None)
+            copy_with_inline_hash(&mut reader, &mut writer).await?
         };
-        let mut outcome: std::result::Result<(), StoreError> = Ok(());
-
-        loop {
-            let read = match reader.read(&mut buffer).await {
-                Ok(read) => read,
-                Err(source) => {
-                    outcome = Err(StoreError::Stream {
-                        operation: StreamOperation::Read,
-                        source,
-                    });
-                    break;
-                }
-            };
-            if read == 0 {
-                break;
-            }
-            if let Some(sender) = &sender {
-                if sender.send(buffer[..read].to_vec()).await.is_err() {
-                    outcome = Err(StoreError::Stream {
-                        operation: StreamOperation::Hash,
-                        source: std::io::Error::other("the hash task stopped"),
-                    });
-                    break;
-                }
-            } else {
-                inline.update(&buffer[..read]);
-            }
-            if let Err(source) = writer.write_all(&buffer[..read]).await {
-                outcome = Err(StoreError::Stream {
-                    operation: StreamOperation::Write,
-                    source,
-                });
-                break;
-            }
-        }
-        drop(sender);
-
-        let actual = match hashing {
-            Some(hashing) => hashing.await.map_err(|error| StoreError::Stream {
-                operation: StreamOperation::Hash,
-                source: std::io::Error::other(error),
-            })?,
-            None => Digest::from_sha256(&inline.finalize().into()),
-        };
-        outcome?;
         writer.flush().await.map_err(|source| StoreError::Stream {
             operation: StreamOperation::Flush,
             source,
@@ -709,12 +804,26 @@ impl Store {
         };
 
         let mut reader = Reader::new(result.into_stream());
-        tokio::io::copy(&mut reader, &mut writer)
-            .await
-            .map_err(|source| StoreError::Stream {
-                operation: StreamOperation::Copy,
-                source,
-            })?;
+        let mut buffer = vec![0_u8; BUFFER_SIZE];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .await
+                .map_err(|source| StoreError::Stream {
+                    operation: StreamOperation::Copy,
+                    source,
+                })?;
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buffer[..read])
+                .await
+                .map_err(|source| StoreError::Stream {
+                    operation: StreamOperation::Copy,
+                    source,
+                })?;
+        }
         writer.flush().await.map_err(|source| StoreError::Stream {
             operation: StreamOperation::Flush,
             source,

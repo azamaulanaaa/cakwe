@@ -10,6 +10,30 @@ use object_store::{ObjectStoreExt, PutPayload};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
+async fn streams_large_content_and_named_objects_through_reused_buffers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::new(InMemory::new());
+    let mut bytes = vec![0_u8; 8 * 1024 * 1024 + 123];
+    let mut state = 0x37c9_1f45_u32;
+    for byte in &mut bytes {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+    let digest = Digest::hash_bytes(&bytes);
+
+    store.put(&digest, bytes.as_slice()).await?;
+    let mut output = Vec::new();
+    store.get(&digest, &mut output).await?;
+    assert_eq!(output, bytes, "the content object must round-trip");
+
+    store.put_named("large-stream", bytes.as_slice()).await?;
+    let mut named = Vec::new();
+    assert!(store.get_named("large-stream", &mut named).await?);
+    assert_eq!(named, bytes, "the named object must round-trip");
+    Ok(())
+}
+
+#[tokio::test]
 async fn reads_and_writes_small_objects() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::new(InMemory::new());
     let bytes = b"{}";
