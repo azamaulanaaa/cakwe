@@ -3,8 +3,9 @@
 //! The module knows about stores, digests, and layers. It does not know how an
 //! ext4 image is laid out. It hands tar streams to an [`Ext4Disk`].
 
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,6 +13,7 @@ use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 use sha2::Digest as _;
 use tar::Archive;
+use tokio::task::JoinSet;
 
 use crate::ext4::Ext4Disk;
 use crate::size::{BLOCK_SIZE, file_footprint, plan_size};
@@ -266,7 +268,11 @@ impl OciLayers {
     /// Materialize and measure the layers.
     ///
     /// The method consumes the layer set. Each byte layer owns its reader.
-    /// Preparation moves each reader into the materialized file.
+    /// Preparation moves each reader into the materialized file. The
+    /// function prepares independent layers with a small bounded number of
+    /// concurrent tasks and returns them in input order. The function hashes
+    /// byte layers while it writes the file. The function returns the first
+    /// failure in input order.
     /// # Errors
     ///
     /// Returns [`OciError::LayerDigest`] when layer bytes do not match a digest.
@@ -274,6 +280,19 @@ impl OciLayers {
     /// Returns [`OciError::Io`] when a file operation fails.
     /// Returns [`OciError::Zstd`] when a zstd layer is not valid.
     pub async fn prepare(self) -> Result<PreparedLayers> {
+        self.prepare_with(None, None).await
+    }
+
+    /// Materialize and measure the layers with optional test scheduling hooks.
+    ///
+    /// The function uses `concurrency_override` instead of the production
+    /// bound when it holds a value. The function sends each joined layer
+    /// index to `joined_probe` when it holds a sender.
+    async fn prepare_with(
+        self,
+        concurrency_override: Option<usize>,
+        joined_probe: Option<tokio::sync::mpsc::UnboundedSender<usize>>,
+    ) -> Result<PreparedLayers> {
         let Self {
             store,
             layers: inputs,
@@ -289,49 +308,72 @@ impl OciLayers {
             }
         };
 
-        let mut files = Vec::with_capacity(inputs.len());
-        let mut digests = Vec::with_capacity(inputs.len());
-        let mut measured = 0_u64;
-        let mut seed = Vec::new();
+        let total = inputs.len();
+        let concurrency = concurrency_override
+            .unwrap_or_else(|| layer_prep_concurrency(total))
+            .max(1);
+        let mut pending: VecDeque<(usize, LayerInput)> = inputs.into_iter().enumerate().collect();
+        let mut results: Vec<Option<Result<PreparedLayer>>> = (0..total).map(|_| None).collect();
+        let mut tasks = JoinSet::new();
+        let mut first_error: Option<(usize, OciError)> = None;
 
-        for (index, input) in inputs.into_iter().enumerate() {
-            let path = directory.join(format!("layer-{index}"));
-            let digest = match input {
-                LayerInput::Bytes { digest, mut data } => {
-                    let mut file = File::create(&path)?;
-                    std::io::copy(&mut data, &mut file)?;
-                    file.sync_all()?;
-
-                    let actual = Digest::hash_reader(std::fs::File::open(&path)?)?;
-                    if actual != digest {
-                        return Err(OciError::LayerDigest {
-                            expected: digest.clone(),
-                            actual,
-                        });
-                    }
-
-                    if !store.has(&digest).await? {
-                        let file = tokio::fs::File::open(&path).await?;
-                        store.put(&digest, file).await?;
-                    }
-
-                    digest
+        while !pending.is_empty() || !tasks.is_empty() {
+            while first_error.is_none() && tasks.len() < concurrency {
+                let Some((index, input)) = pending.pop_front() else {
+                    break;
+                };
+                let task_store = store.clone();
+                let task_directory = directory.clone();
+                tasks.spawn(async move {
+                    let prepared = prepare_layer(task_store, task_directory, index, input).await;
+                    (index, prepared)
+                });
+            }
+            let Some(joined) = tasks.join_next().await else {
+                break;
+            };
+            let joined_index = match joined {
+                Ok((index, Ok(prepared))) => {
+                    results[index] = Some(Ok(prepared));
+                    Some(index)
                 }
-                LayerInput::Stored(digest) => {
-                    let mut file = tokio::fs::File::create(&path).await?;
-                    store.get(&digest, &mut file).await?;
-                    file.sync_all().await?;
-                    drop(file);
-
-                    digest
+                Ok((index, Err(error))) => {
+                    if first_error.as_ref().is_none_or(|(first, _)| index < *first) {
+                        first_error = Some((index, error));
+                    }
+                    Some(index)
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some((usize::MAX, join_error(error)));
+                    }
+                    None
                 }
             };
+            if let (Some(probe), Some(index)) = (&joined_probe, joined_index) {
+                let _ = probe.send(index);
+            }
+        }
+        if let Some((_, error)) = first_error {
+            return Err(error);
+        }
 
-            measured = measured.saturating_add(measure_file(&path)?.bytes);
-            seed.extend_from_slice(digest.to_string().as_bytes());
+        let mut files = Vec::with_capacity(total);
+        let mut digests = Vec::with_capacity(total);
+        let mut measured = 0_u64;
+        let mut seed = Vec::new();
+        for (index, result) in results.into_iter().enumerate() {
+            let Some(result) = result else {
+                return Err(OciError::Io(std::io::Error::other(format!(
+                    "the layer `{index}` produced no result"
+                ))));
+            };
+            let prepared = result?;
+            measured = measured.saturating_add(prepared.bytes);
+            seed.extend_from_slice(prepared.digest.to_string().as_bytes());
             seed.push(0);
-            files.push(path);
-            digests.push(digest);
+            files.push(directory.join(format!("layer-{index}")));
+            digests.push(prepared.digest);
         }
 
         Ok(PreparedLayers {
@@ -344,6 +386,85 @@ impl OciLayers {
             },
             _temporary: temporary,
         })
+    }
+}
+
+/// The maximum number of layer preparation tasks at one time.
+const MAX_LAYER_PREP_CONCURRENCY: usize = 4;
+
+/// Return the bounded concurrency for `count` layers.
+fn layer_prep_concurrency(count: usize) -> usize {
+    if count == 0 {
+        return 1;
+    }
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    parallelism.clamp(1, MAX_LAYER_PREP_CONCURRENCY).min(count)
+}
+
+/// Map a blocking task failure to an OCI error.
+fn join_error(error: tokio::task::JoinError) -> OciError {
+    OciError::Io(std::io::Error::other(error))
+}
+
+/// One prepared layer file.
+struct PreparedLayer {
+    /// The layer digest.
+    digest: Digest,
+    /// The measured byte total from [`measure_file`].
+    bytes: u64,
+}
+
+/// Materialize, verify, store, and measure one layer.
+async fn prepare_layer(
+    store: Store,
+    directory: PathBuf,
+    index: usize,
+    input: LayerInput,
+) -> Result<PreparedLayer> {
+    let path = directory.join(format!("layer-{index}"));
+    match input {
+        LayerInput::Bytes { digest, data } => {
+            let task_path = path.clone();
+            let expected = digest.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut data = data;
+                let file = File::create(&task_path)?;
+                let mut writer = HashingWriter::new(file);
+                std::io::copy(&mut data, &mut writer)?;
+                let (file, actual) = writer.finish()?;
+                drop(file);
+                if actual != expected {
+                    return Err(OciError::LayerDigest { expected, actual });
+                }
+                Ok(())
+            })
+            .await
+            .map_err(join_error)??;
+
+            if !store.has(&digest).await? {
+                let file = tokio::fs::File::open(&path).await?;
+                store.put(&digest, file).await?;
+            }
+
+            let task_path = path.clone();
+            let bytes =
+                tokio::task::spawn_blocking(move || measure_file(&task_path).map(|m| m.bytes))
+                    .await
+                    .map_err(join_error)??;
+            Ok(PreparedLayer { digest, bytes })
+        }
+        LayerInput::Stored(digest) => {
+            let mut file = tokio::fs::File::create(&path).await?;
+            store.get(&digest, &mut file).await?;
+            drop(file);
+
+            let task_path = path.clone();
+            let bytes =
+                tokio::task::spawn_blocking(move || measure_file(&task_path).map(|m| m.bytes))
+                    .await
+                    .map_err(join_error)??;
+            Ok(PreparedLayer { digest, bytes })
+        }
     }
 }
 
@@ -568,6 +689,46 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+/// A writer that hashes every byte it accepts.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    /// Create a writer that wraps `inner`.
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+        }
+    }
+}
+
+impl<W: Write> HashingWriter<W> {
+    /// Flush the inner writer and return it with the accepted bytes digest.
+    fn finish(mut self) -> std::io::Result<(W, Digest)> {
+        self.inner.flush()?;
+        let Self { inner, hasher } = self;
+        let digest = Digest::from_sha256(&hasher.finalize().into());
+        Ok((inner, digest))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        if written > 0 {
+            self.hasher.update(&buffer[..written]);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Return the measured footprint of the tar file at `path`.
 ///
 /// The function counts the footprint of each entry. The function also
@@ -686,15 +847,19 @@ const _: () = {
 mod tests {
     use std::io::{Cursor, Read, Write};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
+    use cakwe_store::{Digest, Store};
+    use object_store::memory::InMemory;
     use tar::Archive;
 
     use super::{LayerFile, file_layer, files_layer};
     use super::{
-        OciError, Result, measure_and_digest_file, measure_and_digest_reader, measure_file,
-        measure_reader,
+        OciError, OciLayers, Result, layer_prep_concurrency, measure_and_digest_file,
+        measure_and_digest_reader, measure_file, measure_reader, plan_size,
     };
-    use cakwe_store::Digest;
 
     #[test]
     fn the_file_layer_is_stable() -> Result<()> {
@@ -1085,6 +1250,401 @@ mod tests {
         );
         assert_eq!(combined_error.kind(), std::io::ErrorKind::BrokenPipe);
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_keeps_layer_results_and_seed_in_input_order() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let mut fixtures = Vec::new();
+        for index in 0..3 {
+            let content = format!("layer fixture {index}");
+            let (digest, bytes) = file_layer(&format!("/file-{index}"), 0o644, content.as_bytes())?;
+            store.put_bytes(&digest, &bytes).await?;
+            fixtures.push((digest, bytes));
+        }
+        let order = [2_usize, 0, 1];
+        let mut layers = OciLayers::new(store);
+        for index in order {
+            layers = layers.stored_layer(fixtures[index].0.clone());
+        }
+
+        let prepared = layers.prepare().await?;
+
+        let mut expected_seed = Vec::new();
+        let mut expected_bytes = 0_u64;
+        for (position, index) in order.into_iter().enumerate() {
+            let (digest, bytes) = &fixtures[index];
+            assert_eq!(
+                std::fs::read(&prepared.files[position])?,
+                bytes.as_slice(),
+                "the layer at input position {position} must keep its bytes"
+            );
+            expected_seed.extend_from_slice(digest.to_string().as_bytes());
+            expected_seed.push(0);
+            expected_bytes = expected_bytes.saturating_add(bytes.len() as u64);
+        }
+        assert_eq!(prepared.plan().seed(), expected_seed.as_slice());
+        assert_eq!(prepared.plan().planned_size(), plan_size(expected_bytes));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_materializes_verifies_and_stores_byte_layers() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let (digest, bytes) = file_layer("/layer.bin", 0o755, b"byte layer")?;
+
+        let prepared = OciLayers::new(store.clone())
+            .layer(Cursor::new(bytes.clone()), digest.clone())
+            .prepare()
+            .await?;
+        assert!(
+            store.has(&digest).await?,
+            "a missing byte layer must enter the store"
+        );
+        assert_eq!(std::fs::read(&prepared.files[0])?, bytes.as_slice());
+
+        let again = OciLayers::new(store.clone())
+            .layer(Cursor::new(bytes.clone()), digest.clone())
+            .prepare()
+            .await?;
+        assert_eq!(std::fs::read(&again.files[0])?, bytes.as_slice());
+
+        let expected = Digest::hash_bytes(b"expected layer");
+        let wrong = b"different layer".to_vec();
+        let result = OciLayers::new(store.clone())
+            .layer(Cursor::new(wrong.clone()), expected.clone())
+            .prepare()
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(OciError::LayerDigest {
+                    expected: found_expected,
+                    actual,
+                }) if found_expected == &expected && *actual == Digest::hash_bytes(&wrong)
+            ),
+            "a mismatched layer must fail with LayerDigest: {result:?}"
+        );
+        assert!(
+            !store.has(&expected).await?,
+            "a mismatched layer must not enter the store"
+        );
+        Ok(())
+    }
+
+    /// A guard that records one active layer read.
+    struct ActiveLayer {
+        /// The shared active read count.
+        active: Arc<AtomicUsize>,
+    }
+
+    impl ActiveLayer {
+        /// Record one active read and update the observed peak.
+        fn enter(active: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>) -> Self {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(current, Ordering::SeqCst);
+            Self {
+                active: Arc::clone(active),
+            }
+        }
+    }
+
+    impl Drop for ActiveLayer {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Wait on a one-shot test gate without sleeping.
+    fn wait_io_gate(gate: &Mutex<Option<std::sync::mpsc::Receiver<()>>>) -> std::io::Result<()> {
+        let receiver = match gate.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => return Err(std::io::Error::other("the test gate lock is poisoned")),
+        };
+        let Some(receiver) = receiver else {
+            return Err(std::io::Error::other("the test gate was not available"));
+        };
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| {
+                std::io::Error::other(format!("the test gate did not release: {error}"))
+            })
+    }
+
+    /// Release a one-shot test gate.
+    fn signal_io_gate(sender: &std::sync::mpsc::Sender<()>) -> std::io::Result<()> {
+        sender
+            .send(())
+            .map_err(|error| std::io::Error::other(format!("the test gate closed: {error}")))
+    }
+
+    /// Receive one started layer index with a failure timeout.
+    async fn receive_started_layer(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+    ) -> Result<usize> {
+        let value = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .map_err(|_| OciError::Io(std::io::Error::other("a layer did not start")))?;
+        value.ok_or_else(|| OciError::Io(std::io::Error::other("the started channel closed")))
+    }
+
+    /// A reader that reports its start and waits on a gate before reading.
+    struct ControlledReader {
+        /// The layer index.
+        index: usize,
+        /// The layer bytes.
+        data: Cursor<Vec<u8>>,
+        /// The started event sender.
+        started: tokio::sync::mpsc::UnboundedSender<usize>,
+        /// The read gate.
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        /// The shared active read count.
+        active: Arc<AtomicUsize>,
+        /// The shared observed peak.
+        peak: Arc<AtomicUsize>,
+        /// Whether the reader passed its first read.
+        entered: bool,
+    }
+
+    impl Read for ControlledReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.entered {
+                self.entered = true;
+                let _guard = ActiveLayer::enter(&self.active, &self.peak);
+                let _ = self.started.send(self.index);
+                wait_io_gate(&self.gate)?;
+            }
+            self.data.read(buffer)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_selects_lowest_index_error_when_a_later_layer_fails_first() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let (release_zero_tx, release_zero_rx) = std::sync::mpsc::channel::<()>();
+        let (release_one_tx, release_one_rx) = std::sync::mpsc::channel::<()>();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let expected_zero = Digest::hash_bytes(b"expected layer zero");
+        let wrong_zero = b"wrong layer zero".to_vec();
+        let expected_one = Digest::hash_bytes(b"expected layer one");
+        let wrong_one = b"wrong layer one".to_vec();
+        let layers = OciLayers::new(store)
+            .layer(
+                ControlledReader {
+                    index: 0,
+                    data: Cursor::new(wrong_zero.clone()),
+                    started: started_tx.clone(),
+                    gate: Mutex::new(Some(release_zero_rx)),
+                    active: active.clone(),
+                    peak: peak.clone(),
+                    entered: false,
+                },
+                expected_zero.clone(),
+            )
+            .layer(
+                ControlledReader {
+                    index: 1,
+                    data: Cursor::new(wrong_one.clone()),
+                    started: started_tx,
+                    gate: Mutex::new(Some(release_one_rx)),
+                    active: active.clone(),
+                    peak: peak.clone(),
+                    entered: false,
+                },
+                expected_one,
+            );
+        let (joined_tx, mut joined_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let task = tokio::spawn(async move { layers.prepare_with(Some(2), Some(joined_tx)).await });
+
+        let first_started = receive_started_layer(&mut started_rx).await?;
+        let second_started = receive_started_layer(&mut started_rx).await?;
+        let mut started = [first_started, second_started];
+        started.sort_unstable();
+        assert_eq!(
+            started,
+            [0, 1],
+            "both layers must be active at the same time"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "two layers must be active at the same time"
+        );
+
+        signal_io_gate(&release_one_tx)?;
+        let joined = tokio::time::timeout(Duration::from_secs(5), joined_rx.recv())
+            .await
+            .map_err(|_| OciError::Io(std::io::Error::other("layer 1 was not joined")))?;
+        assert_eq!(
+            joined,
+            Some(1),
+            "layer 1 must finish before layer 0 returns"
+        );
+
+        signal_io_gate(&release_zero_tx)?;
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .map_err(|_| OciError::Io(std::io::Error::other("prepare did not finish")))?
+            .map_err(|error| OciError::Io(std::io::Error::other(error)))?;
+
+        assert!(
+            matches!(
+                &result,
+                Err(OciError::LayerDigest {
+                    expected: found,
+                    actual,
+                }) if found == &expected_zero && *actual == Digest::hash_bytes(&wrong_zero)
+            ),
+            "the lowest failing layer must select the error: {result:?}"
+        );
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            0,
+            "every layer read must finish"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_keeps_layer_files_until_its_temporary_directory_drops() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let (digest, bytes) = file_layer("/layer.bin", 0o644, b"lifetime")?;
+        store.put_bytes(&digest, &bytes).await?;
+
+        let prepared = OciLayers::new(store.clone())
+            .stored_layer(digest.clone())
+            .prepare()
+            .await?;
+        let file = prepared.files[0].clone();
+        let directory = file
+            .parent()
+            .ok_or_else(|| OciError::Io(std::io::Error::other("the layer file has no parent")))?
+            .to_path_buf();
+        assert!(file.is_file(), "the layer file exists until drop");
+        drop(prepared);
+        assert!(
+            !file.exists(),
+            "the temporary layer file must be removed on drop"
+        );
+        assert!(
+            !directory.exists(),
+            "the temporary directory must be removed on drop"
+        );
+
+        let workdir = tempfile::tempdir()?;
+        let prepared = OciLayers::new(store)
+            .stored_layer(digest)
+            .workdir(workdir.path().to_path_buf())
+            .prepare()
+            .await?;
+        let file = prepared.files[0].clone();
+        assert!(
+            file.starts_with(workdir.path()),
+            "the layer file must sit in the explicit workdir"
+        );
+        drop(prepared);
+        assert!(
+            file.is_file(),
+            "an explicit workdir keeps its layer file after drop"
+        );
+        Ok(())
+    }
+
+    /// A reader that waits for its peer reader before it returns bytes.
+    struct RendezvousReader {
+        /// The layer bytes.
+        data: Cursor<Vec<u8>>,
+        /// The shared active read count.
+        active: Arc<AtomicUsize>,
+        /// The shared observed peak.
+        peak: Arc<AtomicUsize>,
+        /// Whether the reader passed its first read.
+        entered: bool,
+        /// The sender that signals the peer reader.
+        peer_signal: std::sync::mpsc::Sender<()>,
+        /// The gate that waits for the peer reader.
+        peer_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Read for RendezvousReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.entered {
+                self.entered = true;
+                let _guard = ActiveLayer::enter(&self.active, &self.peak);
+                signal_io_gate(&self.peer_signal)?;
+                wait_io_gate(&self.peer_gate)?;
+            }
+            self.data.read(buffer)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_bounds_actual_layer_concurrency() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (zero_tx, zero_rx) = std::sync::mpsc::channel::<()>();
+        let (one_tx, one_rx) = std::sync::mpsc::channel::<()>();
+        let (digest_zero, bytes_zero) = file_layer("/layer-0", 0o644, b"concurrent layer 0")?;
+        let (digest_one, bytes_one) = file_layer("/layer-1", 0o644, b"concurrent layer 1")?;
+        let layers = OciLayers::new(store)
+            .layer(
+                RendezvousReader {
+                    data: Cursor::new(bytes_zero),
+                    active: active.clone(),
+                    peak: peak.clone(),
+                    entered: false,
+                    peer_signal: zero_tx,
+                    peer_gate: Mutex::new(Some(one_rx)),
+                },
+                digest_zero,
+            )
+            .layer(
+                RendezvousReader {
+                    data: Cursor::new(bytes_one),
+                    active: active.clone(),
+                    peak: peak.clone(),
+                    entered: false,
+                    peer_signal: one_tx,
+                    peer_gate: Mutex::new(Some(zero_rx)),
+                },
+                digest_one,
+            );
+
+        let prepared = layers.prepare_with(Some(2), None).await?;
+
+        assert_eq!(prepared.files.len(), 2);
+        let observed = peak.load(Ordering::SeqCst);
+        assert!(
+            observed >= 2,
+            "the forced concurrency must run two layers at the same time: {observed}"
+        );
+        assert!(
+            observed <= 2,
+            "the forced concurrency 2 must cap layer concurrency: {observed}"
+        );
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            0,
+            "every layer read must finish"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_prep_concurrency_is_bounded() {
+        assert_eq!(layer_prep_concurrency(0), 1);
+        assert_eq!(layer_prep_concurrency(1), 1);
+        assert!(
+            layer_prep_concurrency(100) <= super::MAX_LAYER_PREP_CONCURRENCY,
+            "layer preparation must keep a bounded concurrency"
+        );
+        assert_eq!(
+            layer_prep_concurrency(2),
+            layer_prep_concurrency(100).min(2),
+            "the layer count caps the concurrency"
+        );
     }
 
     #[test]
