@@ -11,6 +11,15 @@
 //! current client lines from tracing events. No format layer exists
 //! on the client. Result lines stay direct standard output writes.
 //!
+//! Non-UI events render as one `[cakwe]` fallback line. The line
+//! names the level, the target, the message, and each event field.
+//! Interrupt warnings hold `interrupt = true` and
+//! `interrupt_window_seconds`. The client fallback skips a warning
+//! with the `interrupt` field while the animated countdown bar is
+//! visible. The bar is the single interrupt message then. Plain mode,
+//! server mode, and structured logs keep the warning. The client
+//! fallback omits the `interrupt` marker field from the rendered line.
+//!
 //! The filter source is `RUST_LOG` first. The verbose flag sets
 //! the preset filter second. The mode sets the default filter
 //! last. The server default is `info`. The client default is `warn`
@@ -1898,11 +1907,27 @@ impl UiLayer {
         Self { renderer }
     }
 
+    /// Return `true` when a warning duplicates the visible countdown bar.
+    ///
+    /// Only a warning with the `interrupt` field matches. An unrelated
+    /// warning keeps its line while the countdown is visible. Plain
+    /// mode keeps every warning line because it shows no bar.
+    fn interrupt_warning_is_duplicate(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        fields: &Fields,
+    ) -> bool {
+        metadata.level() == &tracing::Level::WARN
+            && fields.truth("interrupt")
+            && self.renderer.interrupt_countdown_visible()
+    }
+
     /// Render one event with no known UI form as one fallback line.
     ///
     /// The line starts with the `[cakwe]` prefix. The line holds
-    /// the level, the target, and the fields. The client filter
-    /// gates each non-UI event.
+    /// the level, the target, and the fields. The `interrupt` marker
+    /// field stays out of the line. The client filter gates each
+    /// non-UI event.
     fn render_fallback(&self, metadata: &tracing::Metadata<'_>, fields: &Fields) {
         let message = fields.text("message");
         let message = if message.is_empty() {
@@ -1910,6 +1935,7 @@ impl UiLayer {
         } else {
             message
         };
+        let hide_interrupt_marker = fields.truth("interrupt");
         let mut keys: Vec<&String> = fields.values.keys().collect();
         keys.sort();
         let mut line = format!(
@@ -1919,7 +1945,7 @@ impl UiLayer {
             sanitize(&message)
         );
         for key in keys {
-            if key == "message" {
+            if key == "message" || (hide_interrupt_marker && key == "interrupt") {
                 continue;
             }
             if let Some(value) = fields.values.get(key) {
@@ -1947,7 +1973,9 @@ where
         let mut fields = Fields::default();
         event.record(&mut fields);
         if metadata.target() != UI_TARGET {
-            self.render_fallback(metadata, &fields);
+            if !self.interrupt_warning_is_duplicate(metadata, &fields) {
+                self.render_fallback(metadata, &fields);
+            }
             return;
         }
         if fields.has("error_code") && fields.has("component") {
@@ -2066,7 +2094,18 @@ mod tests {
         emit_step_truncated, progress_is_boundary, progress_stage_key, resolve_directive,
         resolve_server_format, server_fmt_layer, server_json_layer,
     };
-    use crate::progress::{Mode, TerminalProgress};
+    use crate::progress::{InterruptTarget, Mode, TerminalProgress};
+
+    /// Emit one tagged job interrupt warning for the layer tests.
+    fn emit_interrupt_warning() {
+        let window_seconds = cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs();
+        tracing::warn!(
+            target: "cakwe",
+            interrupt = true,
+            interrupt_window_seconds = window_seconds,
+            "interrupt received, press Ctrl+C again within {window_seconds}s to stop the job"
+        );
+    }
 
     /// A writer that collects bytes for the format layer test.
     #[derive(Clone)]
@@ -2511,6 +2550,101 @@ mod tests {
                 "[cakwe] warning: the cakwe-libkrunfw payload file failed its hash check (expected aaaa00000000, found bbbb11111111). The bundled copy replaces it. The bad file stays as payload.bin.bk.",
             ]
         );
+    }
+
+    #[test]
+    fn ui_layer_suppresses_the_interrupt_warning_while_the_animated_countdown_shows() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Animated, false));
+        let captured_renderer = renderer.clone();
+        renderer.start_interrupt_countdown(
+            InterruptTarget::StopJob,
+            cakwe_core::INTERRUPT_CONFIRM_WINDOW,
+        );
+        with_ui(renderer.clone(), emit_interrupt_warning);
+        assert!(
+            captured_renderer.captured_lines().is_empty(),
+            "the animated countdown bar must replace the duplicate warning line"
+        );
+
+        with_ui(renderer.clone(), || {
+            tracing::warn!(
+                target: "cakwe",
+                interrupt_window_seconds = 5,
+                "a warning without the interrupt marker keeps its line"
+            );
+            tracing::warn!(target: "cakwe", "an unrelated warning keeps its line");
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] WARN cakwe: a warning without the interrupt marker keeps its line interrupt_window_seconds=5",
+                "[cakwe] WARN cakwe: an unrelated warning keeps its line",
+            ],
+            "unmarked and unrelated warnings must show while the countdown is active"
+        );
+
+        renderer.clear_interrupt_countdown();
+        with_ui(renderer.clone(), emit_interrupt_warning);
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] WARN cakwe: a warning without the interrupt marker keeps its line interrupt_window_seconds=5",
+                "[cakwe] WARN cakwe: an unrelated warning keeps its line",
+                "[cakwe] WARN cakwe: interrupt received, press Ctrl+C again within 5s to stop the job interrupt_window_seconds=5",
+            ],
+            "the warning must return after the countdown clears"
+        );
+    }
+
+    #[test]
+    fn ui_layer_keeps_one_interrupt_warning_line_in_plain_mode() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        renderer.start_interrupt_countdown(
+            InterruptTarget::StopJob,
+            cakwe_core::INTERRUPT_CONFIRM_WINDOW,
+        );
+        with_ui(renderer, emit_interrupt_warning);
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] WARN cakwe: interrupt received, press Ctrl+C again within 5s to stop the job interrupt_window_seconds=5"
+            ],
+            "plain mode must keep the single warning line with no marker field"
+        );
+    }
+
+    #[test]
+    fn server_format_keeps_the_interrupt_warning_and_marker_field()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_fmt_layer(writer, false, tracing_subscriber::EnvFilter::new("warn"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, emit_interrupt_warning);
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        assert!(
+            text.contains("WARN"),
+            "the server log must keep the warning level: {text:?}"
+        );
+        assert!(
+            text.contains("interrupt received, press Ctrl+C again within 5s to stop the job"),
+            "the server log must keep the warning message: {text:?}"
+        );
+        assert!(
+            text.contains("interrupt=true"),
+            "the server log must keep the interrupt marker field: {text:?}"
+        );
+        assert!(
+            text.contains("interrupt_window_seconds=5"),
+            "the server log must keep the window field: {text:?}"
+        );
+        Ok(())
     }
 
     #[test]

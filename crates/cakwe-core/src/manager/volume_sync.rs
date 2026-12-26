@@ -578,8 +578,10 @@ async fn recv_interrupt(interrupts: &mut Option<InterruptReceiver<'_>>) -> Optio
 
 /// Apply one interrupt signal to the save wait.
 ///
-/// A warning signal removes the grace deadline and logs the warning.
-/// A confirming signal forces cancellation.
+/// A warning signal removes the grace deadline and logs one warning
+/// with the `interrupt` field. The client UI layer skips the line
+/// while its animated countdown bar is visible. A confirming signal
+/// forces cancellation.
 fn note_interrupt_signal(
     stage: &mut InterruptStage,
     signal: InterruptSignal,
@@ -590,6 +592,7 @@ fn note_interrupt_signal(
         *grace_active = false;
         let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
         tracing::warn!(
+            interrupt = true,
             interrupt_window_seconds = window_seconds,
             "interrupt received, press Ctrl+C again within {window_seconds}s to cancel volume saves"
         );

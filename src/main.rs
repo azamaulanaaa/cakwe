@@ -579,9 +579,11 @@ pub(crate) fn ensure_job_payloads(
 
 /// Apply one shutdown signal to the volume-save countdown.
 ///
-/// A warning interrupt starts or restarts the countdown. A confirming
-/// signal clears the countdown at once. The core still decides the
-/// volume-save cancellation from the forwarded signal.
+/// A warning interrupt starts or restarts the countdown before the
+/// core logs its warning. The animated bar then replaces the
+/// duplicate client warning line. A confirming signal clears the
+/// countdown at once. The core still decides the volume-save
+/// cancellation from the forwarded signal.
 fn apply_shutdown_countdown(renderer: &progress::TerminalProgress, action: InterruptAction) {
     match action {
         InterruptAction::Warn => renderer.start_interrupt_countdown(
@@ -593,6 +595,24 @@ fn apply_shutdown_countdown(renderer: &progress::TerminalProgress, action: Inter
         // countdown change until a caller handles it.
         _ => {}
     }
+}
+
+/// Start one job interrupt countdown and log its warning.
+///
+/// The countdown starts before the warning emits. The client UI layer
+/// sees the visible animated bar and skips the duplicate warning
+/// line. Plain mode prints the warning and writes no bar.
+fn warn_job_interrupt(renderer: &progress::TerminalProgress) {
+    let window_seconds = cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs();
+    renderer.start_interrupt_countdown(
+        progress::InterruptTarget::StopJob,
+        cakwe_core::INTERRUPT_CONFIRM_WINDOW,
+    );
+    tracing::warn!(
+        interrupt = true,
+        interrupt_window_seconds = window_seconds,
+        "interrupt received, press Ctrl+C again within {window_seconds}s to stop the job"
+    );
 }
 
 /// Run one job. Print guest output chunks during each step.
@@ -674,7 +694,9 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
         }
     });
     // The run phase handles interrupts in the select loop below.
-    // The first interrupt only warns and starts the countdown.
+    // The first interrupt starts the countdown, then warns. The
+    // warning starts after the countdown so the animated bar replaces
+    // the duplicate client line. Plain mode logs the warning line.
     // The confirming signal clears the countdown and cancels the
     // run through this token. The save wait after the run gets a
     // fresh interrupt channel and a fresh countdown stage.
@@ -789,16 +811,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
             signal = server::wait_for_shutdown_signal() => {
                 match stage.on_signal(signal) {
                     InterruptAction::Warn => {
-                        let window_seconds =
-                            cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs();
-                        tracing::warn!(
-                            interrupt_window_seconds = window_seconds,
-                            "interrupt received, press Ctrl+C again within {window_seconds}s to stop the job"
-                        );
-                        interrupt_renderer.start_interrupt_countdown(
-                            progress::InterruptTarget::StopJob,
-                            cakwe_core::INTERRUPT_CONFIRM_WINDOW,
-                        );
+                        warn_job_interrupt(&interrupt_renderer);
                     }
                     InterruptAction::Confirm => {
                         interrupt_renderer.clear_interrupt_countdown();
@@ -818,10 +831,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // Join the background volume syncs before the process exits. A
     // failed job keeps its syncs. The run error keeps priority over
     // a sync error. The wait has no deadline. The first interrupt
-    // only warns and starts the countdown. A second interrupt within
-    // the confirmation window clears the countdown and cancels the
-    // saves. A terminate signal clears the countdown and confirms at
-    // once with no warning.
+    // starts the countdown and warns. In animated mode the bar
+    // replaces the duplicate warning line. Plain mode keeps the
+    // warning line. A second interrupt within the confirmation
+    // window clears the countdown and cancels the saves. A terminate
+    // signal clears the countdown and confirms at once with no
+    // warning.
     let (interrupt_tx, mut interrupt_rx) =
         tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
     let shutdown_renderer = interrupt_renderer.clone();
@@ -1079,7 +1094,7 @@ mod tests {
         ObjectSweep, apply_shutdown_countdown, bulk_summary, ensure_job_payloads, exit_code,
         format_exported_volume_line, job_needs_network, job_needs_qemu,
         skipped_base_disk_in_use_line, skipped_base_disk_missing_line, skipped_image_line,
-        skipped_volume_held_line, skipped_volume_missing_line, sweep_line,
+        skipped_volume_held_line, skipped_volume_missing_line, sweep_line, warn_job_interrupt,
     };
 
     #[test]
@@ -1330,6 +1345,103 @@ mod tests {
         assert_eq!(exit_code(124), ExitCode::from(124));
         assert_eq!(exit_code(256), ExitCode::FAILURE);
         assert_eq!(exit_code(-5), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn job_interrupt_starts_the_countdown_before_the_warning() {
+        use std::sync::Arc;
+
+        use crate::progress::{InterruptTarget, Mode, TerminalProgress};
+        use tracing_subscriber::prelude::*;
+
+        let animated = Arc::new(TerminalProgress::with_mode(Mode::Animated, false));
+        let captured_animated = animated.clone();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::logging::UiLayer::new(animated.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            warn_job_interrupt(&animated);
+        });
+        assert_eq!(
+            animated.interrupt_countdown_target(),
+            Some(InterruptTarget::StopJob),
+            "the job warning path must start the stop-job countdown"
+        );
+        assert!(
+            animated.interrupt_countdown_visible(),
+            "the animated job countdown bar must be visible"
+        );
+        assert!(
+            captured_animated.captured_lines().is_empty(),
+            "the visible bar must replace the duplicate job warning line"
+        );
+
+        let plain = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_plain = plain.clone();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::logging::UiLayer::new(plain.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            warn_job_interrupt(&plain);
+        });
+        assert_eq!(
+            captured_plain.captured_lines(),
+            [
+                "[cakwe] WARN cakwe: interrupt received, press Ctrl+C again within 5s to stop the job interrupt_window_seconds=5"
+            ],
+            "plain mode must keep the single job warning line"
+        );
+    }
+
+    #[test]
+    fn shutdown_interrupt_starts_the_countdown_before_the_core_warning() {
+        use std::sync::Arc;
+
+        use crate::progress::{InterruptTarget, Mode, TerminalProgress};
+        use cakwe_core::{InterruptSignal, InterruptStage};
+        use tracing_subscriber::prelude::*;
+
+        fn emit_core_warning() {
+            let window_seconds = cakwe_core::INTERRUPT_CONFIRM_WINDOW.as_secs();
+            tracing::warn!(
+                target: "cakwe_core::manager::volume_sync",
+                interrupt = true,
+                interrupt_window_seconds = window_seconds,
+                "interrupt received, press Ctrl+C again within {window_seconds}s to cancel volume saves"
+            );
+        }
+
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Animated, false));
+        let captured = renderer.clone();
+        let mut stage = InterruptStage::new();
+        apply_shutdown_countdown(&renderer, stage.on_signal(InterruptSignal::Interrupt));
+        assert_eq!(
+            renderer.interrupt_countdown_target(),
+            Some(InterruptTarget::CancelVolumeSaves),
+            "the shutdown warning must start the volume-save countdown"
+        );
+        assert!(
+            renderer.interrupt_countdown_visible(),
+            "the animated volume-save countdown bar must be visible"
+        );
+
+        let subscriber =
+            tracing_subscriber::registry().with(crate::logging::UiLayer::new(renderer.clone()));
+        tracing::subscriber::with_default(subscriber, emit_core_warning);
+        assert!(
+            captured.captured_lines().is_empty(),
+            "the visible bar must replace the duplicate core warning line"
+        );
+
+        renderer.clear_interrupt_countdown();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::logging::UiLayer::new(renderer.clone()));
+        tracing::subscriber::with_default(subscriber, emit_core_warning);
+        assert_eq!(
+            captured.captured_lines(),
+            [
+                "[cakwe] WARN cakwe_core::manager::volume_sync: interrupt received, press Ctrl+C again within 5s to cancel volume saves interrupt_window_seconds=5"
+            ],
+            "the core warning must return after the countdown clears"
+        );
     }
 
     #[test]

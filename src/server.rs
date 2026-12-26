@@ -134,7 +134,8 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     }
     // The signal watcher owns the warn-first stages. The first
     // interrupt only warns. The server logs the warning with no live
-    // countdown. The server continues. A second interrupt
+    // countdown. The server has no renderer, so the warning line
+    // stays in the log. The server continues. A second interrupt
     // within the confirmation window cancels each running job and
     // stops the transport. Each signal also feeds the save wait after
     // the transport stops. A terminate signal confirms at once with
@@ -152,6 +153,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
                 InterruptAction::Warn => {
                     let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
                     tracing::warn!(
+                        interrupt = true,
                         interrupt_window_seconds = window_seconds,
                         "interrupt received, press Ctrl+C again within {window_seconds}s to stop the server"
                     );

@@ -19,7 +19,11 @@
 //! With an active bar, a force line suspends the bars around the write.
 //! A force line writes straight to standard error with no active bar.
 //! An interrupt confirmation countdown shows one transient bar in
-//! animated mode and writes no countdown line in plain mode.
+//! animated mode and writes no countdown line in plain mode. The
+//! animated bar is the single interrupt message. The client UI layer
+//! skips the duplicate warning line through
+//! `interrupt_countdown_visible` while the bar shows. Plain mode
+//! keeps the warning line.
 //!
 //! The lines use ASCII only. The sink must not panic.
 //! A write error drops the line and does not stop the work.
@@ -1137,8 +1141,9 @@ impl TerminalProgress {
 
     /// Start or restart one interrupt confirmation countdown.
     ///
-    /// Animated mode shows one transient status bar. Plain mode keeps
-    /// the warning line only and writes no countdown line.
+    /// Animated mode shows one transient status bar. The bar replaces
+    /// the duplicate client warning line while it is visible. Plain
+    /// mode keeps the warning line only and writes no countdown line.
     pub(crate) fn start_interrupt_countdown(&self, target: InterruptTarget, window: Duration) {
         self.start_interrupt_countdown_at(target, window, Instant::now());
     }
@@ -1196,6 +1201,24 @@ impl TerminalProgress {
         {
             bar.finish_and_clear();
         }
+    }
+
+    /// Return `true` when the interrupt countdown bar is visible.
+    ///
+    /// The predicate holds only in animated mode with an active
+    /// countdown. Plain mode keeps the countdown state and writes no
+    /// bar. The client UI layer uses this predicate to skip the
+    /// duplicate interrupt warning line.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal. Resuming on poisoned progress state can corrupt the render"
+    )]
+    pub(crate) fn interrupt_countdown_visible(&self) -> bool {
+        if self.mode != Mode::Animated {
+            return false;
+        }
+        let state = self.state.lock().expect("progress state lock poisoned");
+        state.interrupt.is_some()
     }
 
     /// Render the active interrupt countdown. The caller holds both locks.
@@ -2661,6 +2684,51 @@ mod tests {
         assert!(
             !interrupt_active(&renderer),
             "plain expiry must drop the state"
+        );
+    }
+
+    #[test]
+    fn interrupt_countdown_visibility_follows_the_mode_and_bar_state() {
+        let window = cakwe_core::INTERRUPT_CONFIRM_WINDOW;
+        let start = Instant::now();
+
+        let plain = super::TerminalProgress::with_mode(Mode::Plain, false);
+        assert!(
+            !plain.interrupt_countdown_visible(),
+            "plain mode must start with no visible countdown"
+        );
+        plain.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+        assert!(
+            !plain.interrupt_countdown_visible(),
+            "plain mode must keep the state without a visible bar"
+        );
+
+        let animated = super::TerminalProgress::with_mode(Mode::Animated, false);
+        assert!(
+            !animated.interrupt_countdown_visible(),
+            "animated mode must start with no visible countdown"
+        );
+        animated.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+        assert!(
+            animated.interrupt_countdown_visible(),
+            "animated mode must show the active countdown bar"
+        );
+
+        animated.clear_interrupt_countdown();
+        assert!(
+            !animated.interrupt_countdown_visible(),
+            "clear must hide the countdown bar"
+        );
+
+        animated.start_interrupt_countdown_at(InterruptTarget::StopJob, window, start);
+        assert!(
+            animated.interrupt_countdown_visible(),
+            "the restarted countdown must show its bar"
+        );
+        animated.tick_interrupt_countdown_at(start + window);
+        assert!(
+            !animated.interrupt_countdown_visible(),
+            "expiry must hide the countdown bar"
         );
     }
 
