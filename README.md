@@ -129,7 +129,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 - fresh: true wipes the volume contents at mount time.
 - overlay: true mounts the volume as an overlay over the image directory instead of a plain directory.
 - A writable volume mount uses ext4 discard, so ext4 reports freed blocks to the virtual disk as discard requests.
-- When a named volume or cache saves a standalone snapshot-free qcow2 image, cakwe compacts it before zstd when the compacted file is smaller. A save skips compaction when the image has no zero mapping range to reclaim. A save reports volume compaction progress before the zstd save progress. A skipped or unsupported preflight reports no compact events. A compaction that stops early reports that it stopped. The compacted file replaces the local working image before zstd to lower temporary disk use. The manager tries to remove the session hard link at volume handoff. When the removal succeeds, the replacement releases the old inode before zstd. A failed removal logs a warning and does not stop the save. Unreferenced and discarded clusters then leave the stored archive. The virtual disk size stays the same. Other qcow2 images are compressed unchanged. The stored archive format is zstd only. Older gzip cache archives are invalid. The manager replaces a corrupt stored volume copy with a fresh empty volume.
+- When a named volume or cache saves a standalone snapshot-free qcow2 image, cakwe compacts it before zstd. A save skips compaction when the image has no zero mapping range to reclaim. A save reports volume compaction progress before the zstd save progress. A skipped or unsupported preflight reports no compact events. A compaction that stops early reports that it stopped. When the compacted file is smaller, it replaces the local working image before zstd to lower temporary disk use. The manager tries to remove the session hard link at volume handoff. When the removal succeeds, the replacement releases the old inode before zstd. A failed removal logs a warning and does not stop the save. Unreferenced and discarded clusters then leave the stored archive. The virtual disk size stays the same. Other qcow2 images are compressed unchanged. The stored archive format is zstd only. Older gzip cache archives are invalid. The manager replaces a corrupt stored volume copy with a fresh empty volume.
 - An existing volume with a different size is an error.
 - A mount path with a . or .. segment is rejected.
 
@@ -153,7 +153,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
   - A nonzero value rounds up to a whole 128 MiB group.
   - The larger of the base size and that minimum wins.
   - It never changes the cached base disk — see [Base disk cache](#base-disk-cache).
-  - Before volume attach and VM start, the manager checks the cache filesystem free space against the upper disk size. A job fails with `core.insufficient_disk_space` when the filesystem has too little free space.
+  - Before volume attach and VM start, the manager checks the cache filesystem free space against the upper disk size. A job fails with `core.insufficient_disk_space` when the filesystem has too little free space. A failed free-space check logs a warning and skips the check.
 
 ## Volumes, snapshots, and caches
 
