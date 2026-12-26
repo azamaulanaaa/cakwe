@@ -112,7 +112,21 @@
 //! Wait mode is the default mode.
 //! Wait mode waits with no timeout for a later fit.
 //! A job also waits while another job holds a named volume.
+//! Before a job attaches volumes or starts its VM, the manager checks
+//! the cache filesystem free space against the upper disk size. A job
+//! fails with [`HostError::InsufficientDiskSpace`] when the cache
+//! filesystem has too little space. A failed free-space call logs a
+//! warning and skips the check.
 //! See [`AdmissionPolicy`] and [`Cakwe::host_info`].
+//!
+//! # Cache temporary entries
+//!
+//! The manager and the CLI create temporary directories in the cache
+//! directory with the prefixes in [`CACHE_TEMP_PREFIXES`]. A crash can
+//! leave an entry behind. The server removes stale entries with those
+//! prefixes at startup. The server assumes it is the only owner of its
+//! cache directory. [`available_space`] reports free bytes on a host
+//! filesystem.
 //!
 //! # Workload platforms
 //!
@@ -200,6 +214,8 @@
 //! disk, VM) are returned as [`Error`].
 
 mod admission;
+mod cache_temp;
+mod disk_space;
 mod error;
 mod host;
 mod job;
@@ -208,6 +224,10 @@ mod monitoring;
 mod resource;
 
 pub use admission::{AdmissionMode, AdmissionPolicy, CancelToken, QueuedNotice, QueuedReason};
+pub use cache_temp::{
+    CACHE_TEMP_EXPORT_PREFIX, CACHE_TEMP_PREFIXES, CACHE_TEMP_SESSION_PREFIX,
+    CACHE_TEMP_SNAPSHOT_PREFIX, CACHE_TEMP_VOLUME_PREFIX, is_cache_temp_name,
+};
 pub use cakwe_disk::{
     DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE, SizeError, SnapshotError, spool_dir,
     spool_dir_with_progress,
@@ -219,6 +239,7 @@ pub use cakwe_platform::{
 pub use cakwe_progress::{Progress, ProgressEvent, ProgressSink};
 pub use cakwe_store::{Digest, DigestError, Reader, Store, StoreError, Writer};
 pub use cakwe_vm::{VmError, VmState, WorkerError, is_worker, worker_main};
+pub use disk_space::available_space;
 pub use error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 pub use host::HostInfo;
 pub use job::{

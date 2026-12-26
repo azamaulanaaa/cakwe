@@ -107,12 +107,38 @@ pub(crate) fn format_long_version(
 ///
 /// The function prefixes each line with `server `. The block holds no
 /// platform line. The caller prints the server platform line after the
-/// block. The function has no error case.
+/// block. An empty payload list prints the not reported line. A present
+/// cache free-space value adds one storage line after the payload lines.
+/// The function has no error case.
 pub(crate) fn format_server_version(
     server_version: &str,
     entries: &[BundledVersionInfo<'_>],
+    cache_available_bytes: Option<u64>,
 ) -> String {
-    format_block("server ", &format!("cakwe {server_version}"), entries)
+    let mut block = if entries.is_empty() {
+        format!(
+            "server cakwe {server_version}\nserver bundled payloads: not reported (update the server)"
+        )
+    } else {
+        format_block("server ", &format!("cakwe {server_version}"), entries)
+    };
+    if let Some(line) = format_storage_line("server ", cache_available_bytes) {
+        block.push('\n');
+        block.push_str(&line);
+    }
+    block
+}
+
+/// Format one storage line for a present cache free-space value.
+///
+/// The function returns `None` when the value is absent, so an old server
+/// prints no extra line. The byte count uses the display units.
+fn format_storage_line(prefix: &str, cache_available_bytes: Option<u64>) -> Option<String> {
+    let bytes = cache_available_bytes?;
+    Some(format!(
+        "{prefix}storage: {} free",
+        crate::table::human_bytes(bytes)
+    ))
 }
 
 /// Return the long version text for this binary.
@@ -215,7 +241,8 @@ fn license_suffix(license: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BundledKind, BundledVersionInfo, Provenance, VERSION, format_long_version, long_version,
+        BundledKind, BundledVersionInfo, Provenance, VERSION, format_long_version,
+        format_server_version, long_version,
     };
 
     /// Return one pinned entry for the tests.
@@ -411,5 +438,41 @@ mod tests {
     fn long_version_has_no_trailing_spaces() {
         let text = long_version();
         assert!(text.lines().all(|line| line == line.trim_end()));
+    }
+
+    #[test]
+    fn server_version_without_cache_space_keeps_the_old_block() {
+        assert_eq!(
+            format_server_version("0.1.0", &[], None),
+            "server cakwe 0.1.0\nserver bundled payloads: not reported (update the server)"
+        );
+    }
+
+    #[test]
+    fn server_version_with_cache_space_adds_the_storage_line() {
+        assert_eq!(
+            format_server_version("0.1.0", &[], Some(1536)),
+            "server cakwe 0.1.0\nserver bundled payloads: not reported (update the server)\nserver storage: 1.50KiB free"
+        );
+    }
+
+    #[test]
+    fn server_storage_line_follows_the_payload_lines() {
+        let entries = [pinned(
+            BundledKind::Libkrunfw,
+            None,
+            "6.0.0",
+            None,
+            "LGPL-2.1-only",
+        )];
+        let block = format_server_version("0.1.0", &entries, Some(1024 * 1024));
+        let lines: Vec<&str> = block.lines().collect();
+
+        assert_eq!(lines.first(), Some(&"server cakwe 0.1.0"));
+        assert_eq!(
+            lines.last(),
+            Some(&"server storage: 1.00MiB free"),
+            "the storage line must come after the payload lines: {block}"
+        );
     }
 }

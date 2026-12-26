@@ -296,6 +296,18 @@ pub enum HostError {
     /// A local file operation failed.
     #[error("the manager could not read or write a local file: {0}")]
     Io(#[from] std::io::Error),
+    /// The cache filesystem has less free space than the job upper disk needs.
+    #[error(
+        "the cache filesystem `{path}` has {available_bytes} bytes available, but the upper disk needs {required_bytes} bytes"
+    )]
+    InsufficientDiskSpace {
+        /// The cache directory path.
+        path: PathBuf,
+        /// The upper disk size in bytes.
+        required_bytes: u64,
+        /// The bytes available on the cache filesystem.
+        available_bytes: u64,
+    },
     /// A worker task failed.
     #[error("a worker task stopped with an error: {0}")]
     Join(#[source] tokio::task::JoinError),
@@ -506,6 +518,7 @@ impl HostError {
             Self::RecordJson(_) => "core.image_record_json",
             Self::ManifestJson(_) => "core.manifest_json",
             Self::Io(_) => "core.io",
+            Self::InsufficientDiskSpace { .. } => "core.insufficient_disk_space",
             Self::Join(_) => "core.task_join",
             Self::Runtime(_) => "core.runtime",
             Self::ReaderPanicked => "core.reader_panicked",
@@ -618,6 +631,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::path::PathBuf;
 
     use super::{Error, GuestError, HostError, InputError, ResourceError};
     use crate::resource::{ImageId, VmId, VolumeName};
@@ -809,6 +823,12 @@ mod tests {
             HostError::RecordJson(json).into(),
             HostError::ManifestJson(json_error()?).into(),
             HostError::Io(std::io::Error::other("test failure")).into(),
+            HostError::InsufficientDiskSpace {
+                path: PathBuf::from("/cache"),
+                required_bytes: 4096,
+                available_bytes: 1024,
+            }
+            .into(),
             HostError::Join(join_error()?).into(),
             HostError::Runtime(std::io::Error::other("test failure")).into(),
             HostError::ReaderPanicked.into(),
@@ -904,9 +924,9 @@ mod tests {
             .count();
         assert_eq!(inputs, 18);
         assert_eq!(resources, 12);
-        assert_eq!(hosts, 13);
+        assert_eq!(hosts, 14);
         assert_eq!(guests, 12);
-        assert_eq!(errors.len(), 57);
+        assert_eq!(errors.len(), 58);
         Ok(())
     }
 
@@ -991,6 +1011,16 @@ mod tests {
             ResourceError::JobQueueFull { max_queued_jobs: 2 }.to_string(),
             "the job queue holds 2 waiting jobs. The queue limit is 2. \
              Wait for a running job to finish."
+        );
+        assert_eq!(
+            HostError::InsufficientDiskSpace {
+                path: PathBuf::from("/cache"),
+                required_bytes: 4096,
+                available_bytes: 1024,
+            }
+            .to_string(),
+            "the cache filesystem `/cache` has 1024 bytes available, \
+             but the upper disk needs 4096 bytes"
         );
         let agent = GuestError::AgentNotStarted {
             disk: "cache".to_owned(),

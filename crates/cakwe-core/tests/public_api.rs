@@ -7,11 +7,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cakwe_core::{
-    Architecture, Binfmt, Digest, DiskError, Error, Execution, GuestError, HostError, ImageError,
-    InputError, JoinError, JsonError, MIN_IMAGE_SIZE, Os, Platform, PlatformError, Progress,
-    ProgressEvent, ProgressSink, Reader, ResourceError, SizeError, SnapshotError, Store,
-    StoreError, VmError, VmState, WorkerError, WorkloadError, Writer, is_worker, spool_dir,
-    spool_dir_with_progress, worker_main,
+    Architecture, Binfmt, CACHE_TEMP_PREFIXES, Digest, DiskError, Error, Execution, GuestError,
+    HostError, ImageError, InputError, JoinError, JsonError, MIN_IMAGE_SIZE, Os, Platform,
+    PlatformError, Progress, ProgressEvent, ProgressSink, Reader, ResourceError, SizeError,
+    SnapshotError, Store, StoreError, VmError, VmState, WorkerError, WorkloadError, Writer,
+    available_space, is_cache_temp_name, is_worker, spool_dir, spool_dir_with_progress,
+    worker_main,
 };
 
 /// One progress sink that stores the events it receives.
@@ -52,7 +53,10 @@ fn dependency_names_resolve_at_the_crate_root() {
     let _: fn(&Path, &Path) -> std::result::Result<(), SnapshotError> = spool_dir;
     let _: fn(&Path, &Path, &str, &Progress) -> std::result::Result<(), SnapshotError> =
         spool_dir_with_progress;
+    let _: fn(&Path) -> std::io::Result<u64> = available_space;
+    let _: fn(&std::ffi::OsStr) -> bool = is_cache_temp_name;
     const _: u64 = MIN_IMAGE_SIZE;
+    assert!(!CACHE_TEMP_PREFIXES.is_empty());
 }
 
 /// A platform resolves through its part types at the crate root.

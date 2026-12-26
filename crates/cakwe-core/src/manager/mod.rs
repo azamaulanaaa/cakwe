@@ -30,6 +30,7 @@ use crate::admission::{
     AdmissionMode, AdmissionPermit, AdmissionPolicy, AdmissionRequest, AdmissionScheduler,
     CancelToken, QueuedNotice, QueuedSink,
 };
+use crate::cache_temp::{CACHE_TEMP_SESSION_PREFIX, CACHE_TEMP_VOLUME_PREFIX};
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 use crate::job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
@@ -574,7 +575,7 @@ impl Cakwe {
         }
 
         let directory = tempfile::Builder::new()
-            .prefix("volume-")
+            .prefix(CACHE_TEMP_VOLUME_PREFIX)
             .tempdir_in(&self.cache_dir)?;
         let path = directory.path().join("volume.qcow2");
         let store = self.store.clone();
@@ -1042,6 +1043,8 @@ impl Cakwe {
     ///
     /// Returns [`crate::Error`] when the id is not indexed.
     /// Returns [`crate::Error`] when admission rejects the job.
+    /// Returns [`crate::Error`] when the cache filesystem has less free
+    /// space than the upper disk needs.
     /// Returns [`crate::Error`] when a volume lock is held.
     /// Returns [`crate::Error`] when a spool file is missing.
     /// Returns [`crate::Error`] when a snapshot mount path is not valid.
@@ -1072,6 +1075,7 @@ impl Cakwe {
             .acquire(admission_request(Resources::default(), names), None)
             .await?;
         let prepared = self.prepare(id, &progress).await?;
+        check_upper_disk_space(&self.cache_dir, &prepared.base, 0)?;
         let first_index = prepared.warm_layers.len() + 1;
         let (permit, directory, attached) = self
             .prepare_volumes_with_admission(
@@ -1120,7 +1124,7 @@ impl Cakwe {
         first_index: usize,
     ) -> Result<(tempfile::TempDir, Vec<volume::AttachedVolume>)> {
         let directory = tempfile::Builder::new()
-            .prefix("vm-")
+            .prefix(CACHE_TEMP_SESSION_PREFIX)
             .tempdir_in(&self.cache_dir)?;
         let attached = volume::attach(
             &self.store,
@@ -1325,6 +1329,8 @@ impl Cakwe {
     /// or step variable value contains a NUL byte.
     /// Returns [`crate::Error`] when the image stage fails.
     /// Returns [`crate::Error`] when admission rejects the job.
+    /// Returns [`crate::Error`] when the cache filesystem has less free
+    /// space than the job upper disk needs.
     /// Returns [`crate::Error`] when a disk operation fails.
     /// Returns [`crate::Error`] when the VM stage fails.
     /// Returns [`crate::Error`] when the blocking task fails.
@@ -1451,9 +1457,7 @@ impl Cakwe {
             sinks,
         } = request;
         let first_index = prepared.warm_layers.len() + 1;
-        // TODO(host-admission-volume-queue): check the upper disk size
-        // against the free space on the cache filesystem here.
-        // The check needs a safe statvfs call on each platform.
+        check_upper_disk_space(&self.cache_dir, &prepared.base, resources.disk_mib)?;
         let (permit, directory, attached) = self
             .prepare_volumes_with_admission(
                 permit,
@@ -1747,6 +1751,41 @@ fn upper_size(base_size: u64, disk_mib: u32) -> u64 {
     base_size.max(wanted)
 }
 
+/// Check the cache filesystem free space for one job upper disk.
+///
+/// The required bytes come from [`upper_size`] and the read-only base
+/// disk size. The check runs before volume attach and the VM start.
+/// A filesystem free-space failure skips the check with a warning so a
+/// guest still runs on a host where the call is not available.
+///
+/// # Errors
+///
+/// Returns [`HostError::InsufficientDiskSpace`] when the cache
+/// filesystem has less free space than the upper disk needs.
+/// Returns [`crate::Error`] when the base disk header cannot be read.
+fn check_upper_disk_space(cache_dir: &Path, base: &Path, disk_mib: u32) -> Result<()> {
+    let base_size = cakwe_disk::qcow2_size(base)?;
+    let required_bytes = upper_size(base_size, disk_mib);
+    match crate::disk_space::available_space(cache_dir) {
+        Ok(available_bytes) if available_bytes < required_bytes => {
+            Err(Error::Host(HostError::InsufficientDiskSpace {
+                path: cache_dir.to_path_buf(),
+                required_bytes,
+                available_bytes,
+            }))
+        }
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::warn!(
+                cache_dir = %cache_dir.display(),
+                error = %error,
+                "the upper disk free space check is skipped because the cache filesystem size failed"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Build the guest root disks for one job.
 ///
 /// The function creates a fresh blank upper disk at `upper`. The size
@@ -1883,6 +1922,28 @@ mod tests {
         Ok(path)
     }
 
+    /// Build one prepared image with a valid small base disk.
+    fn test_prepared(root: &Path) -> Result<Prepared> {
+        let agent = Arc::new(Agent::new(&test_agent(root)?)?);
+        let base = root.join("base.qcow2");
+        let (cursor, digest) = agent.layer();
+        let agent_tar = cursor.into_inner();
+        cakwe_disk::create_blank_upper(&base, GROUP_ALIGN, &agent_tar, &digest)?;
+        Ok(Prepared {
+            info: Image {
+                id: ImageId::new("0".repeat(64)),
+                reference: "test:base".to_owned(),
+                platform: "linux/amd64".to_owned(),
+                layer_bytes: 0,
+            },
+            base,
+            env: Vec::new(),
+            workload: Workload::Native,
+            agent,
+            warm_layers: Vec::new(),
+        })
+    }
+
     #[test]
     fn manager_is_send_and_sync() {
         fn assert_bounds<T: Send + Sync + 'static>() {}
@@ -1944,6 +2005,96 @@ mod tests {
         assert_eq!(upper_size(GROUP_ALIGN, 1), GROUP_ALIGN);
         assert_eq!(upper_size(GROUP_ALIGN, 129), GROUP_ALIGN * 2);
         assert_eq!(upper_size(GROUP_ALIGN * 4, 129), GROUP_ALIGN * 4);
+    }
+
+    #[test]
+    fn check_upper_disk_space_skips_the_check_when_the_size_call_fails() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = test_prepared(root.path())?;
+        let result = check_upper_disk_space(Path::new("bad\0cache"), &prepared.base, u32::MAX);
+
+        assert!(
+            result.is_ok(),
+            "a failed free-space call must skip the check: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_rejects_a_job_without_enough_cache_space() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new()
+            .agent_bin(test_agent(root.path())?)
+            .admission_mode(AdmissionMode::Unlimited)
+            .build(
+                StoreSource::Directory(root.path().join("objects")),
+                root.path().join("cache"),
+            )?;
+        let prepared = test_prepared(root.path())?;
+        let name: VolumeName = "disk-check-volume".parse()?;
+        let permit = manager
+            .admission
+            .acquire(admission_request(Resources::default(), Vec::new()), None)
+            .await?;
+        let request = ExecuteRequest {
+            prepared,
+            steps: Vec::new(),
+            snapshots: Vec::new(),
+            job_volumes: Vec::new(),
+            env: SessionEnv::default(),
+            network: false,
+            network_default: false,
+            resources: Resources::default().with_disk_mib(u32::MAX),
+            permit,
+            requests: vec![volume::VolumeRequest {
+                name: name.clone(),
+                size: None,
+            }],
+            cancel: None,
+            on_queued: None,
+            sinks: JobSinks::default(),
+        };
+
+        let error = manager
+            .execute(request)
+            .await
+            .err()
+            .ok_or_else(|| std::io::Error::other("the disk check must fail"))?;
+
+        match &error {
+            Error::Host(HostError::InsufficientDiskSpace {
+                path,
+                required_bytes,
+                available_bytes,
+            }) => {
+                assert_eq!(path.as_path(), manager.cache_dir());
+                assert_eq!(*required_bytes, upper_size(GROUP_ALIGN, u32::MAX));
+                assert!(
+                    *available_bytes < *required_bytes,
+                    "the available bytes {available_bytes} must be below the required bytes {required_bytes}"
+                );
+            }
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "the error must report insufficient disk space: {other:?}"
+                ))
+                .into());
+            }
+        }
+        assert_eq!(error.code(), "core.insufficient_disk_space");
+        assert!(
+            matches!(
+                manager.volume(&name).await,
+                Err(Error::Resource(ResourceError::VolumeNotFound(_)))
+            ),
+            "the disk check must run before a volume is created"
+        );
+        let mut entries = std::fs::read_dir(manager.cache_dir())?;
+        assert!(
+            entries.next().is_none(),
+            "the disk check must run before any session or volume directory exists"
+        );
+        Ok(())
     }
 
     #[test]

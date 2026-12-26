@@ -209,23 +209,36 @@ async fn version(client: &mut Client) -> Result<i32> {
 /// Print the labeled server version block for one server reply.
 ///
 /// The function prints the server platform line last. An empty bundled
-/// list prints the not reported line. The function invents no value.
+/// list prints the not reported line. A present cache free-space value
+/// prints one storage line before the platform line. The function invents
+/// no value.
 fn print_server_version(reply: &pb::ServerInfoReply) -> Result<()> {
+    for text in server_version_lines(reply) {
+        crate::line(text)?;
+    }
+    Ok(())
+}
+
+/// Return the labeled server version lines for one server reply.
+///
+/// The function places the server platform line last. An old server with
+/// no cache free-space value produces no storage line.
+fn server_version_lines(reply: &pb::ServerInfoReply) -> Vec<String> {
     let entries: Vec<crate::version::BundledVersionInfo<'_>> = reply
         .bundled
         .iter()
         .filter_map(bundled_from_proto)
         .collect();
-    if entries.is_empty() {
-        crate::line(format!("server cakwe {}", reply.version))?;
-        crate::line("server bundled payloads: not reported (update the server)")?;
-    } else {
-        for text in crate::version::format_server_version(&reply.version, &entries).lines() {
-            crate::line(text)?;
-        }
-    }
-    crate::line(server_platform_line(&reply.platform))?;
-    Ok(())
+    let mut lines = crate::version::format_server_version(
+        &reply.version,
+        &entries,
+        reply.cache_available_bytes,
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    lines.push(server_platform_line(&reply.platform));
+    lines
 }
 
 /// Return the server platform line for one platform text.
@@ -1027,7 +1040,7 @@ mod tests {
 
     use super::{
         bundled_from_proto, endpoint_text, is_skip_error, job_request_stream, server_platform_line,
-        snapshot_label,
+        server_version_lines, snapshot_label,
     };
     use crate::error::Error;
     use crate::logging::UiLayer;
@@ -1082,6 +1095,47 @@ mod tests {
         assert_eq!(
             server_platform_line("linux/x86_64"),
             "server platform: linux/x86_64"
+        );
+    }
+
+    #[test]
+    fn old_server_reply_prints_no_storage_line() {
+        let reply = pb::ServerInfoReply {
+            api_version: "cakwe.v1".to_owned(),
+            version: "0.2.0".to_owned(),
+            bundled: Vec::new(),
+            platform: "linux/x86_64".to_owned(),
+            cache_available_bytes: None,
+        };
+
+        assert_eq!(
+            server_version_lines(&reply),
+            vec![
+                "server cakwe 0.2.0",
+                "server bundled payloads: not reported (update the server)",
+                "server platform: linux/x86_64",
+            ]
+        );
+    }
+
+    #[test]
+    fn server_reply_with_cache_space_prints_the_storage_line() {
+        let reply = pb::ServerInfoReply {
+            api_version: "cakwe.v1".to_owned(),
+            version: "0.2.0".to_owned(),
+            bundled: Vec::new(),
+            platform: "linux/x86_64".to_owned(),
+            cache_available_bytes: Some(1536),
+        };
+
+        assert_eq!(
+            server_version_lines(&reply),
+            vec![
+                "server cakwe 0.2.0",
+                "server bundled payloads: not reported (update the server)",
+                "server storage: 1.50KiB free",
+                "server platform: linux/x86_64",
+            ]
         );
     }
 

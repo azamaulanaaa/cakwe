@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cakwe_config::{CakweConfig, CakweConfigStep};
-use cakwe_core::{Job, Platform, SnapshotMount, Step, VolumeMount, VolumeName};
+use cakwe_core::{
+    CACHE_TEMP_SNAPSHOT_PREFIX, Job, Platform, SnapshotMount, Step, VolumeMount, VolumeName,
+};
 use cakwe_progress::Progress;
 
 use crate::cli::RunArgs;
@@ -518,8 +520,10 @@ fn spool_snapshots(
     progress: &Progress,
 ) -> Result<(Vec<SnapshotMount>, tempfile::TempDir)> {
     std::fs::create_dir_all(cache_dir).map_err(|source| spool_write_error(source, cache_dir))?;
-    let spools =
-        tempfile::tempdir_in(cache_dir).map_err(|source| spool_write_error(source, cache_dir))?;
+    let spools = tempfile::Builder::new()
+        .prefix(CACHE_TEMP_SNAPSHOT_PREFIX)
+        .tempdir_in(cache_dir)
+        .map_err(|source| spool_write_error(source, cache_dir))?;
     let mut by_dir: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut guest_paths = BTreeSet::new();
     let mut mounts = Vec::with_capacity(requests.len());
@@ -1259,6 +1263,15 @@ steps:
             spools.path().parent(),
             Some(cache.path()),
             "the spool tempdir shares the cache filesystem"
+        );
+        let name = spools
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("the spool tempdir name must be valid UTF-8")?;
+        assert!(
+            name.starts_with(cakwe_core::CACHE_TEMP_SNAPSHOT_PREFIX),
+            "the spool tempdir must use the owned prefix: {name}"
         );
         Ok(())
     }

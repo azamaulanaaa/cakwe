@@ -317,6 +317,14 @@ fn remote_version_prints_local_and_server_blocks() -> TestResult {
         lines.iter().any(|line| *line == expected_server_gvproxy),
         "stdout: {stdout}"
     );
+    let storage = lines
+        .iter()
+        .find(|line| line.starts_with("server storage: "))
+        .ok_or("the server storage line must exist")?;
+    assert!(
+        storage.ends_with(" free"),
+        "the server storage line must state free bytes: {storage}"
+    );
     Ok(())
 }
 

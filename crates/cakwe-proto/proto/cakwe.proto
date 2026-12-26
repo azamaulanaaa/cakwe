@@ -213,6 +213,10 @@ message ServerInfoReply {
   // The value names the operating system and the architecture of the server process.
   // An old server sends the empty string.
   string platform = 4;
+  // The bytes available on the server cache filesystem.
+  // An old server sends no value.
+  // The server sends no value when the free-space check fails.
+  optional uint64 cache_available_bytes = 5;
 }
 
 // One message in the RunJob client stream. The first message carries

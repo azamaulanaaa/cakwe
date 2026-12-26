@@ -23,7 +23,9 @@
 //! No event holds guest output content. No event holds a token value.
 //! No event writes to standard output.
 //!
-//! - `server_started`: `listen`, `store_dir`, `cache_dir`, `network`, `auth`.
+//! - `server_started`: `listen`, `store_dir`, `cache_dir`, `network`, `auth`,
+//!   `cache_available_bytes`. The last field is absent when the free-space
+//!   check fails.
 //! - `server_shutdown`: `listen`, `duration_ms`, `outcome`, `error_code`,
 //!   `detail`.
 //! - `server_auth_disabled`: `listen`. The event is a warning.
@@ -481,12 +483,16 @@ pub(crate) fn status_error_code(status: &tonic::Status) -> String {
 }
 
 /// Emit one server start event.
+///
+/// `cache_available_bytes` is the bytes available on the cache filesystem.
+/// A `None` value omits the field.
 pub(crate) fn emit_server_started(
     listen: &std::net::SocketAddr,
     store_dir: &Path,
     cache_dir: &Path,
     network: bool,
     auth: bool,
+    cache_available_bytes: Option<u64>,
 ) {
     tracing::info!(
         name: "server_started",
@@ -496,6 +502,7 @@ pub(crate) fn emit_server_started(
         cache_dir = %sanitize(&cache_dir.display().to_string()),
         network = network,
         auth = auth,
+        cache_available_bytes = cache_available_bytes,
         "server_started"
     );
 }
@@ -2203,6 +2210,7 @@ mod tests {
                 std::path::Path::new("/tmp/cache"),
                 true,
                 false,
+                Some(1024),
             );
         });
         let bytes = match buffer.lock() {
@@ -2227,6 +2235,10 @@ mod tests {
         assert!(
             text.contains("\"auth\":false"),
             "the object must hold the auth field: {text:?}"
+        );
+        assert!(
+            text.contains("\"cache_available_bytes\":1024"),
+            "the object must hold the cache free-space field: {text:?}"
         );
         assert!(
             !text.contains('\u{1b}'),
@@ -2337,6 +2349,7 @@ mod tests {
                 std::path::Path::new("/tmp/cache"),
                 true,
                 false,
+                None,
             );
         });
         let bytes = match buffer.lock() {
@@ -2363,8 +2376,42 @@ mod tests {
             "the event must not hold a token value: {text:?}"
         );
         assert!(
+            !text.contains("cache_available_bytes"),
+            "an absent cache free-space value must omit the field: {text:?}"
+        );
+        assert!(
             text.contains("rpc_finished"),
             "the line must name the event: {text:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn server_json_layer_omits_absent_cache_space() -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let listen: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
+        tracing::subscriber::with_default(subscriber, || {
+            emit_server_started(
+                &listen,
+                std::path::Path::new("/tmp/store"),
+                std::path::Path::new("/tmp/cache"),
+                true,
+                false,
+                None,
+            );
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        assert!(
+            !text.contains("cache_available_bytes"),
+            "an absent cache free-space value must omit the JSON field: {text:?}"
         );
         Ok(())
     }

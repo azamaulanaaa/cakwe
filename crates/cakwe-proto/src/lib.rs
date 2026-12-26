@@ -98,4 +98,33 @@ mod tests {
         assert_eq!(back.report, None);
         Ok(())
     }
+
+    #[test]
+    fn server_info_cache_space_is_optional() -> Result<(), Box<dyn std::error::Error>> {
+        let old = pb::ServerInfoReply {
+            api_version: "cakwe.v1".to_owned(),
+            version: "0.2.0".to_owned(),
+            bundled: Vec::new(),
+            platform: "linux/x86_64".to_owned(),
+            cache_available_bytes: None,
+        };
+        let old_bytes = old.encode_to_vec();
+        let decoded_old = pb::ServerInfoReply::decode(old_bytes.as_slice())?;
+        assert_eq!(decoded_old.cache_available_bytes, None);
+        assert_eq!(decoded_old, old);
+
+        let new = pb::ServerInfoReply {
+            cache_available_bytes: Some(4096),
+            ..old.clone()
+        };
+        let new_bytes = new.encode_to_vec();
+        assert!(
+            new_bytes.ends_with(&[40, 128, 32]),
+            "field 5 must use tag 40 and varint 4096: {new_bytes:?}"
+        );
+        let decoded_new = pb::ServerInfoReply::decode(new_bytes.as_slice())?;
+        assert_eq!(decoded_new.cache_available_bytes, Some(4096));
+        assert_eq!(decoded_new, new);
+        Ok(())
+    }
 }

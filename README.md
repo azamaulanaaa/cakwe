@@ -153,6 +153,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
   - A nonzero value rounds up to a whole 128 MiB group.
   - The larger of the base size and that minimum wins.
   - It never changes the cached base disk — see [Base disk cache](#base-disk-cache).
+  - Before volume attach and VM start, the manager checks the cache filesystem free space against the upper disk size. A job fails with `core.insufficient_disk_space` when the filesystem has too little free space.
 
 ## Volumes, snapshots, and caches
 
@@ -310,11 +311,18 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 - A job over budget fails at once, except in unlimited mode, which skips admission entirely.
 - A job that fits later waits with no timeout.
 - A job also waits while another job holds a named volume.
+- Before a job attaches volumes or starts its VM, cakwe checks the cache filesystem free space against the upper disk size. A job fails with `core.insufficient_disk_space` when the cache filesystem has too little space. A failed free-space check logs a warning and skips the check.
 - Operator limits: --max-vcpus, --max-memory-mib, --max-jobs, --max-queued-jobs.
 - --admission-mode fail-fast returns an error instead of a wait.
 - --admission-mode unlimited skips admission.
 - The server default sets no concurrent-job limit; --max-jobs N caps it.
 - Volume export still fails at once when a job holds the volume.
+
+**Disk diagnostics and temp cleanup:**
+
+- The server start log includes `cache_available_bytes` when the cache filesystem reports free space.
+- `cakwe --server URL version` prints a `server storage: <size> free` line when the server reports cache free space. An old server prints no storage line.
+- At startup the server removes stale cakwe-owned temporary entries from the top level of the cache directory. The server removes only entries with the `cakwe-session-`, `cakwe-volume-`, `cakwe-snapshot-`, and `cakwe-export-` prefixes. A top-level symbolic link stays in place even when its name has an owned prefix. Removing an owned directory removes its nested entries without following symbolic link targets. Other entries stay. The server assumes it is the only owner of its cache directory.
 
 **Display and logging:**
 
@@ -352,7 +360,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 | config check FILE | Check a configuration file and run no job (- reads stdin) |
 | config fmt [--check] FILE... | Format configuration files in place (- without --check writes formatted text to standard output; - with --check writes nothing) |
 | serve [--listen ADDR] [--no-network] [--token TOKEN] [--max-vcpus N] [--max-memory-mib MIB] [--max-jobs N] [--max-queued-jobs N] [--admission-mode MODE] | Start the job server (default 127.0.0.1:50051) |
-| version | Print this binary's source-aware version, host platform, and bundled payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance. An absent libkrunfw, qemu-user, or gvproxy payload prints as not embedded. The kernel line appears only when a kernel payload is bundled. The guest agent is not listed. With `--server`, also print the server block and server platform. The `-V` and `--version` flags print only the plain clap version (`cakwe <version>`). The `version` command and the server block print the source-aware version. See **Version suffix** below. |
+| version | Print this binary's source-aware version, host platform, and bundled payload versions (libkrunfw, guest kernel, qemu-user, gvproxy) with licenses and provenance. An absent libkrunfw, qemu-user, or gvproxy payload prints as not embedded. The kernel line appears only when a kernel payload is bundled. The guest agent is not listed. With `--server`, also print the server block, the server storage free-space line when reported, and server platform. The `-V` and `--version` flags print only the plain clap version (`cakwe <version>`). The `version` command and the server block print the source-aware version. See **Version suffix** below. |
 | completions SHELL | Print a shell completion script for SHELL to standard output |
 
 **Options for run:**

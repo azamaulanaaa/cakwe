@@ -6,8 +6,16 @@
 //! server sends a structured error event for a setup failure after a
 //! stream starts. The bearer token travels in cleartext. Use a
 //! loopback bind or a trusted network for token-protected serving.
+//!
+//! At startup the server removes stale cakwe-owned temporary entries
+//! from the top level of the cache directory. It skips top-level symbolic
+//! links. Removal of an owned directory removes its nested entries
+//! without following symbolic link targets. The server assumes it is
+//! the only owner of that cache directory. It logs the available cache
+//! bytes at info level when the free-space check succeeds.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,9 +23,10 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use cakwe_core::{
-    AdmissionPolicy, Cakwe as CoreCakwe, CakweBuilder, CancelToken, INTERRUPT_CONFIRM_WINDOW,
-    ImageId, InterruptAction, InterruptSignal, InterruptStage, Progress, RunOptions, StoreSource,
-    VolumeName,
+    AdmissionPolicy, CACHE_TEMP_EXPORT_PREFIX, CACHE_TEMP_SNAPSHOT_PREFIX, Cakwe as CoreCakwe,
+    CakweBuilder, CancelToken, INTERRUPT_CONFIRM_WINDOW, ImageId, InterruptAction, InterruptSignal,
+    InterruptStage, Progress, RunOptions, StoreSource, VolumeName, available_space,
+    is_cache_temp_name,
 };
 use cakwe_progress::ProgressThrottle;
 use cakwe_proto::pb;
@@ -101,6 +110,8 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     builder = builder.admission_policy(serve_admission_policy(args));
     let builder = crate::configure_cakwe_builder(builder, cli)?;
     let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
+    cleanup_stale_cache_temps(&cli.cache_dir());
+    let cache_available_bytes = available_space(&cli.cache_dir()).ok();
     let sync_manager = cakwe.clone();
     let job_cancels = Arc::new(JobCancels::new());
     let service = Service {
@@ -116,6 +127,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
         &cli.cache_dir(),
         !args.no_network,
         auth_present,
+        cache_available_bytes,
     );
     if !auth_present {
         logging::emit_server_auth_disabled(&args.listen);
@@ -201,6 +213,78 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
                 &error.to_string(),
             );
             Ok(1)
+        }
+    }
+}
+
+/// Remove stale cakwe-owned temporary entries from the cache directory.
+///
+/// The function inspects each top-level entry in the cache directory.
+/// It removes directories and non-directory files whose names start with
+/// one of the cakwe cache temporary prefixes. It skips every other entry.
+/// A top-level symbolic link stays in place, even when its name has an
+/// owned prefix. The directory removal removes nested entries without
+/// following symbolic link targets. A missing cache directory is not an
+/// error. A failed removal logs a warning and the cleanup continues with
+/// the next entry. The function returns no error.
+pub(crate) fn cleanup_stale_cache_temps(cache_dir: &Path) {
+    let entries = match std::fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(
+                cache_dir = %cache_dir.display(),
+                error = %error,
+                "the cache temp cleanup could not list the cache directory"
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(
+                    cache_dir = %cache_dir.display(),
+                    error = %error,
+                    "the cache temp cleanup could not read one directory entry"
+                );
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if !is_cache_temp_name(&name) {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                tracing::warn!(
+                    cache_dir = %cache_dir.display(),
+                    entry = %name.to_string_lossy(),
+                    error = %error,
+                    "the cache temp cleanup could not read one entry type"
+                );
+                continue;
+            }
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let result = if file_type.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = result
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "a stale cache temp entry could not be removed"
+            );
         }
     }
 }
@@ -788,6 +872,7 @@ impl CakweService for Service {
                 .map(bundled_to_proto)
                 .collect(),
             platform: crate::version::format_platform(),
+            cache_available_bytes: available_space(self.cakwe.cache_dir()).ok(),
         };
         logging::emit_rpc_finished("get_server_info", None, None, started, "ok", "", "");
         Ok(Response::new(reply))
@@ -905,7 +990,7 @@ impl CakweService for Service {
         // The spool therefore happens before the host queue applies.
         // Core admission stays authoritative for the run itself.
         let spool_dir = match tempfile::Builder::new()
-            .prefix("snapshot-")
+            .prefix(CACHE_TEMP_SNAPSHOT_PREFIX)
             .tempdir_in(self.cakwe.cache_dir())
         {
             Ok(directory) => directory,
@@ -1640,7 +1725,7 @@ impl CakweService for Service {
         tokio::spawn(
             async move {
                 let directory = match tempfile::Builder::new()
-                    .prefix("export-")
+                    .prefix(CACHE_TEMP_EXPORT_PREFIX)
                     .tempdir_in(cakwe.cache_dir())
                 {
                     Ok(directory) => directory,
@@ -2183,8 +2268,8 @@ mod tests {
 
     use super::{
         AUTH_REJECTED_INTERVAL, AuthRejectionGate, JobCancels, LiveMonitorGuard, LiveMonitors,
-        RunJobEventStream, fail, panic_detail, serve_admission_policy, server_token,
-        spawn_job_supervisor, token_matches, validate_snapshot_set,
+        RunJobEventStream, cleanup_stale_cache_temps, fail, panic_detail, serve_admission_policy,
+        server_token, spawn_job_supervisor, token_matches, validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -2208,6 +2293,65 @@ mod tests {
             tokio::task::yield_now().await;
         }
         true
+    }
+
+    #[test]
+    fn cache_temp_cleanup_removes_only_owned_entries()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        for prefix in cakwe_core::CACHE_TEMP_PREFIXES {
+            let directory = root.path().join(format!("{prefix}stale"));
+            std::fs::create_dir(&directory)?;
+            std::fs::write(directory.join("data"), b"stale")?;
+        }
+        let owned_file = root.path().join("cakwe-snapshot-stale-file");
+        std::fs::write(&owned_file, b"stale")?;
+        let keep_dir = root.path().join("bases");
+        std::fs::create_dir(&keep_dir)?;
+        let keep_file = root.path().join("keep.txt");
+        std::fs::write(&keep_file, b"keep")?;
+        #[cfg(unix)]
+        let link = {
+            use std::os::unix::fs::symlink;
+            let link = root.path().join("cakwe-session-link");
+            symlink(&keep_dir, &link)?;
+            link
+        };
+
+        cleanup_stale_cache_temps(root.path());
+
+        for prefix in cakwe_core::CACHE_TEMP_PREFIXES {
+            assert!(
+                !root.path().join(format!("{prefix}stale")).exists(),
+                "the stale `{prefix}` entry must be removed"
+            );
+        }
+        assert!(!owned_file.exists(), "the stale owned file must be removed");
+        assert!(keep_dir.is_dir(), "a non-owned directory must stay");
+        assert!(keep_file.is_file(), "a non-owned file must stay");
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(&link).is_ok(),
+                "a symbolic link must stay"
+            );
+            assert!(keep_dir.is_dir(), "the symbolic link target must stay");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_temp_cleanup_ignores_a_missing_or_file_path()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        cleanup_stale_cache_temps(&root.path().join("missing"));
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, b"keep")?;
+
+        cleanup_stale_cache_temps(&file);
+
+        assert!(file.is_file(), "a non-directory path must stay unchanged");
+        Ok(())
     }
 
     #[test]
