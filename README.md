@@ -131,7 +131,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
 - fresh: true wipes the volume contents at mount time.
 - overlay: true mounts the volume as an overlay over the image directory instead of a plain directory.
 - A writable volume mount uses ext4 discard, so ext4 reports freed blocks to the virtual disk as discard requests.
-- When a named volume or cache saves a standalone snapshot-free qcow2 image, cakwe compacts it before zstd. A save skips compaction when the image has no zero mapping range to reclaim. A save reports volume compaction progress before the zstd save progress. A skipped or unsupported preflight reports no compact events. A compaction that stops early reports that it stopped. When the compacted file is smaller, it replaces the local working image before zstd to lower temporary disk use. The manager tries to remove the session hard link at volume handoff. When the removal succeeds, the replacement releases the old inode before zstd. A failed removal logs a warning and does not stop the save. Unreferenced and discarded clusters then leave the stored archive. The virtual disk size stays the same. Other qcow2 images are compressed unchanged. The stored archive format is zstd only. Older gzip cache archives are invalid. The manager replaces a corrupt stored volume copy with a fresh empty volume.
+- When a named volume or cache saves a standalone snapshot-free qcow2 image, cakwe compacts it before zstd. A save skips compaction when the image has no zero mapping range to reclaim. A save reports volume compaction progress before the zstd save progress. A skipped or unsupported preflight reports no compact events. A compaction that stops early reports that it stopped. When the compacted file is smaller, it replaces the local working image before zstd to lower temporary disk use. The manager tries to remove the session hard link at volume handoff. When the removal succeeds, the replacement releases the old inode before zstd. A failed removal logs a warning and does not stop the save. Unreferenced and discarded clusters then leave the stored archive. The virtual disk size stays the same. Other qcow2 images are compressed unchanged. The stored archive format is zstd only; a stored archive in any other format is invalid. The manager replaces a corrupt stored volume copy with a fresh empty volume.
 - An existing volume with a different size is an error.
 - A mount path with a . or .. segment is rejected.
 
@@ -283,7 +283,7 @@ The CLI selects one qemu directory — the --qemu-dir option or the CAKWE_QEMU_D
 - qemu-user does not emulate every kernel feature: setuid and file capabilities, some ptrace and io_uring cases, and kernel modules are unreliable.
 - The guest is always Linux, on every host — there is no macOS or Windows guest.
   - macOS, Windows, and Linux differ only as hosts (the hypervisor: HVF, WHP, KVM).
-  - A job on a macOS host still runs a Linux guest, and that macOS-host runtime path is not tested yet (see [Supported platforms](#supported-platforms)).
+  - A job on a macOS host runs a Linux guest, and that macOS-host runtime path is not tested yet (see [Supported platforms](#supported-platforms)).
 
 ## Server mode
 
@@ -318,12 +318,12 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 - --admission-mode fail-fast returns an error instead of a wait.
 - --admission-mode unlimited skips admission.
 - The server default sets no concurrent-job limit; --max-jobs N caps it.
-- Volume export still fails at once when a job holds the volume.
+- Volume export fails at once when a job holds the volume.
 
 **Disk diagnostics and temp cleanup:**
 
 - The server start log includes `cache_available_bytes` when the cache filesystem reports free space.
-- `cakwe --server URL version` prints a `server storage: <size> free` line when the server reports cache free space. An old server prints no storage line.
+- `cakwe --server URL version` prints a `server storage: <size> free` line when the server reports cache free space. The line is absent when the server reports no cache free space.
 - At startup the server removes stale cakwe-owned temporary entries from the top level of the cache directory. The server removes only entries with the `cakwe-session-`, `cakwe-volume-`, `cakwe-snapshot-`, and `cakwe-export-` prefixes. A top-level symbolic link stays in place even when its name has an owned prefix. Removing an owned directory removes its nested entries without following symbolic link targets. Other entries stay. The server assumes it is the only owner of its cache directory.
 
 **Display and logging:**
@@ -481,15 +481,15 @@ rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 
 - `mise.toml` pins Rust 1.100 and cargo-deny. It also pins the full kernel and build toolchain from the conda backends: clang, LLD, and LLVM tools at 19.1.7, plus binutils, make, bc, bison, flex, perl, pkg-config, tar, xz, zstd, git, elfutils, openssl, ca-certificates, zlib, and the aarch64 cross gcc package (`conda:gcc_linux-aarch64`).
 - `conda:llvm-tools` puts `llvm-ar` and the other `llvm-*` tools on PATH. `conda:llvmdev` does not.
-- The 19.1.7 pin matches the clang version that built the guest kernel by hand.
+- The 19.1.7 pin matches the clang version that builds the guest kernel.
 - Newer majors are not tested with kernel 7.3.8 yet.
 - Clang and LLD drive the kernel build, the guest agent build, and both cross links. The `[env]` section in `mise.toml` sets `CC` to clang and `CXX` to `clang++-19`. It also sets the x86_64 native linker to clang. Shell activation or `mise exec` applies those values. Plain cargo sets no native linker in `.cargo/config.toml`.
 - The aarch64 library link needs no gcc driver invocation. The build locates `crtbeginS.o` and the libgcc archives from the conda cross gcc package in `mise.toml`. A clang query runs first. The known install locations give the directory when the query names no path.
-- The Windows x86_64 library link also keeps three apt packages. `mingw-w64-x86-64-dev` provides the MinGW sysroot headers and libraries. `binutils-mingw-w64-x86-64` provides `dlltool`. `gcc-mingw-w64-x86-64` provides the libgcc archives. No conda package provides that sysroot today.
+- The Windows x86_64 library link also keeps three apt packages. `mingw-w64-x86-64-dev` provides the MinGW sysroot headers and libraries. `binutils-mingw-w64-x86-64` provides `dlltool`. `gcc-mingw-w64-x86-64` provides the libgcc archives. No conda package provides that sysroot.
 
 - The root `cakwe` build script builds the guest agent for the GNU target of the target arch as a static binary on a Linux host when `bundle-agent` is enabled.
 - The build script generates its clang wrappers in the output directory and keeps the nested build artifacts under `OUT_DIR`.
-- You do not install a musl target for the agent any more.
+- The build needs no musl target for the agent.
 - Or set `CAKWE_AGENT_BIN` to a static agent binary to skip the nested agent build.
 - A non-Linux `bundle-agent` build without `CAKWE_AGENT_BIN` stops with an error that names `CAKWE_AGENT_BIN` and a Linux build host.
 - A `DOCS_RS` build with no `CAKWE_LIBKRUNFW_BIN` bundles no payloads, including no agent payload.
@@ -566,7 +566,7 @@ That is the whole model; the rest is implementation. Disk layout, boot sequence,
 
 ## Supported platforms
 
-> **Tested today:** x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu with KVM. x86_64-pc-windows-gnu also boots under WHP and completes the examples/zig job. Everything else below is experimental, blocked, or unsupported — a successful build is not a tested runtime. **The guest is always Linux**, whichever host you run on: macOS, Windows, and Linux in the table below are host targets, never guests.
+> **Tested:** x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu with KVM. x86_64-pc-windows-gnu also boots under WHP and completes the examples/zig job. Everything else below is experimental, blocked, or unsupported — a successful build is not a tested runtime. **The guest is always Linux**, whichever host you run on: macOS, Windows, and Linux in the table below are host targets, never guests.
 
 **Cross-builds:**
 
@@ -614,7 +614,7 @@ CC_x86_64_pc_windows_gnu=$PWD/tools/clang-linkers/x86_64-w64-mingw32 \
 | x86_64-unknown-linux-musl | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot dlopen |
 | aarch64-unknown-linux-gnu | Tested | Tested, working (VM boot) |
 | aarch64-unknown-linux-musl | Blocked warning; build proceeds | Cannot start with the default static musl build: libkrun loads libkrunfw dynamically, which static musl cannot dlopen |
-| aarch64-apple-darwin | Experimental warning; build on a macOS host only (the driver fails on Linux before any fetch); no full macOS-host build has run on a Mac yet | Not tested; no successful macOS-host runtime test yet — the guest would still be Linux |
+| aarch64-apple-darwin | Experimental warning; build on a macOS host only (the driver fails on Linux before any fetch); no full macOS-host build has run on a Mac yet | Not tested; no successful macOS-host runtime test yet — the guest is Linux |
 | x86_64-pc-windows-gnu | Tested | Tested, working (VM boot under WHP) |
 | x86_64-pc-windows-msvc | Unsupported warning (cakwe-vm); on the CLI source-build acceptance list, but never built | Unknown; never tested. The driver builds an x86_64-windows-gnu DLL — whether libkrunfw can be used from an MSVC target (different C runtime and ABI) is unproven |
 | aarch64-pc-windows-gnu | Experimental warning; compiles from a cross-build | Not tested |
@@ -634,7 +634,7 @@ cargo build --release --target aarch64-apple-darwin
 ```
 
 - On the Mac, the driver links the dylib with `clang -O2 -fvisibility=hidden -dynamiclib`. The native target takes no `--target` argument.
-- A prebuilt dylib still works through `CAKWE_LIBKRUNFW_BIN` on the Mac.
+- A prebuilt dylib works through `CAKWE_LIBKRUNFW_BIN` on the Mac.
 
 **Musl host targets:**
 
@@ -643,14 +643,14 @@ cargo build --release --target aarch64-apple-darwin
   - libkrun loads libkrunfw dynamically with dlopen.
   - A fully static musl binary cannot load a shared library that way, so the VM cannot start.
 - That block is about musl for the host binary only.
-- The guest agent no longer uses musl:
+- The guest agent build targets GNU:
   - On a Linux host, the root `cakwe` build script builds the guest agent for the target-arch GNU target as a static binary from the `cakwe-agent` dependency source.
   - The nested build uses clang wrappers that the build script generates in its output directory and keeps its artifacts under `OUT_DIR`.
   - A non-Linux `bundle-agent` build needs `CAKWE_AGENT_BIN` with a static agent binary.
   - `.cakwe/agent.yaml` builds one uncompressed static agent binary for one accepted target. Do not commit the output.
   - The agent never loads libkrunfw, so a static glibc binary runs in any guest image.
 - Alpine OCI images are unaffected.
-- A dynamic musl host build was verified experimentally, but it is not a supported runtime target in the table above.
+- A dynamic musl host build is experimental and is not a supported runtime target in the table above.
 
 The Windows libkrunfw artifacts are not published.
 

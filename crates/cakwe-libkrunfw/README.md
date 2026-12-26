@@ -2,13 +2,12 @@
 
 The Rust driver for the libkrunfw source build.
 The build flow has no bash scripts.
-Kbuild still runs through `make`.
-Its recipes use `/bin/sh`.
-That is the only shell left.
+Kbuild runs through `make`.
+Its recipes use `/bin/sh`, which is the only shell the build flow uses.
 
 The root `build.rs` depends on this driver crate and calls its library.
 The build passes the target, the pin file, the cache, and the output directory.
-Run the driver by hand from the workspace root:
+Run the driver manually from the workspace root:
 
 ```sh
 cargo run --release --manifest-path crates/cakwe-libkrunfw/Cargo.toml -- --target linux-aarch64
@@ -221,8 +220,8 @@ args = []
 `driver.blocked_reason` is optional text that a blocked target prints in
 its build warning.
 The `seed_config` value names a file in the crate `config/` directory.
-The two seed configs are based on the libkrunfw v6.1.1 configs.
-They are normalized with `make olddefconfig` against the vanilla Linux 7.3.8 Kconfig.
+The two seed configs are normalized from the libkrunfw v6.1.1 configs
+with `make olddefconfig` against the vanilla Linux 7.3.8 Kconfig.
 The normalized files contain no undefined symbols.
 The libkrun-only `CONFIG_TSI` symbol and the libkrun arm64
 `CONFIG_ARM64_MEMORY_MODEL_CONTROL` and `CONFIG_ARM64_ACTLR_STATE` symbols
@@ -289,7 +288,7 @@ build with clang.
 With `LLVM=1`, Kbuild passes `--target=<triple>` to clang itself.
 The triple follows `ARCH` in `scripts/Makefile.clang`.
 An explicit `CC=clang` needs no `--target` argument of its own.
-The hand probe with `make V=1` confirmed the flag on the compile line.
+The flag appears on the compile line with `make V=1`.
 
 The driver resolves each tool by its unprefixed name first.
 A versioned name such as `clang-19` wins next.
@@ -301,12 +300,9 @@ A missing tool error names the apt package for Debian:
 The normalized clang and LLD versions enter the kernel stamp for both arches.
 A clang or LLD change rebuilds the kernel once per arch.
 The kernel config stays the same.
-With clang 19, `CONFIG_ARM64_BTI_KERNEL=y` now survives configuration
+With clang 19, `CONFIG_ARM64_BTI_KERNEL=y` survives configuration
 on arm64.
-The gcc kernel build did not select that symbol.
-The symbol delta is a deliberate difference of the clang kernel.
-The hand-built clang 19 kernel on the reference host also selected it.
-No config change disables the symbol.
+The clang kernel selects that symbol; no config change disables it.
 
 The link step runs clang on a copy of `abi.c` in the output directory.
 The copy sits next to `blob.bin` and `meta.h`.
@@ -328,7 +324,7 @@ The link commands per target are:
 - `windows_amd64`: `clang --target=x86_64-w64-mingw32 -O2 -fvisibility=hidden -fuse-ld=lld -shared`, plus `--sysroot=/usr/x86_64-w64-mingw32` and `-B`/`-L` for the libgcc directory when present.
   The export table holds `krunfw_get_kernel` and `krunfw_get_version`.
 - `windows_arm64`: `clang --target=aarch64-w64-mingw32 -O2 -fvisibility=hidden -fuse-ld=lld -shared`, with the same sysroot and libgcc rules when present.
-  The target stays blocked, as before.
+  The target is blocked.
 - `macos_arm64`: `clang -O2 -fvisibility=hidden -dynamiclib` on a macOS host only. The native target takes no `--target` argument.
 
 A macOS library build needs a macOS host.
@@ -386,7 +382,7 @@ The bundle cache checks that `meta.h` exists.
 The bundle cache does not hash `meta.h`.
 The crate-owned kernel seed config content enters the kernel stamp through
 its SHA-256.
-The libkrunfw checkout no longer takes part in the build.
+The build does not use a libkrunfw checkout.
 The pins in `versions.toml` (the kernel version and kernel SHA-256) enter
 the kernel stamp. The root workspace build passes the root `versions.toml`.
 The optional bundled build reads `CAKWE_LIBKRUNFW_VERSIONS` or the packaged

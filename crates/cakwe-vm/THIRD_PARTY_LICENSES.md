@@ -96,7 +96,7 @@ The whole crate is licensed under **MIT OR Apache-2.0**.
 
 The guest control server lives in `crates/cakwe-protocol/src/server.rs`,
 behind the `server` feature. It is a cakwe-owned implementation with no
-derived third-party code. The workspace still depends on the released
+derived third-party code. The workspace depends on the released
 `libkrun` 2.0.0 crate for the VMM.
 
 A release that ships `cakwe-vm`, `cakwe-core`, the `cakwe` CLI, or a
