@@ -582,12 +582,15 @@ impl Vm {
         let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
         let spec = request.to_spec();
         let process = self.controller.exec_pipes(&spec, stdin, stdout, stderr)?;
+        let pid = process.pid();
 
         Ok(GuestProcess {
-            process,
+            process: Some(process),
             signal_tx,
             signal_rx: std::sync::Mutex::new(Some(signal_rx)),
             waited: false,
+            streaming: None,
+            pid,
         })
     }
 
@@ -615,12 +618,15 @@ impl Vm {
         let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
         let spec = request.to_spec();
         let process = self.controller.exec_pipes(&spec, stdin, stdout, stderr)?;
+        let pid = process.pid();
 
         Ok(GuestProcess {
-            process,
+            process: Some(process),
             signal_tx,
             signal_rx: std::sync::Mutex::new(Some(signal_rx)),
             waited: false,
+            streaming: None,
+            pid,
         })
     }
 
@@ -1014,15 +1020,120 @@ fn console_stdio(output: &ConsoleOutput) -> Result<Stdio> {
     }
 }
 
+/// State of a guest process whose relay thread already runs.
+struct StreamingWait {
+    handle: Option<std::thread::JoinHandle<()>>,
+    receiver: std::sync::mpsc::Receiver<Result<i32>>,
+}
+
+impl StreamingWait {
+    /// Wait for the relayed process and join its relay thread.
+    fn wait(mut self) -> Result<i32> {
+        let result = self.receiver.recv();
+        let joined = join_wait_thread(self.handle.take());
+        let result = result.map_err(WorkerError::WaitTaskEnded)?;
+        joined?;
+        result
+    }
+
+    /// Wait under `options`, kill on expiry, and join the relay thread.
+    fn wait_with_options(
+        mut self,
+        signaler: &Signaler,
+        options: WaitOptions<'_>,
+    ) -> Result<GuestExit> {
+        let started = Instant::now();
+        loop {
+            match self.receiver.recv_timeout(options.slice(started)) {
+                Ok(result) => {
+                    join_wait_thread(self.handle.take())?;
+                    return Ok(GuestExit::Exited(result?));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // The process may have exited between the check and
+                    // the kill. Prefer its real exit code over an ESRCH
+                    // failure.
+                    if let Ok(result) = self.receiver.try_recv() {
+                        join_wait_thread(self.handle.take())?;
+                        return Ok(GuestExit::Exited(result?));
+                    }
+                    let cancelled = options.is_cancelled();
+                    let expired = options.is_expired(started);
+                    if cancelled || expired {
+                        let killed = signaler.kill();
+                        let result = self.receiver.recv();
+                        let joined = join_wait_thread(self.handle.take());
+                        let result = result.map_err(WorkerError::WaitTaskEnded)?;
+                        joined?;
+                        killed?;
+                        return Ok(if cancelled {
+                            GuestExit::Cancelled(result?)
+                        } else {
+                            GuestExit::TimedOut(result?)
+                        });
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let result = self.receiver.recv();
+                    let joined = join_wait_thread(self.handle.take());
+                    return match result {
+                        Err(source) => {
+                            joined?;
+                            Err(WorkerError::WaitTaskEnded(source).into())
+                        }
+                        Ok(result) => {
+                            joined?;
+                            Ok(GuestExit::Exited(result?))
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Join the relay thread of one guest process.
+fn join_wait_thread(handle: Option<std::thread::JoinHandle<()>>) -> Result<()> {
+    match handle {
+        None => Ok(()),
+        Some(handle) => handle.join().map_err(|_| {
+            VmError::Io(std::io::Error::other(
+                "the guest process wait thread stopped",
+            ))
+        }),
+    }
+}
+
+/// Spawn the wait and stdio relay thread for one guest process.
+fn spawn_wait_thread(
+    mut process: cakwe_protocol::client::Process,
+    signal_rx: Option<std::sync::mpsc::Receiver<u8>>,
+) -> Result<StreamingWait> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("cakwe-guest-wait".to_owned())
+        .spawn(move || {
+            let result = process.wait(signal_rx).map_err(VmError::from);
+            let _ = sender.send(result);
+        })
+        .map_err(VmError::Io)?;
+    Ok(StreamingWait {
+        handle: Some(handle),
+        receiver,
+    })
+}
+
 /// A process started in the guest.
 ///
 /// Signal delivery happens while [`wait`](GuestProcess::wait) is running.
 /// Clone a [`Signaler`] from another thread to deliver a signal.
 pub struct GuestProcess {
-    process: cakwe_protocol::client::Process,
+    process: Option<cakwe_protocol::client::Process>,
     signal_tx: std::sync::mpsc::Sender<u8>,
     signal_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<u8>>>,
     waited: bool,
+    streaming: Option<std::sync::Mutex<StreamingWait>>,
+    pid: i32,
 }
 
 impl std::fmt::Debug for GuestProcess {
@@ -1036,7 +1147,33 @@ impl std::fmt::Debug for GuestProcess {
 impl GuestProcess {
     /// Return the guest PID.
     pub fn pid(&self) -> i32 {
-        self.process.pid()
+        self.pid
+    }
+
+    /// Start the wait relay thread for this process.
+    fn start_relay(mut self) -> Result<Self> {
+        if self.waited || self.streaming.is_some() {
+            return Err(VmError::Io(std::io::Error::other(
+                "the guest process relay is already running",
+            )));
+        }
+        let Some(process) = self.process.take() else {
+            return Err(VmError::Io(std::io::Error::other(
+                "the guest process has no control session",
+            )));
+        };
+        let signal_rx = self
+            .signal_rx
+            .get_mut()
+            .map_err(|_| {
+                VmError::Io(std::io::Error::other(
+                    "the guest process signal lock is poisoned",
+                ))
+            })?
+            .take();
+        let wait = spawn_wait_thread(process, signal_rx)?;
+        self.streaming = Some(std::sync::Mutex::new(wait));
+        Ok(self)
     }
 
     /// Return a cloneable handle for sending signals.
@@ -1112,12 +1249,25 @@ impl GuestProcess {
             return Err(WorkerError::AlreadyWaited.into());
         }
         self.waited = true;
+        if let Some(streaming) = self.streaming.take() {
+            let wait = streaming.into_inner().map_err(|_| {
+                VmError::Io(std::io::Error::other(
+                    "the guest process wait lock is poisoned",
+                ))
+            })?;
+            return wait.wait();
+        }
         let mut locked = self
             .signal_rx
             .lock()
             .expect("the guest process signal lock is poisoned");
         let signal_rx = locked.take();
-        Ok(self.process.wait(signal_rx)?)
+        let process = self.process.as_mut().ok_or_else(|| {
+            VmError::Io(std::io::Error::other(
+                "the guest process has no control session",
+            ))
+        })?;
+        Ok(process.wait(signal_rx)?)
     }
 
     /// Relay stdio and wait for the process, killing it after `timeout`.
@@ -1156,61 +1306,51 @@ impl GuestProcess {
     /// Returns [`crate::WorkerError::InvalidSignal`] when the kill signal is outside 0 to 255.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     /// Returns [`crate::WorkerError::WaitTaskEnded`] when the wait task ends without a status.
-    #[expect(
-        clippy::expect_used,
-        reason = "lock poisoning is fatal; resuming on poisoned state can lose buffered signals"
-    )]
-    pub fn wait_with_options(self, options: WaitOptions<'_>) -> Result<GuestExit> {
+    pub fn wait_with_options(mut self, options: WaitOptions<'_>) -> Result<GuestExit> {
         if self.waited {
             return Err(WorkerError::AlreadyWaited.into());
         }
 
         let signaler = self.signaler()?;
-        let GuestProcess {
-            mut process,
-            signal_rx,
-            ..
-        } = self;
-        let signal_rx = signal_rx
-            .into_inner()
-            .expect("the guest process signal lock is poisoned");
-        let (sender, receiver) = std::sync::mpsc::channel();
+        if let Some(streaming) = self.streaming.take() {
+            let wait = streaming.into_inner().map_err(|_| {
+                VmError::Io(std::io::Error::other(
+                    "the guest process wait lock is poisoned",
+                ))
+            })?;
+            return wait.wait_with_options(&signaler, options);
+        }
+        let Some(process) = self.process.take() else {
+            return Err(VmError::Io(std::io::Error::other(
+                "the guest process has no control session",
+            )));
+        };
+        let signal_rx = self
+            .signal_rx
+            .get_mut()
+            .map_err(|_| {
+                VmError::Io(std::io::Error::other(
+                    "the guest process signal lock is poisoned",
+                ))
+            })?
+            .take();
+        let wait = spawn_wait_thread(process, signal_rx)?;
+        wait.wait_with_options(&signaler, options)
+    }
+}
 
-        std::thread::spawn(move || {
-            let result = process.wait(signal_rx);
-            let _ = sender.send(result);
-        });
-
-        let started = Instant::now();
-        loop {
-            match receiver.recv_timeout(options.slice(started)) {
-                Ok(result) => return Ok(GuestExit::Exited(result?)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // The process may have exited between the check and
-                    // the kill. Prefer its real exit code over an ESRCH
-                    // failure.
-                    if let Ok(result) = receiver.try_recv() {
-                        return Ok(GuestExit::Exited(result?));
-                    }
-                    let cancelled = options.is_cancelled();
-                    let expired = options.is_expired(started);
-                    if cancelled || expired {
-                        signaler.kill()?;
-                        let result = receiver.recv().map_err(WorkerError::WaitTaskEnded)?;
-                        return Ok(if cancelled {
-                            GuestExit::Cancelled(result?)
-                        } else {
-                            GuestExit::TimedOut(result?)
-                        });
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return match receiver.recv() {
-                        Err(source) => Err(WorkerError::WaitTaskEnded(source).into()),
-                        Ok(result) => Ok(GuestExit::Exited(result?)),
-                    };
-                }
-            }
+impl Drop for GuestProcess {
+    fn drop(&mut self) {
+        let Some(streaming) = self.streaming.take() else {
+            return;
+        };
+        let signaler = Signaler {
+            sender: self.signal_tx.clone(),
+        };
+        let _ = signaler.kill();
+        if let Ok(wait) = streaming.into_inner() {
+            let _ =
+                wait.wait_with_options(&signaler, WaitOptions::new().timeout(STREAM_DROP_TIMEOUT));
         }
     }
 }
@@ -1451,11 +1591,14 @@ fn start_with_controller(
     let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
     let spec = request.to_spec();
     let process = controller.exec_pipes(&spec, None, stdout, stderr)?;
+    let pid = process.pid();
     Ok(GuestProcess {
-        process,
+        process: Some(process),
         signal_tx,
         signal_rx: std::sync::Mutex::new(Some(signal_rx)),
         waited: false,
+        streaming: None,
+        pid,
     })
 }
 
@@ -1470,11 +1613,14 @@ fn start_with_controller(
     let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
     let spec = request.to_spec();
     let process = controller.exec_pipes(&spec, None, stdout, stderr)?;
+    let pid = process.pid();
     Ok(GuestProcess {
-        process,
+        process: Some(process),
         signal_tx,
         signal_rx: std::sync::Mutex::new(Some(signal_rx)),
         waited: false,
+        streaming: None,
+        pid,
     })
 }
 
@@ -1563,6 +1709,110 @@ fn join_capture(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<
         Err(_) => Err(VmError::Io(std::io::Error::other(
             "the capture reader thread stopped",
         ))),
+    }
+}
+
+/// Start one guest process with streaming stdout and stderr pipes.
+///
+/// The wait relay thread starts before the function returns. The caller
+/// owns the returned pipes and reads them while the relay thread runs.
+/// The caller also owns the [`GuestProcess`]: kill it and wait for it to
+/// stop the relay thread and close the pipes. Dropping the
+/// [`StreamingProcess`] without splitting it kills its guest process and
+/// waits for the relay thread.
+/// # Errors
+///
+/// Returns [`WorkerError::SignalWrite`] when the signal channel fails.
+/// Returns [`WorkerError::Control`] when the guest control channel fails.
+/// Returns [`VmError::Io`] when the pipe or relay thread cannot be created.
+pub fn exec_stream_with(
+    controller: &crate::Controller,
+    request: &ExecRequest,
+) -> Result<StreamingProcess> {
+    let (stdout_reader, stdout_writer) = std::io::pipe()?;
+    let (stderr_reader, stderr_writer) = std::io::pipe()?;
+
+    #[cfg(unix)]
+    let process = start_with_controller(
+        controller,
+        request,
+        stdout_writer.as_fd(),
+        stderr_writer.as_fd(),
+    )?;
+    #[cfg(windows)]
+    let process = start_with_controller(
+        controller,
+        request,
+        Box::new(stdout_writer),
+        Box::new(stderr_writer),
+    )?;
+
+    #[cfg(unix)]
+    {
+        drop(stdout_writer);
+        drop(stderr_writer);
+    }
+
+    let process = process.start_relay()?;
+    Ok(StreamingProcess {
+        process: Some(process),
+        stdout: Some(stdout_reader),
+        stderr: Some(stderr_reader),
+    })
+}
+
+/// The time that a dropped streaming process waits for its relay to stop.
+const STREAM_DROP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// One guest process with open streaming stdout and stderr pipes.
+///
+/// The wait relay thread starts when [`exec_stream_with`] returns.
+pub struct StreamingProcess {
+    process: Option<GuestProcess>,
+    stdout: Option<std::io::PipeReader>,
+    stderr: Option<std::io::PipeReader>,
+}
+
+impl std::fmt::Debug for StreamingProcess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pid = self.process.as_ref().map_or(0, GuestProcess::pid);
+        formatter
+            .debug_struct("StreamingProcess")
+            .field("pid", &pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingProcess {
+    /// Split the process and its two output pipes.
+    ///
+    /// The wait relay thread runs while the caller reads the pipes. The
+    /// caller drains the pipes and waits for or kills the process.
+    #[expect(
+        clippy::expect_used,
+        reason = "exec_stream_with fills the process and both pipes before it returns"
+    )]
+    pub fn into_parts(mut self) -> (GuestProcess, std::io::PipeReader, std::io::PipeReader) {
+        (
+            self.process
+                .take()
+                .expect("the streaming process keeps its guest process"),
+            self.stdout
+                .take()
+                .expect("the streaming process keeps its stdout pipe"),
+            self.stderr
+                .take()
+                .expect("the streaming process keeps its stderr pipe"),
+        )
+    }
+}
+
+impl Drop for StreamingProcess {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait_timeout(STREAM_DROP_TIMEOUT);
+        }
     }
 }
 

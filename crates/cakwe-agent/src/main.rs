@@ -14,6 +14,7 @@
 //! - `idle` keeps the process alive until the VM stops
 //! - `serve` binds the guest control server and keeps the process alive
 //! - `stats [paths...]` prints one JSON monitor snapshot
+//! - `watch-stats [--interval-ms N] [paths...]` streams one JSON monitor snapshot per interval
 //! - `reset-peaks` writes zero to the cgroup peak files
 //! - `binfmt register` registers one qemu-user interpreter. `binfmt status` lists the registered interpreters.
 //!
@@ -95,6 +96,15 @@ enum Command {
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
     },
+    /// Stream one JSON monitor snapshot per interval to standard output.
+    WatchStats {
+        /// The mount paths to measure. The default path is `/` when the list is empty.
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+        /// The interval between two snapshots in milliseconds. The minimum is 100.
+        #[arg(long, default_value_t = DEFAULT_WATCH_INTERVAL_MS, value_name = "MILLIS")]
+        interval_ms: u64,
+    },
     /// Write zero to the cgroup peak files when the files exist.
     ResetPeaks,
     /// Manage the qemu-user `binfmt_misc` interpreters.
@@ -145,6 +155,7 @@ fn main() -> ExitCode {
         Command::Idle => return idle(),
         Command::Serve => return serve(),
         Command::Stats { paths } => print_stats(&paths),
+        Command::WatchStats { paths, interval_ms } => watch_stats(&paths, interval_ms),
         Command::ResetPeaks => reset_peaks(),
         Command::Binfmt { command } => match command {
             BinfmtCommand::Register {
@@ -916,17 +927,60 @@ fn install_agent_with(
     )
 }
 
+/// The default interval between two monitor snapshots in milliseconds.
+const DEFAULT_WATCH_INTERVAL_MS: u64 = 1000;
+
+/// The minimum interval between two monitor snapshots in milliseconds.
+///
+/// The floor stops a zero or tiny interval from a tight guest loop.
+const MIN_WATCH_INTERVAL_MS: u64 = 100;
+
+/// Return the monitor snapshot interval for `interval_ms`.
+#[must_use]
+fn watch_interval(interval_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(interval_ms.max(MIN_WATCH_INTERVAL_MS))
+}
+
 /// Print one JSON monitor snapshot to standard output.
 ///
 /// A missing proc file gives empty or zero fields.
 /// A missing proc file does not fail the snapshot.
 fn print_stats(paths: &[String]) -> std::io::Result<()> {
-    let snapshot = collect_snapshot(paths);
-    let text = serde_json::to_string(&snapshot).map_err(std::io::Error::other)?;
+    let text = snapshot_json(paths)?;
     let mut output = std::io::stdout().lock();
     output.write_all(text.as_bytes())?;
     output.write_all(b"\n")?;
     Ok(())
+}
+
+/// Serialize one monitor snapshot for `paths` as one JSON object.
+fn snapshot_json(paths: &[String]) -> std::io::Result<String> {
+    let snapshot = collect_snapshot(paths);
+    serde_json::to_string(&snapshot).map_err(std::io::Error::other)
+}
+
+/// Stream one JSON monitor snapshot per interval to standard output.
+///
+/// The first snapshot follows one interval. The interval is at least
+/// [`MIN_WATCH_INTERVAL_MS`]. A closed output stream ends the loop
+/// without an error. A write failure returns the error.
+fn watch_stats(paths: &[String], interval_ms: u64) -> std::io::Result<()> {
+    let interval = watch_interval(interval_ms);
+    let mut output = std::io::stdout().lock();
+    loop {
+        std::thread::sleep(interval);
+        let text = snapshot_json(paths)?;
+        if let Err(error) = output
+            .write_all(text.as_bytes())
+            .and_then(|()| output.write_all(b"\n"))
+            .and_then(|()| output.flush())
+        {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    }
 }
 
 /// Collect one monitor snapshot for `paths`.
@@ -1295,7 +1349,8 @@ mod tests {
         Cli, Command, Path, dns_servers_from_env, escape_hex, ext4_mount_data, install_agent_with,
         mount_from_fields, mount_volume, overlay_mount_data, overlay_paths, parse_cgroup_cpu_usage,
         parse_cgroup_io, parse_cpu_stat, parse_disk_stats, parse_mem_available, parse_net_dev,
-        reset_peak_files, valid_target, wipe_directory_contents, write_resolv_conf_at,
+        reset_peak_files, snapshot_json, valid_target, wipe_directory_contents,
+        write_resolv_conf_at,
     };
     use clap::Parser;
 
@@ -1473,6 +1528,83 @@ mod tests {
             Command::Stats {
                 paths: vec!["/".to_owned(), "/data".to_owned()]
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_watch_stats_with_default_and_explicit_interval() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["cakwe-agent", "watch-stats", "/", "/data"])?;
+        assert_eq!(
+            cli.command,
+            Command::WatchStats {
+                paths: vec!["/".to_owned(), "/data".to_owned()],
+                interval_ms: super::DEFAULT_WATCH_INTERVAL_MS,
+            }
+        );
+
+        let cli = Cli::try_parse_from([
+            "cakwe-agent",
+            "watch-stats",
+            "--interval-ms",
+            "250",
+            "/data",
+        ])?;
+        assert_eq!(
+            cli.command,
+            Command::WatchStats {
+                paths: vec!["/data".to_owned()],
+                interval_ms: 250,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_interval_clamps_to_the_minimum() {
+        let minimum = std::time::Duration::from_millis(super::MIN_WATCH_INTERVAL_MS);
+        assert_eq!(super::watch_interval(0), minimum, "zero must clamp");
+        assert_eq!(super::watch_interval(1), minimum, "one ms must clamp");
+        assert_eq!(
+            super::watch_interval(99),
+            minimum,
+            "below the minimum must clamp"
+        );
+        assert_eq!(
+            super::watch_interval(250),
+            std::time::Duration::from_millis(250),
+            "a value above the minimum must keep its value"
+        );
+    }
+
+    #[test]
+    fn snapshot_json_keeps_the_monitor_schema() -> Result<(), Box<dyn std::error::Error>> {
+        let text = snapshot_json(&["/".to_owned()])?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let object = value
+            .as_object()
+            .ok_or("the snapshot must be a JSON object")?;
+        for field in [
+            "ticks_per_second",
+            "uptime_secs",
+            "load_avg",
+            "mem_total_bytes",
+            "mem_free_bytes",
+            "mem_available_bytes",
+            "cpu",
+            "net",
+            "disks",
+            "mounts",
+            "cgroup",
+        ] {
+            assert!(
+                object.contains_key(field),
+                "the snapshot misses `{field}`: {text}"
+            );
+        }
+        assert!(
+            !text.contains('\n'),
+            "one snapshot line must hold no newline: {text}"
         );
         Ok(())
     }

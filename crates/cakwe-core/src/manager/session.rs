@@ -5,7 +5,9 @@
 //! blocking thread, or give one session to one worker thread and send it
 //! commands over a channel.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::io::BufRead;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cakwe_vm::{
@@ -47,6 +49,14 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The deadline for one intra-step sampler poll.
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The time that sampler shutdown waits for the killed stats process.
+const SAMPLER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The maximum bytes kept from one sampler output line.
+///
+/// A longer line is discarded until its newline or end of stream.
+const MAX_WATCH_LINE_BYTES: usize = 64 * 1024;
 
 /// The sink that receives measured samples for display by the caller.
 pub(crate) type SampleSink = Arc<dyn Fn(&VmMonitorSample) + Send + Sync>;
@@ -892,6 +902,22 @@ fn stats_step(paths: &[String]) -> Step {
     step
 }
 
+/// Build the streaming guest stats step for `paths`.
+///
+/// The agent keeps one process open and writes one JSON snapshot line
+/// per `SAMPLE_INTERVAL`. The sampler reads those lines over one exec
+/// connection.
+fn watch_stats_step(paths: &[String]) -> Step {
+    let mut step = Step::new(volume::AGENT);
+    step = step.arg("watch-stats");
+    step = step.arg("--interval-ms");
+    step = step.arg(SAMPLE_INTERVAL.as_millis().to_string());
+    for path in paths {
+        step = step.arg(path);
+    }
+    step
+}
+
 /// Build the guest reset-peaks step.
 fn reset_peaks_step() -> Step {
     let mut step = Step::new(volume::AGENT);
@@ -999,75 +1025,130 @@ fn emit_sample(
     }
 }
 
-/// A stop flag with a timed wait for the sampler thread.
+/// A stop flag shared between the sampler owner and its reader.
 struct StopFlag {
-    stopped: Mutex<bool>,
-    changed: Condvar,
+    stopped: AtomicBool,
 }
 
 impl StopFlag {
     /// Create a clear stop flag.
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            stopped: Mutex::new(false),
-            changed: Condvar::new(),
+            stopped: AtomicBool::new(false),
         })
     }
 
-    /// Wait for one interval. Return `true` when the stop call happened.
-    ///
-    /// A poisoned stop flag reports stopped. Poison fails toward
-    /// stopping here by design. This site is the one exception to
-    /// the fatal poison rule. Treating poison as stopped is safe
-    /// for a sampler thread. The read does not touch shared state
-    /// beyond the flag.
-    fn wait_interval(&self, interval: Duration) -> bool {
-        let Ok(guard) = self.stopped.lock() else {
-            return true;
-        };
-        if *guard {
-            return true;
-        }
-        match self.changed.wait_timeout(guard, interval) {
-            Ok((guard, _)) => *guard,
-            Err(_) => true,
-        }
+    /// Set the stop flag.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
     }
 
-    /// Set the stop flag and wake the sampler thread.
-    ///
-    /// A poisoned guard still wakes the sampler. The notify call
-    /// runs outside the lock branch. The flag value stays false
-    /// inside the poisoned mutex. The waiter treats poison as
-    /// stopped on the read side.
-    fn stop(&self) {
-        if let Ok(mut guard) = self.stopped.lock() {
-            *guard = true;
-        }
-        self.changed.notify_all();
+    /// Return `true` when the owner set the stop flag.
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 }
 
-/// One running intra-step sampler thread.
+/// One running intra-step sampler thread and its stats process.
 struct Sampler {
     stop: Arc<StopFlag>,
-    handle: Option<std::thread::JoinHandle<MonitorAccumulator>>,
+    process: Option<cakwe_vm::GuestProcess>,
+    reader: Option<std::thread::JoinHandle<MonitorAccumulator>>,
+    stderr: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Sampler {
+    /// Start the reader and stderr threads for one streaming process.
+    fn start(
+        stream: cakwe_vm::StreamingProcess,
+        paths: &[String],
+        session_started_at: Instant,
+        allocation: VmAllocation,
+        sink: Option<SampleSink>,
+        step_name: String,
+        step_started_at: Instant,
+    ) -> Option<Self> {
+        let (process, stdout, stderr) = stream.into_parts();
+        let stop = StopFlag::new();
+        let thread_stop = stop.clone();
+        let owned_paths = paths.to_vec();
+        let reader = match std::thread::Builder::new()
+            .name("cakwe-sampler-reader".to_owned())
+            .spawn(move || {
+                let mut monitor = MonitorAccumulator::new(session_started_at, allocation);
+                monitor.begin_step(step_name, step_started_at, owned_paths);
+                run_watch_reader(stdout, &mut monitor, sink.as_ref(), &thread_stop);
+                monitor
+            }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = process.kill();
+                let _ = process.wait_timeout(SAMPLER_STOP_TIMEOUT);
+                return None;
+            }
+        };
+        let stderr_handle = match std::thread::Builder::new()
+            .name("cakwe-sampler-stderr".to_owned())
+            .spawn(move || {
+                let mut stderr = stderr;
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = process.kill();
+                let _ = process.wait_timeout(SAMPLER_STOP_TIMEOUT);
+                let _ = reader.join();
+                return None;
+            }
+        };
+        Some(Self {
+            stop,
+            process: Some(process),
+            reader: Some(reader),
+            stderr: Some(stderr_handle),
+        })
+    }
+
+    /// Stop the stats process and close its output pipes.
+    fn stop_process(&mut self) {
+        if let Some(process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait_timeout(SAMPLER_STOP_TIMEOUT);
+        }
+    }
+
+    /// Stop the process, join the threads, and return the monitor.
+    fn finish(mut self) -> Option<MonitorAccumulator> {
+        self.stop_process();
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+        let result = self.reader.take().and_then(|handle| handle.join().ok());
+        self.stop.stop();
+        result
+    }
 }
 
 impl Drop for Sampler {
     fn drop(&mut self) {
-        // Stop the thread and join the handle on every exit path.
-        self.stop.stop();
-        if let Some(handle) = self.handle.take() {
+        // Stop the process and join the threads on every exit path.
+        self.stop_process();
+        if let Some(handle) = self.stderr.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        self.stop.stop();
     }
 }
 
 /// Start the intra-step sampler on a second controller handle.
 ///
-/// Return `None` when the second handle or the request cannot start.
-/// A `None` result never changes the step result.
+/// The sampler starts one `watch-stats` process over one exec
+/// connection and reads one JSON snapshot line per interval. Return
+/// `None` when the second handle, the request, or the process cannot
+/// start. A `None` result never changes the step result.
 fn start_sampler(
     vm: &Vm,
     paths: &[String],
@@ -1078,46 +1159,125 @@ fn start_sampler(
     step_started_at: Instant,
 ) -> Option<Sampler> {
     let controller = vm.open_additional_controller().ok()?;
-    let exec_request = request(&command(&SessionEnv::default(), &stats_step(paths)).ok()?);
-    let owned_paths = paths.to_vec();
-    let stop = StopFlag::new();
-    let thread_stop = stop.clone();
-    let handle = std::thread::spawn(move || {
-        let mut monitor = MonitorAccumulator::new(session_started_at, allocation);
-        monitor.begin_step(step_name, step_started_at, owned_paths);
-        loop {
-            if thread_stop.wait_interval(SAMPLE_INTERVAL) {
-                break;
-            }
-            match exec_capture_with(&controller, &exec_request, SAMPLE_TIMEOUT) {
-                Ok(capture) if capture.code == 0 && !capture.timed_out => {
-                    if let Ok(snapshot) = serde_json::from_slice::<GuestSnapshot>(&capture.stdout) {
-                        let sample = monitor.record(snapshot, Instant::now());
-                        if let Some(sink) = &sink {
-                            sink(&sample);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        monitor
-    });
-    Some(Sampler {
-        stop,
-        handle: Some(handle),
-    })
+    let watch_command = command(&SessionEnv::default(), &watch_stats_step(paths)).ok()?;
+    let exec_request = request(&watch_command);
+    let stream = cakwe_vm::exec_stream_with(&controller, &exec_request).ok()?;
+    Sampler::start(
+        stream,
+        paths,
+        session_started_at,
+        allocation,
+        sink,
+        step_name,
+        step_started_at,
+    )
 }
 
-/// Stop the sampler, join the thread, and merge the sampled data.
+/// The outcome of reading one sampler line.
+enum WatchLine {
+    /// The stream ended before a line completed.
+    Eof,
+    /// One complete line is in the buffer.
+    Line,
+    /// The line was longer than the line cap and was discarded.
+    Skipped,
+}
+
+/// Read one line up to `limit` bytes into `line`.
+///
+/// Bytes past `limit` are consumed until the next newline without
+/// storage. A line at end of stream without a newline still counts.
+fn read_watch_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<WatchLine> {
+    line.clear();
+    let mut read_any = false;
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if !read_any {
+                WatchLine::Eof
+            } else if oversized {
+                WatchLine::Skipped
+            } else {
+                WatchLine::Line
+            });
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = newline.unwrap_or(available.len());
+        if !oversized {
+            if line.len().saturating_add(take) > limit {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        let consumed = take + usize::from(newline.is_some());
+        read_any |= consumed > 0;
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(if oversized {
+                WatchLine::Skipped
+            } else {
+                WatchLine::Line
+            });
+        }
+    }
+}
+
+/// Read snapshot lines from `reader` and record each valid snapshot.
+///
+/// A malformed or oversized line is ignored. A read error or the stop
+/// flag ends the loop. The timestamp comes from the host receipt time
+/// of the line.
+fn run_watch_reader(
+    reader: impl std::io::Read,
+    monitor: &mut MonitorAccumulator,
+    sink: Option<&SampleSink>,
+    stop: &StopFlag,
+) {
+    let mut reader = std::io::BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        if stop.is_stopped() {
+            break;
+        }
+        match read_watch_line(&mut reader, &mut line, MAX_WATCH_LINE_BYTES) {
+            Ok(WatchLine::Eof) => break,
+            Ok(WatchLine::Line) => {}
+            Ok(WatchLine::Skipped) => continue,
+            Err(_) => break,
+        }
+        if stop.is_stopped() {
+            break;
+        }
+        let mut trimmed = line.as_slice();
+        while matches!(trimmed.last(), Some(b'\r' | b'\n')) {
+            trimmed = &trimmed[..trimmed.len().saturating_sub(1)];
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(snapshot) = serde_json::from_slice::<GuestSnapshot>(trimmed) else {
+            continue;
+        };
+        let sample = monitor.record(snapshot, Instant::now());
+        if let Some(sink) = sink {
+            sink(&sample);
+        }
+    }
+}
+
+/// Stop the sampler, join the threads, and merge the sampled data.
 fn stop_sampler(sampler: Option<Sampler>, monitor: &mut MonitorAccumulator) {
-    let Some(mut sampler) = sampler else {
+    let Some(sampler) = sampler else {
         return;
     };
-    sampler.stop.stop();
-    if let Some(handle) = sampler.handle.take()
-        && let Ok(other) = handle.join()
-    {
+    if let Some(other) = sampler.finish() {
         monitor.merge_from(other);
     }
 }
@@ -1635,6 +1795,8 @@ mod tests {
     use cakwe_progress::Progress;
     use cakwe_store::Store;
     use object_store::memory::InMemory;
+
+    use std::sync::Mutex;
 
     use super::*;
     use crate::manager::volume_sync;
@@ -2227,13 +2389,330 @@ mod tests {
     }
 
     #[test]
-    fn stopped_flag_reports_stop_without_waiting() {
+    fn stopped_flag_reports_stop() {
         let flag = StopFlag::new();
+        assert!(!flag.is_stopped(), "a new flag must be clear");
         flag.stop();
-        assert!(
-            flag.wait_interval(std::time::Duration::from_secs(60)),
-            "a stopped flag must return at once"
+        assert!(flag.is_stopped(), "a stopped flag must report stopped");
+    }
+
+    #[test]
+    fn watch_stats_step_carries_the_interval_and_paths() -> Result<()> {
+        let paths = vec!["/".to_owned(), "/data".to_owned()];
+        let step = watch_stats_step(&paths);
+        let command = command(&SessionEnv::default(), &step)?;
+
+        assert_eq!(command.program, volume::AGENT);
+        assert_eq!(
+            command.argv,
+            [
+                volume::AGENT,
+                "watch-stats",
+                "--interval-ms",
+                "1000",
+                "/",
+                "/data",
+            ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_reader_records_valid_lines_and_skips_malformed_lines()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let input = concat!(
+            "{\"uptime_secs\":1}\n",
+            "not json\n",
+            "{\"uptime_secs\":2}\n"
+        );
+        let mut monitor = MonitorAccumulator::new(
+            Instant::now(),
+            VmAllocation {
+                vcpus: Some(2),
+                memory_bytes: Some(2048 * 1024 * 1024),
+            },
+        );
+        monitor.begin_step("step".to_owned(), Instant::now(), vec!["/".to_owned()]);
+        let stop = StopFlag::new();
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let recorded = samples.clone();
+        let sink: SampleSink = Arc::new(move |sample| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(sample.clone());
+            }
+        });
+
+        run_watch_reader(input.as_bytes(), &mut monitor, Some(&sink), &stop);
+
+        let samples = samples
+            .lock()
+            .map_err(|_| "the sample lock must stay valid")?;
+        assert_eq!(samples.len(), 2, "only valid snapshot lines must record");
+        assert!(
+            samples[0].received_at <= samples[1].received_at,
+            "sample timestamps must stay monotonic"
+        );
+        assert_eq!(samples[0].step_name.as_deref(), Some("step"));
+        assert_eq!(samples[1].step_name.as_deref(), Some("step"));
+        Ok(())
+    }
+
+    #[test]
+    fn watch_reader_stops_after_the_stop_flag_is_set()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let input = "{\"uptime_secs\":1}\n{\"uptime_secs\":2}\n";
+        let mut monitor = MonitorAccumulator::new(
+            Instant::now(),
+            VmAllocation {
+                vcpus: Some(2),
+                memory_bytes: Some(2048 * 1024 * 1024),
+            },
+        );
+        monitor.begin_step("step".to_owned(), Instant::now(), vec!["/".to_owned()]);
+        let stop = StopFlag::new();
+        stop.stop();
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let recorded = samples.clone();
+        let sink: SampleSink = Arc::new(move |sample| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(sample.clone());
+            }
+        });
+
+        run_watch_reader(input.as_bytes(), &mut monitor, Some(&sink), &stop);
+
+        assert!(
+            samples
+                .lock()
+                .map_err(|_| "the sample lock must stay valid")?
+                .is_empty(),
+            "a stopped reader must record no sample"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn spawn_fake_watch_stats_guest(
+        socket: &std::path::Path,
+    ) -> std::io::Result<std::thread::JoinHandle<std::io::Result<()>>> {
+        use std::io;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use cakwe_protocol::{ExitStatus, Request, Response};
+
+        let listener = UnixListener::bind(socket)?;
+        std::thread::Builder::new()
+            .name("fake-watch-stats-guest".to_owned())
+            .spawn(move || -> std::io::Result<()> {
+                let (mut hello, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut hello)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut hello,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                drop(hello);
+
+                let (mut stream, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut stream,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                let exec_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(exec_request, Request::Exec(_)) {
+                    return Err(io::Error::other("expected the exec request"));
+                }
+                cakwe_protocol::write(&mut stream, &Response::Started { pid: 42 })?;
+
+                let mut requests = stream.try_clone()?;
+                let (signal_tx, signal_rx) = mpsc::channel::<i32>();
+                let reader = std::thread::spawn(move || -> std::io::Result<()> {
+                    loop {
+                        match cakwe_protocol::read::<Request>(&mut requests) {
+                            Ok(Request::Signal { signal }) => {
+                                let _ = signal_tx.send(signal);
+                                return Ok(());
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                });
+
+                let partial = b"{\"uptime_secs\":1}\n";
+                cakwe_protocol::write(&mut stream, &Response::Stdout(partial[..8].to_vec()))?;
+                cakwe_protocol::write(&mut stream, &Response::Stdout(partial[8..].to_vec()))?;
+                cakwe_protocol::write(&mut stream, &Response::Stdout(b"not json\n".to_vec()))?;
+                cakwe_protocol::write(&mut stream, &Response::Stdout(vec![0xff, 0xfe, b'\n']))?;
+                let oversized = vec![b'x'; MAX_WATCH_LINE_BYTES + 128];
+                let split = oversized.len() / 2;
+                cakwe_protocol::write(&mut stream, &Response::Stdout(oversized[..split].to_vec()))?;
+                cakwe_protocol::write(&mut stream, &Response::Stdout(oversized[split..].to_vec()))?;
+                cakwe_protocol::write(&mut stream, &Response::Stdout(vec![b'\n']))?;
+                cakwe_protocol::write(
+                    &mut stream,
+                    &Response::Stdout(b"{\"uptime_secs\":2}\r\n".to_vec()),
+                )?;
+
+                let signal = signal_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| io::Error::other("the host did not send a signal"))?;
+                cakwe_protocol::write(
+                    &mut stream,
+                    &Response::Stdout(b"{\"uptime_secs\":99}\n{\"uptime_secs\":100}".to_vec()),
+                )?;
+                cakwe_protocol::write(
+                    &mut stream,
+                    &Response::Exited(ExitStatus::Signaled(signal)),
+                )?;
+                drop(stream);
+                reader
+                    .join()
+                    .map_err(|_| io::Error::other("the fake guest reader stopped"))??;
+                Ok(())
+            })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sampler_reads_streamed_lines_before_stop_and_drains_final_lines()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let server = spawn_fake_watch_stats_guest(&socket)?;
+        let controller = cakwe_vm::Controller::open(&socket_text, 2000)?;
+        let request = cakwe_vm::ExecRequest::new("/usr/bin/cakwe-agent").arg("watch-stats");
+        let stream = cakwe_vm::exec_stream_with(&controller, &request)?;
+        let (sample_tx, sample_rx) = mpsc::channel();
+        let sink: SampleSink = Arc::new(move |sample| {
+            let _ = sample_tx.send(sample.clone());
+        });
+        let started = Instant::now();
+        let sampler = Sampler::start(
+            stream,
+            &["/".to_owned()],
+            started,
+            VmAllocation {
+                vcpus: Some(2),
+                memory_bytes: Some(2048 * 1024 * 1024),
+            },
+            Some(sink),
+            "step".to_owned(),
+            started,
+        )
+        .ok_or("the sampler did not start")?;
+
+        let first = sample_rx.recv_timeout(Duration::from_secs(5))?;
+        let second = sample_rx.recv_timeout(Duration::from_secs(5))?;
+        assert!(
+            first.received_at <= second.received_at,
+            "streamed samples must arrive before stop"
+        );
+        let monitor = sampler.finish().ok_or("the sampler reader did not join")?;
+        let mut later = 0_usize;
+        while sample_rx.try_recv().is_ok() {
+            later += 1;
+        }
+        assert_eq!(
+            monitor.samples().len(),
+            4,
+            "valid streamed lines and final lines must record"
+        );
+        assert_eq!(later, 2, "buffered lines must drain before stop completes");
+        server
+            .join()
+            .map_err(|_| "the fake guest thread stopped")??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_sampler_stops_the_process_and_joins_its_threads()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let server = spawn_fake_watch_stats_guest(&socket)?;
+        let controller = cakwe_vm::Controller::open(&socket_text, 2000)?;
+        let request = cakwe_vm::ExecRequest::new("/usr/bin/cakwe-agent").arg("watch-stats");
+        let stream = cakwe_vm::exec_stream_with(&controller, &request)?;
+        let (sample_tx, sample_rx) = mpsc::channel();
+        let sink: SampleSink = Arc::new(move |sample| {
+            let _ = sample_tx.send(sample.clone());
+        });
+        let started = Instant::now();
+        let sampler = Sampler::start(
+            stream,
+            &["/".to_owned()],
+            started,
+            VmAllocation {
+                vcpus: Some(2),
+                memory_bytes: Some(2048 * 1024 * 1024),
+            },
+            Some(sink),
+            "step".to_owned(),
+            started,
+        )
+        .ok_or("the sampler did not start")?;
+        let _first = sample_rx.recv_timeout(Duration::from_secs(5))?;
+
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let drop_thread = std::thread::spawn(move || {
+            drop(sampler);
+            let _ = drop_tx.send(());
+        });
+        let dropped = drop_rx.recv_timeout(Duration::from_secs(2));
+        assert!(
+            dropped.is_ok(),
+            "the sampler drop path must join its threads"
+        );
+        let _ = drop_thread.join();
+
+        let (server_tx, server_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = server
+                .join()
+                .map_err(|_| std::io::Error::other("the fake guest thread stopped"))
+                .and_then(|result| result);
+            let _ = server_tx.send(result);
+        });
+        let server_result = server_rx.recv_timeout(Duration::from_secs(2))?;
+        server_result?;
+        Ok(())
     }
 
     #[test]

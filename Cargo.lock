@@ -292,6 +292,7 @@ dependencies = [
  "cakwe-image",
  "cakwe-platform",
  "cakwe-progress",
+ "cakwe-protocol",
  "cakwe-store",
  "cakwe-vm",
  "libc",

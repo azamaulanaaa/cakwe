@@ -168,8 +168,8 @@ pub use exec::{ExecRequest, OutputSink, OutputStream, WindowSize};
 pub use network_proxy::NetworkProxyError;
 pub use state::VmState;
 pub use vm::{
-    CaptureOptions, ExecCapture, GuestExit, GuestProcess, Signaler, Vm, WaitOptions,
-    exec_capture_with, exec_capture_with_output, run,
+    CaptureOptions, ExecCapture, GuestExit, GuestProcess, Signaler, StreamingProcess, Vm,
+    WaitOptions, exec_capture_with, exec_capture_with_output, exec_stream_with, run,
 };
 pub use vm::{KrunError, Result, VmError, WorkerError};
 pub use worker::{is_worker, worker_main};
