@@ -138,22 +138,21 @@ const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 /// Small archives stay single threaded, so they avoid worker setup cost.
 const ZSTD_MULTITHREAD_MIN_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The maximum zstd worker count for one archive.
+/// The fixed zstd worker count for one large archive.
 const ZSTD_MAX_WORKERS: u32 = 4;
 
 /// Return the zstd worker count for one input size.
 ///
-/// An input below [`ZSTD_MULTITHREAD_MIN_BYTES`] uses one worker. A
-/// larger input uses up to [`ZSTD_MAX_WORKERS`] workers, bounded by
-/// the available parallelism.
+/// An input below [`ZSTD_MULTITHREAD_MIN_BYTES`] uses one worker. An
+/// input at or above [`ZSTD_MULTITHREAD_MIN_BYTES`] uses
+/// [`ZSTD_MAX_WORKERS`] workers. The result depends only on the input
+/// size.
 fn compression_workers(source_bytes: u64) -> u32 {
     if source_bytes < ZSTD_MULTITHREAD_MIN_BYTES {
-        return 1;
+        1
+    } else {
+        ZSTD_MAX_WORKERS
     }
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    u32::try_from(available.min(ZSTD_MAX_WORKERS as usize))
-        .unwrap_or(1)
-        .max(1)
 }
 
 /// The first four bytes of a zstd frame.
@@ -1203,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn compression_workers_stay_single_below_the_threshold_and_are_bounded() {
+    fn compression_workers_follow_the_input_size_threshold() {
         assert_eq!(
             super::compression_workers(0),
             1,
@@ -1212,18 +1211,70 @@ mod tests {
         assert_eq!(
             super::compression_workers(super::ZSTD_MULTITHREAD_MIN_BYTES - 1),
             1,
-            "a small archive stays single threaded"
+            "an input below the threshold stays single threaded"
         );
-        let workers = super::compression_workers(super::ZSTD_MULTITHREAD_MIN_BYTES);
-        assert!(
-            (1..=super::ZSTD_MAX_WORKERS).contains(&workers),
-            "the worker count must stay bounded: {workers}"
+        assert_eq!(
+            super::compression_workers(super::ZSTD_MULTITHREAD_MIN_BYTES),
+            super::ZSTD_MAX_WORKERS,
+            "an input at the threshold uses the fixed worker count"
+        );
+        assert_eq!(
+            super::compression_workers(super::ZSTD_MULTITHREAD_MIN_BYTES + 1),
+            super::ZSTD_MAX_WORKERS,
+            "an input above the threshold uses the fixed worker count"
         );
         assert_eq!(
             super::compression_workers(u64::MAX),
-            workers,
-            "a huge input must not exceed the worker cap"
+            super::ZSTD_MAX_WORKERS,
+            "a huge input uses the fixed worker count"
         );
+    }
+
+    #[test]
+    fn large_compress_is_deterministic_through_the_worker_path()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("deterministic.bin");
+        let size = super::ZSTD_MULTITHREAD_MIN_BYTES + 64 * 1024;
+        let pattern = test_bytes(64 * 1024);
+        let mut content = Vec::with_capacity(usize::try_from(size)?);
+        while content.len() < usize::try_from(size)? {
+            content.extend_from_slice(&pattern);
+        }
+        content.truncate(usize::try_from(size)?);
+        std::fs::write(&source, &content)?;
+        let first = directory.path().join("first.zst");
+        let second = directory.path().join("second.zst");
+
+        let (first_stored, first_digest) = super::compress(&source, &first, &mut |_done| {}, None)?;
+        let (second_stored, second_digest) =
+            super::compress(&source, &second, &mut |_done| {}, None)?;
+        let first_bytes = std::fs::read(&first)?;
+        let second_bytes = std::fs::read(&second)?;
+
+        assert_eq!(
+            first_stored, second_stored,
+            "both worker-path compressions must store the same byte count"
+        );
+        assert_eq!(
+            first_bytes, second_bytes,
+            "both worker-path compressions must write the same archive bytes"
+        );
+        assert_eq!(
+            cakwe_store::Digest::hash_bytes(&first_bytes),
+            cakwe_store::Digest::hash_bytes(&second_bytes),
+            "both worker-path compressions must produce the same archive digest"
+        );
+        assert_eq!(
+            first_digest, second_digest,
+            "both worker-path compressions must return the same raw digest"
+        );
+        assert_eq!(
+            first_digest,
+            cakwe_store::Digest::hash_bytes(&content),
+            "the raw digest must cover the input"
+        );
+        Ok(())
     }
 
     #[test]
