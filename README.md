@@ -414,7 +414,7 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 
 - RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
 - The standalone builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
-- Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError in cakwe-disk, Error in cakwe-config; cakwe-image has ResolveError and PullError, and cakwe-store has DigestError and StoreError). Each type's rustdoc lists its stable code strings.
+- Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError in cakwe-disk, Error in the root CLI config module; cakwe-image has ResolveError and PullError, and cakwe-store has DigestError and StoreError). Each type's rustdoc lists its stable code strings.
 - `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.cakwe`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts a bundled agent payload when `bundle-agent` is enabled, or uses `CAKWE_AGENT_BIN` or an executable-adjacent `cakwe-agent` file otherwise, and passes the path to `CakweBuilder::agent_bin`; the manager forwards the same path to `VmBuilder::agent_bin` for each VM.
 - Debug output shows environment keys only, never values.
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.
@@ -529,7 +529,7 @@ each path with the matching crates.io version. Publish in dependency order:
 1. `cakwe-clang` and `cakwe-versions`: publish `cakwe-clang` with `cargo publish -p cakwe-clang` and `cakwe-versions` with `cargo publish -p cakwe-versions`.
 2. `cakwe-libkrunfw` with `cargo publish -p cakwe-libkrunfw`.
 3. The leaves: `cakwe-platform`, `cakwe-progress`, `cakwe-store`, `cakwe-ext4`, and `cakwe-protocol`.
-4. `cakwe-config`, `cakwe-image`, and `cakwe-agent`.
+4. `cakwe-image` and `cakwe-agent`.
 5. `cakwe-disk` and `cakwe-vm`.
 6. `cakwe-core`.
 7. `cakwe`.

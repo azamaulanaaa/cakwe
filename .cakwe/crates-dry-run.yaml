@@ -87,7 +87,7 @@ steps:
       for crate in \
         cakwe-clang cakwe-versions cakwe-libkrunfw \
         cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
-        cakwe-config cakwe-image cakwe-agent \
+        cakwe-image cakwe-agent \
         cakwe-disk cakwe-vm \
         cakwe-core \
         cakwe
@@ -115,7 +115,6 @@ steps:
       cakwe-store = { path = "/work/crates/cakwe-store" }
       cakwe-ext4 = { path = "/work/crates/cakwe-ext4" }
       cakwe-protocol = { path = "/work/crates/cakwe-protocol" }
-      cakwe-config = { path = "/work/crates/cakwe-config" }
       cakwe-image = { path = "/work/crates/cakwe-image" }
       cakwe-agent = { path = "/work/crates/cakwe-agent" }
       cakwe-disk = { path = "/work/crates/cakwe-disk" }
@@ -125,7 +124,7 @@ steps:
       for crate in \
         cakwe-clang cakwe-versions cakwe-libkrunfw \
         cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
-        cakwe-config cakwe-image cakwe-agent \
+        cakwe-image cakwe-agent \
         cakwe-disk cakwe-vm \
         cakwe-core \
         cakwe
