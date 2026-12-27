@@ -12,9 +12,10 @@
 //! controlling-terminal ioctl, the interface ioctls, the
 //! device-bound socket option, the netlink socket and messages,
 //! the `pipe2` pipe setup, the helper, renewer, and workload
-//! forks, the pipe reads and writes, the descriptor close, the
-//! `_exit` calls, the exec, the stdio redirects, and the sync and
-//! reboot calls in this file.
+//! forks, the completion poll, the pipe reads and writes, the
+//! helper kill, the descriptor close, the `_exit` calls, the
+//! child stderr write, the exec, the stdio redirects, and the
+//! sync and reboot calls in this file.
 //!
 //! The personality does not set the hostname. The
 //! personality does not apply rlimits. The personality does not
@@ -30,7 +31,9 @@
 //! the old address and routes installed beside the new ones. A
 //! failed route add can leave the new address and earlier routes
 //! installed. On NAK the renewer child exits with the address
-//! still installed. The child does not rediscover.
+//! still installed. The child does not rediscover. A network
+//! helper that does not finish in 30 seconds gets `SIGKILL`. The
+//! boot continues and releases the workload.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char};
@@ -1407,23 +1410,18 @@ fn check_netlink_ack(buf: &[u8], len: usize) -> io::Result<()> {
 
 /// Fork the workload process.
 ///
-/// `args` must be non-empty. The caller guarantees the
-/// precondition through [`workload_args`]. The child never
-/// returns from this function. The child waits on a readiness gate,
-/// then redirects the standard descriptors and executes the
-/// workload. The parent releases the gate after the network setup
-/// completes. A missing virtio-ports
-/// directory exits the child with code 125. A failed exec exits
-/// the child with code 126 or 127.
+/// The child never returns from this function. The child waits on
+/// a readiness gate, then redirects the standard descriptors and
+/// executes the workload. The parent releases the gate after the
+/// network setup completes. An empty `args` list or a failed standard
+/// descriptor redirect exits the child with code 125. A NUL byte in
+/// an argument exits the child with code 126. A failed exec exits
+/// the child with code 126 or 127. A missing virtio-ports directory
+/// exits the child with code 125.
 ///
 /// # Errors
 ///
 /// Returns an error when the fork fails.
-///
-/// # Panics
-///
-/// The child exec path indexes the first argument. An empty
-/// `args` list panics in the child.
 fn fork_workload(args: &[String]) -> io::Result<Workload> {
     let (gate_read, gate_write) = allocate_pipe()?;
     // SAFETY: no thread runs at this point. The control listener
@@ -1452,18 +1450,50 @@ fn fork_workload(args: &[String]) -> io::Result<Workload> {
     }
 }
 
+/// Write one message to standard error and exit one forked child.
+///
+/// The helper runs only in a forked child. The helper writes the
+/// message with `write` and ignores a write failure. The helper exits
+/// with `libc::_exit`, so it does not run inherited `atexit`
+/// handlers or flush inherited stdio buffers.
+fn exit_child(code: i32, message: std::fmt::Arguments<'_>) -> ! {
+    let line = format!("cakwe-agent: {message}\n");
+    write_stderr(line.as_bytes());
+    // SAFETY: `_exit` takes no pointers and never returns.
+    unsafe { libc::_exit(code) };
+}
+
+/// Write bytes to standard error in one forked child.
+///
+/// The function ignores a write error.
+fn write_stderr(mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        // SAFETY: `bytes` is a readable slice and `STDERR_FILENO`
+        // stays open for the call.
+        let count = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        if count > 0 {
+            bytes = &bytes[count.cast_unsigned()..];
+            continue;
+        }
+        if count < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return;
+    }
+}
+
 /// Redirect the standard descriptors and execute the workload.
 ///
-/// The function never returns.
-///
-/// # Panics
-///
-/// The function panics when `args` is empty. The caller resolves an
-/// empty list to `/bin/sh` before the fork.
+/// The function never returns. An empty `args` list exits the child
+/// with code 125. A NUL byte in an argument exits the child with
+/// code 126. A failed exec exits the child with code 126 or 127.
 fn exec_workload(args: &[String]) -> ! {
-    setup_redirects();
-
-    let program = &args[0];
+    let Some(program) = args.first() else {
+        exit_child(
+            125,
+            format_args!("cannot execute the workload: the argument list is empty"),
+        );
+    };
     let arguments: Vec<CString> = match args
         .iter()
         .map(|argument| CString::new(argument.as_str()))
@@ -1471,53 +1501,64 @@ fn exec_workload(args: &[String]) -> ! {
     {
         Ok(arguments) => arguments,
         Err(_) => {
-            eprintln!("cakwe-agent: cannot execute `{program}`: an argument contains a NUL byte");
-            std::process::exit(126);
+            exit_child(
+                126,
+                format_args!("cannot execute `{program}`: an argument contains a NUL byte"),
+            );
         }
     };
+    let Some(executable) = arguments.first() else {
+        exit_child(
+            125,
+            format_args!("cannot execute `{program}`: the argument list is empty"),
+        );
+    };
+    setup_redirects();
     let mut pointers: Vec<*const c_char> = arguments
         .iter()
         .map(|argument| argument.as_ptr())
         .chain(std::iter::once(std::ptr::null()))
         .collect();
 
-    // SAFETY: `program` and every pointer in `pointers` come from
+    // SAFETY: `executable` and every pointer in `pointers` come from
     // live `CString` values. The list ends with a null pointer.
     // `execvp` returns only on failure.
-    let _failed = unsafe { libc::execvp(arguments[0].as_ptr(), pointers.as_mut_ptr()) };
+    let _failed = unsafe { libc::execvp(executable.as_ptr(), pointers.as_mut_ptr()) };
 
     let error = io::Error::last_os_error();
-    eprintln!("cakwe-agent: cannot execute `{program}`: {error}");
     let code = if error.raw_os_error() == Some(libc::ENOENT) {
         127
     } else {
         126
     };
-    std::process::exit(code);
+    exit_child(code, format_args!("cannot execute `{program}`: {error}"));
 }
 
 /// Point the standard descriptors at the virtio ports.
 ///
 /// The function reads `/sys/class/virtio-ports`. The port names
 /// `krun-stdin`, `krun-stdout`, and `krun-stderr` select the
-/// standard descriptor for each port. A missing ports directory
-/// exits the child with code 125.
+/// standard descriptor for each port. A missing ports directory or
+/// a failed `dup2` exits the child with code 125.
 fn setup_redirects() {
     let ports = match std::fs::read_dir("/sys/class/virtio-ports") {
         Ok(ports) => ports,
         Err(error) => {
-            eprintln!("cakwe-agent: cannot open `/sys/class/virtio-ports`: {error}");
-            std::process::exit(125);
+            exit_child(
+                125,
+                format_args!("cannot open `/sys/class/virtio-ports`: {error}"),
+            );
         }
     };
     for entry in ports.flatten() {
         let Ok(port_name) = std::fs::read_to_string(entry.path().join("name")) else {
             continue;
         };
-        let (fd, read_only) = match port_name.trim_end_matches('\n') {
-            "krun-stdin" => (libc::STDIN_FILENO, true),
-            "krun-stdout" => (libc::STDOUT_FILENO, false),
-            "krun-stderr" => (libc::STDERR_FILENO, false),
+        let name = port_name.trim_end_matches('\n');
+        let (fd, read_only, target) = match name {
+            "krun-stdin" => (libc::STDIN_FILENO, true, "stdin"),
+            "krun-stdout" => (libc::STDOUT_FILENO, false, "stdout"),
+            "krun-stderr" => (libc::STDERR_FILENO, false, "stderr"),
             _ => continue,
         };
         let device = format!("/dev/{}", entry.file_name().to_string_lossy());
@@ -1537,9 +1578,29 @@ fn setup_redirects() {
             std::mem::forget(port);
             continue;
         }
-        // SAFETY: `port_fd` is open. `fd` is a stdio descriptor.
-        let _duped = unsafe { libc::dup2(port_fd, fd) };
+        if let Err(error) = duplicate_fd(port_fd, fd) {
+            exit_child(
+                125,
+                format_args!("cannot redirect `{name}` to {target}: {error}"),
+            );
+        }
     }
+}
+
+/// Duplicate the `source` descriptor onto the `target` descriptor.
+///
+/// # Errors
+///
+/// Returns an error when `dup2` fails.
+fn duplicate_fd(source: i32, target: i32) -> io::Result<()> {
+    // SAFETY: `dup2` takes integer descriptor values and only changes
+    // the descriptor table in this process. Both values stay valid
+    // for the call.
+    let result = unsafe { libc::dup2(source, target) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Wait until the workload child exits.
@@ -1588,8 +1649,9 @@ mod tests {
     use super::{
         CompletionResult, CompletionSignal, NetworkSetup, add_attribute, allocate_pipe,
         build_address_message, build_mtu_message, build_route_message, check_netlink_ack,
-        lease_is_finite, reap_child, wait_for_gate, wait_for_signal, wait_for_signal_with,
-        wait_for_workload, wait_signal_handle, workload_args, write_gate, write_netlink_header,
+        duplicate_fd, exec_workload, exit_child, lease_is_finite, reap_child, wait_for_gate,
+        wait_for_signal, wait_for_signal_with, wait_for_workload, wait_signal_handle,
+        workload_args, write_gate, write_netlink_header,
     };
     use crate::guest_config::GuestConfig;
     use std::sync::{Mutex, MutexGuard};
@@ -1602,6 +1664,59 @@ mod tests {
         CHILD_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run the empty workload path in one child process.
+    fn empty_workload() -> ! {
+        exec_workload(&[])
+    }
+
+    /// Run the NUL argument workload path in one child process.
+    fn nul_workload() -> ! {
+        let args = vec!["/bin/true\u{0}".to_owned()];
+        exec_workload(&args)
+    }
+
+    /// Exit one child process through the child exit helper.
+    fn failing_child() -> ! {
+        exit_child(125, format_args!("test child failure"))
+    }
+
+    /// Run one child action and return its exit code and stderr text.
+    fn capture_child(action: fn() -> !) -> (i32, String) {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd;
+
+        let Ok((read, write)) = allocate_pipe() else {
+            return (-1, "cannot create the test pipe".to_owned());
+        };
+        // SAFETY: the caller holds the child lock. The child redirects
+        // its stderr, runs the action, and exits. The parent waits for
+        // the child and reads the error pipe.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            drop(read);
+            // SAFETY: `write` is open in the child and `STDERR_FILENO`
+            // is a standard descriptor.
+            let _duped = unsafe { libc::dup2(write.as_raw_fd(), libc::STDERR_FILENO) };
+            drop(write);
+            action();
+        }
+        assert!(child > 0, "the child fork failed: {child}");
+        drop(write);
+        let mut stderr = String::new();
+        let mut file = std::fs::File::from(read);
+        let read_result = file.read_to_string(&mut stderr);
+        assert!(
+            read_result.is_ok(),
+            "cannot read the child stderr: {read_result:?}"
+        );
+        let pid = rustix::process::Pid::from_raw(child);
+        let code = match rustix::process::waitpid(pid, rustix::process::WaitOptions::empty()) {
+            Ok(Some((_, status))) => status.exit_status().unwrap_or(-1),
+            _ => -1,
+        };
+        (code, stderr)
     }
 
     #[test]
@@ -1994,6 +2109,45 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "a missing child must not spin"
+        );
+    }
+
+    #[test]
+    fn exit_child_writes_the_message_and_exits_with_the_code() {
+        let _lock = lock_children();
+        let (code, stderr) = capture_child(failing_child);
+        assert_eq!(code, 125, "stderr: {stderr:?}");
+        assert_eq!(stderr, "cakwe-agent: test child failure\n");
+    }
+
+    #[test]
+    fn exec_workload_exits_with_125_for_an_empty_argument_list() {
+        let _lock = lock_children();
+        let (code, stderr) = capture_child(empty_workload);
+        assert_eq!(code, 125, "stderr: {stderr:?}");
+        assert!(
+            stderr.contains("the argument list is empty"),
+            "unexpected stderr: {stderr:?}"
+        );
+    }
+
+    #[test]
+    fn exec_workload_exits_with_126_for_a_nul_argument() {
+        let _lock = lock_children();
+        let (code, stderr) = capture_child(nul_workload);
+        assert_eq!(code, 126, "stderr: {stderr:?}");
+        assert!(
+            stderr.contains("an argument contains a NUL byte"),
+            "unexpected stderr: {stderr:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_fd_reports_a_failed_duplicate() {
+        let result = duplicate_fd(-1, libc::STDOUT_FILENO);
+        assert!(
+            matches!(&result, Err(error) if error.raw_os_error() == Some(libc::EBADF)),
+            "unexpected duplicate result: {result:?}"
         );
     }
 
