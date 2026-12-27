@@ -131,7 +131,7 @@ steps:
       set -eu
       for crate in \
         cakwe-clang cakwe-versions cakwe-libkrunfw \
-        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-proto cakwe-protocol \
+        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
         cakwe-config cakwe-image cakwe-agent \
         cakwe-disk cakwe-vm \
         cakwe-core \
@@ -225,7 +225,7 @@ steps:
       }
       for crate in \
         cakwe-clang cakwe-versions cakwe-libkrunfw \
-        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-proto cakwe-protocol \
+        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
         cakwe-config cakwe-image cakwe-agent \
         cakwe-disk cakwe-vm \
         cakwe-core \
