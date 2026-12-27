@@ -2,7 +2,9 @@
 //!
 //! The parent re-execs the current binary with `WORKER_ENV` set. The worker
 //! reads a serialized [`VmConfig`] from `CONFIG_ENV`, drives libkrun, and
-//! reads `pause`/`resume` commands from stdin.
+//! reads `pause`/`resume` commands from stdin. A command line is limited
+//! to [`MAX_COMMAND_BYTES`] bytes. A longer line is discarded through its
+//! newline and ignored.
 //!
 //! The worker reports startup through the file named by `STATUS_ENV`. The
 //! parent reads that file while it waits for the worker, so a setup failure
@@ -37,6 +39,14 @@ pub(crate) const STATUS_ENV: &str = "CAKWE_VM_STATUS";
 
 /// The largest status line the worker writes.
 const MAX_STATUS_CHARS: usize = 1024;
+
+/// The largest command line the worker accepts from the parent.
+///
+/// The cap counts line bytes without the line terminator. A longer line
+/// is discarded through its newline and ignored. The longest valid
+/// command is `resume`, so 64 bytes keep the buffer small and leave
+/// room for surrounding whitespace.
+const MAX_COMMAND_BYTES: usize = 64;
 
 /// The vsock CID for a single-job VM.
 const VSOCK_CID: u64 = 3;
@@ -265,9 +275,11 @@ fn run(config: VmConfig) -> Result<()> {
     let vmm = vmm_builder.build()?;
 
     let handle = vmm.handle()?;
+    let _command_thread = std::thread::Builder::new()
+        .name("cakwe-vm-command".to_owned())
+        .spawn(move || command_loop(handle))
+        .map_err(WorkerError::Io)?;
     report("ready");
-
-    std::thread::spawn(move || command_loop(handle));
 
     match vmm.run_and_exit() {
         Ok(never) => match never {},
@@ -307,22 +319,89 @@ enum End {
     ReadFailed,
 }
 
+/// One command line read from the parent.
+enum CommandLine {
+    /// A line within the size cap.
+    Complete,
+    /// A line past the size cap that was discarded through its newline.
+    Oversized,
+    /// The pipe reached end of file at the start of a line.
+    Eof,
+}
+
 /// Apply commands until the parent closes the pipe.
 ///
-/// Unknown command lines are ignored. The parent is the same binary,
-/// so a known command set reaches this loop.
+/// Unknown command lines are ignored. A line longer than
+/// [`MAX_COMMAND_BYTES`] bytes is discarded through its newline and
+/// ignored. A line at end of file without a newline is still applied.
+/// The parent is the same binary, so a known command set reaches this
+/// loop.
 fn drive(reader: &mut impl BufRead, control: &mut impl VmmControl) -> End {
+    let mut line = Vec::with_capacity(MAX_COMMAND_BYTES);
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => return End::SupervisorGone,
-            Ok(_) => match line.trim() {
-                "pause" => control.pause(),
-                "resume" => control.resume(),
-                _ => {}
+        match read_command_line(reader, &mut line) {
+            Ok(CommandLine::Complete) => match std::str::from_utf8(&line) {
+                Ok(text) => match text.trim() {
+                    "pause" => control.pause(),
+                    "resume" => control.resume(),
+                    _ => {}
+                },
+                Err(_) => return End::ReadFailed,
             },
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Ok(CommandLine::Oversized) => {}
+            Ok(CommandLine::Eof) => return End::SupervisorGone,
             Err(_) => return End::ReadFailed,
+        }
+    }
+}
+
+/// Read one bounded command line from `reader` into `line`.
+///
+/// The function fills at most [`MAX_COMMAND_BYTES`] bytes. A longer line
+/// stays oversized until its newline or end of file. An interrupted read
+/// retries without clearing the partial line or the oversized state.
+fn read_command_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> std::io::Result<CommandLine> {
+    line.clear();
+    let mut oversized = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(if oversized {
+                CommandLine::Oversized
+            } else if line.is_empty() {
+                CommandLine::Eof
+            } else {
+                CommandLine::Complete
+            });
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let content_len = newline.unwrap_or(available.len());
+        let total_len = available.len();
+        if !oversized {
+            if line.len().saturating_add(content_len) > MAX_COMMAND_BYTES {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..content_len]);
+            }
+        }
+        match newline {
+            Some(index) => {
+                reader.consume(index + 1);
+                return Ok(if oversized {
+                    CommandLine::Oversized
+                } else {
+                    CommandLine::Complete
+                });
+            }
+            None => reader.consume(total_len),
         }
     }
 }
@@ -508,7 +587,8 @@ fn guest_mac(pid: u32, nonce: u64) -> [u8; 6] {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::collections::VecDeque;
+    use std::io::{BufReader, Cursor, Read};
 
     use super::*;
 
@@ -593,6 +673,235 @@ mod tests {
 
         assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
         assert_eq!(control.commands, ["pause", "resume"]);
+    }
+
+    enum ScriptStep {
+        Data(Vec<u8>),
+        Interrupted,
+    }
+
+    struct ScriptedReader {
+        steps: VecDeque<ScriptStep>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                let Some(step) = self.steps.pop_front() else {
+                    return Ok(0);
+                };
+                match step {
+                    ScriptStep::Interrupted => {
+                        return Err(std::io::Error::new(
+                            ErrorKind::Interrupted,
+                            "injected command read interrupt",
+                        ));
+                    }
+                    ScriptStep::Data(data) => {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        let count = data.len().min(buffer.len());
+                        buffer[..count].copy_from_slice(&data[..count]);
+                        if count < data.len() {
+                            self.steps
+                                .push_front(ScriptStep::Data(data[count..].to_vec()));
+                        }
+                        return Ok(count);
+                    }
+                }
+            }
+        }
+    }
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "injected command read failure",
+            ))
+        }
+    }
+
+    #[test]
+    fn ignores_oversized_command_lines_across_buffers()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut input = b"x".repeat(MAX_COMMAND_BYTES + 1);
+        input.extend_from_slice(b"\npause\n");
+        input.extend_from_slice(&b"y".repeat(MAX_COMMAND_BYTES * 4));
+        input.extend_from_slice(b"\nresume");
+        let mut reader = BufReader::with_capacity(7, Cursor::new(input));
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(control.commands, ["pause", "resume"]);
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_an_oversized_pause_line_and_keeps_the_next_command()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut input = b"pause".to_vec();
+        input.extend_from_slice(&[b' '; MAX_COMMAND_BYTES]);
+        input.extend_from_slice(b"\r\nresume\r\n");
+        let mut reader = Cursor::new(input);
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(control.commands, ["resume"]);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_a_command_line_at_the_byte_cap()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut input = b"pause".to_vec();
+        input.resize(MAX_COMMAND_BYTES, b' ');
+        input.push(b'\n');
+        let mut reader = Cursor::new(input);
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(control.commands, ["pause"]);
+        Ok(())
+    }
+
+    #[test]
+    fn trims_whitespace_and_crlf_around_commands()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut reader = Cursor::new(b"  pause  \r\n\tresume\t\r\n".to_vec());
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(control.commands, ["pause", "resume"]);
+        Ok(())
+    }
+
+    #[test]
+    fn applies_a_final_command_without_a_newline()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut reader = Cursor::new(b"pause".to_vec());
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(control.commands, ["pause"]);
+        Ok(())
+    }
+
+    #[test]
+    fn continues_after_an_interrupted_read() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let source = ScriptedReader {
+            steps: VecDeque::from([
+                ScriptStep::Interrupted,
+                ScriptStep::Data(b"pause\nresume\n".to_vec()),
+            ]),
+        };
+        let mut reader = BufReader::with_capacity(16, source);
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(control.commands, ["pause", "resume"]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_a_partial_command_line_across_an_interrupt()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let source = ScriptedReader {
+            steps: VecDeque::from([
+                ScriptStep::Data(b"pa".to_vec()),
+                ScriptStep::Interrupted,
+                ScriptStep::Data(b"use\n".to_vec()),
+            ]),
+        };
+        let mut reader = BufReader::with_capacity(16, source);
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(
+            control.commands,
+            ["pause"],
+            "the partial line must continue after the interrupt"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_an_oversized_line_discarded_across_an_interrupt()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let source = ScriptedReader {
+            steps: VecDeque::from([
+                ScriptStep::Data(vec![b'x'; MAX_COMMAND_BYTES + 1]),
+                ScriptStep::Interrupted,
+                ScriptStep::Data(b"resume\npause\n".to_vec()),
+            ]),
+        };
+        let mut reader = BufReader::with_capacity(16, source);
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::SupervisorGone);
+        assert_eq!(
+            control.commands,
+            ["pause"],
+            "the oversized line suffix must stay discarded"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reports_a_command_read_failure() {
+        let mut reader = BufReader::new(FailingReader);
+        let mut control = Recorder {
+            commands: Vec::new(),
+        };
+
+        assert_eq!(drive(&mut reader, &mut control), End::ReadFailed);
+        assert!(
+            control.commands.is_empty(),
+            "a failed read applies no command"
+        );
+    }
+
+    #[test]
+    fn a_long_command_line_keeps_the_buffer_bounded()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let input = vec![b'x'; MAX_COMMAND_BYTES * 100];
+        let mut reader = Cursor::new(input);
+        let mut line = Vec::with_capacity(MAX_COMMAND_BYTES);
+
+        assert!(matches!(
+            read_command_line(&mut reader, &mut line)?,
+            CommandLine::Oversized
+        ));
+        assert!(line.is_empty(), "an oversized line keeps no bytes");
+        assert!(
+            line.capacity() <= MAX_COMMAND_BYTES,
+            "the command line buffer stays bounded at {} bytes",
+            line.capacity()
+        );
+        Ok(())
     }
 
     #[test]
