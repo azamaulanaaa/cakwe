@@ -36,6 +36,7 @@
 use std::ffi::{CString, c_char};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
 
 use crate::mounts;
 use cakwe_protocol::server::Server;
@@ -270,7 +271,9 @@ fn allocate_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// descriptor to the renewer fork. The renewer closes that descriptor
 /// before it starts its loop, so a killed helper still gives the parent
 /// end-of-file on the completion pipe. A failed helper fork logs the
-/// failure and falls back to inline setup.
+/// failure and falls back to inline setup. A helper that does not
+/// finish within [`NETWORK_SETUP_TIMEOUT`] gets `SIGKILL`. The boot
+/// continues and releases the workload.
 fn begin_network_setup(config: &crate::guest_config::GuestConfig) -> NetworkSetup {
     if !config.dhcp {
         setup_network(config, None);
@@ -321,20 +324,113 @@ fn begin_network_setup(config: &crate::guest_config::GuestConfig) -> NetworkSetu
     }
 }
 
-/// Wait for one completion byte on `fd`.
-fn wait_for_signal(fd: i32) {
-    let mut byte = [0_u8; 1];
+/// The maximum wait for the network helper completion signal.
+///
+/// The DHCP client retries each phase for 8 seconds. The 30 second
+/// bound leaves time for both phases and the lease apply.
+const NETWORK_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The outcome of a bounded wait on the network completion pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionResult {
+    /// The helper wrote its completion byte.
+    Signaled,
+    /// The pipe reached end-of-file before a byte arrived.
+    Closed,
+    /// The deadline passed before the helper signaled.
+    TimedOut,
+}
+
+/// Wait for one completion byte on `fd` within `timeout`.
+///
+/// # Errors
+///
+/// Returns an error when the poll or the read fails.
+fn wait_for_signal(fd: i32, timeout: Duration) -> io::Result<CompletionResult> {
+    wait_for_signal_with(fd, timeout, |poll_fd, timeout_ms| {
+        // SAFETY: `poll_fd` points to one initialized descriptor and
+        // stays valid for the call. `poll` only reads the descriptor
+        // for the call.
+        let result = unsafe { libc::poll(poll_fd, 1, timeout_ms) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(result)
+    })
+}
+
+/// Wait for one completion byte with a poll function.
+///
+/// The loop calculates the remaining time from one deadline. An
+/// interrupted poll retries until the deadline passes.
+///
+/// # Errors
+///
+/// Returns an error when the poll or the read fails.
+fn wait_for_signal_with(
+    fd: i32,
+    timeout: Duration,
+    mut poll_events: impl FnMut(&mut libc::pollfd, libc::c_int) -> io::Result<libc::c_int>,
+) -> io::Result<CompletionResult> {
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Ok(CompletionResult::TimedOut);
+    };
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(CompletionResult::TimedOut);
+        }
+        let timeout_ms = poll_timeout_millis(remaining);
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match poll_events(&mut poll_fd, timeout_ms) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        if poll_fd.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the network completion descriptor is not open",
+            ));
+        }
+        if poll_fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            continue;
+        }
+        let mut byte = [0_u8; 1];
         // SAFETY: `byte` is a valid one-byte writable buffer and `fd`
         // stays open for the call.
         let count = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
-        if count >= 0 {
-            return;
+        if count > 0 {
+            return Ok(CompletionResult::Signaled);
+        }
+        if count == 0 {
+            return Ok(CompletionResult::Closed);
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return;
+        if matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+        ) {
+            continue;
         }
+        return Err(error);
+    }
+}
+
+/// Convert a remaining wait to a poll timeout in milliseconds.
+fn poll_timeout_millis(remaining: Duration) -> libc::c_int {
+    let millis = remaining.as_millis();
+    if millis == 0 {
+        return 1;
+    }
+    match libc::c_int::try_from(millis) {
+        Ok(value) => value,
+        Err(_) => libc::c_int::MAX,
     }
 }
 
@@ -347,11 +443,13 @@ impl CompletionSignal {
         Self(Some(read))
     }
 
-    /// Wait until the signal byte arrives or the pipe closes.
-    fn wait(mut self) {
-        if let Some(read) = self.0.take() {
-            wait_for_signal(read.as_raw_fd());
-        }
+    /// Wait until the signal byte arrives, the pipe closes, or the
+    /// timeout passes.
+    fn wait_with_timeout(mut self, timeout: Duration) -> io::Result<CompletionResult> {
+        let Some(read) = self.0.take() else {
+            return Ok(CompletionResult::Closed);
+        };
+        wait_for_signal(read.as_raw_fd(), timeout)
     }
 }
 
@@ -376,17 +474,56 @@ impl NetworkSetup {
     }
 
     /// Wait for the network helper and reap it.
-    fn wait(mut self) {
-        if let Some(signal) = self.signal.take() {
-            signal.wait();
-        }
-        if let Some(child) = self.child.take() {
-            reap_child(child);
+    ///
+    /// A helper that does not finish within [`NETWORK_SETUP_TIMEOUT`]
+    /// gets `SIGKILL`. The caller logs the timeout and continues the
+    /// boot. Every path reaps the helper at most one time.
+    fn wait(self) {
+        self.wait_with_timeout(NETWORK_SETUP_TIMEOUT);
+    }
+
+    /// Wait for the network helper with a timeout and reap it.
+    fn wait_with_timeout(mut self, timeout: Duration) {
+        let signal = self.signal.take();
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let result = match signal {
+            Some(signal) => signal.wait_with_timeout(timeout),
+            None => Ok(CompletionResult::Signaled),
+        };
+        match result {
+            Ok(CompletionResult::Signaled | CompletionResult::Closed) => reap_child(child),
+            Ok(CompletionResult::TimedOut) => {
+                eprintln!(
+                    "cakwe-agent: the DHCP setup helper timed out after {} seconds: kill the helper and continue boot",
+                    timeout.as_secs()
+                );
+                kill_and_reap_child(child);
+            }
+            Err(error) => {
+                eprintln!(
+                    "cakwe-agent: cannot wait for the DHCP setup helper completion: {error}: kill the helper and continue boot"
+                );
+                kill_and_reap_child(child);
+            }
         }
     }
 }
 
+/// Kill one known helper child with `SIGKILL` and reap it.
+fn kill_and_reap_child(child: i32) {
+    let Some(pid) = rustix::process::Pid::from_raw(child) else {
+        return;
+    };
+    let _killed = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    reap_child(child);
+}
+
 /// Reap one known helper child.
+///
+/// An interrupted wait retries. A missing child returns. Any other
+/// wait failure logs the error and returns.
 fn reap_child(child: i32) {
     let Some(pid) = rustix::process::Pid::from_raw(child) else {
         return;
@@ -394,9 +531,16 @@ fn reap_child(child: i32) {
     loop {
         match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()) {
             Ok(Some(_)) => return,
-            Ok(None) => continue,
+            Ok(None) => {
+                eprintln!("cakwe-agent: cannot reap child `{child}`: wait returned no status");
+                return;
+            }
             Err(error) if error == rustix::io::Errno::INTR => continue,
-            Err(_) => return,
+            Err(error) if error == rustix::io::Errno::CHILD => return,
+            Err(error) => {
+                eprintln!("cakwe-agent: cannot reap child `{child}`: {error}");
+                return;
+            }
         }
     }
 }
@@ -1403,7 +1547,8 @@ fn setup_redirects() {
 /// The function reaps every other child and keeps waiting. A
 /// workload that exits normally gives its exit code. A workload
 /// that ends by signal gives `128 + signal`. A wait with no
-/// children left gives 125.
+/// children left gives 125. An unexpected wait result logs the
+/// error and gives 125. Only an interrupted wait retries.
 fn wait_for_workload(child: i32) -> i32 {
     loop {
         match rustix::process::wait(rustix::process::WaitOptions::empty()) {
@@ -1419,11 +1564,20 @@ fn wait_for_workload(child: i32) -> i32 {
                 }
                 return 125;
             }
-            Ok(None) => continue,
-            Err(error) if error.raw_os_error() == rustix::io::Errno::CHILD.raw_os_error() => {
+            Ok(None) => {
+                eprintln!(
+                    "cakwe-agent: wait for the workload returned no child status: return failure code 125"
+                );
                 return 125;
             }
-            Err(_) => continue,
+            Err(error) if error == rustix::io::Errno::INTR => continue,
+            Err(error) if error == rustix::io::Errno::CHILD => return 125,
+            Err(error) => {
+                eprintln!(
+                    "cakwe-agent: cannot wait for the workload: {error}: return failure code 125"
+                );
+                return 125;
+            }
         }
     }
 }
@@ -1432,11 +1586,23 @@ fn wait_for_workload(child: i32) -> i32 {
 #[expect(clippy::unwrap_used, reason = "the tests check known error replies")]
 mod tests {
     use super::{
-        add_attribute, allocate_pipe, build_address_message, build_mtu_message,
-        build_route_message, check_netlink_ack, lease_is_finite, wait_for_gate, wait_signal_handle,
-        workload_args, write_gate, write_netlink_header,
+        CompletionResult, CompletionSignal, NetworkSetup, add_attribute, allocate_pipe,
+        build_address_message, build_mtu_message, build_route_message, check_netlink_ack,
+        lease_is_finite, reap_child, wait_for_gate, wait_for_signal, wait_for_signal_with,
+        wait_for_workload, wait_signal_handle, workload_args, write_gate, write_netlink_header,
     };
     use crate::guest_config::GuestConfig;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialize tests that fork child processes.
+    static CHILD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Hold the child process test lock.
+    fn lock_children() -> MutexGuard<'static, ()> {
+        CHILD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     #[test]
     fn the_workload_gate_blocks_until_release() {
@@ -1476,11 +1642,14 @@ mod tests {
 
         let (read, write) = allocate_pipe().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<bool>();
         let handle = std::thread::spawn(move || {
             let _sent = ready_tx.send(());
-            wait_signal_handle(read).wait();
-            let _sent = done_tx.send(());
+            let woke = matches!(
+                wait_signal_handle(read).wait_with_timeout(Duration::from_secs(5)),
+                Ok(CompletionResult::Signaled)
+            );
+            let _sent = done_tx.send(woke);
         });
         let ready = ready_rx.recv_timeout(Duration::from_secs(5));
         assert!(
@@ -1495,7 +1664,10 @@ mod tests {
         let written = write_gate(write.as_raw_fd(), &[1]);
         assert!(written.is_ok(), "the signal write failed: {written:?}");
         let done = done_rx.recv_timeout(Duration::from_secs(5));
-        assert!(done.is_ok(), "the completion reader did not wake: {done:?}");
+        assert!(
+            matches!(done, Ok(true)),
+            "the completion reader did not wake: {done:?}"
+        );
         let joined = handle.join();
         assert!(joined.is_ok(), "the completion reader thread failed");
     }
@@ -1507,11 +1679,14 @@ mod tests {
 
         let (read, write) = allocate_pipe().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<bool>();
         let handle = std::thread::spawn(move || {
             let _sent = ready_tx.send(());
-            wait_signal_handle(read).wait();
-            let _sent = done_tx.send(());
+            let woke = matches!(
+                wait_signal_handle(read).wait_with_timeout(Duration::from_secs(5)),
+                Ok(CompletionResult::Closed)
+            );
+            let _sent = done_tx.send(woke);
         });
         let ready = ready_rx.recv_timeout(Duration::from_secs(5));
         assert!(
@@ -1525,11 +1700,128 @@ mod tests {
         drop(write);
         let done = done_rx.recv_timeout(Duration::from_secs(5));
         assert!(
-            done.is_ok(),
+            matches!(done, Ok(true)),
             "the completion reader did not wake on close: {done:?}"
         );
         let joined = handle.join();
         assert!(joined.is_ok(), "the completion reader thread failed");
+    }
+
+    #[test]
+    fn wait_for_signal_times_out_with_an_open_writer() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let (read, _write) = allocate_pipe().unwrap();
+        let started = std::time::Instant::now();
+        let result = wait_for_signal(read.as_raw_fd(), Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&result, Ok(CompletionResult::TimedOut)),
+            "unexpected completion result: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the timeout took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_signal_returns_success_for_a_completion_byte() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let (read, write) = allocate_pipe().unwrap();
+        let written = write_gate(write.as_raw_fd(), &[1]);
+        assert!(written.is_ok(), "the signal write failed: {written:?}");
+        let result = wait_for_signal(read.as_raw_fd(), Duration::from_secs(1));
+        assert!(
+            matches!(&result, Ok(CompletionResult::Signaled)),
+            "unexpected completion result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_signal_returns_closed_for_pipe_eof() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let (read, write) = allocate_pipe().unwrap();
+        drop(write);
+        let result = wait_for_signal(read.as_raw_fd(), Duration::from_secs(1));
+        assert!(
+            matches!(&result, Ok(CompletionResult::Closed)),
+            "unexpected completion result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_signal_retries_an_interrupted_poll() {
+        use std::io;
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let (read, write) = allocate_pipe().unwrap();
+        let written = write_gate(write.as_raw_fd(), &[1]);
+        assert!(written.is_ok(), "the signal write failed: {written:?}");
+        let mut calls = 0_u32;
+        let result = wait_for_signal_with(
+            read.as_raw_fd(),
+            Duration::from_secs(1),
+            |poll_fd, _timeout_ms| {
+                calls += 1;
+                if calls == 1 {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                poll_fd.revents = libc::POLLIN;
+                Ok(1)
+            },
+        );
+        assert!(
+            matches!(&result, Ok(CompletionResult::Signaled)),
+            "unexpected completion result: {result:?}"
+        );
+        assert_eq!(calls, 2, "the interrupted poll did not retry");
+    }
+
+    #[test]
+    fn the_network_setup_timeout_kills_and_reaps_the_helper() {
+        use std::time::Duration;
+
+        let _lock = lock_children();
+        let (read, write) = allocate_pipe().unwrap();
+        // SAFETY: the test holds the child lock. The child keeps the
+        // pipe write end open and pauses until the parent kills it.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            drop(read);
+            let _held_write = write;
+            loop {
+                // SAFETY: `pause` takes no pointers and only waits.
+                let _paused = unsafe { libc::pause() };
+            }
+        }
+        assert!(child > 0, "the helper fork failed: {child}");
+        drop(write);
+        let started = std::time::Instant::now();
+        let setup = NetworkSetup {
+            signal: Some(CompletionSignal::new(read)),
+            child: Some(child),
+        };
+        setup.wait_with_timeout(Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the timeout took too long: {elapsed:?}"
+        );
+        // SAFETY: `child` is the helper pid from the fork above.
+        let alive = unsafe { libc::kill(child, 0) };
+        assert_eq!(alive, -1, "the helper must not stay alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "the helper must be reaped"
+        );
     }
 
     #[test]
@@ -1549,6 +1841,7 @@ mod tests {
             }
         }
 
+        let _lock = lock_children();
         let (completion_read, completion_write) = allocate_pipe().unwrap();
         let (ready_read, ready_write) = allocate_pipe().unwrap();
         let lease = crate::dhcp::LeaseConfig {
@@ -1613,7 +1906,8 @@ mod tests {
 
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
-            wait_signal_handle(completion_read).wait();
+            let _outcome =
+                wait_signal_handle(completion_read).wait_with_timeout(Duration::from_secs(5));
             let _sent = done_tx.send(());
         });
         let done = done_rx.recv_timeout(Duration::from_secs(2));
@@ -1624,6 +1918,83 @@ mod tests {
         );
         let joined = handle.join();
         assert!(joined.is_ok(), "the completion reader thread failed");
+    }
+
+    #[test]
+    fn reap_child_reaps_an_exited_child_and_returns_on_a_missing_child() {
+        use std::time::Duration;
+
+        let _lock = lock_children();
+        // SAFETY: the test holds the child lock. The child exits
+        // immediately with `_exit`.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: `_exit` takes no pointers and never returns.
+            unsafe { libc::_exit(0) };
+        }
+        assert!(child > 0, "the child fork failed: {child}");
+        reap_child(child);
+        // SAFETY: `child` is the child pid from the fork above.
+        let alive = unsafe { libc::kill(child, 0) };
+        assert_eq!(alive, -1, "the child must be reaped");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "the child must be gone"
+        );
+        let started = std::time::Instant::now();
+        reap_child(child);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reaping a missing child must not block"
+        );
+    }
+
+    #[test]
+    fn wait_for_workload_returns_the_exit_code() {
+        let _lock = lock_children();
+        // SAFETY: the test holds the child lock. The child exits
+        // immediately with `_exit`.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: `_exit` takes no pointers and never returns.
+            unsafe { libc::_exit(7) };
+        }
+        assert!(child > 0, "the workload fork failed: {child}");
+        assert_eq!(wait_for_workload(child), 7);
+    }
+
+    #[test]
+    fn wait_for_workload_returns_the_signal_code() {
+        let _lock = lock_children();
+        // SAFETY: the test holds the child lock. The child pauses until
+        // the parent sends `SIGTERM`.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            loop {
+                // SAFETY: `pause` takes no pointers and only waits.
+                let _paused = unsafe { libc::pause() };
+            }
+        }
+        assert!(child > 0, "the workload fork failed: {child}");
+        // SAFETY: `child` is the workload pid from the fork above.
+        let signaled = unsafe { libc::kill(child, libc::SIGTERM) };
+        assert_eq!(signaled, 0, "cannot signal the workload child");
+        assert_eq!(wait_for_workload(child), 128 + libc::SIGTERM);
+    }
+
+    #[test]
+    fn wait_for_workload_returns_125_without_children() {
+        use std::time::Duration;
+
+        let _lock = lock_children();
+        let started = std::time::Instant::now();
+        let code = wait_for_workload(i32::MAX);
+        assert_eq!(code, 125, "a missing child must give code 125");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a missing child must not spin"
+        );
     }
 
     #[test]
