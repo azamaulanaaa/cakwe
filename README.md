@@ -463,11 +463,11 @@ The apt package names below are Debian 13 names.
 
 - A default build bundles no payloads. It needs no payload toolchain and no network access.
 - A build with `bundle-libkrunfw` and no `CAKWE_LIBKRUNFW_BIN` compiles libkrunfw and the guest kernel from source. A build with `bundle-kernel` compiles the guest kernel from source. A `bundle-agent` build without `CAKWE_AGENT_BIN` compiles the guest agent from source and needs clang, `ld.lld`, `llvm-ar`, and the guest target's Rust stdlib. Install the toolchain below before such a build, or the build stops because a required tool is missing.
-- Install the bootstrap items first: `curl`, `git`, `ca-certificates`, and `mise`. Inside debian:13-slim (running as root), the bootstrap install is:
+- Install the bootstrap items first: `curl`, `git`, `ca-certificates`, `e2fsprogs`, and `mise`. Inside debian:13-slim (running as root), the bootstrap install is:
 
 ```sh
 apt-get update
-apt-get install -y --no-install-recommends curl git ca-certificates
+apt-get install -y --no-install-recommends curl git ca-certificates e2fsprogs
 curl -fsSL https://mise.run | sh
 ```
 
@@ -495,6 +495,7 @@ rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 - A `DOCS_RS` build with no `CAKWE_LIBKRUNFW_BIN` bundles no payloads, including no agent payload.
 - `.cakwe/agent.yaml` builds one uncompressed static agent binary for one accepted target, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`, into a fresh `cakwe-out-agent` volume. Export the binary and pass it through `CAKWE_AGENT_BIN` when a build must skip the source build. Do not commit the output.
 - You need Rust 1.89 or newer. No system protoc, qemu-img, or mke2fs is needed.
+- The ext4 `e2fsck` oracle tests need `e2fsprogs`. The oracle tests fail when `e2fsck` is absent. Set `CAKWE_EXT4_SKIP_E2FSCK_ORACLE=1` to skip the oracle tests on a host without `e2fsck`.
 
 ### Build the CLI with bundled payloads
 
@@ -550,6 +551,11 @@ DOCS_RS=1 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace             # network and KVM boot tests are #[ignore]d; run them with --ignored (needs network/KVM)
 cargo deny check                  # advisories, bans, licenses, and sources with all features
 ```
+
+`cargo test --workspace` runs the ext4 `e2fsck` oracle tests. Install
+`e2fsprogs` or set `CAKWE_EXT4_SKIP_E2FSCK_ORACLE=1` when the host has no
+`e2fsck`. The oracle tests fail on a host without `e2fsck` when the variable
+is unset.
 
 An all-features build includes `bundle-kernel`, so it needs the payload
 toolchain and network access even when the other payloads come from cached

@@ -15,10 +15,9 @@
 //! ignored. The harness checks that parsing arbitrary bytes never
 //! panics. A panic is the finding.
 //!
-//! Verification outcome: cargo-fuzz was not available on the
-//! verification host (`cargo fuzz` reports no such command), so no
-//! fuzzing run was executed. This harness was compile-checked with
-//! `cargo check` in this directory on 2026-12-12 instead.
+//! Verification outcome: no fuzz run was executed because cargo-fuzz
+//! is not available on this host. The compile check did not complete
+//! because the C++ standard headers (`cassert` and similar) are missing.
 
 #![no_main]
 
