@@ -308,6 +308,12 @@ const STARTUP_POLL: Duration = Duration::from_millis(2);
 /// prompt without busy-waiting on the completion channel.
 const WAIT_POLL: Duration = Duration::from_millis(50);
 
+/// How long a timed-out wait allows the killed process to report its status.
+const KILL_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The shell-style exit code of a process killed by `SIGKILL`.
+const KILLED_SHELL_CODE: i32 = 128 + SIGKILL;
+
 /// How long the shutdown loop sleeps between worker exit checks.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 
@@ -1024,6 +1030,7 @@ fn console_stdio(output: &ConsoleOutput) -> Result<Stdio> {
 struct StreamingWait {
     handle: Option<std::thread::JoinHandle<()>>,
     receiver: std::sync::mpsc::Receiver<Result<i32>>,
+    abort: cakwe_protocol::client::ProcessAbort,
 }
 
 impl StreamingWait {
@@ -1036,6 +1043,41 @@ impl StreamingWait {
         result
     }
 
+    /// Wait until `deadline` for the relay result.
+    ///
+    /// Return `None` when the deadline expires before a result arrives.
+    fn receive_until(&mut self, deadline: Instant) -> Result<Option<Result<i32>>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match self.receiver.recv_timeout(remaining) {
+            Ok(result) => {
+                join_wait_thread(self.handle.take())?;
+                Ok(Some(result))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let result = self.receiver.recv();
+                let joined = join_wait_thread(self.handle.take());
+                let result = result.map_err(WorkerError::WaitTaskEnded)?;
+                joined?;
+                Ok(Some(result))
+            }
+        }
+    }
+
+    /// Shut down the control connection and detach a relay that missed its deadline.
+    ///
+    /// Shutting down the connection unblocks the relay wait. When the
+    /// relay thread has not finished at the deadline, this function drops
+    /// its join handle and the thread finishes detached after the shutdown.
+    fn abort_relay(&mut self) {
+        self.abort.abort();
+        if let Some(handle) = self.handle.take()
+            && handle.is_finished()
+        {
+            let _ = join_wait_thread(Some(handle));
+        }
+    }
+
     /// Wait under `options`, kill on expiry, and join the relay thread.
     fn wait_with_options(
         mut self,
@@ -1044,49 +1086,62 @@ impl StreamingWait {
     ) -> Result<GuestExit> {
         let started = Instant::now();
         loop {
-            match self.receiver.recv_timeout(options.slice(started)) {
-                Ok(result) => {
-                    join_wait_thread(self.handle.take())?;
-                    return Ok(GuestExit::Exited(result?));
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // The process may have exited between the check and
-                    // the kill. Prefer its real exit code over an ESRCH
-                    // failure.
-                    if let Ok(result) = self.receiver.try_recv() {
-                        join_wait_thread(self.handle.take())?;
-                        return Ok(GuestExit::Exited(result?));
+            let poll_deadline = Instant::now() + options.slice(started);
+            if let Some(result) = self.receive_until(poll_deadline)? {
+                return Ok(GuestExit::Exited(result?));
+            }
+            // The process may have exited between the check and
+            // the kill. Prefer its real exit code over an ESRCH
+            // failure.
+            if let Ok(result) = self.receiver.try_recv() {
+                join_wait_thread(self.handle.take())?;
+                return Ok(GuestExit::Exited(result?));
+            }
+            let cancelled = options.is_cancelled();
+            let expired = options.is_expired(started);
+            if cancelled || expired {
+                let killed = signaler.kill();
+                let kill_deadline = Instant::now() + KILL_COMPLETION_TIMEOUT;
+                let result = match self.receive_until(kill_deadline) {
+                    Ok(Some(result)) => Some(result),
+                    Ok(None) => {
+                        self.abort_relay();
+                        None
                     }
-                    let cancelled = options.is_cancelled();
-                    let expired = options.is_expired(started);
-                    if cancelled || expired {
-                        let killed = signaler.kill();
-                        let result = self.receiver.recv();
-                        let joined = join_wait_thread(self.handle.take());
-                        let result = result.map_err(WorkerError::WaitTaskEnded)?;
-                        joined?;
-                        killed?;
-                        return Ok(if cancelled {
-                            GuestExit::Cancelled(result?)
-                        } else {
-                            GuestExit::TimedOut(result?)
-                        });
+                    Err(error) => {
+                        self.abort_relay();
+                        return Err(error);
                     }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    let result = self.receiver.recv();
-                    let joined = join_wait_thread(self.handle.take());
-                    return match result {
-                        Err(source) => {
-                            joined?;
-                            Err(WorkerError::WaitTaskEnded(source).into())
-                        }
-                        Ok(result) => {
-                            joined?;
-                            Ok(GuestExit::Exited(result?))
-                        }
-                    };
-                }
+                };
+                killed?;
+                let code = match result {
+                    Some(result) => result?,
+                    None => KILLED_SHELL_CODE,
+                };
+                return Ok(if cancelled {
+                    GuestExit::Cancelled(code)
+                } else {
+                    GuestExit::TimedOut(code)
+                });
+            }
+        }
+    }
+
+    /// Wait until `deadline` after a kill has been requested.
+    fn wait_killed_until(mut self, deadline: Instant, killed: Result<()>) -> Result<GuestExit> {
+        match self.receive_until(deadline) {
+            Ok(Some(result)) => {
+                killed?;
+                Ok(GuestExit::Exited(result?))
+            }
+            Ok(None) => {
+                self.abort_relay();
+                killed?;
+                Ok(GuestExit::TimedOut(KILLED_SHELL_CODE))
+            }
+            Err(error) => {
+                self.abort_relay();
+                Err(error)
             }
         }
     }
@@ -1104,23 +1159,100 @@ fn join_wait_thread(handle: Option<std::thread::JoinHandle<()>>) -> Result<()> {
     }
 }
 
-/// Spawn the wait and stdio relay thread for one guest process.
-fn spawn_wait_thread(
-    mut process: cakwe_protocol::client::Process,
+/// The process input retained until the wait relay thread takes it.
+struct RelayInput {
+    process: cakwe_protocol::client::Process,
     signal_rx: Option<std::sync::mpsc::Receiver<u8>>,
-) -> Result<StreamingWait> {
+}
+
+/// The inputs recovered when the wait relay thread cannot start.
+struct RelaySpawnError {
+    source: std::io::Error,
+    input: Option<RelayInput>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Mark the next wait relay spawn on this thread to fail.
+    static FAIL_NEXT_WAIT_THREAD_SPAWN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Make the next wait relay spawn on this thread fail.
+#[cfg(test)]
+fn fail_next_wait_thread_spawn() {
+    FAIL_NEXT_WAIT_THREAD_SPAWN.with(|flag| flag.set(true));
+}
+
+/// Spawn the wait and stdio relay thread for one guest process.
+///
+/// The process and signal receiver stay in a shared slot until the thread
+/// starts. A failed spawn returns both to the caller for explicit cleanup.
+fn spawn_wait_thread(
+    process: cakwe_protocol::client::Process,
+    signal_rx: Option<std::sync::mpsc::Receiver<u8>>,
+) -> std::result::Result<StreamingWait, RelaySpawnError> {
+    let abort = process.abort_handle();
+    let relay_input = std::sync::Arc::new(std::sync::Mutex::new(Some(RelayInput {
+        process,
+        signal_rx,
+    })));
     let (sender, receiver) = std::sync::mpsc::channel();
-    let handle = std::thread::Builder::new()
-        .name("cakwe-guest-wait".to_owned())
-        .spawn(move || {
-            let result = process.wait(signal_rx).map_err(VmError::from);
-            let _ = sender.send(result);
-        })
-        .map_err(VmError::Io)?;
-    Ok(StreamingWait {
-        handle: Some(handle),
-        receiver,
-    })
+    #[cfg(test)]
+    let injected_failure = FAIL_NEXT_WAIT_THREAD_SPAWN.with(|flag| flag.replace(false));
+    #[cfg(not(test))]
+    let injected_failure = false;
+    let spawned = if injected_failure {
+        Err(std::io::Error::other(
+            "injected guest wait relay thread spawn failure",
+        ))
+    } else {
+        let thread_input = std::sync::Arc::clone(&relay_input);
+        std::thread::Builder::new()
+            .name("cakwe-guest-wait".to_owned())
+            .spawn(move || {
+                let input = match thread_input.lock() {
+                    Ok(mut slot) => slot.take(),
+                    Err(poisoned) => poisoned.into_inner().take(),
+                };
+                let Some(input) = input else {
+                    return;
+                };
+                let RelayInput {
+                    mut process,
+                    signal_rx,
+                } = input;
+                let result = process.wait(signal_rx).map_err(VmError::from);
+                let _ = sender.send(result);
+            })
+    };
+    match spawned {
+        Ok(handle) => Ok(StreamingWait {
+            handle: Some(handle),
+            receiver,
+            abort,
+        }),
+        Err(source) => {
+            let input = match relay_input.lock() {
+                Ok(mut slot) => slot.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            Err(RelaySpawnError { source, input })
+        }
+    }
+}
+
+/// Kill and wait for a process whose relay thread could not start.
+///
+/// The wait stops at `timeout`. The cleanup result is ignored so the
+/// caller returns the original spawn error.
+fn cleanup_failed_relay(input: RelayInput, timeout: Duration) {
+    let RelayInput { process, .. } = input;
+    if timeout.is_zero() {
+        process.abort_handle().abort();
+        return;
+    }
+    let _ = process.kill_and_wait_within(timeout);
 }
 
 /// A process started in the guest.
@@ -1171,7 +1303,16 @@ impl GuestProcess {
                 ))
             })?
             .take();
-        let wait = spawn_wait_thread(process, signal_rx)?;
+        let wait = match spawn_wait_thread(process, signal_rx) {
+            Ok(wait) => wait,
+            Err(failure) => {
+                let RelaySpawnError { source, input } = failure;
+                if let Some(input) = input {
+                    cleanup_failed_relay(input, KILL_COMPLETION_TIMEOUT);
+                }
+                return Err(VmError::Io(source));
+            }
+        };
         self.streaming = Some(std::sync::Mutex::new(wait));
         Ok(self)
     }
@@ -1275,6 +1416,11 @@ impl GuestProcess {
     /// The process receives `SIGKILL` when the deadline expires. Its
     /// descendants are not signalled, so a shell that already forked a child
     /// can leave that child running; the VM remains the backstop for cleanup.
+    /// After the kill, the call allows an additional fixed completion grace
+    /// of one second for the relay status. A relay spawn failure uses that
+    /// same cleanup grace. When the relay does not report the killed process
+    /// status in time, the call shuts down the guest control connection and
+    /// detaches the relay thread.
     ///
     /// The function consumes the process: after a timeout the guest process is
     /// gone and cannot be waited for again.
@@ -1296,6 +1442,11 @@ impl GuestProcess {
     /// in `options`. Its descendants are not signalled, so a
     /// shell that already forked a child can leave that child
     /// running; the VM remains the backstop for cleanup.
+    /// After the kill, the call allows an additional fixed completion
+    /// grace of one second for the relay status. A relay spawn failure
+    /// uses that same cleanup grace. When the relay does not report the
+    /// killed process status in time, the call shuts down the guest
+    /// control connection and detaches the relay thread.
     ///
     /// The function consumes the process: after a kill the guest
     /// process is gone and cannot be waited for again.
@@ -1334,8 +1485,73 @@ impl GuestProcess {
                 ))
             })?
             .take();
-        let wait = spawn_wait_thread(process, signal_rx)?;
+        let wait = match spawn_wait_thread(process, signal_rx) {
+            Ok(wait) => wait,
+            Err(failure) => {
+                let RelaySpawnError { source, input } = failure;
+                if let Some(input) = input {
+                    cleanup_failed_relay(input, KILL_COMPLETION_TIMEOUT);
+                }
+                return Err(VmError::Io(source));
+            }
+        };
         wait.wait_with_options(&signaler, options)
+    }
+
+    /// Kill the process and wait for it to stop within `timeout`.
+    ///
+    /// The process receives `SIGKILL` immediately. The call waits for the
+    /// relay thread until the deadline. At the deadline the call shuts down
+    /// the guest control connection and detaches a relay thread that still
+    /// does not finish. The returned exit code is the killed process code,
+    /// or `137` when the deadline expires first.
+    /// # Errors
+    ///
+    /// Returns [`crate::WorkerError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`crate::WorkerError::SignalWrite`] when the signal channel fails.
+    /// Returns [`crate::WorkerError::WaitTaskEnded`] when the wait task ends without a status.
+    /// Returns [`crate::VmError::Io`] when the relay cannot start or its lock is poisoned.
+    pub fn kill_within(mut self, timeout: Duration) -> Result<GuestExit> {
+        if self.waited {
+            return Err(WorkerError::AlreadyWaited.into());
+        }
+        let signaler = self.signaler()?;
+        let deadline = Instant::now() + timeout;
+        let killed = signaler.kill();
+        if let Some(streaming) = self.streaming.take() {
+            let wait = streaming.into_inner().map_err(|_| {
+                VmError::Io(std::io::Error::other(
+                    "the guest process wait lock is poisoned",
+                ))
+            })?;
+            return wait.wait_killed_until(deadline, killed);
+        }
+        let Some(process) = self.process.take() else {
+            return Err(VmError::Io(std::io::Error::other(
+                "the guest process has no control session",
+            )));
+        };
+        let signal_rx = self
+            .signal_rx
+            .get_mut()
+            .map_err(|_| {
+                VmError::Io(std::io::Error::other(
+                    "the guest process signal lock is poisoned",
+                ))
+            })?
+            .take();
+        let wait = match spawn_wait_thread(process, signal_rx) {
+            Ok(wait) => wait,
+            Err(failure) => {
+                let RelaySpawnError { source, input } = failure;
+                if let Some(input) = input {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    cleanup_failed_relay(input, remaining);
+                }
+                return Err(VmError::Io(source));
+            }
+        };
+        wait.wait_killed_until(deadline, killed)
     }
 }
 
@@ -1347,10 +1563,10 @@ impl Drop for GuestProcess {
         let signaler = Signaler {
             sender: self.signal_tx.clone(),
         };
-        let _ = signaler.kill();
+        let killed = signaler.kill();
         if let Ok(wait) = streaming.into_inner() {
-            let _ =
-                wait.wait_with_options(&signaler, WaitOptions::new().timeout(STREAM_DROP_TIMEOUT));
+            let deadline = Instant::now() + STREAM_DROP_TIMEOUT;
+            let _ = wait.wait_killed_until(deadline, killed);
         }
     }
 }
@@ -1776,7 +1992,7 @@ fn join_capture(handle: std::thread::JoinHandle<std::io::Result<()>>) -> Result<
 /// The caller also owns the [`GuestProcess`]: kill it and wait for it to
 /// stop the relay thread and close the pipes. Dropping the
 /// [`StreamingProcess`] without splitting it kills its guest process and
-/// waits for the relay thread.
+/// waits for the relay thread within a bounded deadline.
 /// # Errors
 ///
 /// Returns [`WorkerError::SignalWrite`] when the signal channel fails.
@@ -1818,7 +2034,7 @@ pub fn exec_stream_with(
     })
 }
 
-/// The time that a dropped streaming process waits for its relay to stop.
+/// The overall deadline for a dropped streaming process to stop its relay.
 const STREAM_DROP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// One guest process with open streaming stdout and stderr pipes.
@@ -1867,8 +2083,7 @@ impl StreamingProcess {
 impl Drop for StreamingProcess {
     fn drop(&mut self) {
         if let Some(process) = self.process.take() {
-            let _ = process.kill();
-            let _ = process.wait_timeout(STREAM_DROP_TIMEOUT);
+            let _ = process.kill_within(STREAM_DROP_TIMEOUT);
         }
     }
 }
@@ -2320,6 +2535,529 @@ mod tests {
             ]
         );
         assert_eq!(capture.clone().into_snapshot()?, b"hello");
+        Ok(())
+    }
+
+    fn spawn_fake_kill_guest(
+        socket: &std::path::Path,
+        signal_tx: std::sync::mpsc::Sender<i32>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    ) -> std::io::Result<std::thread::JoinHandle<std::io::Result<Option<i32>>>> {
+        use std::io;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use cakwe_protocol::{ExitStatus, Request, Response};
+
+        let listener = UnixListener::bind(socket)?;
+        std::thread::Builder::new()
+            .name("fake-kill-guest".to_owned())
+            .spawn(move || -> io::Result<Option<i32>> {
+                let (mut hello, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut hello)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut hello,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                drop(hello);
+
+                let (mut stream, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut stream,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                let exec_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(exec_request, Request::Exec(_)) {
+                    return Err(io::Error::other("expected the exec request"));
+                }
+                cakwe_protocol::write(&mut stream, &Response::Started { pid: 42 })?;
+
+                let mut requests = stream.try_clone()?;
+                let (found_tx, found_rx) = mpsc::channel::<i32>();
+                let reader = std::thread::spawn(move || -> io::Result<()> {
+                    loop {
+                        match cakwe_protocol::read::<Request>(&mut requests) {
+                            Ok(Request::Signal { signal }) => {
+                                let _ = found_tx.send(signal);
+                                return Ok(());
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                });
+                let signal = found_rx.recv_timeout(Duration::from_secs(5)).ok();
+                if let Some(signal) = signal {
+                    let _ = signal_tx.send(signal);
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    cakwe_protocol::write(
+                        &mut stream,
+                        &Response::Exited(ExitStatus::Signaled(signal)),
+                    )?;
+                }
+                drop(stream);
+                reader
+                    .join()
+                    .map_err(|_| io::Error::other("the fake guest reader stopped"))??;
+                Ok(signal)
+            })
+    }
+
+    #[test]
+    fn relay_spawn_failure_kills_and_waits_for_the_guest_process()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = spawn_fake_kill_guest(&socket, signal_tx, release_rx)?;
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let controller = crate::Controller::open(&socket_text, 2000)?;
+        let request = ExecRequest::new("/usr/bin/cakwe-agent");
+        let (result_tx, result_rx) = mpsc::channel::<Result<StreamingProcess>>();
+        let call = std::thread::spawn(move || {
+            fail_next_wait_thread_spawn();
+            let result = exec_stream_with(&controller, &request);
+            let _ = result_tx.send(result);
+        });
+
+        let signal = signal_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(
+            signal, SIGKILL,
+            "the failed relay setup must send SIGKILL to the guest process"
+        );
+        assert!(
+            result_rx.try_recv().is_err(),
+            "the failed relay setup must wait for the killed guest process"
+        );
+        release_tx.send(())?;
+        match result_rx.recv_timeout(Duration::from_secs(5))? {
+            Err(VmError::Io(error)) => assert!(
+                error
+                    .to_string()
+                    .contains("injected guest wait relay thread spawn failure"),
+                "the original spawn error must stay visible: {error}"
+            ),
+            other => {
+                return Err(
+                    format!("expected the injected VmError::Io spawn error: {other:?}").into(),
+                );
+            }
+        }
+        call.join()
+            .map_err(|_| std::io::Error::other("the exec call thread stopped"))?;
+        let server_result = server
+            .join()
+            .map_err(|_| std::io::Error::other("the fake guest thread stopped"))??;
+        assert_eq!(
+            server_result,
+            Some(SIGKILL),
+            "the fake guest must observe the cleanup kill"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wait_spawn_failure_kills_and_waits_for_the_guest_process()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = spawn_fake_kill_guest(&socket, signal_tx, release_rx)?;
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let controller = crate::Controller::open(&socket_text, 2000)?;
+        let request = ExecRequest::new("/usr/bin/cakwe-agent");
+        let process = controller.exec_pipes(
+            &request.to_spec(),
+            None,
+            Box::new(std::io::sink()),
+            Box::new(std::io::sink()),
+        )?;
+        let pid = process.pid();
+        let (guest_signal_tx, guest_signal_rx) = mpsc::channel::<u8>();
+        let guest = GuestProcess {
+            process: Some(process),
+            signal_tx: guest_signal_tx,
+            signal_rx: std::sync::Mutex::new(Some(guest_signal_rx)),
+            waited: false,
+            streaming: None,
+            pid,
+        };
+        let (result_tx, result_rx) = mpsc::channel::<Result<GuestExit>>();
+        let call = std::thread::spawn(move || {
+            fail_next_wait_thread_spawn();
+            let result = guest.wait_timeout(Duration::from_secs(1));
+            let _ = result_tx.send(result);
+        });
+
+        let signal = signal_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(
+            signal, SIGKILL,
+            "the failed wait relay setup must send SIGKILL to the guest process"
+        );
+        assert!(
+            result_rx.try_recv().is_err(),
+            "the failed wait relay setup must wait for the killed guest process"
+        );
+        release_tx.send(())?;
+        match result_rx.recv_timeout(Duration::from_secs(5))? {
+            Err(VmError::Io(error)) => assert!(
+                error
+                    .to_string()
+                    .contains("injected guest wait relay thread spawn failure"),
+                "the original spawn error must stay visible: {error}"
+            ),
+            other => {
+                return Err(
+                    format!("expected the injected VmError::Io spawn error: {other:?}").into(),
+                );
+            }
+        }
+        call.join()
+            .map_err(|_| std::io::Error::other("the wait call thread stopped"))?;
+        let server_result = server
+            .join()
+            .map_err(|_| std::io::Error::other("the fake guest thread stopped"))??;
+        assert_eq!(
+            server_result,
+            Some(SIGKILL),
+            "the fake guest must observe the cleanup kill"
+        );
+        Ok(())
+    }
+
+    fn manual_guest_process(
+        controller: &crate::Controller,
+        request: &ExecRequest,
+    ) -> std::result::Result<GuestProcess, Box<dyn std::error::Error>> {
+        let process = controller.exec_pipes(
+            &request.to_spec(),
+            None,
+            Box::new(std::io::sink()),
+            Box::new(std::io::sink()),
+        )?;
+        let pid = process.pid();
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
+        Ok(GuestProcess {
+            process: Some(process),
+            signal_tx,
+            signal_rx: std::sync::Mutex::new(Some(signal_rx)),
+            waited: false,
+            streaming: None,
+            pid,
+        })
+    }
+
+    fn spawn_fake_stuck_kill_guest(
+        socket: &std::path::Path,
+        signal_tx: std::sync::mpsc::Sender<i32>,
+    ) -> std::io::Result<std::thread::JoinHandle<std::io::Result<Option<i32>>>> {
+        use std::io;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use cakwe_protocol::{Request, Response};
+
+        let listener = UnixListener::bind(socket)?;
+        std::thread::Builder::new()
+            .name("fake-stuck-kill-guest".to_owned())
+            .spawn(move || -> io::Result<Option<i32>> {
+                let (mut hello, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut hello)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut hello,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                drop(hello);
+
+                let (mut stream, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut stream,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                let exec_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(exec_request, Request::Exec(_)) {
+                    return Err(io::Error::other("expected the exec request"));
+                }
+                cakwe_protocol::write(&mut stream, &Response::Started { pid: 42 })?;
+
+                let mut requests = stream.try_clone()?;
+                let (closed_tx, closed_rx) = mpsc::channel();
+                let reader = std::thread::spawn(move || -> io::Result<Option<i32>> {
+                    let mut observed = None;
+                    loop {
+                        match cakwe_protocol::read::<Request>(&mut requests) {
+                            Ok(Request::Signal { signal }) => {
+                                if observed.is_none() {
+                                    let _ = signal_tx.send(signal);
+                                    observed = Some(signal);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                                let _ = closed_tx.send(());
+                                return Ok(observed);
+                            }
+                            Err(error) => {
+                                let _ = closed_tx.send(());
+                                return Err(error);
+                            }
+                        }
+                    }
+                });
+                let _ = closed_rx.recv_timeout(Duration::from_secs(5));
+                drop(stream);
+                reader
+                    .join()
+                    .map_err(|_| io::Error::other("the fake guest reader stopped"))?
+            })
+    }
+
+    fn join_fake_guest_with_timeout(
+        server: std::thread::JoinHandle<std::io::Result<Option<i32>>>,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<Option<i32>, Box<dyn std::error::Error>> {
+        let (server_tx, server_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = server
+                .join()
+                .map_err(|_| std::io::Error::other("the fake guest thread stopped"))
+                .and_then(|result| result);
+            let _ = server_tx.send(result);
+        });
+        let result = server_rx.recv_timeout(timeout)??;
+        Ok(result)
+    }
+
+    #[test]
+    fn relay_spawn_failure_bounds_cleanup_for_a_stuck_guest_process()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let server = spawn_fake_stuck_kill_guest(&socket, signal_tx)?;
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let controller = crate::Controller::open(&socket_text, 2000)?;
+        let request = ExecRequest::new("/usr/bin/cakwe-agent");
+        let (result_tx, result_rx) = mpsc::channel::<(Result<StreamingProcess>, Duration)>();
+        let call = std::thread::spawn(move || {
+            fail_next_wait_thread_spawn();
+            let started = Instant::now();
+            let result = exec_stream_with(&controller, &request);
+            let _ = result_tx.send((result, started.elapsed()));
+        });
+
+        let signal = signal_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(
+            signal, SIGKILL,
+            "the failed relay setup must send SIGKILL to the stuck guest process"
+        );
+        let (result, elapsed) =
+            result_rx.recv_timeout(KILL_COMPLETION_TIMEOUT + Duration::from_secs(2))?;
+        assert!(
+            elapsed < KILL_COMPLETION_TIMEOUT + Duration::from_secs(1),
+            "the relay spawn cleanup must stop at its bound: {elapsed:?}"
+        );
+        match result {
+            Err(VmError::Io(error)) => assert!(
+                error
+                    .to_string()
+                    .contains("injected guest wait relay thread spawn failure"),
+                "the original spawn error must stay visible: {error}"
+            ),
+            other => {
+                return Err(
+                    format!("expected the injected VmError::Io spawn error: {other:?}").into(),
+                );
+            }
+        }
+        call.join()
+            .map_err(|_| std::io::Error::other("the exec call thread stopped"))?;
+        let observed = join_fake_guest_with_timeout(server, Duration::from_secs(2))?;
+        assert_eq!(
+            observed,
+            Some(SIGKILL),
+            "the stuck fake guest must observe the cleanup kill before the connection closes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wait_spawn_failure_bounds_cleanup_for_a_stuck_guest_process()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let server = spawn_fake_stuck_kill_guest(&socket, signal_tx)?;
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let controller = crate::Controller::open(&socket_text, 2000)?;
+        let request = ExecRequest::new("/usr/bin/cakwe-agent");
+        let guest = manual_guest_process(&controller, &request)?;
+        let (result_tx, result_rx) = mpsc::channel::<(Result<GuestExit>, Duration)>();
+        let call = std::thread::spawn(move || {
+            fail_next_wait_thread_spawn();
+            let started = Instant::now();
+            let result = guest.wait_timeout(Duration::from_millis(50));
+            let _ = result_tx.send((result, started.elapsed()));
+        });
+
+        let signal = signal_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(
+            signal, SIGKILL,
+            "the failed wait relay setup must send SIGKILL to the stuck guest process"
+        );
+        let (result, elapsed) =
+            result_rx.recv_timeout(KILL_COMPLETION_TIMEOUT + Duration::from_secs(2))?;
+        assert!(
+            elapsed < KILL_COMPLETION_TIMEOUT + Duration::from_secs(1),
+            "the wait spawn cleanup must stop at the completion grace: {elapsed:?}"
+        );
+        match result {
+            Err(VmError::Io(error)) => assert!(
+                error
+                    .to_string()
+                    .contains("injected guest wait relay thread spawn failure"),
+                "the original spawn error must stay visible: {error}"
+            ),
+            other => {
+                return Err(
+                    format!("expected the injected VmError::Io spawn error: {other:?}").into(),
+                );
+            }
+        }
+        call.join()
+            .map_err(|_| std::io::Error::other("the wait call thread stopped"))?;
+        let observed = join_fake_guest_with_timeout(server, Duration::from_secs(2))?;
+        assert_eq!(
+            observed,
+            Some(SIGKILL),
+            "the stuck fake guest must observe the cleanup kill before the connection closes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn kill_within_spawn_failure_uses_its_remaining_deadline_for_cleanup()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let server = spawn_fake_stuck_kill_guest(&socket, signal_tx)?;
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let controller = crate::Controller::open(&socket_text, 2000)?;
+        let request = ExecRequest::new("/usr/bin/cakwe-agent");
+        let guest = manual_guest_process(&controller, &request)?;
+        let kill_timeout = Duration::from_millis(250);
+        let elapsed_bound = Duration::from_millis(800);
+        let (result_tx, result_rx) = mpsc::channel::<(Result<GuestExit>, Duration)>();
+        let call = std::thread::spawn(move || {
+            fail_next_wait_thread_spawn();
+            let started = Instant::now();
+            let result = guest.kill_within(kill_timeout);
+            let _ = result_tx.send((result, started.elapsed()));
+        });
+
+        let signal = signal_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(
+            signal, SIGKILL,
+            "the failed kill relay setup must send SIGKILL to the stuck guest process"
+        );
+        let (result, elapsed) = result_rx.recv_timeout(Duration::from_secs(2))?;
+        assert!(
+            elapsed < elapsed_bound,
+            "kill_within cleanup must honor its remaining deadline: {elapsed:?}"
+        );
+        match result {
+            Err(VmError::Io(error)) => assert!(
+                error
+                    .to_string()
+                    .contains("injected guest wait relay thread spawn failure"),
+                "the original spawn error must stay visible: {error}"
+            ),
+            other => {
+                return Err(
+                    format!("expected the injected VmError::Io spawn error: {other:?}").into(),
+                );
+            }
+        }
+        call.join()
+            .map_err(|_| std::io::Error::other("the kill call thread stopped"))?;
+        let observed = join_fake_guest_with_timeout(server, Duration::from_secs(2))?;
+        assert_eq!(
+            observed,
+            Some(SIGKILL),
+            "the stuck fake guest must observe the cleanup kill before the connection closes"
+        );
         Ok(())
     }
 }

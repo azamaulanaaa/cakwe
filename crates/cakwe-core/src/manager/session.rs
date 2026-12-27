@@ -1046,12 +1046,73 @@ impl StopFlag {
     }
 }
 
+/// One sampler thread with a completion handshake for bounded joins.
+struct SamplerThread<T> {
+    handle: std::thread::JoinHandle<T>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+/// The result of one bounded sampler thread join.
+enum SamplerJoin<T> {
+    /// The thread completed and returned its value.
+    Joined(T),
+    /// The thread panicked.
+    Failed,
+    /// The deadline expired before the thread completed.
+    TimedOut,
+}
+
+impl<T: Send + 'static> SamplerThread<T> {
+    /// Spawn one named sampler thread.
+    fn spawn(name: &str, run: impl FnOnce() -> T + Send + 'static) -> std::io::Result<Self> {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let value = run();
+                let _ = done_tx.send(());
+                value
+            })?;
+        Ok(Self { handle, done })
+    }
+
+    /// Join the thread until `deadline`, then detach it if it is still running.
+    ///
+    /// The thread sends the completion signal just before it returns. When
+    /// the deadline expires first, the join handle is dropped and the
+    /// thread continues detached.
+    fn join_until(self, deadline: Instant) -> SamplerJoin<T> {
+        let Self { handle, done } = self;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match done.recv_timeout(remaining) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+                Ok(value) => SamplerJoin::Joined(value),
+                Err(_) => SamplerJoin::Failed,
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if matches!(
+                    done.try_recv(),
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+                ) {
+                    match handle.join() {
+                        Ok(value) => SamplerJoin::Joined(value),
+                        Err(_) => SamplerJoin::Failed,
+                    }
+                } else {
+                    drop(handle);
+                    SamplerJoin::TimedOut
+                }
+            }
+        }
+    }
+}
+
 /// One running intra-step sampler thread and its stats process.
 struct Sampler {
     stop: Arc<StopFlag>,
     process: Option<cakwe_vm::GuestProcess>,
-    reader: Option<std::thread::JoinHandle<MonitorAccumulator>>,
-    stderr: Option<std::thread::JoinHandle<()>>,
+    reader: Option<SamplerThread<MonitorAccumulator>>,
+    stderr: Option<SamplerThread<()>>,
 }
 
 impl Sampler {
@@ -1069,32 +1130,28 @@ impl Sampler {
         let stop = StopFlag::new();
         let thread_stop = stop.clone();
         let owned_paths = paths.to_vec();
-        let reader = match std::thread::Builder::new()
-            .name("cakwe-sampler-reader".to_owned())
-            .spawn(move || {
-                let mut monitor = MonitorAccumulator::new(session_started_at, allocation);
-                monitor.begin_step(step_name, step_started_at, owned_paths);
-                run_watch_reader(stdout, &mut monitor, sink.as_ref(), &thread_stop);
-                monitor
-            }) {
+        let reader = match SamplerThread::spawn("cakwe-sampler-reader", move || {
+            let mut monitor = MonitorAccumulator::new(session_started_at, allocation);
+            monitor.begin_step(step_name, step_started_at, owned_paths);
+            run_watch_reader(stdout, &mut monitor, sink.as_ref(), &thread_stop);
+            monitor
+        }) {
             Ok(handle) => handle,
             Err(_) => {
-                let _ = process.kill();
-                let _ = process.wait_timeout(SAMPLER_STOP_TIMEOUT);
+                let _ = process.kill_within(SAMPLER_STOP_TIMEOUT);
                 return None;
             }
         };
-        let stderr_handle = match std::thread::Builder::new()
-            .name("cakwe-sampler-stderr".to_owned())
-            .spawn(move || {
-                let mut stderr = stderr;
-                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            }) {
+        let stderr_handle = match SamplerThread::spawn("cakwe-sampler-stderr", move || {
+            let mut stderr = stderr;
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        }) {
             Ok(handle) => handle,
             Err(_) => {
-                let _ = process.kill();
-                let _ = process.wait_timeout(SAMPLER_STOP_TIMEOUT);
-                let _ = reader.join();
+                let deadline = Instant::now() + SAMPLER_STOP_TIMEOUT;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = process.kill_within(remaining);
+                let _ = reader.join_until(deadline);
                 return None;
             }
         };
@@ -1106,37 +1163,43 @@ impl Sampler {
         })
     }
 
-    /// Stop the stats process and close its output pipes.
-    fn stop_process(&mut self) {
+    /// Stop the stats process and close its output pipes before `deadline`.
+    fn stop_process(&mut self, deadline: Instant) {
         if let Some(process) = self.process.take() {
-            let _ = process.kill();
-            let _ = process.wait_timeout(SAMPLER_STOP_TIMEOUT);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = process.kill_within(remaining);
         }
+    }
+
+    /// Stop the process, join the threads, and return the monitor before `deadline`.
+    fn shutdown(&mut self, deadline: Instant) -> Option<MonitorAccumulator> {
+        self.stop_process(deadline);
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join_until(deadline);
+        }
+        let result = self
+            .reader
+            .take()
+            .and_then(|reader| match reader.join_until(deadline) {
+                SamplerJoin::Joined(monitor) => Some(monitor),
+                SamplerJoin::Failed | SamplerJoin::TimedOut => None,
+            });
+        self.stop.stop();
+        result
     }
 
     /// Stop the process, join the threads, and return the monitor.
     fn finish(mut self) -> Option<MonitorAccumulator> {
-        self.stop_process();
-        if let Some(handle) = self.stderr.take() {
-            let _ = handle.join();
-        }
-        let result = self.reader.take().and_then(|handle| handle.join().ok());
-        self.stop.stop();
-        result
+        let deadline = Instant::now() + SAMPLER_STOP_TIMEOUT;
+        self.shutdown(deadline)
     }
 }
 
 impl Drop for Sampler {
     fn drop(&mut self) {
-        // Stop the process and join the threads on every exit path.
-        self.stop_process();
-        if let Some(handle) = self.stderr.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
-        }
-        self.stop.stop();
+        // Stop the process and join the threads within one overall deadline.
+        let deadline = Instant::now() + SAMPLER_STOP_TIMEOUT;
+        let _ = self.shutdown(deadline);
     }
 }
 
@@ -2637,7 +2700,15 @@ mod tests {
             first.received_at <= second.received_at,
             "streamed samples must arrive before stop"
         );
-        let monitor = sampler.finish().ok_or("the sampler reader did not join")?;
+        let mut monitor = MonitorAccumulator::new(
+            started,
+            VmAllocation {
+                vcpus: Some(2),
+                memory_bytes: Some(2048 * 1024 * 1024),
+            },
+        );
+        monitor.begin_step("step".to_owned(), started, vec!["/".to_owned()]);
+        stop_sampler(Some(sampler), &mut monitor);
         let mut later = 0_usize;
         while sample_rx.try_recv().is_ok() {
             later += 1;
@@ -2645,7 +2716,7 @@ mod tests {
         assert_eq!(
             monitor.samples().len(),
             4,
-            "valid streamed lines and final lines must record"
+            "valid streamed lines and final lines must merge into the monitor"
         );
         assert_eq!(later, 2, "buffered lines must drain before stop completes");
         server
@@ -2713,6 +2784,242 @@ mod tests {
         });
         let server_result = server_rx.recv_timeout(Duration::from_secs(2))?;
         server_result?;
+        Ok(())
+    }
+
+    #[test]
+    fn sampler_shutdown_detaches_a_stuck_thread_at_the_deadline()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let stderr = SamplerThread::spawn("test-stuck-sampler-stderr", move || {
+            let _ = release_rx.recv();
+        })?;
+        let mut sampler = Sampler {
+            stop: StopFlag::new(),
+            process: None,
+            reader: None,
+            stderr: Some(stderr),
+        };
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let started = Instant::now();
+        let monitor = sampler.shutdown(deadline);
+        let elapsed = started.elapsed();
+        drop(release_tx);
+
+        assert!(
+            monitor.is_none(),
+            "a stuck sampler thread must not return a monitor"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the join must stop at the deadline: {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn spawn_stuck_watch_stats_guest(
+        socket: &std::path::Path,
+        signal_tx: std::sync::mpsc::Sender<i32>,
+    ) -> std::io::Result<std::thread::JoinHandle<std::io::Result<()>>> {
+        use std::io;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use cakwe_protocol::{Request, Response};
+
+        let listener = UnixListener::bind(socket)?;
+        std::thread::Builder::new()
+            .name("fake-stuck-watch-stats-guest".to_owned())
+            .spawn(move || -> io::Result<()> {
+                let (mut hello, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut hello)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut hello,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                drop(hello);
+
+                let (mut stream, _) = listener.accept()?;
+                let hello_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(
+                    hello_request,
+                    Request::Hello { version } if version == cakwe_protocol::PROTOCOL_VERSION
+                ) {
+                    return Err(io::Error::other("expected the hello request"));
+                }
+                cakwe_protocol::write(
+                    &mut stream,
+                    &Response::Hello {
+                        version: cakwe_protocol::PROTOCOL_VERSION,
+                    },
+                )?;
+                let exec_request = cakwe_protocol::read::<Request>(&mut stream)?;
+                if !matches!(exec_request, Request::Exec(_)) {
+                    return Err(io::Error::other("expected the exec request"));
+                }
+                cakwe_protocol::write(&mut stream, &Response::Started { pid: 42 })?;
+
+                let mut requests = stream.try_clone()?;
+                let (closed_tx, closed_rx) = mpsc::channel();
+                let reader = std::thread::spawn(move || -> io::Result<()> {
+                    loop {
+                        match cakwe_protocol::read::<Request>(&mut requests) {
+                            Ok(Request::Signal { signal }) => {
+                                let _ = signal_tx.send(signal);
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                                let _ = closed_tx.send(());
+                                return Ok(());
+                            }
+                            Err(error) => {
+                                let _ = closed_tx.send(());
+                                return Err(error);
+                            }
+                        }
+                    }
+                });
+                let _ = closed_rx.recv_timeout(Duration::from_secs(5));
+                drop(stream);
+                reader
+                    .join()
+                    .map_err(|_| io::Error::other("the fake guest reader stopped"))??;
+                Ok(())
+            })
+    }
+
+    #[cfg(unix)]
+    fn join_server_with_timeout(
+        server: std::thread::JoinHandle<std::io::Result<()>>,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (server_tx, server_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = server
+                .join()
+                .map_err(|_| std::io::Error::other("the fake guest thread stopped"))
+                .and_then(|result| result);
+            let _ = server_tx.send(result);
+        });
+        server_rx.recv_timeout(timeout)??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sampler_finish_stays_within_the_deadline_when_the_relay_is_stuck()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let server = spawn_stuck_watch_stats_guest(&socket, signal_tx)?;
+        let controller = cakwe_vm::Controller::open(&socket_text, 2000)?;
+        let request = cakwe_vm::ExecRequest::new("/usr/bin/cakwe-agent").arg("watch-stats");
+        let stream = cakwe_vm::exec_stream_with(&controller, &request)?;
+        let started = Instant::now();
+        let sampler = Sampler::start(
+            stream,
+            &["/".to_owned()],
+            started,
+            VmAllocation {
+                vcpus: Some(2),
+                memory_bytes: Some(2048 * 1024 * 1024),
+            },
+            None,
+            "step".to_owned(),
+            started,
+        )
+        .ok_or("the sampler did not start")?;
+
+        let finish_started = Instant::now();
+        let _monitor = sampler.finish();
+        let elapsed = finish_started.elapsed();
+        assert!(
+            elapsed < SAMPLER_STOP_TIMEOUT + Duration::from_secs(2),
+            "the sampler finish must stay inside the overall deadline: {elapsed:?}"
+        );
+        let signal = signal_rx.recv_timeout(Duration::from_secs(2))?;
+        assert_eq!(
+            signal, 9,
+            "sampler finish must request SIGKILL from the stuck guest process"
+        );
+        join_server_with_timeout(server, Duration::from_secs(2))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sampler_drop_stays_within_the_deadline_when_the_relay_is_stuck()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("guest.sock");
+        let socket_text = socket
+            .to_str()
+            .ok_or("the socket path must be UTF-8")?
+            .to_owned();
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let server = spawn_stuck_watch_stats_guest(&socket, signal_tx)?;
+        let controller = cakwe_vm::Controller::open(&socket_text, 2000)?;
+        let request = cakwe_vm::ExecRequest::new("/usr/bin/cakwe-agent").arg("watch-stats");
+        let stream = cakwe_vm::exec_stream_with(&controller, &request)?;
+        let started = Instant::now();
+        let sampler = Sampler::start(
+            stream,
+            &["/".to_owned()],
+            started,
+            VmAllocation {
+                vcpus: Some(2),
+                memory_bytes: Some(2048 * 1024 * 1024),
+            },
+            None,
+            "step".to_owned(),
+            started,
+        )
+        .ok_or("the sampler did not start")?;
+
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let drop_thread = std::thread::spawn(move || {
+            let dropped_at = Instant::now();
+            drop(sampler);
+            let _ = drop_tx.send(dropped_at.elapsed());
+        });
+        let elapsed = drop_rx.recv_timeout(SAMPLER_STOP_TIMEOUT + Duration::from_secs(3))?;
+        assert!(
+            elapsed < SAMPLER_STOP_TIMEOUT + Duration::from_secs(2),
+            "the sampler drop must stay inside the overall deadline: {elapsed:?}"
+        );
+        drop_thread
+            .join()
+            .map_err(|_| std::io::Error::other("the sampler drop thread stopped"))?;
+        let signal = signal_rx.recv_timeout(Duration::from_secs(2))?;
+        assert_eq!(
+            signal, 9,
+            "sampler drop must request SIGKILL from the stuck guest process"
+        );
+        join_server_with_timeout(server, Duration::from_secs(2))?;
         Ok(())
     }
 

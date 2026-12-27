@@ -28,6 +28,12 @@ use socket2::{Domain, SockAddr, Socket, Type};
 /// How long to wait between connect retries while the guest starts.
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The guest signal number for `SIGKILL`.
+const GUEST_SIGKILL: i32 = 9;
+
+/// The smallest socket timeout that is positive on every supported host.
+const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
+
 /// An error from the guest control channel.
 ///
 /// Each variant has one stable [`code`](Self::code).
@@ -176,6 +182,7 @@ impl Controller {
                 ));
             }
         };
+        let abort_socket = stream.try_clone()?;
         Ok(Process {
             pid,
             session: Mutex::new(Some(Session {
@@ -184,6 +191,9 @@ impl Controller {
                 stdout,
                 stderr,
             })),
+            abort: ProcessAbort {
+                socket: Arc::new(abort_socket),
+            },
         })
     }
 
@@ -310,6 +320,30 @@ fn not_ready_yet(error: &std::io::Error) -> bool {
 pub struct Process {
     pid: i32,
     session: Mutex<Option<Session>>,
+    abort: ProcessAbort,
+}
+
+/// A cloneable handle that aborts one process control connection.
+#[derive(Clone)]
+pub struct ProcessAbort {
+    socket: Arc<Socket>,
+}
+
+impl std::fmt::Debug for ProcessAbort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessAbort")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProcessAbort {
+    /// Shut down both directions of the process control connection.
+    ///
+    /// An already closed connection is ignored.
+    pub fn abort(&self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 struct Session {
@@ -332,6 +366,14 @@ impl Process {
     /// Pid of the process inside the guest.
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// Return a handle that shuts down this process control connection.
+    ///
+    /// Shutting down the connection unblocks a relay wait that is still
+    /// reading from the guest control server.
+    pub fn abort_handle(&self) -> ProcessAbort {
+        self.abort.clone()
     }
 
     /// Relay stdio until the process exits and return its exit code as a
@@ -376,6 +418,83 @@ impl Process {
             .expect("the guest control session lock is poisoned");
         let session = locked.take().ok_or(ControlError::AlreadyWaited)?;
         session.run(signals)
+    }
+
+    /// Send `SIGKILL` and wait for the process status within `timeout`.
+    ///
+    /// The method consumes the process and uses the owned control connection
+    /// directly. It starts no relay threads. It discards output and stdin
+    /// credit responses until the guest reports the exit status. On timeout
+    /// or protocol failure it drops the connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::AlreadyWaited`] when the caller already waited.
+    /// Returns [`ControlError::Timeout`] when the deadline expires.
+    /// Returns [`ControlError::Disconnected`] when the connection ends before
+    /// the exit status.
+    /// Returns [`ControlError::Protocol`] when the guest sends an unexpected
+    /// response.
+    /// Returns [`ControlError::Rejected`] when the guest reports a failure.
+    /// Returns [`ControlError::Io`] when a socket or lock operation fails.
+    pub fn kill_and_wait_within(self, timeout: Duration) -> Result<ExitStatus, ControlError> {
+        let mut locked = self.session.lock().map_err(|_| {
+            ControlError::Io(std::io::Error::other(
+                "the guest control session lock is poisoned",
+            ))
+        })?;
+        let Some(mut session) = locked.take() else {
+            return Err(ControlError::AlreadyWaited);
+        };
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(ControlError::Timeout)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < MIN_SOCKET_TIMEOUT {
+            return Err(ControlError::Timeout);
+        }
+        session
+            .stream
+            .set_write_timeout(Some(remaining))
+            .map_err(ControlError::Io)?;
+        control::write(
+            &mut session.stream,
+            &Request::Signal {
+                signal: GUEST_SIGKILL,
+            },
+        )
+        .map_err(direct_wait_error)?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining < MIN_SOCKET_TIMEOUT {
+                return Err(ControlError::Timeout);
+            }
+            session
+                .stream
+                .set_read_timeout(Some(remaining))
+                .map_err(ControlError::Io)?;
+            match control::read::<Response>(&mut session.stream) {
+                Ok(Response::Exited(status)) => return Ok(status),
+                Ok(Response::Failed(failure)) => return Err(failure.into()),
+                Ok(Response::Stdout(_) | Response::Stderr(_) | Response::StdinCredit(_)) => {}
+                Ok(_) => {
+                    return Err(ControlError::Protocol(
+                        "unexpected message during kill wait".into(),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(direct_wait_error(error)),
+            }
+        }
+    }
+}
+
+/// Map one direct wait socket error to a control error.
+fn direct_wait_error(error: std::io::Error) -> ControlError {
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ControlError::Timeout,
+        std::io::ErrorKind::UnexpectedEof => ControlError::Disconnected,
+        _ => ControlError::Io(error),
     }
 }
 
