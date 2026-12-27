@@ -3,9 +3,11 @@
 //! The supervisor spawns `gvproxy` before the worker starts. The worker
 //! attaches a virtio-net device backed by the proxy socket. The guest
 //! then has a real network interface, and the monitor reads its
-//! counters from the guest. Dropping the guard kills the proxy.
-//! The proxy output goes to the null device. Nobody reads a pipe.
-//! A full log pipe would stall a long-lived proxy network thread.
+//! counters from the guest. Dropping the guard kills the proxy process
+//! group on Unix or the proxy process on Windows, then reaps it. Windows
+//! does not yet clean up descendant processes. The proxy output goes to
+//! the null device. Nobody reads a pipe. A full log pipe would stall a
+//! long-lived proxy network thread.
 
 use std::net::TcpListener;
 #[cfg(unix)]
@@ -17,6 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::MAX_SOCKET_PATH_BYTES;
+use crate::process_group::ChildProcess;
 
 /// A result with [`NetworkProxyError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, NetworkProxyError>;
@@ -168,6 +171,9 @@ impl NetworkProxy {
     /// Freeze the proxy process. The guest keeps its address. No frame
     /// crosses the proxy until [`Self::resume`] runs.
     ///
+    /// On Unix the call freezes the proxy process group. On Windows it
+    /// freezes the proxy process only.
+    ///
     /// Frames the guest sends while frozen stay in the host socket
     /// buffer. The buffer is bounded by the host socket limit.
     /// # Errors
@@ -196,6 +202,9 @@ impl NetworkProxy {
     /// Resume the proxy process after [`Self::freeze`].
     ///
     /// Frames queued during the freeze cross the proxy again.
+    ///
+    /// On Unix the call resumes the proxy process group. On Windows it
+    /// resumes the proxy process only.
     /// # Errors
     ///
     /// Returns [`crate::NetworkProxyError::Io`] when the resume call fails.
@@ -220,14 +229,14 @@ impl NetworkProxy {
     }
 }
 
-/// Send one signal to one proxy child process.
+/// Send one signal to one proxy child process group.
 ///
 /// # Errors
 ///
 /// Returns [`crate::NetworkProxyError::Io`] when the signal fails.
 #[cfg(unix)]
 fn signal_process(pid: u32, signal: nix::sys::signal::Signal, action: &str) -> Result<()> {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal).map_err(|error| {
+    crate::process_group::signal_group(pid, signal).map_err(|error| {
         NetworkProxyError::Io(std::io::Error::other(format!(
             "the network proxy {action} signal failed: {error}"
         )))
@@ -237,9 +246,9 @@ fn signal_process(pid: u32, signal: nix::sys::signal::Signal, action: &str) -> R
 impl Drop for NetworkProxy {
     fn drop(&mut self) {
         // The guard owns one proxy for one VM. Dropping it ends the proxy
-        // on every exit path, including a failed worker start.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // process group on Unix or the proxy process on Windows on every
+        // exit path, including a failed worker start.
+        let _ = crate::process_group::kill_and_reap(&mut self.child);
     }
 }
 
@@ -288,26 +297,41 @@ fn free_port() -> Result<u16> {
 
 /// Wait until the proxy socket exists or the proxy exits.
 ///
-/// On timeout the function kills the proxy child.
+/// On timeout the function kills the proxy child group and reaps the
+/// child. A child exit status reaps the child. Another wait error kills
+/// and reaps the child before the error returns.
 ///
 /// # Errors
 ///
 /// Returns [`crate::NetworkProxyError::NetworkProxyExited`] when the proxy exits first.
 /// Returns [`crate::NetworkProxyError::NetworkProxyStartupTimeout`] after [`READY_TIMEOUT`].
 /// Returns [`crate::NetworkProxyError::Io`] when the proxy status cannot be read.
-fn wait_ready(child: &mut Child, socket: &Path) -> Result<()> {
-    let deadline = Instant::now() + READY_TIMEOUT;
+fn wait_ready(child: &mut impl ChildProcess, socket: &Path) -> Result<()> {
+    wait_ready_with_timeout(child, socket, READY_TIMEOUT)
+}
+
+/// Wait up to `timeout` for the proxy socket or an exited proxy child.
+fn wait_ready_with_timeout(
+    child: &mut impl ChildProcess,
+    socket: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         if socket.exists() {
             return Ok(());
         }
-        if let Some(status) = child.try_wait()? {
-            return Err(NetworkProxyError::NetworkProxyExited(status));
+        match child.try_wait() {
+            Ok(Some(status)) => return Err(NetworkProxyError::NetworkProxyExited(status)),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = crate::process_group::kill_and_reap(child);
+                return Err(NetworkProxyError::Io(error));
+            }
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(NetworkProxyError::NetworkProxyStartupTimeout(READY_TIMEOUT));
+            let _ = crate::process_group::kill_and_reap(child);
+            return Err(NetworkProxyError::NetworkProxyStartupTimeout(timeout));
         }
         std::thread::sleep(READY_POLL);
     }
@@ -334,7 +358,84 @@ fn validate_socket_path(path: &Path) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::process::ExitStatus;
+
     use super::*;
+    use crate::process_group::ChildProcess;
+    #[cfg(unix)]
+    use crate::process_group::kill_and_reap;
+
+    struct FakeProxyChild {
+        try_wait: VecDeque<std::io::Result<Option<ExitStatus>>>,
+        wait: VecDeque<std::io::Result<ExitStatus>>,
+        kill_fails: bool,
+        kill_calls: usize,
+        wait_calls: usize,
+        try_wait_calls: usize,
+    }
+
+    impl FakeProxyChild {
+        fn new() -> Self {
+            Self {
+                try_wait: VecDeque::new(),
+                wait: VecDeque::new(),
+                kill_fails: false,
+                kill_calls: 0,
+                wait_calls: 0,
+                try_wait_calls: 0,
+            }
+        }
+    }
+
+    impl ChildProcess for FakeProxyChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            self.try_wait_calls += 1;
+            match self.try_wait.pop_front() {
+                Some(result) => result,
+                None => Ok(None),
+            }
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kill_calls += 1;
+            if self.kill_fails {
+                Err(std::io::Error::other("injected proxy kill failure"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            self.wait_calls += 1;
+            match self.wait.pop_front() {
+                Some(result) => result,
+                None => Err(std::io::Error::other(
+                    "the fake proxy child has no wait result",
+                )),
+            }
+        }
+    }
+
+    fn exited_status() -> std::result::Result<ExitStatus, Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .arg("/C")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(child.wait()?)
+    }
 
     #[test]
     fn a_free_port_is_not_zero() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -359,10 +460,129 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn wait_ready_timeout_kills_and_reaps_the_proxy_child()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("net.sock");
+        let mut child = FakeProxyChild::new();
+        child.wait.push_back(Ok(exited_status()?));
+        let timeout = Duration::from_millis(20);
+
+        let error = wait_ready_with_timeout(&mut child, &socket, timeout)
+            .err()
+            .ok_or("the silent proxy must time out")?;
+
+        assert!(matches!(
+            error,
+            NetworkProxyError::NetworkProxyStartupTimeout(value) if value == timeout
+        ));
+        assert_eq!(child.kill_calls, 1, "the timeout must kill the proxy child");
+        assert_eq!(child.wait_calls, 1, "the timeout must reap the proxy child");
+        Ok(())
+    }
+
+    #[test]
+    fn wait_ready_status_error_kills_and_reaps_the_proxy_child()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("net.sock");
+        let mut child = FakeProxyChild::new();
+        child
+            .try_wait
+            .push_back(Err(std::io::Error::other("injected try_wait failure")));
+        child.wait.push_back(Ok(exited_status()?));
+
+        let error = wait_ready_with_timeout(&mut child, &socket, Duration::from_secs(1))
+            .err()
+            .ok_or("the failed status read must fail startup")?;
+
+        assert!(matches!(error, NetworkProxyError::Io(_)));
+        assert!(
+            error.to_string().contains("injected try_wait failure"),
+            "the status error must stay visible: {error}"
+        );
+        assert_eq!(
+            child.kill_calls, 1,
+            "the status error must kill the proxy child"
+        );
+        assert_eq!(
+            child.wait_calls, 1,
+            "the status error must reap the proxy child"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wait_ready_exited_proxy_is_reaped_without_another_kill()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("net.sock");
+        let mut child = FakeProxyChild::new();
+        child.try_wait.push_back(Ok(Some(exited_status()?)));
+
+        let error = wait_ready_with_timeout(&mut child, &socket, Duration::from_secs(1))
+            .err()
+            .ok_or("the exited proxy must fail startup")?;
+
+        assert!(matches!(error, NetworkProxyError::NetworkProxyExited(_)));
+        assert_eq!(child.kill_calls, 0, "a reaped proxy must get no signal");
+        assert_eq!(child.wait_calls, 0, "a reaped proxy must get no wait");
+        Ok(())
+    }
+
+    #[test]
+    fn wait_ready_success_keeps_the_proxy_child_alive()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("net.sock");
+        std::fs::write(&socket, [])?;
+        let mut child = FakeProxyChild::new();
+
+        wait_ready_with_timeout(&mut child, &socket, Duration::from_millis(20))?;
+
+        assert_eq!(child.try_wait_calls, 0);
+        assert_eq!(child.kill_calls, 0, "a ready proxy must stay alive");
+        assert_eq!(child.wait_calls, 0, "a ready proxy stays unreaped");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_ready_success_keeps_a_real_proxy_child_running()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("net.sock");
+        std::fs::write(&socket, [])?;
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+
+        let result = wait_ready_with_timeout(&mut child, &socket, Duration::from_secs(1));
+
+        let still_running = child.try_wait()?.is_none();
+        let _ = kill_and_reap(&mut child);
+        result?;
+        assert!(still_running, "a ready proxy child must not be killed");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn resume_continues_a_frozen_child() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let child = Command::new("sleep").arg("30").spawn()?;
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn()?;
         let pid = child.id();
         let proxy = NetworkProxy {
             child,
