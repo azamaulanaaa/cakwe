@@ -69,7 +69,8 @@
 //! The VM runs in a supervised worker process. The current binary must dispatch
 //! [`worker_main`] when [`is_worker`] is true. The `cakwe` binary does this.
 //! [`Vm::stop`] signals the guest, waits for a bounded grace period, then kills
-//! the worker if necessary. Dropping a running [`Vm`] kills the worker.
+//! the worker process group on Unix or the worker process on Windows if
+//! necessary. Dropping a running [`Vm`] kills the worker the same way.
 //!
 //! The worker reports startup through a status file. [`VmBuilder::start`] waits
 //! for that report, so a worker that fails while building the VMM returns its
@@ -152,6 +153,7 @@ pub(crate) mod control;
 pub(crate) mod disk;
 pub(crate) mod exec;
 mod network_proxy;
+mod process_group;
 pub(crate) mod state;
 #[cfg(windows)]
 mod suspend;

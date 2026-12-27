@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::config::{ConfigError, VmBuilder, VmConfig};
 use crate::console::ConsoleOutput;
 use crate::control::Control;
+use crate::process_group::ChildProcess;
 
 /// A result with [`VmError`] as the error type.
 pub type Result<T> = std::result::Result<T, VmError>;
@@ -322,14 +323,18 @@ const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 /// The VM runs in a supervised worker process. The parent owns the worker's
 /// stdin, the guest controller, and the lifecycle state.
 ///
-/// Dropping a running [`Vm`] kills the worker. Drop then waits for the
-/// worker process to exit. Drop does not send `SIGTERM`. Drop does not use
-/// the shutdown timeout. Call [`Vm::stop`] first for a graceful shutdown.
-/// The graceful stop sends `SIGTERM`. It waits up to the shutdown timeout.
-/// It then kills the worker when the timeout expires.
+/// Dropping a running [`Vm`] kills the worker process group on Unix or the
+/// worker process on Windows. Drop then waits for the worker process to
+/// exit. Drop does not send `SIGTERM`. Drop does not use the shutdown
+/// timeout. Call [`Vm::stop`] first for a graceful shutdown. The graceful
+/// stop sends `SIGTERM`. It waits up to the shutdown timeout. It then kills
+/// the worker process group on Unix or the worker process on Windows when
+/// the timeout expires. Drop also retries cleanup when an earlier stop or
+/// wait failed before the worker was reaped.
 pub struct Vm {
     controller: crate::Controller,
     child: Child,
+    reaped: bool,
     command: ChildStdin,
     state: VmState,
     shutdown_timeout: Duration,
@@ -433,14 +438,17 @@ impl Vm {
         command_builder.creation_flags(0x0000_0200);
         let mut child = command_builder.spawn().map_err(WorkerError::WorkerSpawn)?;
 
+        let mut reaped = false;
         let Some(command) = child.stdin.take() else {
-            stop_worker(&mut child);
+            stop_worker(&mut child, &mut reaped);
             return Err(WorkerError::MissingWorkerStdin.into());
         };
 
         let deadline = Instant::now() + control_timeout;
-        if let Err(error) = await_ready(status_file.path(), control_timeout, &mut child) {
-            stop_worker(&mut child);
+        if let Err(error) =
+            await_ready(status_file.path(), control_timeout, &mut child, &mut reaped)
+        {
+            stop_worker(&mut child, &mut reaped);
             return Err(error.into());
         }
 
@@ -454,7 +462,7 @@ impl Vm {
         let controller = match crate::Controller::open(&socket, remaining_ms) {
             Ok(controller) => controller,
             Err(error) => {
-                stop_worker(&mut child);
+                stop_worker(&mut child, &mut reaped);
                 return Err(error.into());
             }
         };
@@ -462,6 +470,7 @@ impl Vm {
         Ok(Self {
             controller,
             child,
+            reaped,
             command,
             state: VmState::Running,
             shutdown_timeout,
@@ -489,10 +498,12 @@ impl Vm {
     /// One guest serves any number of controllers.
     /// # Errors
     ///
+    /// Returns [`crate::WorkerError::InvalidState`] when the VM has stopped.
     /// Returns [`crate::ConfigError::NonUtf8Path`] when the socket path is not valid UTF-8.
     /// Returns [`crate::ConfigError::InvalidTimeout`] when the timeout is too large.
     /// Returns [`crate::WorkerError::Control`] when the control channel cannot open.
     pub fn open_additional_controller(&self) -> Result<crate::Controller> {
+        self.check_live("running or paused")?;
         let path = path_str(&self.control_socket)?;
         let timeout_ms = u32::try_from(self.control_timeout.as_millis())
             .map_err(|_| ConfigError::InvalidTimeout(self.control_timeout))?;
@@ -516,12 +527,13 @@ impl Vm {
 
     /// Freeze the guest network proxy process, when one runs.
     ///
-    /// Guest networking stops while the proxy stays frozen. The guest
-    /// keeps its address. The call does nothing when the VM runs
-    /// without a network proxy.
+    /// On Unix the call freezes the proxy process group. On Windows it
+    /// freezes the proxy process only. Guest networking stops while the
+    /// proxy stays frozen. The guest keeps its address. The call does
+    /// nothing when the VM runs without a network proxy.
     /// # Errors
     ///
-    /// Returns [`crate::VmError::Io`] when the freeze call fails.
+    /// Returns [`crate::VmError::NetworkProxy`] when the freeze call fails.
     pub fn freeze_network_proxy(&self) -> Result<()> {
         match &self._network_proxy {
             Some(proxy) => {
@@ -535,10 +547,12 @@ impl Vm {
     /// Resume the guest network proxy process after
     /// [`Self::freeze_network_proxy`].
     ///
-    /// The call does nothing when the VM runs without a network proxy.
+    /// On Unix the call resumes the proxy process group. On Windows it
+    /// resumes the proxy process only. The call does nothing when the VM
+    /// runs without a network proxy.
     /// # Errors
     ///
-    /// Returns [`crate::VmError::Io`] when the resume call fails.
+    /// Returns [`crate::VmError::NetworkProxy`] when the resume call fails.
     pub fn resume_network_proxy(&self) -> Result<()> {
         match &self._network_proxy {
             Some(proxy) => {
@@ -779,6 +793,7 @@ impl Vm {
 
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
                 return check_status(status);
             }
             if Instant::now() >= deadline {
@@ -787,14 +802,15 @@ impl Vm {
             std::thread::sleep(SHUTDOWN_POLL);
         }
 
-        let _ = self.child.kill();
-        let status = self.child.wait()?;
+        let status =
+            crate::process_group::terminate_after_timeout(&mut self.child, &mut self.reaped)?;
         check_status(status)
     }
 
     /// Wait for the worker without killing it.
     fn wait_for_worker(&mut self) -> Result<()> {
         let status = self.child.wait()?;
+        self.reaped = true;
         check_status(status)
     }
 }
@@ -875,12 +891,13 @@ impl StopOps for VmStopOps<'_> {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        // Drop kills the worker and waits for the reap. It sends no
-        // `SIGTERM` and it uses no shutdown timeout. Call `Vm::stop` first
-        // for a graceful guest shutdown.
-        if self.state != VmState::Stopped {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        // Drop kills the worker process group on Unix or the worker process
+        // on Windows and waits for the reap. It sends no `SIGTERM` and it
+        // uses no shutdown timeout. Call `Vm::stop` first for a graceful
+        // guest shutdown. A failed stop or wait leaves `reaped` false so
+        // Drop retries cleanup.
+        if !self.reaped {
+            let _ = crate::process_group::kill_and_reap(&mut self.child);
         }
     }
 }
@@ -939,7 +956,8 @@ pub fn run<T>(
 fn await_ready(
     path: &Path,
     timeout: Duration,
-    child: &mut Child,
+    child: &mut impl ChildProcess,
+    reaped: &mut bool,
 ) -> std::result::Result<(), WorkerError> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -948,6 +966,7 @@ fn await_ready(
         }
 
         if let Some(status) = child.try_wait()? {
+            *reaped = true;
             return Err(WorkerError::WorkerExitedBeforeStart(status));
         }
 
@@ -997,9 +1016,14 @@ fn parse_ready(line: &str) -> std::result::Result<(), WorkerError> {
 }
 
 /// Kill and reap a worker that could not start.
-fn stop_worker(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+///
+/// The function does nothing when `reaped` is already true, so it never
+/// signals a reaped process id.
+fn stop_worker(child: &mut impl ChildProcess, reaped: &mut bool) {
+    if *reaped {
+        return;
+    }
+    *reaped = crate::process_group::kill_and_reap(child);
 }
 
 /// Check a worker exit status.
@@ -2310,11 +2334,13 @@ mod tests {
     {
         let file = status_file("ready\n")?;
         let mut child = sleeping_child()?;
+        let mut reaped = false;
 
-        let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
+        let result = await_ready(file.path(), Duration::from_secs(5), &mut child, &mut reaped);
         stop(&mut child);
 
         assert!(result.is_ok());
+        assert!(!reaped, "a ready worker stays unreaped");
         Ok(())
     }
 
@@ -2322,11 +2348,13 @@ mod tests {
     fn reports_a_worker_startup_failure() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let file = status_file("failed vm.krun: no /dev/kvm\n")?;
         let mut child = sleeping_child()?;
+        let mut reaped = false;
 
-        let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
+        let result = await_ready(file.path(), Duration::from_secs(5), &mut child, &mut reaped);
         stop(&mut child);
 
         assert!(matches!(result, Err(WorkerError::WorkerStartup { .. })));
+        assert!(!reaped, "a worker with a failure status stays unreaped");
         Ok(())
     }
 
@@ -2335,11 +2363,18 @@ mod tests {
     {
         let file = tempfile::NamedTempFile::new()?;
         let mut child = sleeping_child()?;
+        let mut reaped = false;
 
-        let result = await_ready(file.path(), Duration::from_millis(20), &mut child);
+        let result = await_ready(
+            file.path(),
+            Duration::from_millis(20),
+            &mut child,
+            &mut reaped,
+        );
         stop(&mut child);
 
         assert!(matches!(result, Err(WorkerError::StartupTimeout(_))));
+        assert!(!reaped, "a silent live worker stays unreaped");
         Ok(())
     }
 
@@ -2353,14 +2388,15 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        let mut reaped = false;
 
-        let result = await_ready(file.path(), Duration::from_secs(5), &mut child);
-        let _ = child.wait();
+        let result = await_ready(file.path(), Duration::from_secs(5), &mut child, &mut reaped);
 
         assert!(matches!(
             result,
             Err(WorkerError::WorkerExitedBeforeStart(_))
         ));
+        assert!(reaped, "the early exit reaps the worker");
         Ok(())
     }
 
@@ -3332,6 +3368,28 @@ mod error_tests {
         assert!(ensure_live(VmState::Paused, "running or paused").is_ok());
         assert!(ensure_live(VmState::Running, "running or paused").is_ok());
     }
+
+    #[test]
+    fn open_additional_controller_requires_a_live_vm() -> Result<(), Box<dyn std::error::Error>> {
+        for state in [VmState::Running, VmState::Paused] {
+            assert!(
+                ensure_live(state, "running or paused").is_ok(),
+                "the state {state:?} must accept a new controller"
+            );
+        }
+        let error = ensure_live(VmState::Stopped, "running or paused")
+            .err()
+            .ok_or("the stopped state must reject a new controller")?;
+        assert!(matches!(
+            error,
+            WorkerError::InvalidState {
+                expected: "running or paused",
+                actual: VmState::Stopped,
+            }
+        ));
+        assert_eq!(error.code(), "vm.invalid_state");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3444,6 +3502,251 @@ mod stop_tests {
             *ops.calls.borrow(),
             [StopCall::Resume, StopCall::Signal, StopCall::Shutdown]
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use std::collections::VecDeque;
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::time::Duration;
+
+    use super::{VmError, WorkerError, await_ready, check_status, stop_worker};
+    use crate::process_group::{ChildProcess, kill_and_reap, terminate_after_timeout};
+
+    enum FakeStep<T> {
+        Value(T),
+        Error(&'static str),
+    }
+
+    struct FakeChild {
+        try_wait: VecDeque<FakeStep<Option<ExitStatus>>>,
+        wait: VecDeque<FakeStep<ExitStatus>>,
+        kill_fails: bool,
+        kill_calls: usize,
+        wait_calls: usize,
+        try_wait_calls: usize,
+    }
+
+    impl FakeChild {
+        fn new() -> Self {
+            Self {
+                try_wait: VecDeque::new(),
+                wait: VecDeque::new(),
+                kill_fails: false,
+                kill_calls: 0,
+                wait_calls: 0,
+                try_wait_calls: 0,
+            }
+        }
+    }
+
+    impl ChildProcess for FakeChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            self.try_wait_calls += 1;
+            match self.try_wait.pop_front() {
+                Some(FakeStep::Value(value)) => Ok(value),
+                Some(FakeStep::Error(message)) => Err(std::io::Error::other(message)),
+                None => Ok(None),
+            }
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kill_calls += 1;
+            if self.kill_fails {
+                Err(std::io::Error::other("injected kill failure"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            self.wait_calls += 1;
+            match self.wait.pop_front() {
+                Some(FakeStep::Value(status)) => Ok(status),
+                Some(FakeStep::Error(message)) => Err(std::io::Error::other(message)),
+                None => Err(std::io::Error::other("unexpected wait call")),
+            }
+        }
+    }
+
+    fn failed_status() -> std::result::Result<ExitStatus, Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .arg("/C")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(child.wait()?)
+    }
+
+    #[test]
+    fn a_successful_kill_reaps_and_reports_a_failed_worker_status()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let status = failed_status()?;
+        let mut child = FakeChild::new();
+        child.wait.push_back(FakeStep::Value(status));
+        let mut reaped = false;
+
+        let status = terminate_after_timeout(&mut child, &mut reaped)?;
+
+        assert!(reaped, "the wait reaps the worker");
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.wait_calls, 1);
+        assert!(
+            matches!(
+                check_status(status),
+                Err(VmError::Worker(WorkerError::WorkerExit(_)))
+            ),
+            "the failed status still reports a worker exit"
+        );
+        assert!(reaped, "the reaped flag stays set after a failed status");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_kill_reaps_an_exited_worker_without_a_wait()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let status = failed_status()?;
+        let mut child = FakeChild::new();
+        child.kill_fails = true;
+        child.try_wait.push_back(FakeStep::Value(Some(status)));
+        let mut reaped = false;
+
+        let status = terminate_after_timeout(&mut child, &mut reaped)?;
+
+        assert!(reaped, "try_wait reaps the exited worker");
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(child.wait_calls, 0, "a failed kill must not block in wait");
+        assert!(
+            check_status(status).is_err(),
+            "the reaped failed status reports a worker exit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_kill_leaves_a_live_worker_unreaped()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut child = FakeChild::new();
+        child.kill_fails = true;
+        let mut reaped = false;
+
+        let error = terminate_after_timeout(&mut child, &mut reaped)
+            .err()
+            .ok_or("the failed kill must return the kill error")?;
+
+        assert!(error.to_string().contains("injected kill failure"));
+        assert!(!reaped, "a live worker remains unreaped for Drop");
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(child.wait_calls, 0, "a failed kill must not block in wait");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_wait_leaves_the_worker_unreaped()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut child = FakeChild::new();
+        child
+            .wait
+            .push_back(FakeStep::Error("injected wait failure"));
+        let mut reaped = false;
+
+        let error = terminate_after_timeout(&mut child, &mut reaped)
+            .err()
+            .ok_or("the failed wait must return an error")?;
+
+        assert!(error.to_string().contains("injected wait failure"));
+        assert!(!reaped, "a failed wait leaves the worker unreaped");
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.wait_calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_exited_worker_is_not_signaled_during_startup_cleanup()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let status_file = tempfile::NamedTempFile::new()?;
+        let status = failed_status()?;
+        let mut child = FakeChild::new();
+        child.try_wait.push_back(FakeStep::Value(Some(status)));
+        let mut reaped = false;
+
+        let error = await_ready(
+            status_file.path(),
+            Duration::from_secs(1),
+            &mut child,
+            &mut reaped,
+        )
+        .err()
+        .ok_or("the exited worker must fail startup")?;
+
+        assert!(matches!(error, WorkerError::WorkerExitedBeforeStart(_)));
+        assert!(reaped, "await_ready records the reaped worker");
+        stop_worker(&mut child, &mut reaped);
+        assert_eq!(
+            child.kill_calls, 0,
+            "startup cleanup must not signal a reaped worker"
+        );
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(
+            child.wait_calls, 0,
+            "startup cleanup must not wait a reaped worker"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_reaps_an_exited_worker_after_a_failed_kill()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let status = failed_status()?;
+        let mut child = FakeChild::new();
+        child.kill_fails = true;
+        child.try_wait.push_back(FakeStep::Value(Some(status)));
+
+        assert!(
+            kill_and_reap(&mut child),
+            "try_wait reaps the exited worker after a failed kill"
+        );
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(child.wait_calls, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_retries_until_the_worker_is_reaped()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let status = failed_status()?;
+        let mut child = FakeChild::new();
+        child.kill_fails = true;
+
+        assert!(
+            !kill_and_reap(&mut child),
+            "a live worker stays unreaped after a failed kill"
+        );
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(child.wait_calls, 0);
+
+        child.kill_fails = false;
+        child.wait.push_back(FakeStep::Value(status));
+        assert!(kill_and_reap(&mut child), "the retry reaps the worker");
+        assert_eq!(child.kill_calls, 2);
+        assert_eq!(child.wait_calls, 1);
         Ok(())
     }
 }
