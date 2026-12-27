@@ -46,6 +46,7 @@ const _: () = {
 /// Each of those methods returns an error for a short transfer.
 /// Each of those methods returns an error for an offset past the image end.
 /// `len` and `is_empty` cannot fail.
+/// `try_len` can return a storage error.
 pub trait BlockStorage {
     /// Read bytes at one absolute offset.
     ///
@@ -67,8 +68,25 @@ pub trait BlockStorage {
     /// quirk: an implementation with no representable length returns
     /// `u64::MAX`, and an implementation whose metadata lookup fails
     /// returns `0`. Callers must not treat a sentinel as a real length.
+    /// Prefer [`BlockStorage::try_len`] when the size is needed for
+    /// validation or an error must reach the caller.
     #[must_use]
     fn len(&self) -> u64;
+
+    /// Return the storage size in bytes or a storage error.
+    ///
+    /// The default calls [`BlockStorage::len`] so existing implementations
+    /// stay compatible. The built-in storage implementations report
+    /// metadata failures and unrepresentable lengths separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the storage metadata cannot be
+    /// read. Returns [`StorageError::SizeTooLarge`] when the length cannot
+    /// be represented.
+    fn try_len(&self) -> std::result::Result<u64, StorageError> {
+        Ok(self.len())
+    }
 
     /// Return true when the storage size is zero bytes.
     #[must_use]
@@ -133,6 +151,10 @@ impl BlockStorage for MemoryStorage {
         );
         u64::try_from(self.bytes.len()).unwrap_or(u64::MAX)
     }
+
+    fn try_len(&self) -> std::result::Result<u64, StorageError> {
+        u64::try_from(self.bytes.len()).map_err(|_| StorageError::SizeTooLarge(u64::MAX))
+    }
 }
 
 /// Block storage in one file.
@@ -196,6 +218,10 @@ impl BlockStorage for FileStorage {
         // See the trait-level `len` documentation.
         self.file.metadata().map_or(0, |metadata| metadata.len())
     }
+
+    fn try_len(&self) -> std::result::Result<u64, StorageError> {
+        Ok(self.file.metadata()?.len())
+    }
 }
 
 /// Return one short-transfer I/O error.
@@ -241,7 +267,43 @@ mod tests {
     fn memory_storage_reports_its_length() -> std::result::Result<(), StorageError> {
         let storage = MemoryStorage::try_new(128)?;
         assert_eq!(storage.len(), 128);
+        assert_eq!(storage.try_len()?, 128);
         assert!(!storage.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn default_try_len_uses_len_and_keeps_is_empty() -> std::result::Result<(), StorageError> {
+        struct LenOnlyStorage(u64);
+
+        impl BlockStorage for LenOnlyStorage {
+            fn read_at(
+                &mut self,
+                _offset: u64,
+                _buffer: &mut [u8],
+            ) -> std::result::Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn write_at(
+                &mut self,
+                _offset: u64,
+                _buffer: &[u8],
+            ) -> std::result::Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn len(&self) -> u64 {
+                self.0
+            }
+        }
+
+        let empty = LenOnlyStorage(0);
+        assert_eq!(empty.try_len()?, 0);
+        assert!(empty.is_empty());
+        let nonempty = LenOnlyStorage(42);
+        assert_eq!(nonempty.try_len()?, 42);
+        assert!(!nonempty.is_empty());
         Ok(())
     }
 
@@ -255,6 +317,7 @@ mod tests {
         storage.read_at(0, &mut buffer)?;
         assert_eq!(&buffer, b"ext4");
         assert_eq!(storage.len(), 16);
+        assert_eq!(storage.try_len()?, 16);
         Ok(())
     }
     #[test]

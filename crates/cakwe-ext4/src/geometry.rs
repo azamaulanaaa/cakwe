@@ -624,6 +624,7 @@ impl GeometryBuilder {
     ///
     /// The default is [`BlockSize::Size4096`].
     /// The last call wins.
+    #[must_use]
     pub fn block_size(mut self, block_size: BlockSize) -> Self {
         self.block_size = block_size;
         self
@@ -635,6 +636,7 @@ impl GeometryBuilder {
     /// The last call wins.
     /// The [`GeometryBuilder::build`] method rejects an inode size
     /// larger than the block size.
+    #[must_use]
     pub fn inode_size(mut self, inode_size: InodeSize) -> Self {
         self.inode_size = inode_size;
         self
@@ -645,6 +647,7 @@ impl GeometryBuilder {
     /// The default is 4.
     /// The last call wins.
     /// The [`GeometryBuilder::build`] method rejects values above 4.
+    #[must_use]
     pub fn log_groups_per_flex(mut self, log_groups_per_flex: u8) -> Self {
         self.log_groups_per_flex = log_groups_per_flex;
         self

@@ -191,11 +191,22 @@ struct DxState {
     block: Vec<u8>,
 }
 
+/// Last parsed extent runs for one inode.
+struct ExtentCache {
+    /// The inode number the runs belong to.
+    number: u32,
+    /// The inode bytes the runs were parsed from.
+    inode: Inode,
+    /// The validated extent runs in logical order.
+    runs: Vec<ExtentLeaf>,
+}
+
 /// Read one basic ext4 image.
 pub struct Reader<S: BlockStorage> {
     storage: S,
     geometry: Geometry,
     superblock: Superblock,
+    extent_cache: Option<ExtentCache>,
 }
 
 impl<S: BlockStorage> std::fmt::Debug for Reader<S> {
@@ -223,13 +234,15 @@ impl<S: BlockStorage> Reader<S> {
     /// a [`GeometryError`] variant when a superblock field is outside
     /// this subset, [`ReadError::BlockCountMismatch`] when the
     /// superblock block count differs from the storage block count,
-    /// or [`StorageError::Io`] when a storage operation fails.
+    /// or a [`StorageError`] variant when a storage operation or
+    /// length read fails.
     pub fn open(mut storage: S) -> Result<Self, OpenError<S>> {
         match Self::validate(&mut storage) {
             Ok((geometry, superblock)) => Ok(Self {
                 storage,
                 geometry,
                 superblock,
+                extent_cache: None,
             }),
             Err(inner) => Err(OpenError { storage, inner }),
         }
@@ -242,8 +255,9 @@ impl<S: BlockStorage> Reader<S> {
         let superblock = Superblock::from_bytes(&superblock_bytes)?;
         let geometry = Geometry::from_superblock(&superblock)?;
         let block_bytes = u64::from(geometry.block_size().bytes());
-        let storage_blocks = storage.len() / block_bytes;
-        if !storage.len().is_multiple_of(block_bytes)
+        let storage_len = storage.try_len()?;
+        let storage_blocks = storage_len / block_bytes;
+        if !storage_len.is_multiple_of(block_bytes)
             || u64::from(geometry.blocks()) != storage_blocks
         {
             return Err(ReadError::BlockCountMismatch {
@@ -323,7 +337,7 @@ impl<S: BlockStorage> Reader<S> {
         let mut entries = Vec::new();
         let mut block = vec![0_u8; self.geometry.block_size().bytes() as usize];
         for logical in 0..size / block_bytes {
-            let read = self.read_inode_at(&inode, logical * block_bytes, &mut block)?;
+            let read = self.read_inode_at(number, &inode, logical * block_bytes, &mut block)?;
             if read != block.len() {
                 return Err(ReadError::UnsupportedDirectory(number));
             }
@@ -399,7 +413,7 @@ impl<S: BlockStorage> Reader<S> {
             return Err(ReadError::UnsupportedDirectory(number));
         }
         let mut block = vec![0_u8; self.geometry.block_size().bytes() as usize];
-        self.read_dx_block(inode, 0, &mut block, number)?;
+        self.read_dx_block(number, inode, 0, &mut block)?;
         let default_version = self.superblock.def_hash_version();
         if default_version != 1 {
             return Err(ParseError::UnsupportedHashVersion {
@@ -500,13 +514,13 @@ impl<S: BlockStorage> Reader<S> {
                 // node, so the declared levels understate the tree
                 // and a linear scan would skip its fake entry and
                 // silently drop the whole subtree.
-                self.read_dx_block(inode, logical, &mut state.block, number)?;
+                self.read_dx_block(number, inode, logical, &mut state.block)?;
                 if Self::is_dx_node_block(&state.block) {
                     return Err(ReadError::UnsupportedDirectory(number));
                 }
                 continue;
             }
-            self.read_dx_block(inode, logical, &mut state.block, number)?;
+            self.read_dx_block(number, inode, logical, &mut state.block)?;
             let fake_inode = u32::from_le_bytes([
                 state.block[DX_FAKE_ENTRY_INODE_OFFSET],
                 state.block[DX_FAKE_ENTRY_INODE_OFFSET + 1],
@@ -566,13 +580,13 @@ impl<S: BlockStorage> Reader<S> {
     /// Read one full indexed directory block by logical number.
     fn read_dx_block(
         &mut self,
+        number: u32,
         inode: &Inode,
         logical: u64,
         block: &mut [u8],
-        number: u32,
     ) -> std::result::Result<(), ReadError> {
         let block_bytes = u64::from(self.geometry.block_size().bytes());
-        let read = self.read_inode_at(inode, logical * block_bytes, block)?;
+        let read = self.read_inode_at(number, inode, logical * block_bytes, block)?;
         if read != block.len() {
             return Err(ReadError::UnsupportedDirectory(number));
         }
@@ -607,7 +621,7 @@ impl<S: BlockStorage> Reader<S> {
         let block_bytes = u64::from(self.geometry.block_size().bytes());
         let mut block = vec![0_u8; self.geometry.block_size().bytes() as usize];
         for logical in 0..inode.size() / block_bytes {
-            let read = self.read_inode_at(&inode, logical * block_bytes, &mut block)?;
+            let read = self.read_inode_at(directory, &inode, logical * block_bytes, &mut block)?;
             if read != block.len() {
                 return Err(ReadError::UnsupportedDirectory(directory));
             }
@@ -650,7 +664,7 @@ impl<S: BlockStorage> Reader<S> {
         if !inode.is_regular_file() {
             return Err(ReadError::NotRegularFile(number));
         }
-        self.read_inode_at(&inode, offset, buffer)
+        self.read_inode_at(number, &inode, offset, buffer)
     }
 
     /// Read the target bytes of one symbolic link.
@@ -696,13 +710,14 @@ impl<S: BlockStorage> Reader<S> {
             .into());
         }
         let mut target = vec![0_u8; size];
-        self.read_inode_at(&inode, 0, &mut target)?;
+        self.read_inode_at(number, &inode, 0, &mut target)?;
         Ok(target)
     }
 
     /// Read bytes from one inode at one absolute file offset.
     fn read_inode_at(
         &mut self,
+        number: u32,
         inode: &Inode,
         offset: u64,
         buffer: &mut [u8],
@@ -722,7 +737,7 @@ impl<S: BlockStorage> Reader<S> {
             buffer[..wanted].copy_from_slice(&source[start..start + wanted]);
             return Ok(wanted);
         }
-        let runs = self.extent_runs(inode)?;
+        let runs = self.extent_runs_cached(number, inode)?;
         let block_bytes = u64::from(self.geometry.block_size().bytes());
         let mut done = 0_usize;
         while done < wanted {
@@ -730,10 +745,14 @@ impl<S: BlockStorage> Reader<S> {
             let logical = position / block_bytes;
             let within = usize::try_from(position % block_bytes).unwrap_or(0);
             let chunk = (block_bytes as usize - within).min(wanted - done);
-            let run = runs.iter().find(|leaf| {
-                let start = u64::from(leaf.logical_block());
-                start <= logical && logical < start + u64::from(leaf.blocks())
-            });
+            let index = runs.partition_point(|leaf| u64::from(leaf.logical_block()) <= logical);
+            let run = index
+                .checked_sub(1)
+                .and_then(|index| runs.get(index))
+                .filter(|leaf| {
+                    let start = u64::from(leaf.logical_block());
+                    logical < start + u64::from(leaf.blocks())
+                });
             match run {
                 Some(leaf) if !leaf.is_unwritten() => {
                     let physical = leaf.start() + (logical - u64::from(leaf.logical_block()));
@@ -845,6 +864,27 @@ impl<S: BlockStorage> Reader<S> {
         Ok(runs)
     }
 
+    /// Return the validated extent runs for one inode, caching the last inode.
+    fn extent_runs_cached(
+        &mut self,
+        number: u32,
+        inode: &Inode,
+    ) -> std::result::Result<Vec<ExtentLeaf>, ReadError> {
+        if let Some(cache) = &self.extent_cache
+            && cache.number == number
+            && cache.inode == *inode
+        {
+            return Ok(cache.runs.clone());
+        }
+        let runs = self.extent_runs(inode)?;
+        self.extent_cache = Some(ExtentCache {
+            number,
+            inode: inode.clone(),
+            runs: runs.clone(),
+        });
+        Ok(runs)
+    }
+
     /// Collect extent leaves from one header and its entry source.
     ///
     /// Each leaf is checked against the previous logical end.
@@ -936,6 +976,9 @@ impl<S: BlockStorage> Reader<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::{ReadError, Reader};
     use crate::extent::{ExtentHeader, ExtentIndex, ExtentLeaf};
     use crate::format_image;
@@ -943,10 +986,42 @@ mod tests {
     use crate::inode::Inode;
     use crate::parse::ParseError;
     use crate::spec::{BlockSize, INODE_FLAG_EXTENTS, INODE_FLAG_INLINE_DATA};
-    use crate::storage::{BlockStorage, MemoryStorage};
+    use crate::storage::{BlockStorage, MemoryStorage, StorageError};
     use crate::superblock::{Superblock, SuperblockField};
 
     type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    struct CountingStorage {
+        inner: MemoryStorage,
+        reads: Rc<Cell<usize>>,
+    }
+
+    impl BlockStorage for CountingStorage {
+        fn read_at(
+            &mut self,
+            offset: u64,
+            buffer: &mut [u8],
+        ) -> std::result::Result<(), StorageError> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.read_at(offset, buffer)
+        }
+
+        fn write_at(
+            &mut self,
+            offset: u64,
+            buffer: &[u8],
+        ) -> std::result::Result<(), StorageError> {
+            self.inner.write_at(offset, buffer)
+        }
+
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn try_len(&self) -> std::result::Result<u64, StorageError> {
+            self.inner.try_len()
+        }
+    }
 
     fn formatted_storage(total_bytes: u64) -> TestResult<(MemoryStorage, Geometry)> {
         let geometry = GeometryBuilder::new().build(total_bytes)?;
@@ -1336,6 +1411,69 @@ mod tests {
         let mut buffer = [0_u8; 4];
         assert_eq!(reader.read_file(12, 0, &mut buffer)?, 4);
         assert_eq!(&buffer, b"deep");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_extent_reads_hit_the_cache_and_keep_the_same_bytes() -> TestResult<()> {
+        let (mut storage, geometry) = formatted_storage(128 * 1024 * 1024)?;
+        let data_block = geometry.data_start_block(0)?;
+        let index_block = data_block + 3;
+        storage.write_at(u64::from(data_block + 2) * 4096, b"deep")?;
+
+        let mut child = vec![0_u8; 4096];
+        ExtentHeader::try_new(1, 340, 0, 0)?.write_to(&mut child)?;
+        ExtentLeaf::try_new(0, 1, u64::from(data_block + 2))?.write_to(&mut child[12..])?;
+        storage.write_at(u64::from(index_block) * 4096, &child)?;
+
+        let mut inode = regular_inode(&geometry, 4, 2)?;
+        ExtentHeader::try_new(1, 4, 1, 0)?.write_to(inode.block_mut())?;
+        ExtentIndex::try_new(0, u64::from(index_block))?.write_to(&mut inode.block_mut()[12..])?;
+        patch_inode(&mut storage, &geometry, 12, &inode)?;
+
+        let reads = Rc::new(Cell::new(0));
+        let counted = CountingStorage {
+            inner: storage,
+            reads: Rc::clone(&reads),
+        };
+        let mut reader = Reader::open(counted)?;
+        reads.set(0);
+        let mut first = [0_u8; 4];
+        assert_eq!(reader.read_file(12, 0, &mut first)?, 4);
+        assert_eq!(&first, b"deep");
+        assert_eq!(reads.get(), 3);
+        reads.set(0);
+        let mut second = [0_u8; 4];
+        assert_eq!(reader.read_file(12, 0, &mut second)?, 4);
+        assert_eq!(&second, b"deep");
+        assert_eq!(reads.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn the_extent_cache_invalidates_when_inode_bytes_change() -> TestResult<()> {
+        let (mut storage, geometry) = formatted_storage(128 * 1024 * 1024)?;
+        let data_block = geometry.data_start_block(0)?;
+        storage.write_at(u64::from(data_block + 2) * 4096, b"old!")?;
+        storage.write_at(u64::from(data_block + 5) * 4096, b"new!")?;
+
+        let mut old_inode = regular_inode(&geometry, 4, 1)?;
+        ExtentHeader::try_new(1, 4, 0, 0)?.write_to(old_inode.block_mut())?;
+        ExtentLeaf::try_new(0, 1, u64::from(data_block + 2))?
+            .write_to(&mut old_inode.block_mut()[12..])?;
+        patch_inode(&mut storage, &geometry, 12, &old_inode)?;
+
+        let mut reader = Reader::open(storage)?;
+        let mut buffer = [0_u8; 4];
+        assert_eq!(reader.read_file(12, 0, &mut buffer)?, 4);
+        assert_eq!(&buffer, b"old!");
+
+        let mut new_inode = old_inode;
+        ExtentLeaf::try_new(0, 1, u64::from(data_block + 5))?
+            .write_to(&mut new_inode.block_mut()[12..])?;
+        patch_inode(&mut reader.storage, &geometry, 12, &new_inode)?;
+        assert_eq!(reader.read_file(12, 0, &mut buffer)?, 4);
+        assert_eq!(&buffer, b"new!");
         Ok(())
     }
 

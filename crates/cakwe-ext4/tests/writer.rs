@@ -5,15 +5,111 @@
 //! module so that public behaviour is covered from outside.
 
 use std::io::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cakwe_ext4::BlockSize;
+use cakwe_ext4::BlockStorage;
 use cakwe_ext4::GeometryBuilder;
 use cakwe_ext4::InodeSize;
 use cakwe_ext4::MemoryStorage;
 use cakwe_ext4::Reader;
+use cakwe_ext4::StorageError;
 use cakwe_ext4::{Meta, SpecialKind, WriteError, Writer, Xattr};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const FAULT_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const FAULT_BLOCK_BYTES: usize = 1024;
+const FAULT_DISABLED: usize = usize::MAX;
+
+fn fault_geometry() -> Result<cakwe_ext4::Geometry> {
+    Ok(GeometryBuilder::new()
+        .block_size(BlockSize::Size1024)
+        .build(FAULT_IMAGE_BYTES)?)
+}
+
+#[derive(Clone)]
+struct FaultControl {
+    writes_before_failure: Arc<AtomicUsize>,
+}
+
+impl FaultControl {
+    fn new() -> Self {
+        Self {
+            writes_before_failure: Arc::new(AtomicUsize::new(FAULT_DISABLED)),
+        }
+    }
+
+    fn fail_after(&self, writes: usize) {
+        self.writes_before_failure.store(writes, Ordering::SeqCst);
+    }
+
+    fn recover(&self) {
+        self.writes_before_failure
+            .store(FAULT_DISABLED, Ordering::SeqCst);
+    }
+
+    fn before_write(&self) -> std::result::Result<(), StorageError> {
+        let mut remaining = self.writes_before_failure.load(Ordering::SeqCst);
+        loop {
+            if remaining == FAULT_DISABLED {
+                return Ok(());
+            }
+            if remaining == 0 {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "injected storage write failure",
+                )));
+            }
+            match self.writes_before_failure.compare_exchange(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(current) => remaining = current,
+            }
+        }
+    }
+}
+
+struct FaultStorage {
+    inner: MemoryStorage,
+    control: FaultControl,
+}
+
+impl FaultStorage {
+    fn new(size: u64) -> Result<(Self, FaultControl)> {
+        let control = FaultControl::new();
+        Ok((
+            Self {
+                inner: MemoryStorage::try_new(size)?,
+                control: control.clone(),
+            },
+            control,
+        ))
+    }
+}
+
+impl BlockStorage for FaultStorage {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> std::result::Result<(), StorageError> {
+        self.inner.read_at(offset, buffer)
+    }
+
+    fn write_at(&mut self, offset: u64, buffer: &[u8]) -> std::result::Result<(), StorageError> {
+        self.control.before_write()?;
+        self.inner.write_at(offset, buffer)
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn try_len(&self) -> std::result::Result<u64, StorageError> {
+        self.inner.try_len()
+    }
+}
 
 fn writer(total_bytes: u64) -> Result<Writer<MemoryStorage>> {
     let geometry = GeometryBuilder::new().build(total_bytes)?;
@@ -32,11 +128,51 @@ fn writer_with(total_bytes: u64, geometry: cakwe_ext4::Geometry) -> Result<Write
     )?)
 }
 
-fn read_all(reader: &mut Reader<MemoryStorage>, number: u32) -> Result<Vec<u8>> {
+fn fault_writer() -> Result<(Writer<FaultStorage>, FaultControl)> {
+    let geometry = fault_geometry()?;
+    let (storage, control) = FaultStorage::new(FAULT_IMAGE_BYTES)?;
+    Ok((Writer::create(storage, geometry, [8; 16])?, control))
+}
+
+fn read_all<S: BlockStorage>(reader: &mut Reader<S>, number: u32) -> Result<Vec<u8>> {
     let size = usize::try_from(reader.read_inode(number)?.size()).unwrap_or(0);
     let mut buffer = vec![0_u8; size];
     assert_eq!(reader.read_file(number, 0, &mut buffer)?, size);
     Ok(buffer)
+}
+
+fn clean_single_file_free_blocks(name: &[u8], data: &[u8]) -> Result<u64> {
+    let geometry = fault_geometry()?;
+    let mut writer = Writer::create(
+        MemoryStorage::try_new(FAULT_IMAGE_BYTES)?,
+        geometry,
+        [8; 16],
+    )?;
+    let number = {
+        let mut file = writer.create_file(name, Meta::new(0o644))?;
+        file.write_all(data)?;
+        file.finish()?
+    };
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    assert_eq!(read_all(&mut reader, number)?, data);
+    Ok(reader.superblock().free_blocks_count())
+}
+
+fn populate_rollback<S: BlockStorage>(writer: &mut Writer<S>) -> Result<(u32, u32)> {
+    writer.mkdir(b"/dir", Meta::new(0o755))?;
+    let large = {
+        let mut file = writer.create_file(b"/dir/large", Meta::new(0o644))?;
+        file.write_all(&pattern(2500))?;
+        file.finish()?
+    };
+    let small = {
+        let mut file = writer.create_file(b"/dir/small", Meta::new(0o644))?;
+        file.write_all(&pattern(100))?;
+        file.finish()?
+    };
+    Ok((large, small))
 }
 
 fn pattern(len: usize) -> Vec<u8> {
@@ -599,6 +735,16 @@ fn a_directory_with_an_interior_node_reads_back() -> Result<()> {
     assert!(big_inode.flags() & cakwe_ext4::INODE_FLAG_INDEX != 0);
     let entries = reader.read_dir(big)?;
     assert_eq!(entries.len(), 402);
+    let first: Vec<(u32, Vec<u8>)> = entries
+        .iter()
+        .map(|entry| (entry.inode(), entry.name().to_vec()))
+        .collect();
+    let again = reader.read_dir(big)?;
+    let second: Vec<(u32, Vec<u8>)> = again
+        .iter()
+        .map(|entry| (entry.inode(), entry.name().to_vec()))
+        .collect();
+    assert_eq!(first, second);
     let last_name = format!("f{:0>254}", 399);
     assert!(reader.lookup(big, last_name.as_bytes())?.is_some());
     Ok(())
@@ -630,5 +776,186 @@ fn system_data_xattr_is_rejected() -> Result<()> {
         WriteError::UnsupportedXattr("system.data".to_owned()).to_string(),
         "the extended attribute `system.data` is not supported"
     );
+    Ok(())
+}
+
+#[test]
+fn file_writer_write_reports_partial_accept_and_retries_without_duplicates() -> Result<()> {
+    let (mut writer, control) = fault_writer()?;
+    let data = pattern(FAULT_BLOCK_BYTES * 2);
+    let number = {
+        let mut file = writer.create_file(b"/faulty", Meta::new(0o644))?;
+        control.fail_after(0);
+        let accepted = file.write(&data)?;
+        assert_eq!(accepted, FAULT_BLOCK_BYTES);
+        assert!(file.write(&data[accepted..]).is_err());
+        assert!(matches!(
+            file.finish(),
+            Err(WriteError::Storage(StorageError::Io(_)))
+        ));
+        assert!(matches!(
+            file.finish(),
+            Err(WriteError::Storage(StorageError::Io(_)))
+        ));
+        control.recover();
+        assert_eq!(file.write(&data[accepted..])?, data.len() - accepted);
+        file.finish()?
+    };
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    assert_eq!(read_all(&mut reader, number)?, data);
+    let free_blocks = reader.superblock().free_blocks_count();
+    drop(reader);
+    assert_eq!(
+        free_blocks,
+        clean_single_file_free_blocks(b"/faulty", &data)?
+    );
+    Ok(())
+}
+
+#[test]
+fn file_writer_flush_retries_a_pending_full_block_without_duplicates() -> Result<()> {
+    let (mut writer, control) = fault_writer()?;
+    let data = pattern(FAULT_BLOCK_BYTES);
+    let number = {
+        let mut file = writer.create_file(b"/flush", Meta::new(0o644))?;
+        control.fail_after(0);
+        assert_eq!(file.write(&data)?, FAULT_BLOCK_BYTES);
+        assert!(file.flush().is_err());
+        control.recover();
+        file.flush()?;
+        file.flush()?;
+        file.finish()?
+    };
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    assert_eq!(read_all(&mut reader, number)?, data);
+    let free_blocks = reader.superblock().free_blocks_count();
+    drop(reader);
+    assert_eq!(
+        free_blocks,
+        clean_single_file_free_blocks(b"/flush", &data)?
+    );
+    Ok(())
+}
+
+#[test]
+fn file_writer_finish_reports_partial_block_failure_until_storage_recovers() -> Result<()> {
+    let (mut writer, control) = fault_writer()?;
+    let data = pattern(100);
+    let number = {
+        let mut file = writer.create_file(b"/partial", Meta::new(0o644))?;
+        file.write_all(&data)?;
+        control.fail_after(0);
+        assert!(matches!(
+            file.finish(),
+            Err(WriteError::Storage(StorageError::Io(_)))
+        ));
+        assert!(matches!(
+            file.finish(),
+            Err(WriteError::Storage(StorageError::Io(_)))
+        ));
+        control.recover();
+        file.finish()?
+    };
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    assert_eq!(read_all(&mut reader, number)?, data);
+    let free_blocks = reader.superblock().free_blocks_count();
+    drop(reader);
+    assert_eq!(
+        free_blocks,
+        clean_single_file_free_blocks(b"/partial", &data)?
+    );
+    Ok(())
+}
+
+#[test]
+fn file_writer_drop_flushes_a_pending_full_block_after_storage_recovers() -> Result<()> {
+    let (mut writer, control) = fault_writer()?;
+    let data = pattern(FAULT_BLOCK_BYTES);
+    {
+        let mut file = writer.create_file(b"/drop", Meta::new(0o644))?;
+        control.fail_after(0);
+        assert_eq!(file.write(&data)?, FAULT_BLOCK_BYTES);
+        control.recover();
+    }
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    let number = reader
+        .lookup(2, b"drop")?
+        .ok_or("file `/drop` is missing")?;
+    assert_eq!(read_all(&mut reader, number)?, data);
+    let free_blocks = reader.superblock().free_blocks_count();
+    drop(reader);
+    assert_eq!(free_blocks, clean_single_file_free_blocks(b"/drop", &data)?);
+    Ok(())
+}
+
+#[test]
+fn file_writer_drop_seals_a_full_block_file() -> Result<()> {
+    let (mut writer, _control) = fault_writer()?;
+    let data = pattern(FAULT_BLOCK_BYTES);
+    {
+        let mut file = writer.create_file(b"/sealed", Meta::new(0o644))?;
+        file.write_all(&data)?;
+    }
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    let number = reader
+        .lookup(2, b"sealed")?
+        .ok_or("file `/sealed` is missing")?;
+    assert_eq!(read_all(&mut reader, number)?, data);
+    Ok(())
+}
+
+#[test]
+fn writer_finish_failure_restores_state_and_retry_succeeds() -> Result<()> {
+    let geometry = fault_geometry()?;
+    let (storage, control) = FaultStorage::new(FAULT_IMAGE_BYTES)?;
+    let mut writer = Writer::create(storage, geometry, [8; 16])?;
+    let (large, small) = populate_rollback(&mut writer)?;
+    control.fail_after(5);
+    let Err(error) = writer.finish() else {
+        return Err("finish must fail under an injected storage failure".into());
+    };
+    assert!(matches!(error, WriteError::Storage(StorageError::Io(_))));
+    let root_names: Vec<Vec<u8>> = writer
+        .list(b"/")?
+        .into_iter()
+        .map(|entry| entry.name().to_vec())
+        .collect();
+    assert_eq!(root_names, vec![b"dir".to_vec(), b"lost+found".to_vec()]);
+    control.recover();
+    writer.finish()?;
+    let storage = writer.into_storage();
+    let mut reader = Reader::open(storage)?;
+    let directory = reader
+        .lookup(2, b"dir")?
+        .ok_or("directory `/dir` is missing")?;
+    let entries = reader.read_dir(directory)?;
+    let names: Vec<&[u8]> = entries.iter().map(|entry| entry.name()).collect();
+    assert!(names.contains(&b"large".as_slice()));
+    assert!(names.contains(&b"small".as_slice()));
+    assert_eq!(read_all(&mut reader, large)?, pattern(2500));
+    assert_eq!(read_all(&mut reader, small)?, pattern(100));
+    let free_blocks = reader.superblock().free_blocks_count();
+    drop(reader);
+
+    let mut clean = Writer::create(
+        MemoryStorage::try_new(FAULT_IMAGE_BYTES)?,
+        geometry,
+        [8; 16],
+    )?;
+    assert_eq!(populate_rollback(&mut clean)?, (large, small));
+    clean.finish()?;
+    let clean_storage = clean.into_storage();
+    let clean_reader = Reader::open(clean_storage)?;
+    assert_eq!(free_blocks, clean_reader.superblock().free_blocks_count());
     Ok(())
 }

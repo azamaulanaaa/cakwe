@@ -85,7 +85,8 @@ const TIME_NEW_INODE: u32 = 0;
 /// for the root and lost-and-found blocks.
 /// Returns [`GeometryError::UnsupportedGroupCount`] when a backup group
 /// number does not fit in 16 bits.
-/// Returns [`StorageError::Io`] when a storage operation fails.
+/// Returns a [`StorageError`] variant when a storage operation or
+/// length read fails.
 /// Returns a [`ParseError`] variant when a directory or extent encoding
 /// fails.
 pub fn format_image<S: BlockStorage>(
@@ -95,11 +96,9 @@ pub fn format_image<S: BlockStorage>(
 ) -> std::result::Result<(), FormatError> {
     let block_bytes = u64::from(geometry.block_size().bytes());
     let expected = u64::from(geometry.blocks()) * block_bytes;
-    if storage.len() != expected {
-        return Err(FormatError::InvalidLength {
-            expected,
-            actual: storage.len(),
-        });
+    let actual = storage.try_len()?;
+    if actual != expected {
+        return Err(FormatError::InvalidLength { expected, actual });
     }
 
     let used_zero = used_blocks(geometry, 0)?;

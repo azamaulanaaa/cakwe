@@ -1,11 +1,41 @@
 //! Integration tests for the public reader API invalid-input paths.
 
 use cakwe_ext4::{
-    BlockSize, BlockStorage, Geometry, GeometryBuilder, GeometryError, MemoryStorage, ParseError,
-    ReadError, Reader, SuperblockField,
+    BlockSize, BlockStorage, FormatError, Geometry, GeometryBuilder, GeometryError, MemoryStorage,
+    ParseError, ReadError, Reader, StorageError, SuperblockField,
 };
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+struct FailingLenStorage {
+    inner: MemoryStorage,
+}
+
+impl FailingLenStorage {
+    fn new(inner: MemoryStorage) -> Self {
+        Self { inner }
+    }
+}
+
+impl BlockStorage for FailingLenStorage {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> std::result::Result<(), StorageError> {
+        self.inner.read_at(offset, buffer)
+    }
+
+    fn write_at(&mut self, offset: u64, buffer: &[u8]) -> std::result::Result<(), StorageError> {
+        self.inner.write_at(offset, buffer)
+    }
+
+    fn len(&self) -> u64 {
+        0
+    }
+
+    fn try_len(&self) -> std::result::Result<u64, StorageError> {
+        Err(StorageError::Io(std::io::Error::other(
+            "metadata read failed",
+        )))
+    }
+}
 
 fn formatted(total_bytes: u64, block_size: BlockSize) -> TestResult<MemoryStorage> {
     let geometry = GeometryBuilder::new()
@@ -70,6 +100,33 @@ fn a_truncated_image_reports_a_block_count_mismatch() -> TestResult<()> {
         error.error(),
         ReadError::BlockCountMismatch { .. }
     ));
+    Ok(())
+}
+
+#[test]
+fn a_storage_length_error_reaches_format_and_reader() -> TestResult<()> {
+    let geometry = GeometryBuilder::new()
+        .block_size(BlockSize::Size1024)
+        .build(8 * 1024 * 1024)?;
+    let mut formatted = MemoryStorage::try_new(8 * 1024 * 1024)?;
+    cakwe_ext4::format_image(&mut formatted, &geometry, [6; 16])?;
+
+    let mut format_target = FailingLenStorage::new(formatted.clone());
+    let Err(error) = cakwe_ext4::format_image(&mut format_target, &geometry, [6; 16]) else {
+        return Err("format must fail when try_len fails".into());
+    };
+    assert!(matches!(error, FormatError::Storage(StorageError::Io(_))));
+
+    let Err(error) = Reader::open(FailingLenStorage::new(formatted)) else {
+        return Err("open must fail when try_len fails".into());
+    };
+    assert!(matches!(
+        error.error(),
+        ReadError::Storage(StorageError::Io(_))
+    ));
+    let recovered = error.into_storage();
+    assert_eq!(recovered.len(), 0);
+    assert!(recovered.is_empty());
     Ok(())
 }
 

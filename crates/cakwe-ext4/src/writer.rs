@@ -2513,9 +2513,10 @@ fn encode_xattr_set(
 
 /// Stream writes into one regular file node.
 ///
-/// Dropping without finish flushes a partial block on a best-effort basis.
+/// A failed block write stays buffered for the next write, `flush`, `finish`, or drop.
+/// Dropping without finish tries to flush the pending block and set the node size.
 /// Errors during drop are ignored.
-/// The `flush` method does not flush a partial block.
+/// The `flush` method flushes a pending full block and does not flush a partial block.
 /// Call `finish` to seal the file.
 pub struct FileWriter<'a, S: BlockStorage> {
     writer: &'a mut Writer<S>,
@@ -2543,7 +2544,7 @@ impl<S: BlockStorage> std::fmt::Debug for FileWriter<'_, S> {
 impl<S: BlockStorage> FileWriter<'_, S> {
     /// Finish the file.
     ///
-    /// The method flushes a partial block and sets the node size. On
+    /// The method flushes the pending block and sets the node size. On
     /// error the writer keeps its buffered state, so the caller can
     /// retry `finish`. After a successful finish, further writes are
     /// rejected. Dropping without finish remains best-effort.
@@ -2570,7 +2571,10 @@ impl<S: BlockStorage> FileWriter<'_, S> {
             return Ok(());
         }
         let block = self.writer.alloc_block()?;
-        self.writer.write_block(block, &self.buffer)?;
+        if let Err(error) = self.writer.write_block(block, &self.buffer) {
+            self.writer.allocator.free_run(block, 1);
+            return Err(error);
+        }
         self.add_run(block);
         self.logical_block += 1;
         self.buffer.fill(0);
@@ -2592,7 +2596,10 @@ impl<S: BlockStorage> FileWriter<'_, S> {
             *byte = 0;
         }
         let block = self.writer.alloc_block()?;
-        self.writer.write_block(block, &self.buffer)?;
+        if let Err(error) = self.writer.write_block(block, &self.buffer) {
+            self.writer.allocator.free_run(block, 1);
+            return Err(error);
+        }
         self.add_run(block);
         self.logical_block += 1;
         self.buffer.fill(0);
@@ -2661,33 +2668,46 @@ impl<S: BlockStorage> std::io::Write for FileWriter<'_, S> {
                 "file writer is already finished",
             ));
         }
-        let total = buf.len();
+        let mut accepted = 0_usize;
         while !buf.is_empty() {
+            if self.filled == self.buffer.len() {
+                self.flush_full().map_err(std::io::Error::other)?;
+                continue;
+            }
             let space = self.buffer.len() - self.filled;
             let take = space.min(buf.len());
             self.buffer[self.filled..self.filled + take].copy_from_slice(&buf[..take]);
             self.capture_head(&buf[..take]);
             self.filled += take;
             self.total_bytes = self.total_bytes.saturating_add(take as u64);
+            accepted += take;
             buf = &buf[take..];
-            if self.filled == self.buffer.len() {
-                self.flush_full().map_err(std::io::Error::other)?;
+            if self.filled == self.buffer.len() && self.flush_full().is_err() {
+                // The accepted bytes stay buffered for the next call to retry.
+                // Report them as accepted so the caller retries only the tail.
+                return Ok(accepted);
             }
         }
-        Ok(total)
+        Ok(accepted)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.filled == self.buffer.len() {
+            self.flush_full().map_err(std::io::Error::other)?;
+        }
         Ok(())
     }
 }
 
 impl<S: BlockStorage> Drop for FileWriter<'_, S> {
     fn drop(&mut self) {
-        if self.filled > 0 {
-            let _ = self.flush_partial();
-            self.set_node_size();
+        if self.finished {
+            return;
         }
+        if self.filled > 0 && self.flush_partial().is_err() {
+            return;
+        }
+        self.set_node_size();
     }
 }
 
