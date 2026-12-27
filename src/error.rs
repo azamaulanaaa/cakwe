@@ -11,13 +11,13 @@ pub(crate) enum Error {
     Io(#[from] std::io::Error),
     /// The cakwe configuration returned an error.
     #[error(transparent)]
-    Config(#[from] cakwe_config::Error),
+    Config(#[from] crate::config::Error),
     /// The disk stage returned an error.
     #[error(transparent)]
     Disk(#[from] cakwe_disk::DiskError),
     /// The format stage returned an error.
     #[error(transparent)]
-    Format(#[from] cakwe_config::FormatError),
+    Format(#[from] crate::config::FormatError),
     /// The disk export returned an error.
     #[error(transparent)]
     Export(#[from] cakwe_disk::ExportError),
@@ -273,11 +273,11 @@ mod tests {
     fn all_errors() -> Vec<Error> {
         vec![
             Error::Io(std::io::Error::other("test failure")),
-            Error::Config(cakwe_config::ConfigError::InvalidSize("large".to_owned()).into()),
+            Error::Config(crate::config::ConfigError::InvalidSize("large".to_owned()).into()),
             Error::Disk(cakwe_disk::DiskError::Io(std::io::Error::other(
                 "test failure",
             ))),
-            Error::Format(cakwe_config::FormatError::InvalidPrintWidth(0)),
+            Error::Format(crate::config::FormatError::InvalidPrintWidth(0)),
             Error::Core(cakwe_core::Error::Cancelled),
             Error::Payload(crate::payload::Error::HashMismatch {
                 cache: "cakwe-test",
@@ -494,22 +494,22 @@ mod tests {
     }
 
     #[test]
-    fn shared_validation_messages_match_the_other_crates() {
-        // The CLI, config, and core crates keep separate error types.
+    fn shared_validation_messages_match_the_other_layers() {
+        // The CLI, config, and core layers keep separate error types.
         // The shared texts stay identical. The core crate pins the same
         // literals in the `messages_state_the_fix` test in its error module.
         assert_eq!(
             Error::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
-            cakwe_config::ConfigError::InvalidEnvironmentVariableName("1FOO".to_owned())
+            crate::config::ConfigError::InvalidEnvironmentVariableName("1FOO".to_owned())
                 .to_string()
         );
         assert_eq!(
             Error::InvalidMountPath("relative".to_owned()).to_string(),
-            cakwe_config::ConfigError::InvalidMountPath("relative".to_owned()).to_string()
+            crate::config::ConfigError::InvalidMountPath("relative".to_owned()).to_string()
         );
         assert_eq!(
             Error::DuplicateMountPath("/data".to_owned()).to_string(),
-            cakwe_config::ConfigError::DuplicateMountPath("/data".to_owned()).to_string()
+            crate::config::ConfigError::DuplicateMountPath("/data".to_owned()).to_string()
         );
         assert_eq!(
             Error::UnknownSnapshotId("snapshot-9".to_owned()).to_string(),

@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cakwe_config::{CakweConfig, CakweConfigStep};
+use crate::config::{CakweConfig, CakweConfigStep};
 use cakwe_core::{
     CACHE_TEMP_SNAPSHOT_PREFIX, Job, Platform, SnapshotMount, Step, VolumeMount, VolumeName,
 };
@@ -39,6 +39,10 @@ use crate::error::{Error, Result};
 /// returned tempdir. The tempdir sits in `cache_dir`. The same
 /// resolved directory at two guest paths shares one spool file. The
 /// caller must keep the tempdir until the job run returns.
+#[expect(
+    irrefutable_let_patterns,
+    reason = "CakweConfig has one variant today; keep the unsupported-version check for future versions"
+)]
 pub(crate) fn job_from_config(
     config: CakweConfig,
     config_dir: &Path,
@@ -184,7 +188,7 @@ fn step_from_config(
 ///
 /// The configuration parse already checked the name, the path, and the size.
 /// A size sets the virtual size of a new volume.
-fn volume_from_config(volume: cakwe_config::VolumeMount) -> Result<VolumeMount> {
+fn volume_from_config(volume: crate::config::VolumeMount) -> Result<VolumeMount> {
     let name: VolumeName = volume.name.parse()?;
     let mut mount = VolumeMount::new(name, volume.path)
         .fresh(volume.fresh)
@@ -410,19 +414,19 @@ fn parse_env_file(text: &str, path: &Path) -> Result<Vec<(String, String)>> {
 
 /// Check one environment variable name.
 ///
-/// The name rule lives in `cakwe-config`. The name must start with an
+/// The name rule lives in the config module. The name must start with an
 /// ASCII letter or `_`. The rest of the name must contain ASCII letters,
 /// digits, or `_`.
 fn validate_env_name(name: &str) -> Result<()> {
-    cakwe_config::validate_env_name(name)
+    crate::config::validate_env_name(name)
         .map_err(|_| Error::InvalidEnvironmentVariableName(name.to_owned()))
 }
 
 /// Check a working directory path.
 ///
-/// The path rule lives in `cakwe-config`.
+/// The path rule lives in the config module.
 fn validate_cwd(cwd: &str) -> Result<()> {
-    cakwe_config::validate_cwd(cwd).map_err(|_| Error::InvalidWorkingDirectory(cwd.to_owned()))
+    crate::config::validate_cwd(cwd).map_err(|_| Error::InvalidWorkingDirectory(cwd.to_owned()))
 }
 
 /// Split a volume value into a volume name and a guest path.
@@ -558,9 +562,9 @@ fn spool_snapshots(
 
 /// Check a guest mount path from the command line.
 ///
-/// The mount path rule lives in `cakwe-config`.
+/// The mount path rule lives in the config module.
 fn validate_mount_path(path: &str) -> Result<()> {
-    cakwe_config::validate_mount_path(path).map_err(|_| Error::InvalidMountPath(path.to_owned()))
+    crate::config::validate_mount_path(path).map_err(|_| Error::InvalidMountPath(path.to_owned()))
 }
 
 /// Read a size text as a number of bytes.
@@ -568,7 +572,7 @@ fn validate_mount_path(path: &str) -> Result<()> {
 /// The text is a plain byte count or a number with a `Ki`, `KiB`, `Mi`,
 /// `MiB`, `Gi`, `GiB`, `Ti`, or `TiB` suffix. Suffix matching ignores case.
 pub(crate) fn parse_size(spec: &str) -> Result<u64> {
-    cakwe_config::parse_size(spec).map_err(|error| Error::Config(error.into()))
+    crate::config::parse_size(spec).map_err(|error| Error::Config(error.into()))
 }
 
 /// Read a volume size text as a number of bytes. Reject a size that is
@@ -585,7 +589,7 @@ pub(crate) fn parse_volume_size(spec: &str) -> Result<u64> {
 mod tests {
     use std::time::Duration;
 
-    use cakwe_config::CakweConfig;
+    use crate::config::CakweConfig;
     use clap::Parser;
 
     use super::{

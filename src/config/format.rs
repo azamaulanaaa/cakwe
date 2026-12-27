@@ -27,9 +27,23 @@ pub enum FormatError {
     #[error("the YAML text has more than one document. Keep one document only.")]
     MultipleDocuments,
     /// The indent width is outside the valid range.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed only by the test-covered FormatOptionsBuilder"
+        )
+    )]
     #[error("the indent width {0} is not valid. Use an indent width from 1 to 8.")]
     InvalidIndentWidth(usize),
     /// The print width is zero.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed only by the test-covered FormatOptionsBuilder"
+        )
+    )]
     #[error("the print width {0} is not valid. Use a print width greater than zero.")]
     InvalidPrintWidth(usize),
 }
@@ -52,6 +66,13 @@ impl FormatError {
 const DEFAULT_INDENT_WIDTH: usize = 2;
 
 /// The largest valid indent width, in spaces.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used only by the test-covered FormatOptionsBuilder validation"
+    )
+)]
 const MAX_INDENT_WIDTH: usize = 8;
 
 /// The line break style for formatted text.
@@ -61,6 +82,13 @@ pub enum LineBreak {
     /// Use LF line breaks.
     Lf,
     /// Use CRLF line breaks.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "part of the formatting API and constructed by the tests"
+        )
+    )]
     Crlf,
 }
 
@@ -78,6 +106,13 @@ pub struct FormatOptions {
 
 impl FormatOptions {
     /// Return the indent width, in spaces.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "getter is part of the formatting API and used by tests"
+        )
+    )]
     #[must_use]
     pub fn indent_width(&self) -> usize {
         self.indent_width
@@ -87,12 +122,26 @@ impl FormatOptions {
     ///
     /// The value [`usize::MAX`] sets no limit. The formatter then wraps
     /// no line.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "getter is part of the formatting API and used by tests"
+        )
+    )]
     #[must_use]
     pub fn print_width(&self) -> usize {
         self.print_width
     }
 
     /// Return the line break style.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "getter is part of the formatting API and used by tests"
+        )
+    )]
     #[must_use]
     pub fn line_break(&self) -> LineBreak {
         self.line_break
@@ -138,6 +187,13 @@ impl FormatOptionsBuilder {
     ///
     /// The default is 2 spaces.
     /// Valid values are 1 to 8. The last call wins.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "builder setter is part of the formatting API and used by tests"
+        )
+    )]
     pub fn indent_width(mut self, indent_width: usize) -> Self {
         self.indent_width = indent_width;
         self
@@ -148,6 +204,13 @@ impl FormatOptionsBuilder {
     /// The default is [`usize::MAX`].
     /// A valid value is greater than zero. The value [`usize::MAX`] sets
     /// no limit. The formatter then wraps no line. The last call wins.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "builder setter is part of the formatting API and used by tests"
+        )
+    )]
     pub fn print_width(mut self, print_width: usize) -> Self {
         self.print_width = print_width;
         self
@@ -157,6 +220,13 @@ impl FormatOptionsBuilder {
     ///
     /// The default is [`LineBreak::Lf`].
     /// The last call wins.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "builder setter is part of the formatting API and used by tests"
+        )
+    )]
     pub fn line_break(mut self, line_break: LineBreak) -> Self {
         self.line_break = line_break;
         self
@@ -170,6 +240,13 @@ impl FormatOptionsBuilder {
     /// Returns [`FormatError::InvalidIndentWidth`] when the indent width is not
     /// from 1 to 8.
     /// Returns [`FormatError::InvalidPrintWidth`] when the print width is zero.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "builder terminal method is part of the formatting API and used by tests"
+        )
+    )]
     pub fn build(self) -> Result<FormatOptions> {
         if self.indent_width == 0 || self.indent_width > MAX_INDENT_WIDTH {
             return Err(FormatError::InvalidIndentWidth(self.indent_width));
@@ -472,18 +549,18 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
     assert_send_sync::<FormatOptions>();
     assert_send_sync::<FormatOptionsBuilder>();
-    assert_send_sync::<super::LineBreak>();
+    assert_send_sync::<LineBreak>();
     assert_send_sync::<FormatError>();
 };
 #[cfg(test)]
 mod tests {
     use super::{FormatError, FormatOptions, FormatOptionsBuilder, LineBreak, format_yaml};
-    use crate::CakweConfig;
+    use crate::config::CakweConfig;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// The committed example text.
-    const EXAMPLE: &str = include_str!("../tests/data/cakwe.yaml");
+    const EXAMPLE: &str = include_str!("testdata/cakwe.yaml");
 
     /// A mangled text with valid YAML syntax.
     const MANGLED: &str = "# top comment\nversion:    \"1\"   \nimage:  alpine:3.22\ncwd:   /work\ntimeout: \"600s\"  \nenv:\n    CI:    \"true\"\n    ZIG_GLOBAL_CACHE_DIR:   \"/zig-cache\"\ndata:\n    -    dir: .\n         path: /work\nsteps:\n    -    name:    install-zig\n         cmd:   [\"apk\",   \"add\",  \"--no-cache\",  \"zig\"]\n    -    name: test\n         cmd: [\"zig\", \"build\", \"--cache-dir\", \"/tmp/zig-test-cache\", \"test\"]\n         volumes:\n            -    name: zig-cache\n                 path: /zig-cache\n";
@@ -723,18 +800,18 @@ mod error_tests {
     use std::collections::BTreeSet;
 
     use super::{FormatError, FormatOptions, format_yaml};
-    use crate::cakwe::CakweConfig;
+    use crate::config::CakweConfig;
 
     fn all_format_errors() -> Result<Vec<FormatError>, Box<dyn std::error::Error>> {
         let yaml = CakweConfig::from_yaml("version: [")
             .err()
             .ok_or("the yaml parse must fail")?;
         let source = match yaml {
-            crate::Error::Format(FormatError::Yaml(source)) => source,
-            crate::Error::Format(_) => {
+            crate::config::Error::Format(FormatError::Yaml(source)) => source,
+            crate::config::Error::Format(_) => {
                 return Err("the yaml error must be a format error".into());
             }
-            crate::Error::Config(_) => {
+            crate::config::Error::Config(_) => {
                 return Err("the yaml error must be a format error".into());
             }
         };

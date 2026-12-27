@@ -571,13 +571,13 @@ fn default_qemu_dir() -> Option<PathBuf> {
 
 /// Read a timeout value such as `300s`, `5m`, or `1h` as a duration.
 ///
-/// The parsing rule lives in `cakwe-config`, so the command line and the
+/// The parsing rule lives in the config module, so the command line and the
 /// configuration file read the same values. The function also rejects a
 /// zero duration. The value must contain one number and one suffix. The
 /// suffix `s` means seconds. The suffix `m` means minutes. The suffix `h`
 /// means hours.
 pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
-    let duration = cakwe_config::parse_timeout(text).map_err(|error| error.to_string())?;
+    let duration = crate::config::parse_timeout(text).map_err(|error| error.to_string())?;
     if duration.is_zero() {
         return Err(format!(
             "`{text}` is not a valid timeout. Use a timeout greater than zero."

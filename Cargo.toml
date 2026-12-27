@@ -39,7 +39,6 @@ members = ["crates/*"]
 
 [workspace.dependencies]
 cakwe-clang = { version = "0.2.0", path = "crates/cakwe-clang" }
-cakwe-config = { version = "0.2.0", path = "crates/cakwe-config" }
 cakwe-core = { version = "0.2.0", path = "crates/cakwe-core" }
 cakwe-disk = { version = "0.2.0", path = "crates/cakwe-disk" }
 cakwe-ext4 = { version = "0.2.0", path = "crates/cakwe-ext4" }
@@ -90,7 +89,6 @@ clap = { version = "4", default-features = false, features = [
     "env",
 ] }
 clap_complete = "4"
-cakwe-config.workspace = true
 cakwe-core.workspace = true
 cakwe-disk.workspace = true
 cakwe-progress.workspace = true
@@ -98,7 +96,10 @@ cakwe-platform.workspace = true
 cakwe-versions = { workspace = true, features = ["bundle-prebuild"] }
 cakwe-vm.workspace = true
 indicatif = "0.18"
+pretty_yaml = "0.6"
 prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_norway = "0.9"
 strip-ansi-escapes = "0.2"
 tempfile = "3"
 thiserror = "2"

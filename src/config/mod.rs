@@ -36,7 +36,7 @@
 //! fields form the step layer. A value in a higher layer replaces the
 //! value below it. A name in an `env_unset` list removes the value below
 //! it. Step variables apply to one step only. Step variables do not leak
-//! to the next step. This crate keeps each layer separate. `cakwe-core`
+//! to the next step. This module keeps each layer separate. `cakwe-core`
 //! combines the layers when a step runs.
 //!
 //! # Volumes
@@ -66,13 +66,50 @@ pub(crate) mod error;
 
 mod format;
 
+#[cfg(test)]
+mod tests;
+
 /// The cakwe configuration model.
 pub(crate) mod cakwe;
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "ConfigError is re-exported for the config tests"
+    )
+)]
 pub use cakwe::ConfigError;
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "Resources is re-exported for the config tests"
+    )
+)]
+pub use cakwe::Resources;
+#[expect(
+    unused_imports,
+    reason = "SnapshotMount stays part of the crate-internal config API"
+)]
+pub use cakwe::SnapshotMount;
 pub use cakwe::{
-    CakweConfig, CakweConfigStep, Resources, SnapshotMount, VolumeMount, parse_size, parse_timeout,
-    validate_cwd, validate_env_name, validate_mount_path,
+    CakweConfig, CakweConfigStep, VolumeMount, parse_size, parse_timeout, validate_cwd,
+    validate_env_name, validate_mount_path,
 };
-pub use error::{Error, Result};
-pub use format::FormatError;
-pub use format::{FormatOptions, FormatOptionsBuilder, LineBreak, format_yaml};
+pub use error::Error;
+#[expect(
+    unused_imports,
+    reason = "the config Result alias stays part of the crate-internal config API"
+)]
+pub use error::Result;
+#[expect(
+    unused_imports,
+    reason = "FormatOptionsBuilder stays part of the crate-internal formatting API"
+)]
+pub use format::FormatOptionsBuilder;
+#[expect(
+    unused_imports,
+    reason = "LineBreak stays part of the crate-internal formatting API"
+)]
+pub use format::LineBreak;
+pub use format::{FormatError, FormatOptions, format_yaml};

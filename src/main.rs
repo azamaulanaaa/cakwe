@@ -4,6 +4,7 @@
 mod agent_build;
 mod bundle;
 mod cli;
+mod config;
 mod convert;
 mod error;
 mod logging;
@@ -26,11 +27,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cakwe_config::{CakweConfig, FormatOptions, format_yaml};
 use cakwe_core::{
     Cakwe, CakweBuilder, CancelToken, ImageId, InterruptAction, InterruptSignal, InterruptStage,
     ObjectSweep, PullOptions, ResourceError, RunOptions, StoreSource, VolumeName,
 };
+use config::{CakweConfig, FormatOptions, format_yaml};
 
 use cli::{CacheCommand, Cli, Command, ConfigCommand, ImageCommand, RunArgs, VolumeCommand};
 use error::{Error, Result};

@@ -220,7 +220,6 @@ name = "cakwe"
 version = "0.2.0"
 dependencies = [
  "cakwe-agent",
- "cakwe-config",
  "cakwe-core",
  "cakwe-disk",
  "cakwe-libkrunfw",
@@ -234,8 +233,11 @@ dependencies = [
  "indicatif",
  "libz-sys",
  "lzma-rs",
+ "pretty_yaml",
  "prost",
  "protoc-bin-vendored",
+ "serde",
+ "serde_norway",
  "sha2 0.10.9",
  "strip-ansi-escapes",
  "tar",
@@ -273,17 +275,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "ureq",
-]
-
-[[package]]
-name = "cakwe-config"
-version = "0.2.0"
-dependencies = [
- "cakwe-platform",
- "pretty_yaml",
- "serde",
- "serde_norway",
- "thiserror",
 ]
 
 [[package]]

@@ -8,8 +8,8 @@
 //! messages are pinned by tests in their owning modules. A wrapper
 //! must not add a second sentence after the parser text.
 
-use crate::cakwe::ConfigError;
-use crate::format::FormatError;
+use super::cakwe::ConfigError;
+use super::format::FormatError;
 
 /// An error from the cakwe configuration.
 ///
@@ -44,9 +44,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
+    use super::super::cakwe::ConfigError;
+    use super::super::format::FormatError;
     use super::Error;
-    use crate::cakwe::ConfigError;
-    use crate::format::FormatError;
 
     #[test]
     fn error_is_send_and_sync() {

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use cakwe_config::{CakweConfig, ConfigError, Error, Resources};
+use super::{CakweConfig, ConfigError, Error, Resources};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -19,6 +19,10 @@ fn resources_yaml(fields: &str) -> String {
 }
 
 /// Parse one configuration and return its resource limits.
+#[expect(
+    unreachable_patterns,
+    reason = "CakweConfig has one variant today; keep the version guard for future variants"
+)]
 fn resources_from_fields(fields: &str) -> Result<Resources, Box<dyn std::error::Error>> {
     let yaml = resources_yaml(fields);
     match CakweConfig::from_yaml(&yaml)? {
@@ -28,6 +32,10 @@ fn resources_from_fields(fields: &str) -> Result<Resources, Box<dyn std::error::
 }
 
 #[test]
+#[expect(
+    irrefutable_let_patterns,
+    reason = "CakweConfig has one variant today; keep the version guard for future variants"
+)]
 fn deserialize_v1_config() -> Result<(), Error> {
     let yaml = r#"
 version: 1
@@ -77,6 +85,10 @@ steps:
 }
 
 #[test]
+#[expect(
+    irrefutable_let_patterns,
+    reason = "CakweConfig has one variant today; keep the version guard for future variants"
+)]
 fn deserialize_full_config_keeps_each_env_layer_separate() -> Result<(), Error> {
     let yaml = r#"
 version: "1"
@@ -388,6 +400,10 @@ fn reject_bad_timeout_text() {
 }
 
 #[test]
+#[expect(
+    irrefutable_let_patterns,
+    reason = "CakweConfig has one variant today; keep the version guard for future variants"
+)]
 fn accept_timeout_units() -> Result<(), Error> {
     for (text, seconds) in [("45s", 45), ("5m", 300), ("1h", 3600)] {
         let yaml = format!(
@@ -612,6 +628,10 @@ fn resources_reject_duplicate_fields() -> TestResult {
 }
 
 #[test]
+#[expect(
+    irrefutable_let_patterns,
+    reason = "CakweConfig has one variant today; keep the version guard for future variants"
+)]
 fn volumes_accept_short_size_suffix() -> TestResult {
     let yaml = r#"
 version: "1"
@@ -906,6 +926,10 @@ steps:
 }
 
 #[test]
+#[expect(
+    irrefutable_let_patterns,
+    reason = "CakweConfig has one variant today; keep the version guard for future variants"
+)]
 fn accepts_a_supported_workload_platform() -> Result<(), Box<dyn std::error::Error>> {
     let yaml = r#"
 version: "1"
@@ -921,6 +945,10 @@ steps: []
 }
 
 #[test]
+#[expect(
+    irrefutable_let_patterns,
+    reason = "CakweConfig has one variant today; keep the version guard for future variants"
+)]
 fn accepts_an_injectable_workload_platform() -> Result<(), Box<dyn std::error::Error>> {
     let yaml = r#"
 version: "1"

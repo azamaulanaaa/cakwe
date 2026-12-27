@@ -5,7 +5,7 @@ use serde::de::value::MapDeserializer;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::error::Result as ComposedResult;
+use super::error::Result as ComposedResult;
 
 /// A result with [`ConfigError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, ConfigError>;
@@ -197,19 +197,21 @@ const TIB: u64 = 1024 * GIB;
 /// The maximum length of a volume name, in bytes.
 ///
 /// The limit matches the name rules in `cakwe-core`. Change the limit in
-/// both crates at the same time, or core rejects a name that config accepts.
+/// the config module and `cakwe-core` at the same time, or core rejects a
+/// name that config accepts.
 const MAX_NAME_LEN: usize = 180;
 
 /// The maximum length of a mount path, in bytes.
 ///
 /// The limit matches the mount path rules in `cakwe-core`. Change the limit
-/// in both crates at the same time, or core rejects a path that config accepts.
+/// in the config module and `cakwe-core` at the same time, or core rejects a
+/// path that config accepts.
 const MAX_MOUNT_PATH_LEN: usize = 512;
 
 /// The alignment of a volume size, in bytes.
 ///
 /// The value matches the `GROUP_ALIGN` value in `cakwe-core`. Change the
-/// value in both crates at the same time.
+/// value in the config module and `cakwe-core` at the same time.
 const VOLUME_ALIGN: u64 = 128 * 1024 * 1024;
 
 /// The cakwe configuration.
@@ -481,12 +483,12 @@ impl CakweConfig {
     /// problem that the check finds.
     /// # Errors
     ///
-    /// Returns [`crate::FormatError::Yaml`] when the YAML text is not valid.
-    /// Returns another [`crate::Error`] variant when a value in the
+    /// Returns [`crate::config::FormatError::Yaml`] when the YAML text is not valid.
+    /// Returns another [`crate::config::Error`] variant when a value in the
     /// configuration is not valid.
     pub fn from_yaml(text: &str) -> ComposedResult<Self> {
         let ParsedConfig(result) =
-            serde_norway::from_str(text).map_err(crate::format::FormatError::from)?;
+            serde_norway::from_str(text).map_err(super::format::FormatError::from)?;
         let config = result?;
         config.validate()?;
         Ok(config)
@@ -1171,8 +1173,9 @@ fn validate_step_command(step: &CakweConfigStep) -> Result<()> {
 /// must be an ASCII letter, an ASCII digit, `/`, `.`, `-`, `_`, or `:`.
 /// The check reserves the `.cakwe-lower` and `.cakwe-upper` suffixes.
 ///
-/// The CLI reuses the function. The CLI maps the error to the CLI error type.
-/// The message text stays in lockstep through the pin test in the CLI crate.
+/// The CLI module reuses the function. The CLI module maps the error to the
+/// CLI error type. The message text stays in lockstep through the pin test in
+/// the CLI error module.
 pub fn validate_mount_path(path: &str) -> Result<()> {
     let trimmed = path.trim_end_matches('/');
     let valid = path.starts_with('/')

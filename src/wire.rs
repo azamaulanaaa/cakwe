@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cakwe_config::CakweConfig;
+use crate::config::CakweConfig;
 use cakwe_core::{
     BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome,
     OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount, StartedStep,
@@ -38,6 +38,10 @@ pub(crate) fn job_exit_code(outcome: &Outcome) -> i32 {
 ///
 /// Return an empty list for a configuration version that this binary
 /// does not know. The job conversion reports that version as an error.
+#[expect(
+    unreachable_patterns,
+    reason = "CakweConfig has one variant today; keep the fallback for future versions"
+)]
 pub(crate) fn config_step_names(config: &CakweConfig) -> Vec<String> {
     match config {
         CakweConfig::V1 { steps, .. } => steps.iter().map(|step| step.name.clone()).collect(),
@@ -1097,8 +1101,8 @@ mod tests {
         step_report_from_proto, step_report_to_proto, step_started_from_proto,
         step_started_to_proto,
     };
+    use crate::config::CakweConfig;
     use crate::error::Result;
-    use cakwe_config::CakweConfig;
     use cakwe_core::{
         Job, OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount,
         StartedStep, Step, VolumeMount, VolumeName,
