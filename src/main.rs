@@ -12,6 +12,7 @@ mod output;
 mod payload;
 mod payload_paths;
 mod progress;
+mod proto;
 mod remote;
 mod server;
 #[cfg(test)]

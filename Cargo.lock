@@ -226,7 +226,6 @@ dependencies = [
  "cakwe-libkrunfw",
  "cakwe-platform",
  "cakwe-progress",
- "cakwe-proto",
  "cakwe-versions",
  "cakwe-vm",
  "clap",
@@ -235,6 +234,8 @@ dependencies = [
  "indicatif",
  "libz-sys",
  "lzma-rs",
+ "prost",
+ "protoc-bin-vendored",
  "sha2 0.10.9",
  "strip-ansi-escapes",
  "tar",
@@ -243,6 +244,8 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
  "ureq",
@@ -381,17 +384,6 @@ dependencies = [
 [[package]]
 name = "cakwe-progress"
 version = "0.2.0"
-
-[[package]]
-name = "cakwe-proto"
-version = "0.2.0"
-dependencies = [
- "prost",
- "protoc-bin-vendored",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
 
 [[package]]
 name = "cakwe-protocol"

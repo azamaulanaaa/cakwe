@@ -84,6 +84,10 @@
 //! `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for cross builds. A global `RUSTFLAGS`
 //! value also applies to this host build dependency.
 //!
+//! The build generates the gRPC types for `proto/cakwe.proto` with
+//! `tonic-prost-build`. The build uses the vendored `protoc` binary unless
+//! `PROTOC` names another compiler.
+//!
 //! The `BuildError` type is private to this build script.
 //! The `main` function prints each error once and then exits.
 //! No caller reads a stable error code from this type.
@@ -325,6 +329,7 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-changed=versions.toml");
 
     emit_source_version(&manifest);
+    generate_proto(&out_dir)?;
 
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
@@ -452,6 +457,30 @@ fn try_main() -> Result<(), BuildError> {
     }
 
     write_payload_data(&out_dir, &payloads, &version_infos)
+}
+
+/// Generate the Rust gRPC types for `proto/cakwe.proto`.
+///
+/// # Errors
+///
+/// Returns [`BuildError::MissingProtoc`] when the vendored `protoc` binary
+/// has no build for this host.
+/// Returns [`BuildError::ProtobufCodegen`] when the protobuf compiler fails.
+fn generate_proto(out_dir: &Path) -> Result<(), BuildError> {
+    println!("cargo:rerun-if-env-changed=PROTOC");
+    println!("cargo:rerun-if-changed=proto/cakwe.proto");
+    let mut config = tonic_prost_build::Config::new();
+    // A build must not require a system `protoc` install. Use the vendored
+    // binary unless the builder sets `PROTOC` to another compiler.
+    if env::var_os("PROTOC").is_none() {
+        let protoc = protoc_bin_vendored::protoc_bin_path().map_err(BuildError::MissingProtoc)?;
+        config.protoc_executable(protoc);
+    }
+    tonic_prost_build::configure()
+        .out_dir(out_dir)
+        .compile_with_config(config, &["proto/cakwe.proto"], &["proto"])
+        .map_err(BuildError::ProtobufCodegen)?;
+    Ok(())
 }
 
 /// Build the bundled guest kernel payload and its version record.
@@ -2254,6 +2283,10 @@ enum BuildError {
     CopyToOutputDirectory(std::io::Error),
     /// The generated data file cannot be written.
     WriteGenerated(std::io::Error),
+    /// The vendored protobuf compiler has no binary for this host.
+    MissingProtoc(protoc_bin_vendored::Error),
+    /// The protobuf code generator failed.
+    ProtobufCodegen(std::io::Error),
     /// The shared pin file has no value for one required key.
     MissingVersionValue(String),
     /// One line in the shared pin file is outside the subset.
@@ -2478,6 +2511,16 @@ impl fmt::Display for BuildError {
                      Check the `OUT_DIR` path and permissions."
                 )
             }
+            Self::MissingProtoc(error) => write!(
+                formatter,
+                "the vendored protoc has no binary for this host: {error}. \
+                 Install protoc and set PROTOC."
+            ),
+            Self::ProtobufCodegen(source) => write!(
+                formatter,
+                "the build cannot generate the gRPC types from `proto/cakwe.proto`: {source}. \
+                 Check the schema and the protoc install."
+            ),
             Self::MissingVersionValue(name) => {
                 cakwe_versions::write_missing_value_message(formatter, name)
             }
@@ -2517,7 +2560,9 @@ impl std::error::Error for BuildError {
         match self {
             Self::ReadArtifact { source, .. }
             | Self::CopyToOutputDirectory(source)
-            | Self::WriteGenerated(source) => Some(source),
+            | Self::WriteGenerated(source)
+            | Self::ProtobufCodegen(source) => Some(source),
+            Self::MissingProtoc(error) => Some(error),
             #[cfg(feature = "bundle-agent")]
             Self::WriteWrapper { source, .. }
             | Self::RunAgentBuild { source }

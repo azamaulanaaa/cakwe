@@ -8,27 +8,22 @@
 
 /// The generated message types, client, and server for `cakwe.v1`.
 #[allow(missing_docs)]
-pub mod pb {
+pub(crate) mod pb {
     tonic::include_proto!("cakwe.v1");
 }
-
-/// Re-exported tonic and prost types for callers of the generated code.
-pub use prost::Message;
-pub use tonic::transport::Channel;
-pub use tonic::{Code, Request, Response, Status, Streaming};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
     assert_send_sync::<pb::Job>();
     assert_send_sync::<pb::RunJobEvent>();
-    assert_send_sync::<pb::cakwe_client::CakweClient<Channel>>();
+    assert_send_sync::<pb::cakwe_client::CakweClient<tonic::transport::Channel>>();
 };
 
 #[cfg(test)]
 mod tests {
     use prost::Message as _;
 
-    use crate::pb;
+    use super::pb;
 
     /// Build one step finished value with one step report.
     fn finished_with_report() -> pb::StepFinished {

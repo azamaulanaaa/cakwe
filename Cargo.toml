@@ -47,7 +47,6 @@ cakwe-image = { version = "0.2.0", path = "crates/cakwe-image" }
 cakwe-libkrunfw = { version = "0.2.0", path = "crates/cakwe-libkrunfw" }
 cakwe-platform = { version = "0.2.0", path = "crates/cakwe-platform" }
 cakwe-progress = { version = "0.2.0", path = "crates/cakwe-progress" }
-cakwe-proto = { version = "0.2.0", path = "crates/cakwe-proto" }
 cakwe-protocol = { version = "0.2.0", path = "crates/cakwe-protocol" }
 cakwe-store = { version = "0.2.0", path = "crates/cakwe-store" }
 cakwe-versions = { version = "0.2.0", path = "crates/cakwe-versions" }
@@ -74,8 +73,10 @@ cakwe-versions.workspace = true
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 libz-sys = { version = "1", features = ["stock-zlib"] }
 lzma-rs = "0.3"
+protoc-bin-vendored = "3"
 sha2 = "0.10"
 tar = "0.4"
+tonic-prost-build = "0.14"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 zstd = "0.14"
 
@@ -94,10 +95,10 @@ cakwe-core.workspace = true
 cakwe-disk.workspace = true
 cakwe-progress.workspace = true
 cakwe-platform.workspace = true
-cakwe-proto.workspace = true
 cakwe-versions = { workspace = true, features = ["bundle-prebuild"] }
 cakwe-vm.workspace = true
 indicatif = "0.18"
+prost = "0.14"
 strip-ansi-escapes = "0.2"
 tempfile = "3"
 thiserror = "2"
@@ -106,4 +107,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio = { version = "1", features = ["fs", "io-std", "rt-multi-thread", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "server"] }
+tonic-prost = "0.14"
 zstd = "0.14"

@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::proto::pb;
+use crate::proto::pb::cakwe_server::{Cakwe as CakweService, CakweServer};
 use cakwe_core::{
     AdmissionPolicy, CACHE_TEMP_EXPORT_PREFIX, CACHE_TEMP_SNAPSHOT_PREFIX, Cakwe as CoreCakwe,
     CakweBuilder, CancelToken, INTERRUPT_CONFIRM_WINDOW, ImageId, InterruptAction, InterruptSignal,
@@ -29,8 +31,6 @@ use cakwe_core::{
     is_cache_temp_name,
 };
 use cakwe_progress::ProgressThrottle;
-use cakwe_proto::pb;
-use cakwe_proto::pb::cakwe_server::{Cakwe as CakweService, CakweServer};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -2265,7 +2265,7 @@ mod tests {
 
     use cakwe_core::CancelToken;
 
-    use cakwe_proto::pb;
+    use crate::proto::pb;
     use tokio_stream::StreamExt as _;
 
     use super::{

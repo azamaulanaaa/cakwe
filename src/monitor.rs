@@ -184,8 +184,8 @@ fn signed_gib(delta: i64) -> String {
 mod tests {
     use std::time::Duration;
 
+    use crate::proto::pb;
     use cakwe_core::{JobReport, StepReport, VmMonitorSample};
-    use cakwe_proto::pb;
 
     use super::{format_job_report, format_sample, format_step_report, human_rate, sample_header};
     use crate::wire::{job_report_from_proto, monitor_sample_from_proto, step_report_from_proto};

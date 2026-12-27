@@ -8,9 +8,9 @@
 use std::io::Write;
 use std::time::Duration;
 
+use crate::proto::pb;
+use crate::proto::pb::cakwe_client::CakweClient;
 use cakwe_progress::{ProgressEvent, ProgressThrottle};
-use cakwe_proto::pb;
-use cakwe_proto::pb::cakwe_client::CakweClient;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
@@ -1035,7 +1035,7 @@ async fn remove_all_base_disks(client: &mut Client) -> Result<i32> {
 mod tests {
     use std::sync::Arc;
 
-    use cakwe_proto::pb;
+    use crate::proto::pb;
     use tracing_subscriber::prelude::*;
 
     use super::{

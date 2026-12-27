@@ -76,16 +76,16 @@ fn snapshot_id_for(spools: &[(String, PathBuf)], spool: &PathBuf) -> String {
 /// The list can be short. A missing name converts to an empty string.
 /// Each snapshot mount carries the wire id of its spool file. Two
 /// mounts with one spool file carry the same id.
-pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb::Job {
+pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> crate::proto::pb::Job {
     let spools = unique_spools(job);
-    cakwe_proto::pb::Job {
+    crate::proto::pb::Job {
         image: job.image.clone(),
         platform: job.platform.as_ref().map(ToString::to_string),
         steps: job
             .steps
             .iter()
             .enumerate()
-            .map(|(index, step)| cakwe_proto::pb::NamedStep {
+            .map(|(index, step)| crate::proto::pb::NamedStep {
                 name: step_names.get(index).cloned().unwrap_or_default(),
                 step: Some(step_to_proto(step)),
             })
@@ -95,7 +95,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
         snapshots: job
             .snapshots
             .iter()
-            .map(|mount| cakwe_proto::pb::SnapshotMount {
+            .map(|mount| crate::proto::pb::SnapshotMount {
                 snapshot_id: snapshot_id_for(&spools, &mount.spool),
                 path: mount.path.clone(),
             })
@@ -111,7 +111,7 @@ pub(crate) fn job_to_proto(job: &Job, step_names: &[String]) -> cakwe_proto::pb:
 /// The `spools` map carries the local spool file path for each
 /// snapshot id. An id in the job without a spool path is an error.
 pub(crate) fn job_from_proto(
-    job: cakwe_proto::pb::Job,
+    job: crate::proto::pb::Job,
     spools: &BTreeMap<String, PathBuf>,
 ) -> Result<(Job, Vec<String>)> {
     let mut core = Job::new(job.image);
@@ -155,8 +155,8 @@ pub(crate) fn job_from_proto(
 }
 
 /// Convert one core step to a wire step.
-fn step_to_proto(step: &Step) -> cakwe_proto::pb::Step {
-    cakwe_proto::pb::Step {
+fn step_to_proto(step: &Step) -> crate::proto::pb::Step {
+    crate::proto::pb::Step {
         program: step.program.clone(),
         args: step.args.clone(),
         env: env_to_proto(&step.env),
@@ -169,7 +169,7 @@ fn step_to_proto(step: &Step) -> cakwe_proto::pb::Step {
 }
 
 /// Convert one wire step to a core step.
-fn step_from_proto(step: cakwe_proto::pb::Step) -> Result<Step> {
+fn step_from_proto(step: crate::proto::pb::Step) -> Result<Step> {
     if step.program.is_empty() {
         return Err(Error::MissingRunCommand);
     }
@@ -199,8 +199,8 @@ fn step_from_proto(step: cakwe_proto::pb::Step) -> Result<Step> {
 }
 
 /// Convert one core volume mount to a wire volume mount.
-fn volume_mount_to_proto(mount: &VolumeMount) -> cakwe_proto::pb::VolumeMount {
-    cakwe_proto::pb::VolumeMount {
+fn volume_mount_to_proto(mount: &VolumeMount) -> crate::proto::pb::VolumeMount {
+    crate::proto::pb::VolumeMount {
         name: mount.volume.as_str().to_owned(),
         path: mount.path.clone(),
         size: mount.size,
@@ -210,7 +210,7 @@ fn volume_mount_to_proto(mount: &VolumeMount) -> cakwe_proto::pb::VolumeMount {
 }
 
 /// Convert one wire volume mount to a core volume mount.
-fn volume_mount_from_proto(mount: cakwe_proto::pb::VolumeMount) -> Result<VolumeMount> {
+fn volume_mount_from_proto(mount: crate::proto::pb::VolumeMount) -> Result<VolumeMount> {
     let name: VolumeName = mount.name.parse()?;
     let size = mount.size;
     let mut mount = VolumeMount::new(name, mount.path)
@@ -223,8 +223,8 @@ fn volume_mount_from_proto(mount: cakwe_proto::pb::VolumeMount) -> Result<Volume
 }
 
 /// Convert core resources to the wire form.
-fn resources_to_proto(resources: &Resources) -> cakwe_proto::pb::Resources {
-    cakwe_proto::pb::Resources {
+fn resources_to_proto(resources: &Resources) -> crate::proto::pb::Resources {
+    crate::proto::pb::Resources {
         vcpus: u32::from(resources.vcpus),
         memory_mib: resources.memory_mib,
         disk_mib: resources.disk_mib,
@@ -236,7 +236,7 @@ fn resources_to_proto(resources: &Resources) -> cakwe_proto::pb::Resources {
 /// Zero vCPUs pass through. The server resolves zero to its host
 /// budget. A vCPU count above 255 is an error. A zero `memory_mib`
 /// value is an error.
-fn resources_from_proto(resources: cakwe_proto::pb::Resources) -> Result<Resources> {
+fn resources_from_proto(resources: crate::proto::pb::Resources) -> Result<Resources> {
     let vcpus = u8::try_from(resources.vcpus)
         .ok()
         .ok_or_else(|| Error::InvalidResource {
@@ -256,9 +256,9 @@ fn resources_from_proto(resources: cakwe_proto::pb::Resources) -> Result<Resourc
 }
 
 /// Convert env pairs to wire entries. The order stays as in the list.
-fn env_to_proto(env: &[(String, String)]) -> Vec<cakwe_proto::pb::EnvEntry> {
+fn env_to_proto(env: &[(String, String)]) -> Vec<crate::proto::pb::EnvEntry> {
     env.iter()
-        .map(|(name, value)| cakwe_proto::pb::EnvEntry {
+        .map(|(name, value)| crate::proto::pb::EnvEntry {
             name: name.clone(),
             value: value.clone(),
         })
@@ -272,21 +272,21 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// Convert one core started step to a wire started step.
-pub(crate) fn step_started_to_proto(step: &StartedStep) -> cakwe_proto::pb::StepStarted {
-    cakwe_proto::pb::StepStarted {
+pub(crate) fn step_started_to_proto(step: &StartedStep) -> crate::proto::pb::StepStarted {
+    crate::proto::pb::StepStarted {
         index: step.index,
         name: step.name.clone(),
     }
 }
 
 /// Convert one wire started step to a core started step.
-pub(crate) fn step_started_from_proto(step: cakwe_proto::pb::StepStarted) -> StartedStep {
+pub(crate) fn step_started_from_proto(step: crate::proto::pb::StepStarted) -> StartedStep {
     StartedStep::new(step.index, step.name)
 }
 
 /// Convert one step result to a wire step result.
-pub(crate) fn step_result_to_proto(result: &StepResult) -> cakwe_proto::pb::StepResult {
-    cakwe_proto::pb::StepResult {
+pub(crate) fn step_result_to_proto(result: &StepResult) -> crate::proto::pb::StepResult {
+    crate::proto::pb::StepResult {
         program: result.program.clone(),
         code: result.code,
         timed_out: result.timed_out,
@@ -305,8 +305,8 @@ pub(crate) fn step_result_to_proto(result: &StepResult) -> cakwe_proto::pb::Step
 pub(crate) fn step_output_chunk_into_proto(
     chunk: StepOutputChunk,
     name: &str,
-) -> cakwe_proto::pb::StepOutputChunk {
-    cakwe_proto::pb::StepOutputChunk {
+) -> crate::proto::pb::StepOutputChunk {
+    crate::proto::pb::StepOutputChunk {
         index: chunk.index,
         name: name.to_owned(),
         stream: output_stream_to_proto(chunk.stream) as i32,
@@ -318,7 +318,7 @@ pub(crate) fn step_output_chunk_into_proto(
 ///
 /// An unknown stream converts to standard output.
 pub(crate) fn step_output_chunk_from_proto(
-    chunk: cakwe_proto::pb::StepOutputChunk,
+    chunk: crate::proto::pb::StepOutputChunk,
 ) -> (StepOutputChunk, String) {
     (
         StepOutputChunk::new(
@@ -331,11 +331,11 @@ pub(crate) fn step_output_chunk_from_proto(
 }
 
 /// Convert a core output stream to a wire output stream.
-fn output_stream_to_proto(stream: OutputStream) -> cakwe_proto::pb::StepOutputStream {
+fn output_stream_to_proto(stream: OutputStream) -> crate::proto::pb::StepOutputStream {
     match stream {
-        OutputStream::Stdout => cakwe_proto::pb::StepOutputStream::Stdout,
-        OutputStream::Stderr => cakwe_proto::pb::StepOutputStream::Stderr,
-        _ => cakwe_proto::pb::StepOutputStream::Unspecified,
+        OutputStream::Stdout => crate::proto::pb::StepOutputStream::Stdout,
+        OutputStream::Stderr => crate::proto::pb::StepOutputStream::Stderr,
+        _ => crate::proto::pb::StepOutputStream::Unspecified,
     }
 }
 
@@ -343,7 +343,7 @@ fn output_stream_to_proto(stream: OutputStream) -> cakwe_proto::pb::StepOutputSt
 ///
 /// An unknown stream converts to standard output.
 fn output_stream_from_proto(stream: i32) -> OutputStream {
-    if stream == cakwe_proto::pb::StepOutputStream::Stderr as i32 {
+    if stream == crate::proto::pb::StepOutputStream::Stderr as i32 {
         OutputStream::Stderr
     } else {
         OutputStream::Stdout
@@ -378,8 +378,8 @@ pub(crate) struct QueuedWireNotice {
 }
 
 /// Convert one queued notice to the wire form.
-pub(crate) fn job_queued_to_proto(notice: &QueuedNotice) -> cakwe_proto::pb::JobQueued {
-    cakwe_proto::pb::JobQueued {
+pub(crate) fn job_queued_to_proto(notice: &QueuedNotice) -> crate::proto::pb::JobQueued {
+    crate::proto::pb::JobQueued {
         reason: queued_reason_text(&notice.reason),
         waited_millis: Some(millis(notice.waited)),
         position: Some(notice.position),
@@ -390,7 +390,7 @@ pub(crate) fn job_queued_to_proto(notice: &QueuedNotice) -> cakwe_proto::pb::Job
 ///
 /// Absent fields stay absent. An old server sends no waited time.
 /// An old server sends no position.
-pub(crate) fn job_queued_from_proto(queued: cakwe_proto::pb::JobQueued) -> QueuedWireNotice {
+pub(crate) fn job_queued_from_proto(queued: crate::proto::pb::JobQueued) -> QueuedWireNotice {
     QueuedWireNotice {
         reason: queued.reason,
         waited: queued.waited_millis.map(duration_from_millis),
@@ -404,8 +404,8 @@ fn duration_from_millis(millis: u64) -> Duration {
 }
 
 /// Convert one core step report to a wire step report.
-pub(crate) fn step_report_to_proto(report: &StepReport) -> cakwe_proto::pb::StepReport {
-    cakwe_proto::pb::StepReport {
+pub(crate) fn step_report_to_proto(report: &StepReport) -> crate::proto::pb::StepReport {
+    crate::proto::pb::StepReport {
         step_name: report.step_name.clone(),
         time_taken_millis: millis(report.time_taken),
         cpu_seconds_millis: millis(report.cpu_seconds),
@@ -421,7 +421,7 @@ pub(crate) fn step_report_to_proto(report: &StepReport) -> cakwe_proto::pb::Step
 }
 
 /// Convert one wire step report to a core step report.
-pub(crate) fn step_report_from_proto(report: cakwe_proto::pb::StepReport) -> StepReport {
+pub(crate) fn step_report_from_proto(report: crate::proto::pb::StepReport) -> StepReport {
     let mut core = StepReport::default();
     core.step_name = report.step_name;
     core.time_taken = duration_from_millis(report.time_taken_millis);
@@ -442,8 +442,8 @@ pub(crate) fn step_report_from_proto(report: cakwe_proto::pb::StepReport) -> Ste
 }
 
 /// Convert one core job report to a wire job report.
-pub(crate) fn job_report_to_proto(report: &JobReport) -> cakwe_proto::pb::JobReport {
-    cakwe_proto::pb::JobReport {
+pub(crate) fn job_report_to_proto(report: &JobReport) -> crate::proto::pb::JobReport {
+    crate::proto::pb::JobReport {
         time_taken_millis: millis(report.time_taken),
         steps: report.steps.iter().map(step_report_to_proto).collect(),
         cpu_seconds_millis: millis(report.cpu_seconds_total),
@@ -465,7 +465,7 @@ pub(crate) fn job_report_to_proto(report: &JobReport) -> cakwe_proto::pb::JobRep
 }
 
 /// Convert one wire job report to a core job report.
-pub(crate) fn job_report_from_proto(report: cakwe_proto::pb::JobReport) -> JobReport {
+pub(crate) fn job_report_from_proto(report: crate::proto::pb::JobReport) -> JobReport {
     let mut core = JobReport::default();
     core.time_taken = duration_from_millis(report.time_taken_millis);
     core.steps = report
@@ -506,8 +506,8 @@ pub(crate) fn job_report_from_proto(report: cakwe_proto::pb::JobReport) -> JobRe
 pub(crate) fn monitor_sample_to_proto(
     sample: &VmMonitorSample,
     job_id: Option<u64>,
-) -> cakwe_proto::pb::MonitorSample {
-    cakwe_proto::pb::MonitorSample {
+) -> crate::proto::pb::MonitorSample {
+    crate::proto::pb::MonitorSample {
         job_id,
         step_name: sample.step_name.clone(),
         elapsed_in_step_millis: millis(sample.elapsed_in_step),
@@ -533,7 +533,9 @@ pub(crate) fn monitor_sample_to_proto(
 /// Convert one wire monitor sample to a core monitor sample.
 ///
 /// The receipt time is the client receipt time.
-pub(crate) fn monitor_sample_from_proto(sample: cakwe_proto::pb::MonitorSample) -> VmMonitorSample {
+pub(crate) fn monitor_sample_from_proto(
+    sample: crate::proto::pb::MonitorSample,
+) -> VmMonitorSample {
     let mut core = VmMonitorSample::default();
     core.step_name = sample.step_name;
     core.elapsed_in_step = duration_from_millis(sample.elapsed_in_step_millis);
@@ -564,10 +566,10 @@ pub(crate) fn monitor_sample_from_proto(sample: cakwe_proto::pb::MonitorSample) 
 /// Convert one progress event to a wire progress event.
 ///
 /// Fields that the event kind does not use stay at the zero value.
-pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::ProgressEvent {
-    use cakwe_proto::pb::ProgressKind;
+pub(crate) fn progress_to_proto(event: &ProgressEvent) -> crate::proto::pb::ProgressEvent {
+    use crate::proto::pb::ProgressKind;
 
-    let mut wire = cakwe_proto::pb::ProgressEvent {
+    let mut wire = crate::proto::pb::ProgressEvent {
         kind: ProgressKind::Unspecified as i32,
         ..Default::default()
     };
@@ -822,8 +824,8 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> cakwe_proto::pb::Progr
 ///
 /// The function returns `None` for an unspecified or unknown kind.
 /// A client can ignore a future kind from a newer server.
-pub(crate) fn progress_from_proto(wire: cakwe_proto::pb::ProgressEvent) -> Option<ProgressEvent> {
-    use cakwe_proto::pb::ProgressKind;
+pub(crate) fn progress_from_proto(wire: crate::proto::pb::ProgressEvent) -> Option<ProgressEvent> {
+    use crate::proto::pb::ProgressKind;
 
     let index = wire.index as usize;
     let total = wire.total as usize;
@@ -976,8 +978,8 @@ fn count32(value: usize) -> u32 {
 }
 
 /// Convert one core host disk usage to a wire host disk usage.
-fn host_disk_to_proto(disk: &HostDiskUsage) -> cakwe_proto::pb::HostDiskUsage {
-    cakwe_proto::pb::HostDiskUsage {
+fn host_disk_to_proto(disk: &HostDiskUsage) -> crate::proto::pb::HostDiskUsage {
+    crate::proto::pb::HostDiskUsage {
         role: disk.role.clone(),
         name: disk.name.clone(),
         file_name: disk.file_name.clone(),
@@ -987,7 +989,7 @@ fn host_disk_to_proto(disk: &HostDiskUsage) -> cakwe_proto::pb::HostDiskUsage {
 }
 
 /// Convert one wire host disk usage to a core host disk usage.
-fn host_disk_from_proto(disk: cakwe_proto::pb::HostDiskUsage) -> HostDiskUsage {
+fn host_disk_from_proto(disk: crate::proto::pb::HostDiskUsage) -> HostDiskUsage {
     let mut core = HostDiskUsage::default();
     core.role = disk.role;
     core.name = disk.name;
@@ -998,8 +1000,8 @@ fn host_disk_from_proto(disk: cakwe_proto::pb::HostDiskUsage) -> HostDiskUsage {
 }
 
 /// Convert one core mount usage to a wire mount usage.
-fn mount_usage_to_proto(mount: &MountUsage) -> cakwe_proto::pb::MountUsage {
-    cakwe_proto::pb::MountUsage {
+fn mount_usage_to_proto(mount: &MountUsage) -> crate::proto::pb::MountUsage {
+    crate::proto::pb::MountUsage {
         path: mount.path.clone(),
         total_bytes: mount.total_bytes,
         free_bytes: mount.free_bytes,
@@ -1011,7 +1013,7 @@ fn mount_usage_to_proto(mount: &MountUsage) -> cakwe_proto::pb::MountUsage {
 }
 
 /// Convert one wire mount usage to a core mount usage.
-fn mount_usage_from_proto(mount: cakwe_proto::pb::MountUsage) -> MountUsage {
+fn mount_usage_from_proto(mount: crate::proto::pb::MountUsage) -> MountUsage {
     let mut core = MountUsage::default();
     core.path = mount.path;
     core.total_bytes = mount.total_bytes;
@@ -1024,8 +1026,8 @@ fn mount_usage_from_proto(mount: cakwe_proto::pb::MountUsage) -> MountUsage {
 }
 
 /// Convert one core mount step report to a wire mount step report.
-fn mount_step_to_proto(mount: &MountStepReport) -> cakwe_proto::pb::MountStepReport {
-    cakwe_proto::pb::MountStepReport {
+fn mount_step_to_proto(mount: &MountStepReport) -> crate::proto::pb::MountStepReport {
+    crate::proto::pb::MountStepReport {
         path: mount.path.clone(),
         used_bytes: mount.used_bytes,
         peak_used_bytes: mount.peak_used_bytes,
@@ -1036,7 +1038,7 @@ fn mount_step_to_proto(mount: &MountStepReport) -> cakwe_proto::pb::MountStepRep
 }
 
 /// Convert one wire mount step report to a core mount step report.
-fn mount_step_from_proto(mount: cakwe_proto::pb::MountStepReport) -> MountStepReport {
+fn mount_step_from_proto(mount: crate::proto::pb::MountStepReport) -> MountStepReport {
     let mut core = MountStepReport::default();
     core.path = mount.path;
     core.used_bytes = mount.used_bytes;
@@ -1048,8 +1050,8 @@ fn mount_step_from_proto(mount: cakwe_proto::pb::MountStepReport) -> MountStepRe
 }
 
 /// Convert one image record to a wire image.
-pub(crate) fn image_to_proto(image: &Image) -> cakwe_proto::pb::Image {
-    cakwe_proto::pb::Image {
+pub(crate) fn image_to_proto(image: &Image) -> crate::proto::pb::Image {
+    crate::proto::pb::Image {
         id: image.id.as_str().to_owned(),
         reference: image.reference.clone(),
         platform: image.platform.clone(),
@@ -1058,16 +1060,16 @@ pub(crate) fn image_to_proto(image: &Image) -> cakwe_proto::pb::Image {
 }
 
 /// Convert one volume record to a wire volume.
-pub(crate) fn volume_to_proto(volume: &Volume) -> cakwe_proto::pb::Volume {
-    cakwe_proto::pb::Volume {
+pub(crate) fn volume_to_proto(volume: &Volume) -> crate::proto::pb::Volume {
+    crate::proto::pb::Volume {
         name: volume.name.as_str().to_owned(),
         stored_bytes: volume.stored_bytes,
     }
 }
 
 /// Convert one base disk record to a wire base disk.
-pub(crate) fn base_disk_to_proto(disk: &BaseDisk) -> cakwe_proto::pb::BaseDisk {
-    cakwe_proto::pb::BaseDisk {
+pub(crate) fn base_disk_to_proto(disk: &BaseDisk) -> crate::proto::pb::BaseDisk {
+    crate::proto::pb::BaseDisk {
         key: disk.key.clone(),
         stored_bytes: disk.stored_bytes,
         reference: disk.reference.clone(),
@@ -1077,8 +1079,8 @@ pub(crate) fn base_disk_to_proto(disk: &BaseDisk) -> cakwe_proto::pb::BaseDisk {
 /// Convert one exported volume result to a wire value.
 pub(crate) fn exported_volume_to_proto(
     exported: &cakwe_core::ExportedVolume,
-) -> cakwe_proto::pb::ExportedVolume {
-    cakwe_proto::pb::ExportedVolume {
+) -> crate::proto::pb::ExportedVolume {
+    crate::proto::pb::ExportedVolume {
         entries: exported.entries,
         skipped: exported.skipped,
         bytes: exported.bytes,
@@ -1190,7 +1192,7 @@ mod tests {
 
     #[test]
     fn resources_from_proto_rejects_out_of_range_values() {
-        let zero = resources_from_proto(cakwe_proto::pb::Resources {
+        let zero = resources_from_proto(crate::proto::pb::Resources {
             vcpus: 0,
             memory_mib: 2048,
             disk_mib: 0,
@@ -1200,7 +1202,7 @@ mod tests {
             "zero vCPUs must pass through for server-side resolution: {zero:?}"
         );
         assert!(matches!(
-            resources_from_proto(cakwe_proto::pb::Resources {
+            resources_from_proto(crate::proto::pb::Resources {
                 vcpus: 256,
                 memory_mib: 2048,
                 disk_mib: 0,
@@ -1208,7 +1210,7 @@ mod tests {
             Err(crate::error::Error::InvalidResource { field: "vcpus", .. })
         ));
         assert!(matches!(
-            resources_from_proto(cakwe_proto::pb::Resources {
+            resources_from_proto(crate::proto::pb::Resources {
                 vcpus: 2,
                 memory_mib: 0,
                 disk_mib: 0,
@@ -1235,13 +1237,13 @@ mod tests {
 
     #[test]
     fn job_from_proto_rejects_an_unknown_snapshot_id() {
-        let wire = cakwe_proto::pb::Job {
+        let wire = crate::proto::pb::Job {
             image: "alpine:3.20".to_owned(),
             platform: None,
             steps: Vec::new(),
             env: Vec::new(),
             env_unset: Vec::new(),
-            snapshots: vec![cakwe_proto::pb::SnapshotMount {
+            snapshots: vec![crate::proto::pb::SnapshotMount {
                 snapshot_id: "snapshot-9".to_owned(),
                 path: "/data".to_owned(),
             }],
@@ -1261,7 +1263,7 @@ mod tests {
 
     #[test]
     fn job_from_proto_defaults_an_absent_network_to_enabled() -> Result<()> {
-        let wire = cakwe_proto::pb::Job {
+        let wire = crate::proto::pb::Job {
             image: "alpine:3.20".to_owned(),
             platform: None,
             steps: Vec::new(),
@@ -1296,7 +1298,7 @@ mod tests {
 
     #[test]
     fn reports_round_trip_through_the_wire() {
-        use cakwe_proto::pb;
+        use crate::proto::pb;
 
         let wire_step = pb::StepReport {
             step_name: "build".to_owned(),
@@ -1366,7 +1368,7 @@ mod tests {
     fn monitor_sample_round_trips_through_the_wire() {
         use std::time::Duration;
 
-        use cakwe_proto::pb;
+        use crate::proto::pb;
 
         let wire_sample = pb::MonitorSample {
             step_name: Some("build".to_owned()),
@@ -1506,14 +1508,14 @@ mod tests {
         assert_eq!(actual.name, "build");
         assert_eq!(
             actual.stream,
-            cakwe_proto::pb::StepOutputStream::Stderr as i32
+            crate::proto::pb::StepOutputStream::Stderr as i32
         );
         assert_eq!(actual.data, b"data\n");
     }
 
     #[test]
     fn step_output_chunk_round_trips_through_the_wire() {
-        use cakwe_proto::pb;
+        use crate::proto::pb;
 
         let wires = [
             pb::StepOutputChunk {
@@ -1561,8 +1563,8 @@ mod tests {
 
     #[test]
     fn step_finished_report_round_trips_through_the_wire() {
+        use crate::proto::pb;
         use cakwe_core::StepReport;
-        use cakwe_proto::pb;
 
         let mut report = StepReport::default();
         report.step_name = "build".to_owned();
@@ -1631,7 +1633,7 @@ mod tests {
 
     #[test]
     fn queued_notice_without_new_fields_decodes_as_unknown_position_and_wait() {
-        let wire = cakwe_proto::pb::JobQueued {
+        let wire = crate::proto::pb::JobQueued {
             reason: "resources".to_owned(),
             waited_millis: None,
             position: None,
@@ -1646,7 +1648,7 @@ mod tests {
 
     #[test]
     fn unknown_progress_kind_is_ignored() {
-        let back = progress_from_proto(cakwe_proto::pb::ProgressEvent {
+        let back = progress_from_proto(crate::proto::pb::ProgressEvent {
             kind: 999,
             ..Default::default()
         });
