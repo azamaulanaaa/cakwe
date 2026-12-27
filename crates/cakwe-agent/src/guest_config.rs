@@ -81,10 +81,12 @@ fn parse(bytes: &[u8]) -> GuestConfig {
 ///
 /// The caller passes a predicate that reports whether
 /// `std::env::var(name)` succeeds. An entry without `=` sets
-/// nothing. The names `HOME` and `TERM` always set. Any other name
-/// sets only when `is_set` returns `false` for the name. A repeated
-/// name sets at most once, except for `HOME` and `TERM`. A repeated
-/// `HOME` or `TERM` entry sets again, so the last value wins.
+/// nothing. An entry with an empty name, a NUL byte in the name,
+/// or a NUL byte in the value sets nothing. The names `HOME` and
+/// `TERM` always set. Any other name sets only when `is_set`
+/// returns `false` for the name. A repeated name sets at most once,
+/// except for `HOME` and `TERM`. A repeated `HOME` or `TERM` entry
+/// sets again, so the last value wins.
 #[must_use]
 pub(crate) fn env_to_set(entries: &[String], is_set: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
     let mut taken: HashSet<&str> = HashSet::new();
@@ -93,7 +95,7 @@ pub(crate) fn env_to_set(entries: &[String], is_set: impl Fn(&str) -> bool) -> V
         let Some((name, value)) = entry.split_once('=') else {
             continue;
         };
-        if name.is_empty() || name.contains('\0') {
+        if name.is_empty() || name.contains('\0') || value.contains('\0') {
             continue;
         }
         let overwrite = matches!(name, "HOME" | "TERM");
@@ -199,6 +201,17 @@ mod tests {
         let entries = vec!["=x".to_owned(), "A\u{0}B=x".to_owned(), "A=x".to_owned()];
         let selected = env_to_set(&entries, |_| false);
         assert_eq!(selected, vec![("A", "x")]);
+    }
+
+    #[test]
+    fn env_to_set_skips_values_that_contain_a_nul_byte() {
+        let entries = vec![
+            "BAD=one\u{0}two".to_owned(),
+            "HOME=/bad\u{0}home".to_owned(),
+            "GOOD=ok".to_owned(),
+        ];
+        let selected = env_to_set(&entries, |_| false);
+        assert_eq!(selected, vec![("GOOD", "ok")]);
     }
 
     #[test]

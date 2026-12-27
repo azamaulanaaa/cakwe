@@ -207,7 +207,8 @@ fn boot_and_serve() -> io::Result<i32> {
 /// Apply the selected configuration environment entries.
 ///
 /// The caller reads the current environment with `std::env::var`.
-/// A name with a non-Unicode value counts as unset.
+/// A name with a non-Unicode value counts as unset. Entries with a
+/// NUL byte in the name or value do not set.
 fn apply_env(entries: &[String]) {
     for (name, value) in
         crate::guest_config::env_to_set(entries, |name| std::env::var(name).is_ok())
