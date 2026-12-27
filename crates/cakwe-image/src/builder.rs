@@ -588,10 +588,10 @@ where
 ///
 /// The wrapper counts bytes only. It does not change the bytes.
 /// It reports progress through a [`ProgressThrottle`] with the default
-/// 16 MiB byte step and one second time step. It always reports one
-/// final event at the layer size, including a zero-byte layer. It
-/// reports no event after the final event. The reported values
-/// increase strictly.
+/// 16 MiB byte step and one second time step. It reports one final
+/// event at the layer size. A zero-byte layer reports the final event
+/// after a successful shutdown. It reports no event after the final
+/// event. The reported values increase strictly.
 struct CountingWriter<W> {
     inner: W,
     progress: Progress,
@@ -636,7 +636,7 @@ impl<W> CountingWriter<W> {
         total_bytes: u64,
         throttle: ProgressThrottle,
     ) -> Self {
-        let mut writer = Self {
+        Self {
             inner,
             progress,
             index,
@@ -647,11 +647,7 @@ impl<W> CountingWriter<W> {
             last_reported: 0,
             final_reported: false,
             throttle,
-        };
-        if total_bytes == 0 {
-            writer.report_final(0);
         }
-        writer
     }
 
     /// Return the inner writer.
@@ -714,7 +710,9 @@ where
         match Pin::new(&mut writer.inner).poll_write(context, buffer) {
             Poll::Ready(Ok(count)) => {
                 writer.done_bytes = writer.done_bytes.saturating_add(count as u64);
-                writer.report_if_due();
+                if writer.total_bytes > 0 {
+                    writer.report_if_due();
+                }
                 Poll::Ready(Ok(count))
             }
             other => other,
@@ -732,7 +730,16 @@ where
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(context)
+        let writer = self.as_mut().get_mut();
+        match Pin::new(&mut writer.inner).poll_shutdown(context) {
+            Poll::Ready(Ok(())) => {
+                if writer.total_bytes == 0 {
+                    writer.report_final(0);
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
     }
 }
 
@@ -1589,6 +1596,15 @@ mod tests {
                     }
                 }
             }
+            match Pin::new(&mut writer).poll_shutdown(&mut context) {
+                Poll::Ready(Ok(())) => {}
+                other => {
+                    assert!(
+                        matches!(other, Poll::Ready(Ok(()))),
+                        "the sink shutdown must complete at once"
+                    );
+                }
+            }
             let _sink = writer.into_inner();
             let events = match events.lock() {
                 Ok(events) => events,
@@ -1615,7 +1631,80 @@ mod tests {
         assert_eq!(
             collect(&[], 0),
             [(0, 0)],
-            "a zero-byte layer must report one final event at zero"
+            "a zero-byte layer must report one final event at zero after shutdown"
+        );
+    }
+
+    #[test]
+    fn layer_download_progress_omits_the_zero_total_final_event_on_shutdown_failure() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        use tokio::io::AsyncWrite;
+
+        struct FailingShutdown;
+
+        impl AsyncWrite for FailingShutdown {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _context: &mut Context<'_>,
+                buffer: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buffer.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _context: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _context: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::other("injected shutdown failure")))
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = cakwe_progress::Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+        let mut writer = super::CountingWriter::with_throttle(
+            FailingShutdown,
+            progress,
+            0,
+            1,
+            "sha256:test".to_owned(),
+            0,
+            cakwe_progress::ProgressThrottle::with_steps(4, std::time::Duration::from_secs(3600)),
+        );
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let empty = events
+            .lock()
+            .map(|events| events.is_empty())
+            .unwrap_or(false);
+        assert!(
+            empty,
+            "the constructor must not emit a zero-total final event"
+        );
+        let result = Pin::new(&mut writer).poll_shutdown(&mut context);
+        assert!(
+            matches!(result, Poll::Ready(Err(_))),
+            "the shutdown failure must propagate: {result:?}"
+        );
+        let events = events.lock();
+        let is_empty = events.as_ref().map(|events| events.is_empty());
+        assert!(
+            is_empty.as_ref().copied().unwrap_or(false),
+            "a failed shutdown must not emit a zero-total final event: {events:?}"
         );
     }
 

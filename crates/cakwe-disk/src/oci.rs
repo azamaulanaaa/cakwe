@@ -565,10 +565,10 @@ pub fn files_layer(files: &[LayerFile<'_>]) -> Result<(Digest, Vec<u8>)> {
 ///
 /// The wrapper counts bytes only. It does not change the bytes.
 /// It reports progress through a [`ProgressThrottle`] with the default
-/// 16 MiB byte step and one second time step. It always reports one
-/// final event at the file size, including a zero-byte file. It reports
-/// no event after the final event. The reported values increase
-/// strictly.
+/// 16 MiB byte step and one second time step. It reports one final
+/// event at the file size. A zero-byte file reports the final event
+/// when a read reaches end of input. It reports no event after the
+/// final event. The reported values increase strictly.
 struct CountingRead<R> {
     inner: R,
     progress: Progress,
@@ -613,7 +613,7 @@ impl<R> CountingRead<R> {
         total_bytes: u64,
         throttle: ProgressThrottle,
     ) -> Self {
-        let mut reader = Self {
+        Self {
             inner,
             progress,
             index,
@@ -624,11 +624,7 @@ impl<R> CountingRead<R> {
             last_reported: 0,
             final_reported: false,
             throttle,
-        };
-        if total_bytes == 0 {
-            reader.report_final(0);
         }
-        reader
     }
 
     /// Report progress when the throttle is due or the end is reached.
@@ -679,8 +675,15 @@ where
 {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let count = self.inner.read(buffer)?;
+        if buffer.is_empty() {
+            return Ok(count);
+        }
         self.done_bytes = self.done_bytes.saturating_add(count as u64);
-        if count > 0 {
+        if count == 0 {
+            if self.total_bytes == 0 {
+                self.report_final(0);
+            }
+        } else if self.total_bytes > 0 {
             self.report_if_due();
         }
         Ok(count)
@@ -1046,6 +1049,118 @@ mod tests {
             zero,
             [(0, 0)],
             "a zero-byte layer must report one final event at zero"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_extract_progress_reports_zero_total_final_event_only_at_eof() -> Result<()> {
+        use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+        let mut reader = super::CountingRead::with_throttle(
+            Cursor::new(Vec::new()),
+            progress,
+            0,
+            1,
+            "sha256:test".to_owned(),
+            0,
+            ProgressThrottle::with_steps(4, Duration::from_secs(3600)),
+        );
+        {
+            let events = events
+                .lock()
+                .map_err(|_| OciError::Io(std::io::Error::other("test lock poisoned")))?;
+            assert!(
+                events.is_empty(),
+                "the constructor must not emit a zero-total final event"
+            );
+        }
+        assert_eq!(
+            reader.read(&mut [])?,
+            0,
+            "an empty buffer must not report an EOF event"
+        );
+        {
+            let events = events
+                .lock()
+                .map_err(|_| OciError::Io(std::io::Error::other("test lock poisoned")))?;
+            assert!(
+                events.is_empty(),
+                "an empty read buffer must not emit the zero-total final event"
+            );
+        }
+        let mut buffer = [0_u8; 2];
+        assert_eq!(reader.read(&mut buffer)?, 0, "empty input must reach EOF");
+        assert_eq!(reader.read(&mut buffer)?, 0, "EOF must repeat without data");
+        let events = events
+            .lock()
+            .map_err(|_| OciError::Io(std::io::Error::other("test lock poisoned")))?;
+        let done: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::LayerExtractProgress {
+                    done_bytes,
+                    total_bytes,
+                    ..
+                } => Some((*done_bytes, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done,
+            [(0, 0)],
+            "a zero-byte layer must report its final event one time at EOF"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_extract_progress_omits_the_zero_total_final_event_on_read_failure() -> Result<()> {
+        use cakwe_progress::{Progress, ProgressThrottle};
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+        let mut reader = super::CountingRead::with_throttle(
+            FailingReader::new(Vec::new(), 0, std::io::ErrorKind::PermissionDenied),
+            progress,
+            0,
+            1,
+            "sha256:test".to_owned(),
+            0,
+            ProgressThrottle::with_steps(4, Duration::from_secs(3600)),
+        );
+        {
+            let events = events
+                .lock()
+                .map_err(|_| OciError::Io(std::io::Error::other("test lock poisoned")))?;
+            assert!(
+                events.is_empty(),
+                "the constructor must not emit a zero-total final event"
+            );
+        }
+        let mut buffer = [0_u8; 2];
+        assert!(
+            reader.read(&mut buffer).is_err(),
+            "the injected read failure must propagate"
+        );
+        let events = events
+            .lock()
+            .map_err(|_| OciError::Io(std::io::Error::other("test lock poisoned")))?;
+        assert!(
+            events.is_empty(),
+            "a read failure must not emit a zero-total final event: {events:?}"
         );
         Ok(())
     }

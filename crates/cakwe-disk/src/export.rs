@@ -288,12 +288,12 @@ fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Ex
         skipped: 0,
         seen: HashMap::new(),
     };
-    if total_bytes == 0 {
-        writer.report_final(0);
-    }
     let mut file = write_archive(file, &mut writer, root_inode_number, &root_inode)?;
     file.flush()?;
     file.sync_all()?;
+    if total_bytes == 0 {
+        writer.report_final(0);
+    }
     progress.report(&ProgressEvent::ExportFinished {
         done_bytes: writer.done_bytes,
         total_bytes,
@@ -1212,6 +1212,18 @@ mod tests {
             [(0, 0)],
             "a zero-byte export must report one final progress event at zero"
         );
+        let progress_index = events
+            .iter()
+            .position(|event| matches!(event, cakwe_progress::ProgressEvent::ExportProgress { .. }))
+            .ok_or("the zero-byte export must report progress before finish")?;
+        let finished_index = events
+            .iter()
+            .position(|event| matches!(event, cakwe_progress::ProgressEvent::ExportFinished { .. }))
+            .ok_or("the zero-byte export must report the finish event")?;
+        assert!(
+            progress_index < finished_index,
+            "the zero-byte final progress must fire before the finish event: {events:?}"
+        );
         drop(events);
 
         let over_directory = tempfile::tempdir()?;
@@ -1269,6 +1281,74 @@ mod tests {
             done,
             [(10, 10)],
             "an over-total export must report the declared total one time"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn export_progress_omits_the_zero_total_final_event_on_write_failure() -> Result<()> {
+        #[derive(Debug)]
+        struct FailingWriter;
+
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected archive write failure"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir()?;
+        let _empty = volume_qcow2_with(directory.path(), |_| Ok(()))?;
+        let raw = directory.path().join("volume.ext4");
+        let storage = FileStorage::open(&raw)?;
+        let mut reader = super::ImageReader::open(storage)
+            .map_err(|error| ExportError::Read(error.into_parts().1))?;
+        let root = reader.read_inode(2).map_err(ExportError::Read)?;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(event.clone());
+            }
+        });
+        let mut writer = super::ArchiveWriter {
+            reader: &mut reader,
+            progress,
+            total_bytes: 0,
+            done_bytes: 0,
+            last_reported_bytes: 0,
+            final_reported: false,
+            throttle: cakwe_progress::ProgressThrottle::with_steps(
+                cakwe_progress::PROGRESS_STEP_BYTES,
+                std::time::Duration::from_secs(3600),
+            ),
+            entries: 0,
+            skipped: 0,
+            seen: std::collections::HashMap::new(),
+        };
+        {
+            let events = events
+                .lock()
+                .map_err(|_| ExportError::Io(std::io::Error::other("test event lock poisoned")))?;
+            assert!(
+                events.is_empty(),
+                "the constructor must not emit a zero-total final event"
+            );
+        }
+        let result = super::write_archive(FailingWriter, &mut writer, 2, &root);
+        assert!(
+            result.is_err(),
+            "the injected write failure must propagate: {result:?}"
+        );
+        let events = events
+            .lock()
+            .map_err(|_| ExportError::Io(std::io::Error::other("test event lock poisoned")))?;
+        assert!(
+            events.is_empty(),
+            "a failed archive write must not emit a zero-total final event: {events:?}"
         );
         Ok(())
     }
