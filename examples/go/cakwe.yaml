@@ -22,7 +22,7 @@ env:
 # One CPU is plenty for this example.
 resources:
   vcpus: 1
-  memory: 2GiB
+  memory: 1GiB
   disk: 4GiB
 data:
   - dir: .
