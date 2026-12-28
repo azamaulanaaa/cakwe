@@ -529,7 +529,7 @@ each path with the matching crates.io version. Publish in dependency order:
 1. `cakwe-clang` and `cakwe-versions`: publish `cakwe-clang` with `cargo publish -p cakwe-clang` and `cakwe-versions` with `cargo publish -p cakwe-versions`.
 2. `cakwe-libkrunfw` with `cargo publish -p cakwe-libkrunfw`.
 3. The leaves: `cakwe-platform`, `cakwe-progress`, `cakwe-store`, `cakwe-ext4`, and `cakwe-protocol`.
-4. `cakwe-image` and `cakwe-agent`.
+4. `cakwe-agent`.
 5. `cakwe-disk` and `cakwe-vm`.
 6. `cakwe-core`.
 7. `cakwe`.
