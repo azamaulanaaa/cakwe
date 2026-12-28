@@ -114,18 +114,6 @@ pub enum LinkerError {
     Exec(#[from] ExecError),
 }
 
-impl LinkerError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::MissingOutputName => "MissingOutputName",
-            Self::InvalidOutputName { .. } => "InvalidOutputName",
-            Self::Clang(error) => error.name(),
-            Self::Exec(error) => error.name(),
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<LinkerError>();
@@ -598,8 +586,8 @@ fn missing_sysroot() -> ClangError {
 #[cfg(test)]
 mod tests {
     use super::{
-        LinkKind, LinkerBuilder, RuntimeDir, has_aarch64_compiler_rt, missing_runtime_dir,
-        missing_sysroot, resource_dirs_under, runtime_dir,
+        LinkKind, LinkerBuilder, LinkerError, RuntimeDir, has_aarch64_compiler_rt,
+        missing_runtime_dir, missing_sysroot, resource_dirs_under, runtime_dir,
     };
     use crate::clang::Clang;
     use crate::target::{Arch, Os, Target};
@@ -741,7 +729,7 @@ mod tests {
         let result = LinkerBuilder::new().clang(clang).build();
         assert!(result.is_err(), "a missing output name must fail");
         if let Err(error) = result {
-            assert_eq!(error.name(), "MissingOutputName");
+            assert!(matches!(error, LinkerError::MissingOutputName));
             assert_eq!(
                 error.to_string(),
                 "the link step has no output name. \
@@ -759,7 +747,7 @@ mod tests {
             .build();
         assert!(result.is_err(), "a path output name must fail");
         if let Err(error) = result {
-            assert_eq!(error.name(), "InvalidOutputName");
+            assert!(matches!(error, LinkerError::InvalidOutputName { .. }));
             assert!(
                 error.to_string().contains("`sub/libfoo.so`"),
                 "message: {error}"

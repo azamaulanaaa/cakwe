@@ -1031,7 +1031,6 @@ steps:
             matches!(error, Error::MissingImage),
             "the missing image check runs before the resource check: {error:?}"
         );
-        assert_eq!(error.code(), "cli.missing_image");
         Ok(())
     }
 
@@ -1597,17 +1596,19 @@ steps:
   - name: test
     cmd: ["true"]
 "#;
-        for (values, expected_code) in [
-            (&["-e", "FOO"][..], "cli.invalid_environment_assignment"),
-            (
-                &["-e", "1FOO=x"][..],
-                "cli.invalid_environment_variable_name",
-            ),
-            (
-                &["--env-unset", "1FOO"][..],
-                "cli.invalid_environment_variable_name",
-            ),
-        ] {
+        type ErrorPredicate = fn(&Error) -> bool;
+        let cases: [(&[&str], ErrorPredicate); 3] = [
+            (&["-e", "FOO"][..], |error| {
+                matches!(error, Error::InvalidEnvironmentAssignment(_))
+            }),
+            (&["-e", "1FOO=x"][..], |error| {
+                matches!(error, Error::InvalidEnvironmentVariableName(_))
+            }),
+            (&["--env-unset", "1FOO"][..], |error| {
+                matches!(error, Error::InvalidEnvironmentVariableName(_))
+            }),
+        ];
+        for (values, matches_variant) in cases {
             let args = file_run_args(values)?;
             let result = super::job_from_config(
                 CakweConfig::from_yaml(yaml)?,
@@ -1617,10 +1618,9 @@ steps:
                 &Progress::noop(),
             );
             let error = result.err().ok_or("an invalid env override must fail")?;
-            assert_eq!(
-                error.code(),
-                expected_code,
-                "the override must fail with the matching code: {values:?}"
+            assert!(
+                matches_variant(&error),
+                "the override must fail with the matching variant: {values:?}"
             );
         }
         Ok(())

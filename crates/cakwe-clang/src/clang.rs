@@ -48,18 +48,6 @@ pub enum ClangError {
     Exec(#[from] ExecError),
 }
 
-impl ClangError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::MissingTool { .. } => "MissingTool",
-            Self::MacosBuildNeedsMacosHost => "MacosBuildNeedsMacosHost",
-            Self::HostTargetUnknown { .. } => "HostTargetUnknown",
-            Self::Exec(error) => error.name(),
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<ClangError>();
@@ -663,7 +651,6 @@ mod tests {
         assert!(result.is_err(), "a macOS target on this host must fail");
         if let Err(error) = result {
             assert!(matches!(error, ClangError::MacosBuildNeedsMacosHost));
-            assert_eq!(error.name(), "MacosBuildNeedsMacosHost");
             assert_eq!(
                 error.to_string(),
                 "a macOS library build needs a macOS host. Run the build on a macOS host."
@@ -710,30 +697,12 @@ mod tests {
     }
 
     #[test]
-    fn clang_error_names_are_unique() {
-        let errors = all_errors();
-        for (index, error) in errors.iter().enumerate() {
-            for earlier in &errors[..index] {
-                assert_ne!(
-                    error.name(),
-                    earlier.name(),
-                    "duplicate name {} for {} and {}",
-                    error.name(),
-                    error.name(),
-                    earlier.name()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn clang_error_messages_hold_no_semicolon() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }

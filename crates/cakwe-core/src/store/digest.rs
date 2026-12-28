@@ -28,18 +28,6 @@ pub enum DigestError {
     Io(#[from] std::io::Error),
 }
 
-impl DigestError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidDigest(_) => "store.invalid_digest",
-            Self::UnsupportedDigest(_) => "store.unsupported_digest",
-            Self::Io(_) => "store.io",
-        }
-    }
-}
-
 /// A content digest in the OCI form `algorithm:hex`.
 ///
 /// The module accepts only SHA-256. Registries and image manifests use SHA-256.
@@ -147,8 +135,6 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::{Digest, DigestError};
 
     fn all_errors() -> Vec<DigestError> {
@@ -166,10 +152,8 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_unique() {
-        let errors = all_errors();
-        let codes: BTreeSet<_> = errors.iter().map(DigestError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 3);
     }
 
     #[test]
@@ -201,7 +185,6 @@ mod tests {
             error.to_string(),
             "`bad` is not a valid digest: use `sha256:` and 64 hex characters"
         );
-        assert_eq!(error.code(), "store.invalid_digest");
     }
 
     #[test]
@@ -211,7 +194,6 @@ mod tests {
             error.to_string(),
             "the store does not support the digest algorithm `md5`: it supports only `sha256`"
         );
-        assert_eq!(error.code(), "store.unsupported_digest");
     }
 
     #[test]
@@ -243,10 +225,6 @@ mod tests {
             &unsupported,
             Some(DigestError::UnsupportedDigest(algorithm)) if algorithm == "sha512"
         ));
-        assert_eq!(
-            unsupported.as_ref().map_or("", DigestError::code),
-            "store.unsupported_digest"
-        );
 
         for text in [
             format!("sha256:{}", "a".repeat(63)),
@@ -257,10 +235,6 @@ mod tests {
             assert!(
                 matches!(&error, Some(DigestError::InvalidDigest(_))),
                 "text {text} must be invalid"
-            );
-            assert_eq!(
-                error.as_ref().map_or("", DigestError::code),
-                "store.invalid_digest"
             );
         }
     }

@@ -65,7 +65,7 @@ the glibc headers and libraries.
 | `../cakwe-clang/src/exec.rs` | Helper process and output helpers. |
 | `src/fsutil.rs` | Stage stamp helpers. Shared file helpers live in `../cakwe-clang/src/fsutil.rs`. |
 | `../cakwe-clang/` | The clang, LLD, and LLVM toolchain helper crate. See its README. |
-| `src/error.rs` | Error codes and messages. |
+| `src/error.rs` | Error types and messages. |
 | `examples/bundle.rs` | Bundle one image from the command line. The example exists for golden byte checks. |
 
 ## Usage
@@ -408,10 +408,10 @@ The stamp is written to a temporary file, synced, then renamed.
 The driver prints one line for each known error:
 
 ```text
-MissingTool: the build cannot find `ld.lld`. Install `lld` and run the build again.
+the build cannot find `ld.lld`. Install `lld` and run the build again.
 ```
 
-The line has two fields: the error name and the message.
+The line holds the error message only.
 Command-line and configuration errors exit with code 2; driver errors exit
 with code 1.
 

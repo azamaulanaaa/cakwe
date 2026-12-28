@@ -87,7 +87,7 @@ pub fn worker_main() -> std::result::Result<(), WorkerError> {
     match worker_start() {
         Ok(()) => Ok(()),
         Err(error) => {
-            report(&format!("failed {}: {error}", error.code()));
+            report(&format!("failed: {error}"));
             Err(error)
         }
     }
@@ -104,11 +104,9 @@ fn worker_start() -> Result<()> {
 
 /// Run `work`, converting a libkrun panic into a typed startup failure.
 ///
-/// The panic is reported with code `vm.krun`, the same code the worker
-/// uses for errors returned from libkrun calls, and its message text is
-/// kept in the report. The worker process exits right after reporting,
-/// so unwinding through half-built VMM state cannot leak into a later
-/// run: this process only ever builds one VM.
+/// The panic is reported with its message text. The worker process exits
+/// right after reporting, so unwinding through half-built VMM state cannot
+/// leak into a later run: this process only ever builds one VM.
 ///
 /// Recent Rust versions give `panic!` an opaque payload type that cannot
 /// be downcast to `&str`/`String`, so the message is captured through a
@@ -121,7 +119,6 @@ fn catch_startup_panic(work: impl FnOnce() -> Result<()>) -> Result<()> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         Ok(result) => result,
         Err(_) => Err(WorkerError::WorkerStartup {
-            code: "vm.krun".to_owned(),
             message: format!(
                 "libkrun panicked during VM startup: {}",
                 LAST_PANIC_MESSAGE
@@ -982,8 +979,8 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(WorkerError::WorkerStartup { ref code, ref message })
-                if code == "vm.krun" && message.contains("Error creating the Kvm object")
+            Err(WorkerError::WorkerStartup { ref message })
+                if message.contains("Error creating the Kvm object")
         ));
     }
 
@@ -997,7 +994,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(WorkerError::WorkerStartup { ref message, .. }) if message.contains("owned failure")
+            Err(WorkerError::WorkerStartup { ref message }) if message.contains("owned failure")
         ));
     }
 

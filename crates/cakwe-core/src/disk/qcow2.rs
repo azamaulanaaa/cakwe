@@ -49,16 +49,6 @@ pub enum Qcow2Error {
     Io(#[from] std::io::Error),
 }
 
-impl Qcow2Error {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Io(_) => "disk.io",
-        }
-    }
-}
-
 /// A finished qcow2 image.
 #[derive(Debug)]
 pub struct QcowImage {
@@ -1049,8 +1039,6 @@ const _: () = {
 
 #[cfg(test)]
 mod error_tests {
-    use std::collections::BTreeSet;
-
     use super::Qcow2Error;
 
     fn all_errors() -> Vec<Qcow2Error> {
@@ -1060,12 +1048,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 1);
-        let codes: BTreeSet<_> = errors.iter().map(Qcow2Error::code).collect();
-        assert_eq!(codes.len(), errors.len());
-        assert_eq!(codes.into_iter().next(), Some("disk.io"));
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 1);
     }
 
     #[test]
@@ -1087,7 +1071,6 @@ mod error_tests {
     fn the_io_message_passes_through_verbatim() {
         let error = Qcow2Error::Io(std::io::Error::other("example qcow2 failure"));
         assert_eq!(error.to_string(), "example qcow2 failure");
-        assert_eq!(error.code(), "disk.io");
     }
 }
 

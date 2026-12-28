@@ -14,8 +14,7 @@ use super::format::FormatError;
 /// An error from the cakwe configuration.
 ///
 /// The composing error wraps the format errors and the config
-/// errors. The `code` method delegates each wrapped variant to the
-/// inner code.
+/// errors.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -26,17 +25,6 @@ pub enum Error {
     /// The config stage returned an error.
     #[error(transparent)]
     Config(#[from] ConfigError),
-}
-
-impl Error {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Format(error) => error.code(),
-            Self::Config(error) => error.code(),
-        }
-    }
 }
 
 /// A result with [`Error`] as the error type.
@@ -55,11 +43,13 @@ mod tests {
     }
 
     #[test]
-    fn codes_delegate_to_the_inner_errors() {
+    fn wrapped_errors_keep_their_variant() {
         let format: Error = FormatError::MultipleDocuments.into();
-        assert_eq!(format.code(), "config.multiple_documents");
+        assert!(matches!(
+            format,
+            Error::Format(FormatError::MultipleDocuments)
+        ));
         let config: Error = ConfigError::MissingImage.into();
-        assert_eq!(config.code(), "config.missing_image");
-        assert_ne!(format.code(), config.code());
+        assert!(matches!(config, Error::Config(ConfigError::MissingImage)));
     }
 }

@@ -108,12 +108,6 @@ impl InvalidBlockSize {
     pub const fn value(self) -> u32 {
         self.0
     }
-
-    /// Return a stable code for this error.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        "ext4.spec.invalid_block_size"
-    }
 }
 
 impl std::fmt::Display for InvalidBlockSize {
@@ -137,12 +131,6 @@ impl InvalidInodeSize {
     #[must_use]
     pub const fn value(self) -> u16 {
         self.0
-    }
-
-    /// Return a stable code for this error.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        "ext4.spec.invalid_inode_size"
     }
 }
 

@@ -31,17 +31,6 @@ pub enum SizeError {
     },
 }
 
-impl SizeError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidSize(_) => "disk.invalid_size",
-            Self::SizeTooSmall { .. } => "disk.size_too_small",
-        }
-    }
-}
-
 /// The size of one ext4 block group.
 ///
 /// The value is `8 * block_size * block_size`. The image size must be a
@@ -137,12 +126,10 @@ mod tests {
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
-    use std::collections::BTreeSet;
-
     use super::SizeError;
 
     #[test]
-    fn codes_are_unique() {
+    fn all_errors_covers_each_variant() {
         let errors = vec![
             SizeError::InvalidSize(1),
             SizeError::SizeTooSmall {
@@ -151,8 +138,6 @@ mod error_tests {
             },
         ];
         assert_eq!(errors.len(), 2);
-        let codes: BTreeSet<_> = errors.iter().map(SizeError::code).collect();
-        assert_eq!(codes.len(), errors.len());
         for error in &errors {
             let message = error.to_string();
             assert!(

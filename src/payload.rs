@@ -652,17 +652,6 @@ mod runtime {
         },
     }
 
-    impl Error {
-        /// Return a stable code for this error.
-        pub(crate) fn code(&self) -> &str {
-            match self {
-                Self::Io { .. } => "cli.io",
-                Self::Decompress { .. } => "cli.payload_decompress",
-                Self::HashMismatch { .. } => "cli.payload_hash_mismatch",
-            }
-        }
-    }
-
     /// Extract one bundled payload under the version payload directory.
     ///
     /// The function verifies an existing file against the record SHA-256 on
@@ -1531,10 +1520,8 @@ mod tests {
     }
 
     #[test]
-    fn payload_error_codes_are_unique() {
-        let errors = all_runtime_errors();
-        let codes: std::collections::BTreeSet<_> = errors.iter().map(Error::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_runtime_errors_covers_each_variant() {
+        assert_eq!(all_runtime_errors().len(), 3);
     }
 
     #[test]
@@ -1547,7 +1534,6 @@ mod tests {
             error.to_string(),
             "the cakwe-qemu payload cannot be decompressed: bad frame. Reinstall cakwe."
         );
-        assert_eq!(error.code(), "cli.payload_decompress");
     }
 
     #[test]
@@ -1561,7 +1547,6 @@ mod tests {
             error.to_string(),
             "the cakwe-libkrunfw payload file has the wrong SHA-256. Expected `aaaa`, found `bbbb`. Remove the payload file, or reinstall cakwe."
         );
-        assert_eq!(error.code(), "cli.payload_hash_mismatch");
     }
 
     #[test]

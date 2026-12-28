@@ -554,24 +554,16 @@ mod parse {
             "the extent field `extent_depth` with value `6` is not supported"
         );
         assert_eq!(
-            ParseError::BlockNumberTooLarge(1 << 48).code(),
-            "ext4.parse.block_number_too_large"
+            ParseError::BlockNumberTooLarge(1 << 48).to_string(),
+            "the block number `281474976710656` does not fit in 48 bits"
         );
         assert_eq!(
             ParseError::UnsupportedHashVersion { version: 2 }.to_string(),
             "the directory hash version `2` is not supported"
         );
         assert_eq!(
-            ParseError::UnsupportedHashVersion { version: 2 }.code(),
-            "ext4.parse.unsupported_hash_version"
-        );
-        assert_eq!(
             ParseError::UnsupportedIndirectLevels { levels: 3 }.to_string(),
             "the directory indirect levels `3` are not supported"
-        );
-        assert_eq!(
-            ParseError::UnsupportedIndirectLevels { levels: 3 }.code(),
-            "ext4.parse.unsupported_indirect_levels"
         );
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<ParseError>();

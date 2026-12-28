@@ -54,7 +54,7 @@ fn image_ls_lists_an_empty_store() -> TestResult {
         None,
     )?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() && stderr.contains("cli.missing_agent_payload") {
+    if !output.status.success() && stderr.contains("the `cakwe-agent` payload is missing") {
         let _ = std::fs::remove_dir_all(&dir);
         return Ok(());
     }
@@ -87,7 +87,10 @@ fn config_check_rejects_an_invalid_configuration() -> TestResult {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("config.zero_timeout"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("the timeout for step `test` is zero"),
+        "stderr: {stderr}"
+    );
     Ok(())
 }
 
@@ -113,7 +116,7 @@ fn config_check_rejects_an_invalid_resource_size() -> TestResult {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("config.invalid_memory_size"),
+        stderr.contains("is not a valid memory size"),
         "stderr: {stderr}"
     );
     Ok(())
@@ -283,7 +286,7 @@ fn config_fmt_rejects_a_dash_mixed_with_a_file() -> TestResult {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cli.conflicting_config_files"),
+        stderr.contains("`-` is mixed with file paths"),
         "stderr: {stderr}"
     );
     Ok(())
@@ -381,7 +384,7 @@ fn run_rejects_a_file_mode_with_a_conflicting_option() -> TestResult {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cli.conflicting_run_mode"),
+        stderr.contains("both a configuration file and ad-hoc options"),
         "stderr: {stderr}"
     );
     Ok(())
@@ -414,7 +417,7 @@ fn run_without_an_agent_payload_fails_clearly() -> TestResult {
     assert!(!output.status.success(), "the run must fail: {output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cli.missing_agent_payload"),
+        stderr.contains("the `cakwe-agent` payload is missing"),
         "stderr: {stderr}"
     );
     assert!(stderr.contains("CAKWE_AGENT_BIN"), "stderr: {stderr}");

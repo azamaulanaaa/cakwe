@@ -62,25 +62,6 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::MissingAgentBin => "vm.missing_agent_bin",
-            Self::MissingRootDisk(_) => "vm.missing_root_disk",
-            Self::NonUtf8Path(_) => "vm.non_utf8_path",
-            Self::InvalidVcpus => "vm.invalid_vcpus",
-            Self::InvalidMemory => "vm.invalid_memory",
-            Self::EmptyIdle => "vm.empty_idle",
-            Self::DiskIdEmpty => "vm.disk_id_empty",
-            Self::DiskIdIsRoot => "vm.disk_id_is_root",
-            Self::DuplicateDiskId { .. } => "vm.duplicate_disk_id",
-            Self::MissingDisk { .. } => "vm.missing_disk",
-            Self::InvalidTimeout(_) => "vm.invalid_timeout",
-            Self::InvalidControlPath(_) => "vm.invalid_control_path",
-        }
-    }
-
     /// Return the process exit code for this error.
     ///
     /// Configuration errors use code 2. The missing root disk and
@@ -958,7 +939,6 @@ mod tests {
 
 #[cfg(test)]
 mod error_tests {
-    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use super::ConfigError;
@@ -991,11 +971,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 12);
-        let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 12);
     }
 
     #[test]
@@ -1022,7 +999,6 @@ mod error_tests {
             error.to_string(),
             "the VM configuration uses the duplicate disk id `vdb`"
         );
-        assert_eq!(error.code(), "vm.duplicate_disk_id");
         assert_eq!(error.exit_code(), 2);
     }
 
@@ -1033,7 +1009,6 @@ mod error_tests {
             error.to_string(),
             "the VM configuration has no `agent_bin` path"
         );
-        assert_eq!(error.code(), "vm.missing_agent_bin");
         assert_eq!(error.exit_code(), 2);
     }
 

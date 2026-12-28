@@ -129,24 +129,6 @@ pub enum SnapshotError {
     },
 }
 
-impl SnapshotError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidSnapshotDir(_) => "disk.invalid_snapshot_dir",
-            Self::SnapshotSpecialFile(_) => "disk.snapshot_special_file",
-            Self::InvalidPath(_) => "disk.invalid_path",
-            Self::Io(_) => "disk.io",
-            Self::Ext4(error) => error.code(),
-            Self::Oci(error) => error.code(),
-            Self::Digest(error) => error.code(),
-            Self::SnapshotTooLarge { .. } => "disk.snapshot_too_large",
-            Self::OutOfSpace { .. } => "disk.out_of_space",
-        }
-    }
-}
-
 impl From<crate::disk::qcow2::Qcow2Error> for SnapshotError {
     fn from(error: crate::disk::qcow2::Qcow2Error) -> Self {
         match error {
@@ -1702,7 +1684,7 @@ mod tests {
             Path::new("/session/snapshot.qcow2"),
         );
 
-        assert_eq!(mapped.code(), "disk.snapshot_too_large");
+        assert!(matches!(&mapped, SnapshotError::SnapshotTooLarge { .. }));
         let message = mapped.to_string();
         assert!(
             message.contains("`/data`")
@@ -1727,7 +1709,7 @@ mod tests {
             "/data",
             Path::new("/session/snapshot.ext4"),
         );
-        assert_eq!(host_full.code(), "disk.out_of_space");
+        assert!(matches!(&host_full, SnapshotError::OutOfSpace { .. }));
         assert!(
             host_full.to_string().contains("`/session/snapshot.ext4`"),
             "the host-full message names the write path: {host_full}"
@@ -1739,7 +1721,7 @@ mod tests {
             "/data",
             Path::new("/session/snapshot.ext4"),
         );
-        assert_eq!(direct_full.code(), "disk.out_of_space");
+        assert!(matches!(direct_full, SnapshotError::OutOfSpace { .. }));
 
         let writer_full = snapshot_overflow(
             crate::disk::ext4::Ext4Error::Format(cakwe_ext4::WriteError::Storage(
@@ -1749,7 +1731,7 @@ mod tests {
             "/data",
             Path::new("/session/snapshot.ext4"),
         );
-        assert_eq!(writer_full.code(), "disk.out_of_space");
+        assert!(matches!(writer_full, SnapshotError::OutOfSpace { .. }));
     }
 
     #[test]
@@ -1907,13 +1889,6 @@ mod tests {
             ),
             "the build must map the overflow with the guest path: {result:?}"
         );
-        if let Err(error) = &result {
-            assert_eq!(
-                error.code(),
-                "disk.snapshot_too_large",
-                "the overflow carries the stable code"
-            );
-        }
         Ok(())
     }
 }
@@ -1922,7 +1897,6 @@ mod tests {
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use super::{SnapshotError, ignore_metadata_error, read_ignore_rules, snapshot_dir_error};
@@ -1955,11 +1929,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let errors = all_errors()?;
-        assert_eq!(errors.len(), 9);
-        let codes: BTreeSet<_> = errors.iter().map(SnapshotError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 9);
         Ok(())
     }
 
@@ -2015,32 +1986,23 @@ mod error_tests {
              compressing the volume archive: no storage space. \
              Free space at `/cache/volumes/disk.qcow2.zst`."
         );
-        assert_eq!(
-            SnapshotError::OutOfSpace {
-                path: PathBuf::from("/cache/volumes/disk.qcow2.zst"),
-                operation: "compressing the volume archive",
-                source: std::io::Error::from(std::io::ErrorKind::StorageFull),
-            }
-            .code(),
-            "disk.out_of_space"
-        );
     }
 
     #[test]
     fn a_missing_source_is_an_invalid_snapshot_dir() {
         let error = std::io::Error::from(std::io::ErrorKind::NotFound);
         let mapped = snapshot_dir_error(error, std::path::Path::new("missing"));
-        assert_eq!(mapped.code(), "disk.invalid_snapshot_dir");
+        assert!(matches!(mapped, SnapshotError::InvalidSnapshotDir(_)));
     }
 
     #[test]
     fn another_source_failure_is_an_io_error() {
         let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let mapped = snapshot_dir_error(error, std::path::Path::new("missing"));
-        assert_eq!(mapped.code(), "disk.io");
+        assert!(matches!(mapped, SnapshotError::Io(_)));
         let ignored =
             ignore_metadata_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        assert_eq!(ignored.code(), "disk.io");
+        assert!(matches!(ignored, SnapshotError::Io(_)));
     }
 
     #[test]

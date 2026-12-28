@@ -378,22 +378,6 @@ pub enum BundledPayloadError {
     },
 }
 
-impl BundledPayloadError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::EmptyPayload => "versions.empty_payload",
-            Self::ChecksumMismatch { .. } => "versions.checksum_mismatch",
-            Self::Decompress { .. } => "versions.decompress",
-            Self::CreateDirectory { .. } => "versions.create_directory",
-            Self::WriteFile { .. } => "versions.write_file",
-            Self::SetPermissions { .. } => "versions.set_permissions",
-            Self::RenameFile { .. } => "versions.rename_file",
-        }
-    }
-}
-
 impl fmt::Display for BundledPayloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -532,39 +516,16 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_are_unique() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 7);
-        let mut codes: Vec<&str> = errors.iter().map(BundledPayloadError::code).collect();
-        codes.sort_unstable();
-        codes.dedup();
-        assert_eq!(codes.len(), errors.len());
-        for expected in [
-            "versions.empty_payload",
-            "versions.checksum_mismatch",
-            "versions.decompress",
-            "versions.create_directory",
-            "versions.write_file",
-            "versions.set_permissions",
-            "versions.rename_file",
-        ] {
-            assert!(codes.contains(&expected), "missing code {expected}");
-        }
-    }
-
-    #[test]
     fn error_messages_have_no_semicolon_or_trailing_period() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.code()
+                "the message for {error} holds a semicolon: {message}"
             );
             assert!(
                 !message.ends_with('.'),
-                "the message for {} ends with a period: {message}",
-                error.code()
+                "the message for {error} ends with a period: {message}"
             );
         }
     }
@@ -590,7 +551,6 @@ mod tests {
             decompress.to_string(),
             "the bundled payload cannot be decompressed: test error"
         );
-        assert_eq!(decompress.code(), "versions.decompress");
     }
 
     #[test]

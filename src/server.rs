@@ -27,14 +27,13 @@ use crate::proto::pb::cakwe_server::{Cakwe as CakweService, CakweServer};
 use cakwe_core::{
     AdmissionPolicy, CACHE_TEMP_EXPORT_PREFIX, CACHE_TEMP_SNAPSHOT_PREFIX, Cakwe as CoreCakwe,
     CakweBuilder, CancelToken, INTERRUPT_CONFIRM_WINDOW, ImageId, InterruptAction, InterruptSignal,
-    InterruptStage, Progress, RunOptions, StoreSource, VolumeName, available_space,
+    InterruptStage, Progress, ResourceError, RunOptions, StoreSource, VolumeName, available_space,
     is_cache_temp_name,
 };
 use cakwe_progress::ProgressThrottle;
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::metadata::MetadataMap;
 use tonic::{Code, Request, Response, Status};
 use tracing::{Instrument as _, Span};
 
@@ -198,7 +197,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     signal_task.abort();
     match result {
         Ok(()) => {
-            logging::emit_server_shutdown(&args.listen, started, "ok", "", "");
+            logging::emit_server_shutdown(&args.listen, started, "ok", "");
             Ok(0)
         }
         Err(error) => {
@@ -207,13 +206,7 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
                 message,
                 source: Some(error),
             };
-            logging::emit_server_shutdown(
-                &args.listen,
-                started,
-                "error",
-                &error.code(),
-                &error.to_string(),
-            );
+            logging::emit_server_shutdown(&args.listen, started, "error", &error.to_string());
             Ok(1)
         }
     }
@@ -415,23 +408,28 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     difference == 0
 }
 
-/// Convert a CLI error to a gRPC status with a stable error code.
+/// Convert a CLI error to a gRPC status.
 ///
+/// A missing resource maps to `NotFound`.
+/// A busy resource maps to `FailedPrecondition`.
 /// A full job queue maps to `ResourceExhausted`.
 /// Every other error maps to `Unknown`.
-/// The status keeps the stable code in the `x-cakwe-code` metadata.
 fn fail(error: Error) -> Status {
-    let mut metadata = MetadataMap::new();
-    let code_text = error.code();
-    if let Ok(value) = tonic::metadata::MetadataValue::try_from(code_text.clone()) {
-        metadata.insert("x-cakwe-code", value);
-    }
-    let code = if code_text == "core.job_queue_full" {
-        Code::ResourceExhausted
-    } else {
-        Code::Unknown
+    let code = match &error {
+        Error::Core(cakwe_core::Error::Resource(
+            ResourceError::ImageNotFound(_)
+            | ResourceError::VolumeNotFound(_)
+            | ResourceError::BaseDiskNotFound(_),
+        )) => Code::NotFound,
+        Error::Core(cakwe_core::Error::Resource(
+            ResourceError::VolumeBusy(_) | ResourceError::BaseDiskInUse { .. },
+        )) => Code::FailedPrecondition,
+        Error::Core(cakwe_core::Error::Resource(ResourceError::JobQueueFull { .. })) => {
+            Code::ResourceExhausted
+        }
+        _ => Code::Unknown,
     };
-    Status::with_metadata(code, error.to_string(), metadata)
+    Status::new(code, error.to_string())
 }
 
 /// Start one unary RPC call. Return the start time and span.
@@ -446,21 +444,13 @@ fn begin_rpc(method: &str, target: Option<&str>) -> (Instant, Span) {
 }
 
 /// Emit the finish event of one RPC call.
-fn finish_rpc(
-    method: &str,
-    target: Option<&str>,
-    span: &Span,
-    started: Instant,
-    outcome: &str,
-    error_code: &str,
-) {
-    logging::emit_rpc_finished(method, target, Some(span), started, outcome, error_code, "");
+fn finish_rpc(method: &str, target: Option<&str>, span: &Span, started: Instant, outcome: &str) {
+    logging::emit_rpc_finished(method, target, Some(span), started, outcome, "");
 }
 
 /// Convert a CLI error to a wire error value.
 fn error_info(error: &Error) -> pb::ErrorInfo {
     pb::ErrorInfo {
-        code: error.code(),
         message: error.to_string(),
     }
 }
@@ -500,7 +490,7 @@ fn panic_detail(error: JoinError) -> String {
 
 /// Observe one job task and report a panic to the client.
 ///
-/// The function sends one coded error event after a panic.
+/// The function sends one error event after a panic.
 /// The function emits one panicked RPC finish event after a panic.
 /// A cancelled task returns at once. The stream drop handler
 /// already emitted the cancelled RPC finish event for that task.
@@ -534,7 +524,6 @@ fn spawn_job_supervisor(
                 Some(&parent),
                 started,
                 "panicked",
-                &Error::JobTaskPanicked.code(),
                 &detail,
             );
             let event = pb::RunJobEvent {
@@ -778,7 +767,6 @@ impl Drop for RunJobEventStream {
             self.started,
             "cancelled",
             "",
-            "",
         );
         self.cancel.cancel();
         spawn_cancel_grace(
@@ -876,7 +864,7 @@ impl CakweService for Service {
             platform: crate::version::format_platform(),
             cache_available_bytes: available_space(self.cakwe.cache_dir()).ok(),
         };
-        logging::emit_rpc_finished("get_server_info", None, None, started, "ok", "", "");
+        logging::emit_rpc_finished("get_server_info", None, None, started, "ok", "");
         Ok(Response::new(reply))
     }
 
@@ -890,15 +878,7 @@ impl CakweService for Service {
             Some(Ok(message)) => message,
             Some(Err(status)) => {
                 logging::emit_rpc_started("run_job", None, None);
-                logging::emit_rpc_finished(
-                    "run_job",
-                    None,
-                    None,
-                    started,
-                    "error",
-                    &logging::status_error_code(&status),
-                    "",
-                );
+                logging::emit_rpc_finished("run_job", None, None, started, "error", "");
                 return Err(status);
             }
             None => {
@@ -907,15 +887,7 @@ impl CakweService for Service {
                     source: None,
                 };
                 logging::emit_rpc_started("run_job", None, None);
-                logging::emit_rpc_finished(
-                    "run_job",
-                    None,
-                    None,
-                    started,
-                    "error",
-                    &error.code(),
-                    "",
-                );
+                logging::emit_rpc_finished("run_job", None, None, started, "error", "");
                 return Err(fail(error));
             }
         };
@@ -927,15 +899,7 @@ impl CakweService for Service {
                      Send the job first.",
                 );
                 logging::emit_rpc_started("run_job", None, None);
-                logging::emit_rpc_finished(
-                    "run_job",
-                    None,
-                    None,
-                    started,
-                    "error",
-                    &logging::status_error_code(&status),
-                    "",
-                );
+                logging::emit_rpc_finished("run_job", None, None, started, "error", "");
                 return Err(status);
             }
             None => {
@@ -944,15 +908,7 @@ impl CakweService for Service {
                     source: None,
                 };
                 logging::emit_rpc_started("run_job", None, None);
-                logging::emit_rpc_finished(
-                    "run_job",
-                    None,
-                    None,
-                    started,
-                    "error",
-                    &error.code(),
-                    "",
-                );
+                logging::emit_rpc_finished("run_job", None, None, started, "error", "");
                 return Err(fail(error));
             }
         };
@@ -978,7 +934,6 @@ impl CakweService for Service {
                 Some(&span),
                 started,
                 "error",
-                &error.code(),
                 "",
             );
             return Err(fail(error));
@@ -1007,7 +962,6 @@ impl CakweService for Service {
                     Some(&span),
                     started,
                     "error",
-                    &error.code(),
                     &error.to_string(),
                 );
                 return Err(fail(error));
@@ -1032,7 +986,6 @@ impl CakweService for Service {
                         Some(&span),
                         started,
                         "error",
-                        &logging::status_error_code(&status),
                         "",
                     );
                     return Err(status);
@@ -1052,7 +1005,6 @@ impl CakweService for Service {
                         Some(&span),
                         started,
                         "error",
-                        &error.code(),
                         "",
                     );
                     return Err(fail(error));
@@ -1066,7 +1018,6 @@ impl CakweService for Service {
                             Some(&span),
                             started,
                             "error",
-                            &error.code(),
                             "",
                         );
                         return Err(fail(error));
@@ -1093,7 +1044,6 @@ impl CakweService for Service {
                                     Some(&span),
                                     started,
                                     "error",
-                                    &error.code(),
                                     &error.to_string(),
                                 );
                                 return Err(fail(error));
@@ -1119,7 +1069,6 @@ impl CakweService for Service {
                                 Some(&span),
                                 started,
                                 "error",
-                                &error.code(),
                                 "",
                             );
                             return Err(fail(error));
@@ -1137,7 +1086,6 @@ impl CakweService for Service {
                             Some(&span),
                             started,
                             "error",
-                            &error.code(),
                             &error.to_string(),
                         );
                         return Err(fail(error));
@@ -1186,7 +1134,6 @@ impl CakweService for Service {
                 Some(&span),
                 started,
                 "error",
-                &error.code(),
                 "",
             );
             return Err(fail(error));
@@ -1200,7 +1147,6 @@ impl CakweService for Service {
                     Some(&span),
                     started,
                     "error",
-                    &error.code(),
                     "",
                 );
                 return Err(fail(error));
@@ -1216,7 +1162,6 @@ impl CakweService for Service {
                         Some(&span),
                         started,
                         "error",
-                        &error.code(),
                         "",
                     );
                     return Err(fail(error));
@@ -1231,7 +1176,6 @@ impl CakweService for Service {
                 Some(&span),
                 started,
                 "error",
-                &error.code(),
                 "",
             );
             return Err(fail(error));
@@ -1460,7 +1404,6 @@ impl CakweService for Service {
                             task_started,
                             "ok",
                             "",
-                            "",
                         );
                         pb::RunJobEvent {
                             event: Some(pb::run_job_event::Event::JobFinished(pb::JobFinished {
@@ -1488,7 +1431,6 @@ impl CakweService for Service {
                             Some(&inner_span),
                             task_started,
                             "error",
-                            &error.code(),
                             &error.to_string(),
                         );
                         pb::RunJobEvent {
@@ -1508,7 +1450,7 @@ impl CakweService for Service {
         );
 
         // The supervisor observes the job task handle. The supervisor
-        // emits a panic event and sends one coded error event.
+        // emits a panic event and sends one error event.
         // The stream drop handler sets the cancel flag and emits a
         // cancelled event. The grace watcher aborts the job task
         // when its cleanup outlives the grace bound.
@@ -1551,7 +1493,7 @@ impl CakweService for Service {
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::MonitorSample, Status>>(64);
         if senders.is_empty() {
-            logging::emit_rpc_finished("watch_monitor", None, Some(&span), started, "ok", "", "");
+            logging::emit_rpc_finished("watch_monitor", None, Some(&span), started, "ok", "");
         } else {
             // One forwarder task per running job. Each sample carries
             // its job id. The last forwarder to end emits the finish
@@ -1592,7 +1534,6 @@ impl CakweService for Service {
                                 Some(&forward_span),
                                 started,
                                 outcome,
-                                "",
                                 "",
                             );
                         }
@@ -1658,7 +1599,6 @@ impl CakweService for Service {
                             started,
                             "ok",
                             "",
-                            "",
                         );
                         pb::PullImageEvent {
                             event: Some(pb::pull_image_event::Event::Completed(pb::ImageReply {
@@ -1673,7 +1613,6 @@ impl CakweService for Service {
                             Some(&task_parent),
                             started,
                             "error",
-                            &error.code(),
                             "",
                         );
                         pb::PullImageEvent {
@@ -1709,7 +1648,6 @@ impl CakweService for Service {
                     Some(&span),
                     started,
                     "error",
-                    &error.code(),
                     "",
                 );
                 return Err(fail(error));
@@ -1739,7 +1677,6 @@ impl CakweService for Service {
                             Some(&task_parent),
                             started,
                             "error",
-                            &error.code(),
                             "",
                         );
                         let sent = events
@@ -1779,7 +1716,6 @@ impl CakweService for Service {
                             Some(&task_parent),
                             started,
                             "error",
-                            &error.code(),
                             "",
                         );
                         let sent = events
@@ -1806,7 +1742,6 @@ impl CakweService for Service {
                             Some(&task_parent),
                             started,
                             "error",
-                            &error.code(),
                             "",
                         );
                         let sent = events
@@ -1840,7 +1775,6 @@ impl CakweService for Service {
                                     started,
                                     "cancelled",
                                     "",
-                                    "",
                                 );
                                 return;
                             }
@@ -1853,7 +1787,6 @@ impl CakweService for Service {
                                 Some(&task_parent),
                                 started,
                                 "error",
-                                &error.code(),
                                 "",
                             );
                             let sent = events
@@ -1874,7 +1807,6 @@ impl CakweService for Service {
                     Some(&task_parent),
                     started,
                     "ok",
-                    "",
                     "",
                 );
                 let sent = events
@@ -1909,15 +1841,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("list_images", None, &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "list_images",
-                None,
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("list_images", None, &span, started, "ok"),
+            Err(_) => finish_rpc("list_images", None, &span, started, "error"),
         }
         result
     }
@@ -1941,15 +1866,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("get_image", Some(&raw_id), &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "get_image",
-                Some(&raw_id),
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("get_image", Some(&raw_id), &span, started, "ok"),
+            Err(_) => finish_rpc("get_image", Some(&raw_id), &span, started, "error"),
         }
         result
     }
@@ -1971,15 +1889,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("remove_image", Some(&raw_id), &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "remove_image",
-                Some(&raw_id),
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("remove_image", Some(&raw_id), &span, started, "ok"),
+            Err(_) => finish_rpc("remove_image", Some(&raw_id), &span, started, "error"),
         }
         result
     }
@@ -1996,15 +1907,8 @@ impl CakweService for Service {
                 "the prune command is removed. Use `image rm --all` and `cache rm --all`.",
             ));
         match &result {
-            Ok(_) => finish_rpc("prune", None, &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "prune",
-                None,
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("prune", None, &span, started, "ok"),
+            Err(_) => finish_rpc("prune", None, &span, started, "error"),
         }
         result
     }
@@ -2035,15 +1939,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("stats", None, &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "stats",
-                None,
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("stats", None, &span, started, "ok"),
+            Err(_) => finish_rpc("stats", None, &span, started, "error"),
         }
         result
     }
@@ -2065,15 +1962,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("list_volumes", None, &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "list_volumes",
-                None,
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("list_volumes", None, &span, started, "ok"),
+            Err(_) => finish_rpc("list_volumes", None, &span, started, "error"),
         }
         result
     }
@@ -2097,15 +1987,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("get_volume", Some(&raw_name), &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "get_volume",
-                Some(&raw_name),
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("get_volume", Some(&raw_name), &span, started, "ok"),
+            Err(_) => finish_rpc("get_volume", Some(&raw_name), &span, started, "error"),
         }
         result
     }
@@ -2131,15 +2014,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("create_volume", Some(&raw_name), &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "create_volume",
-                Some(&raw_name),
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("create_volume", Some(&raw_name), &span, started, "ok"),
+            Err(_) => finish_rpc("create_volume", Some(&raw_name), &span, started, "error"),
         }
         result
     }
@@ -2162,15 +2038,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("remove_volume", Some(&raw_name), &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "remove_volume",
-                Some(&raw_name),
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("remove_volume", Some(&raw_name), &span, started, "ok"),
+            Err(_) => finish_rpc("remove_volume", Some(&raw_name), &span, started, "error"),
         }
         result
     }
@@ -2192,15 +2061,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("list_base_disks", None, &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "list_base_disks",
-                None,
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("list_base_disks", None, &span, started, "ok"),
+            Err(_) => finish_rpc("list_base_disks", None, &span, started, "error"),
         }
         result
     }
@@ -2220,15 +2082,8 @@ impl CakweService for Service {
         }
         .await;
         match &result {
-            Ok(_) => finish_rpc("remove_base_disk", Some(&key), &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "remove_base_disk",
-                Some(&key),
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("remove_base_disk", Some(&key), &span, started, "ok"),
+            Err(_) => finish_rpc("remove_base_disk", Some(&key), &span, started, "error"),
         }
         result
     }
@@ -2244,15 +2099,8 @@ impl CakweService for Service {
             Status::unimplemented("the cache prune command is removed. Use `cache rm --all`."),
         );
         match &result {
-            Ok(_) => finish_rpc("prune_base_disks", None, &span, started, "ok", ""),
-            Err(status) => finish_rpc(
-                "prune_base_disks",
-                None,
-                &span,
-                started,
-                "error",
-                &logging::status_error_code(status),
-            ),
+            Ok(_) => finish_rpc("prune_base_disks", None, &span, started, "ok"),
+            Err(_) => finish_rpc("prune_base_disks", None, &span, started, "error"),
         }
         result
     }
@@ -2387,20 +2235,64 @@ mod tests {
     }
 
     #[test]
-    fn queue_full_maps_to_resource_exhausted_with_the_code() {
-        let error = Error::Remote {
-            code: "core.job_queue_full".to_owned(),
-            message: "the job queue holds 2 waiting jobs".to_owned(),
-        };
+    fn fail_maps_resource_errors_to_grpc_status()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let image_id = "a".repeat(64).parse::<cakwe_core::ImageId>()?;
+        let volume = "cache".parse::<cakwe_core::VolumeName>()?;
+        let key = "b".repeat(64);
+        let cases = [
+            (
+                Error::Core(cakwe_core::Error::Resource(
+                    cakwe_core::ResourceError::ImageNotFound(image_id),
+                )),
+                tonic::Code::NotFound,
+            ),
+            (
+                Error::Core(cakwe_core::Error::Resource(
+                    cakwe_core::ResourceError::VolumeNotFound(volume.clone()),
+                )),
+                tonic::Code::NotFound,
+            ),
+            (
+                Error::Core(cakwe_core::Error::Resource(
+                    cakwe_core::ResourceError::BaseDiskNotFound(key.clone()),
+                )),
+                tonic::Code::NotFound,
+            ),
+            (
+                Error::Core(cakwe_core::Error::Resource(
+                    cakwe_core::ResourceError::VolumeBusy(volume.clone()),
+                )),
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                Error::Core(cakwe_core::Error::Resource(
+                    cakwe_core::ResourceError::BaseDiskInUse {
+                        key: key.clone(),
+                        reference: "test:image".to_owned(),
+                    },
+                )),
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                Error::Core(cakwe_core::Error::Resource(
+                    cakwe_core::ResourceError::JobQueueFull { max_queued_jobs: 2 },
+                )),
+                tonic::Code::ResourceExhausted,
+            ),
+        ];
 
-        let status = fail(error);
-
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-        let code = status
-            .metadata()
-            .get("x-cakwe-code")
-            .and_then(|value| value.to_str().ok());
-        assert_eq!(code, Some("core.job_queue_full"));
+        for (error, expected_code) in cases {
+            let expected_message = error.to_string();
+            let status = fail(error);
+            assert_eq!(status.code(), expected_code);
+            assert_eq!(status.message(), expected_message);
+            assert!(
+                status.metadata().is_empty(),
+                "the status carries no metadata"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2596,7 +2488,7 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_sends_a_coded_error_when_the_job_task_panics() {
+    fn supervisor_sends_an_error_when_the_job_task_panics() {
         let runtime = test_runtime();
         assert!(runtime.is_some(), "the test runtime must build");
         let Some(runtime) = runtime else { return };
@@ -2621,16 +2513,13 @@ mod tests {
                 "the supervisor must finish after the panic"
             );
             let received = receiver.recv().await;
-            let coded = matches!(
+            let errored = matches!(
                 received,
                 Some(Ok(pb::RunJobEvent {
                     event: Some(pb::run_job_event::Event::Error(ref info))
-                })) if info.code == "cli.job_task_panicked"
+                })) if info.message.contains("the job task panicked")
             );
-            assert!(
-                coded,
-                "the client must get the coded panic error: {received:?}"
-            );
+            assert!(errored, "the client must get the panic error: {received:?}");
         });
     }
 

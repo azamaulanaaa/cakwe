@@ -84,19 +84,6 @@ pub enum ConfigError {
     Fs(#[from] FsError),
 }
 
-impl ConfigError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::InvalidConfig { .. } => "InvalidConfig",
-            Self::InvalidVersionLine { .. } => "InvalidVersionLine",
-            Self::MissingVersionValue { .. } => "MissingVersionValue",
-            Self::InvalidLicense(_) => "InvalidLicense",
-            Self::Fs(error) => error.name(),
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<ConfigError>();
@@ -936,7 +923,6 @@ mod tests {
         assert!(result.is_err(), "an unknown field must fail");
         if let Err(error) = result {
             assert!(matches!(error, ConfigError::InvalidConfig { .. }));
-            assert_eq!(error.name(), "InvalidConfig");
             assert!(!error.to_string().contains(';'), "message: {error}");
         }
     }
@@ -1070,7 +1056,6 @@ mod tests {
         assert!(result.is_err(), "schema 2 must fail");
         if let Err(error) = result {
             assert!(matches!(error, ConfigError::InvalidConfig { .. }));
-            assert_eq!(error.name(), "InvalidConfig");
             let message = error.to_string();
             assert!(
                 message.contains("unsupported schema version `2`"),
@@ -1095,7 +1080,6 @@ mod tests {
         assert!(result.is_err(), "a missing schema must fail");
         if let Err(error) = result {
             assert!(matches!(error, ConfigError::InvalidConfig { .. }));
-            assert_eq!(error.name(), "InvalidConfig");
             let message = error.to_string();
             assert!(message.contains("schema"), "message: {message}");
             assert!(!message.contains(';'), "message: {message}");
@@ -1148,7 +1132,6 @@ mod tests {
             assert!(result.is_err(), "a bad {field} value must fail");
             if let Err(error) = result {
                 assert!(matches!(error, ConfigError::InvalidConfig { .. }));
-                assert_eq!(error.name(), "InvalidConfig");
                 let message = error.to_string();
                 assert!(
                     message.contains(field),
@@ -1288,7 +1271,6 @@ license = "GPL-2.0-only"
             error,
             ConfigError::InvalidLicense(LicenseError::EmptyLicense)
         ));
-        assert_eq!(error.name(), "InvalidLicense");
         assert_eq!(
             error.to_string(),
             "the license expression is empty. Write at least one license identifier."
@@ -1403,28 +1385,12 @@ license = "GPL-2.0-only"
     }
 
     #[test]
-    fn config_error_names_are_unique() {
-        let errors = all_config_errors();
-        for (index, error) in errors.iter().enumerate() {
-            for earlier in &errors[..index] {
-                assert_ne!(
-                    error.name(),
-                    earlier.name(),
-                    "duplicate name {}",
-                    error.name()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn config_error_messages_hold_no_semicolon() {
         for error in all_config_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }
@@ -1435,7 +1401,7 @@ license = "GPL-2.0-only"
             path: PathBuf::from("/tmp/config/linux-x86_64.toml"),
             detail: "bad toml".to_owned(),
         };
-        assert_eq!(error.name(), "InvalidConfig");
+        assert!(matches!(&error, ConfigError::InvalidConfig { .. }));
         assert_eq!(
             error.to_string(),
             "the config file `/tmp/config/linux-x86_64.toml` is not valid: bad toml. \
@@ -1468,7 +1434,10 @@ license = "GPL-2.0-only"
     #[test]
     fn invalid_license_message_matches_the_license_text() {
         let error = ConfigError::InvalidLicense(LicenseError::EmptyLicense);
-        assert_eq!(error.name(), "InvalidLicense");
+        assert!(matches!(
+            &error,
+            ConfigError::InvalidLicense(LicenseError::EmptyLicense)
+        ));
         assert_eq!(
             error.to_string(),
             "the license expression is empty. Write at least one license identifier."

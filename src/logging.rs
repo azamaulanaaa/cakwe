@@ -35,15 +35,14 @@
 //! - `server_started`: `listen`, `store_dir`, `cache_dir`, `network`, `auth`,
 //!   `cache_available_bytes`. The last field is absent when the free-space
 //!   check fails.
-//! - `server_shutdown`: `listen`, `duration_ms`, `outcome`, `error_code`,
-//!   `detail`.
+//! - `server_shutdown`: `listen`, `duration_ms`, `outcome`, `detail`.
 //! - `server_auth_disabled`: `listen`. The event is a warning.
 //! - `auth_rejected`: `reason`, `suppressed`. The event is a warning.
 //!   The `suppressed` value counts the hidden rejections since the
 //!   previous warning. The warning prints at most once per minute.
 //! - `rpc_started`: `rpc`, `subject`.
 //! - `rpc_finished`: `rpc`, `subject`, `duration_ms`, `outcome`,
-//!   `error_code`, `detail`.
+//!   `detail`.
 //! - `snapshot_receive_started`: `snapshot_id`, `path`.
 //! - `snapshot_receive_progress`: `snapshot_id`, `path`,
 //!   `received_bytes`. The level is debug.
@@ -96,9 +95,9 @@
 //!   text `[cakwe] subject: text` to standard error. A list command
 //!   emits the event for an empty list. The stats command emits
 //!   the event with no active job.
-//! - `error`: `error_code`, `message`, and `component`. The client
-//!   renders the text `[cakwe] error: error_code: message` to
-//!   standard error. The component stays in the event fields.
+//! - `error`: `message` and `component`. The client renders the text
+//!   `[cakwe] error: message` to standard error. The component stays
+//!   in the event fields.
 //!
 //! UI events use the target `cakwe::ui`. Server events use the target
 //! `cakwe::server`. Progress boundaries log at info level. Periodic
@@ -466,31 +465,6 @@ pub(crate) fn rpc_span(method: &str, subject: &str) -> Span {
     )
 }
 
-/// Return a stable error code for one gRPC status.
-///
-/// The server sets the `x-cakwe-code` metadata value. That value
-/// wins when the status holds one. Each gRPC code maps to one
-/// `cli` code. The mapping matches the client error conversion.
-pub(crate) fn status_error_code(status: &tonic::Status) -> String {
-    if let Some(code) = status
-        .metadata()
-        .get("x-cakwe-code")
-        .and_then(|value| value.to_str().ok())
-    {
-        return code.to_owned();
-    }
-    use tonic::Code;
-    let code = match status.code() {
-        Code::Unavailable => "cli.remote_unavailable",
-        Code::Unauthenticated => "cli.unauthenticated",
-        Code::PermissionDenied => "cli.permission_denied",
-        Code::DeadlineExceeded => "cli.deadline_exceeded",
-        Code::InvalidArgument => "cli.invalid_argument",
-        _ => "cli.remote_error",
-    };
-    code.to_owned()
-}
-
 /// Emit one server start event.
 ///
 /// `cache_available_bytes` is the bytes available on the cache filesystem.
@@ -535,12 +509,10 @@ pub(crate) fn emit_server_shutdown(
     listen: &std::net::SocketAddr,
     started: Instant,
     outcome: &str,
-    error_code: &str,
     detail: &str,
 ) {
     let duration_ms = duration_ms_since(started);
     let outcome_text = sanitize(outcome);
-    let error_code = sanitize(error_code);
     let detail = sanitize(detail);
     match outcome {
         "ok" => tracing::info!(
@@ -549,7 +521,6 @@ pub(crate) fn emit_server_shutdown(
             listen = %listen,
             duration_ms = duration_ms,
             outcome = %outcome_text,
-            error_code = %error_code,
             detail = %detail,
             "server_shutdown"
         ),
@@ -559,7 +530,6 @@ pub(crate) fn emit_server_shutdown(
             listen = %listen,
             duration_ms = duration_ms,
             outcome = %outcome_text,
-            error_code = %error_code,
             detail = %detail,
             "server_shutdown"
         ),
@@ -600,8 +570,7 @@ pub(crate) fn emit_rpc_started(method: &str, subject: Option<&str>, parent: Opti
 /// The outcome `ok` logs at info level. A successful
 /// `get_server_info` call logs at debug level. Health polls stay
 /// quiet at the default level. The outcome `panicked` logs at
-/// error level. Each other outcome logs at warning level. The
-/// `error_code` text is empty for a successful call. The `detail`
+/// error level. Each other outcome logs at warning level. The `detail`
 /// text holds a sanitized panic detail, a spool write error text,
 /// or empty text.
 pub(crate) fn emit_rpc_finished(
@@ -610,7 +579,6 @@ pub(crate) fn emit_rpc_finished(
     parent: Option<&Span>,
     started: Instant,
     outcome: &str,
-    error_code: &str,
     detail: &str,
 ) {
     let none = Span::none();
@@ -619,7 +587,6 @@ pub(crate) fn emit_rpc_finished(
     let subject = sanitize(subject.unwrap_or_default());
     let method = sanitize(method);
     let outcome_text = sanitize(outcome);
-    let error_code = sanitize(error_code);
     let detail = sanitize(detail);
     match outcome {
         "ok" if method == "get_server_info" => tracing::debug!(
@@ -630,7 +597,6 @@ pub(crate) fn emit_rpc_finished(
             subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
-            error_code = %error_code,
             detail = %detail,
             "rpc_finished"
         ),
@@ -642,7 +608,6 @@ pub(crate) fn emit_rpc_finished(
             subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
-            error_code = %error_code,
             detail = %detail,
             "rpc_finished"
         ),
@@ -654,7 +619,6 @@ pub(crate) fn emit_rpc_finished(
             subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
-            error_code = %error_code,
             detail = %detail,
             "rpc_finished"
         ),
@@ -666,7 +630,6 @@ pub(crate) fn emit_rpc_finished(
             subject = %subject,
             duration_ms = duration_ms,
             outcome = %outcome_text,
-            error_code = %error_code,
             detail = %detail,
             "rpc_finished"
         ),
@@ -675,13 +638,12 @@ pub(crate) fn emit_rpc_finished(
 
 /// Emit one error boundary event for the client.
 ///
-/// The UI layer renders `[cakwe] error: error_code: message` to
-/// standard error. The server format layer logs the fields on one line.
-pub(crate) fn emit_error(component: &str, error_code: &str, message: &str) {
+/// The UI layer renders `[cakwe] error: message` to standard error.
+/// The server format layer logs the fields on one line.
+pub(crate) fn emit_error(component: &str, message: &str) {
     tracing::error!(
         name: "error",
         target: UI_TARGET,
-        error_code = %sanitize(error_code),
         message = %sanitize(message),
         component = %sanitize(component)
     );
@@ -1978,12 +1940,9 @@ where
             }
             return;
         }
-        if fields.has("error_code") && fields.has("component") {
-            self.renderer.print_line(&format!(
-                "[cakwe] error: {}: {}",
-                fields.text("error_code"),
-                fields.text("message")
-            ));
+        if fields.has("component") && fields.has("message") {
+            self.renderer
+                .print_line(&format!("[cakwe] error: {}", fields.text("message")));
             return;
         }
         match metadata.name() {
@@ -2300,7 +2259,6 @@ mod tests {
                 &listen,
                 Instant::now(),
                 "error",
-                "cli.transport",
                 "the server transport stopped\nwith an error",
             );
         });
@@ -2340,13 +2298,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(layer);
         let listen: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
         tracing::subscriber::with_default(subscriber, || {
-            emit_server_shutdown(
-                &listen,
-                Instant::now(),
-                "error",
-                "cli.transport",
-                "the transport stopped",
-            );
+            emit_server_shutdown(&listen, Instant::now(), "error", "the transport stopped");
         });
         let bytes = match buffer.lock() {
             Ok(bytes) => bytes.clone(),
@@ -2381,7 +2333,7 @@ mod tests {
         let listen: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
         let forged = "alpine\nforged=1";
         tracing::subscriber::with_default(subscriber, || {
-            emit_rpc_finished("run_job", Some(forged), None, Instant::now(), "ok", "", "");
+            emit_rpc_finished("run_job", Some(forged), None, Instant::now(), "ok", "");
             emit_server_started(
                 &listen,
                 std::path::Path::new("/tmp/store"),
@@ -2531,8 +2483,8 @@ mod tests {
         let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
         let captured_renderer = renderer.clone();
         with_ui(renderer, || {
-            emit_error("cakwe", "cli.missing_image", "the run command has no image");
-            emit_error("cakwe-vm", "vm.krun", "the worker stopped");
+            emit_error("cakwe", "the run command has no image");
+            emit_error("cakwe-vm", "the worker stopped");
             emit_export_skipped_warning(None, 3);
             emit_payload_hash_warning(
                 "cakwe-libkrunfw",
@@ -2544,8 +2496,8 @@ mod tests {
         assert_eq!(
             captured_renderer.captured_lines(),
             [
-                "[cakwe] error: cli.missing_image: the run command has no image",
-                "[cakwe] error: vm.krun: the worker stopped",
+                "[cakwe] error: the run command has no image",
+                "[cakwe] error: the worker stopped",
                 "[cakwe] warning: skipped 3 special files in the volume. The directory export does not recreate special files.",
                 "[cakwe] warning: the cakwe-libkrunfw payload file failed its hash check (expected aaaa00000000, found bbbb11111111). The bundled copy replaces it. The bad file stays as payload.bin.bk.",
             ]

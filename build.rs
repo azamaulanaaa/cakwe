@@ -91,8 +91,7 @@
 //! `PROTOC` names another compiler.
 //!
 //! The `BuildError` type is private to this build script.
-//! The `main` function prints each error once and then exits.
-//! No caller reads a stable error code from this type.
+//! The `main` function prints each error message once and then exits.
 //! The hand-written `Display` impl gives each message one problem and one fix.
 //! A wrapped error keeps the message of the wrapped error.
 //! The Cargo-owned environment errors state the problem only.

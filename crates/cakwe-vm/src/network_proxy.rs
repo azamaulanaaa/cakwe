@@ -51,20 +51,6 @@ pub enum NetworkProxyError {
 }
 
 impl NetworkProxyError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::MissingNetworkProxy => "vm.missing_network_proxy",
-            Self::NetworkProxySpawn(_) => "vm.network_proxy_spawn",
-            Self::NetworkProxyExited(_) => "vm.network_proxy_exited",
-            Self::NetworkProxyStartupTimeout(_) => "vm.network_proxy_startup_timeout",
-            Self::InvalidNetworkSocketPath(_) => "vm.invalid_network_socket_path",
-            Self::NonUtf8Path(_) => "vm.non_utf8_path",
-            Self::Io(_) => "vm.io",
-        }
-    }
-
     /// Return the process exit code for this error.
     ///
     /// The missing proxy and the long socket path use code 2. Other
@@ -432,7 +418,7 @@ mod tests {
         let error = NetworkProxy::spawn(Some(Path::new("/nonexistent/cakwe-gvproxy-test")))
             .err()
             .ok_or("the spawn must fail")?;
-        assert_eq!(error.code(), "vm.missing_network_proxy");
+        assert!(matches!(error, NetworkProxyError::MissingNetworkProxy));
         Ok(())
     }
 
@@ -606,14 +592,16 @@ mod tests {
         let error = validate_socket_path(Path::new(&long))
             .err()
             .ok_or("the long path must fail")?;
-        assert_eq!(error.code(), "vm.invalid_network_socket_path");
+        assert!(matches!(
+            error,
+            NetworkProxyError::InvalidNetworkSocketPath(_)
+        ));
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod error_tests {
-    use std::collections::BTreeSet;
     use std::process::{Command, ExitStatus, Stdio};
     use std::time::Duration;
 
@@ -658,11 +646,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
-        let errors = all_errors()?;
-        assert_eq!(errors.len(), 7);
-        let codes: BTreeSet<_> = errors.iter().map(NetworkProxyError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 7);
         Ok(())
     }
 

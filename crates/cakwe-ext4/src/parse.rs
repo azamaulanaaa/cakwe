@@ -86,28 +86,5 @@ pub enum ParseError {
     },
 }
 
-impl ParseError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidLength { .. } => "ext4.parse.invalid_length",
-            Self::InvalidSuperblockMagic(_) => "ext4.parse.invalid_superblock_magic",
-            Self::InvalidExtentMagic(_) => "ext4.parse.invalid_extent_magic",
-            Self::InvalidInodeSize(_) => "ext4.parse.invalid_inode_size",
-            Self::InvalidDirectoryEntry(_) => "ext4.parse.invalid_directory_entry",
-            Self::BlockNumberTooLarge(_) => "ext4.parse.block_number_too_large",
-            Self::BlocksCountTooLarge(_) => "ext4.parse.blocks_count_too_large",
-            Self::InvalidExtentField { .. } => "ext4.parse.invalid_extent_field",
-            Self::InvalidNameLength(_) => "ext4.parse.invalid_name_length",
-            Self::ExtraFieldNotPresent => "ext4.parse.extra_field_not_present",
-            Self::TimestampOutOfRange(_) => "ext4.parse.timestamp_out_of_range",
-            Self::InvalidNanos(_) => "ext4.parse.invalid_nanos",
-            Self::UnsupportedHashVersion { .. } => "ext4.parse.unsupported_hash_version",
-            Self::UnsupportedIndirectLevels { .. } => "ext4.parse.unsupported_indirect_levels",
-        }
-    }
-}
-
 /// A result with [`ParseError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, ParseError>;

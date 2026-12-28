@@ -11,7 +11,7 @@
 //! [`BundledKernel::bytes`] returns the stored zstd-compressed bytes.
 //! [`BundledKernel::extract_to`] delegates verification and extraction to the
 //! container and writes a verified raw kernel image atomically.
-//! A wrapped `cakwe-versions` error keeps its text and code.
+//! A wrapped `cakwe-versions` error keeps its text.
 //! A wrapped `cakwe-versions` message can end with a period.
 
 use cakwe_versions::{BundledPayload, Licenses, PayloadMetadata};
@@ -29,7 +29,7 @@ const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel-payload.
 /// A message states one problem only.
 /// The `PayloadUnavailable` message starts in lowercase and carries no
 /// trailing period.
-/// A wrapped `cakwe-versions` error keeps its own text and code.
+/// A wrapped `cakwe-versions` error keeps its own text.
 /// A wrapped `cakwe-versions` message can end with a period.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -43,20 +43,6 @@ pub enum BundledKernelError {
     /// The bundled payload container failed.
     #[error(transparent)]
     Payload(#[from] cakwe_versions::BundledPayloadError),
-}
-
-impl BundledKernelError {
-    /// Return the stable error code.
-    ///
-    /// A wrapped `cakwe-versions` error keeps its own code.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::PayloadUnavailable => "libkrunfw.payload_unavailable",
-            Self::License(error) => error.code(),
-            Self::Payload(error) => error.code(),
-        }
-    }
 }
 
 const _: () = {
@@ -225,30 +211,12 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_are_unique_and_stable() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 3);
-        let mut codes: Vec<&str> = errors.iter().map(BundledKernelError::code).collect();
-        codes.sort_unstable();
-        codes.dedup();
-        assert_eq!(codes.len(), errors.len());
-        for expected in [
-            "libkrunfw.payload_unavailable",
-            "versions.empty_license",
-            "versions.empty_payload",
-        ] {
-            assert!(codes.contains(&expected), "missing code {expected}");
-        }
-    }
-
-    #[test]
     fn error_messages_hold_no_semicolon() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.code()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }
@@ -256,7 +224,6 @@ mod tests {
     #[test]
     fn unavailable_message_is_exact() {
         let error = BundledKernelError::PayloadUnavailable;
-        assert_eq!(error.code(), "libkrunfw.payload_unavailable");
         assert_eq!(
             error.to_string(),
             "the bundled kernel payload is not available in this build"
@@ -264,16 +231,14 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_errors_keep_their_text_and_code() {
+    fn wrapped_errors_keep_their_text() {
         let license = BundledKernelError::License(LicenseError::EmptyLicense);
-        assert_eq!(license.code(), "versions.empty_license");
         assert_eq!(
             license.to_string(),
             "the license expression is empty. Write at least one license identifier."
         );
 
         let payload = BundledKernelError::Payload(BundledPayloadError::EmptyPayload);
-        assert_eq!(payload.code(), "versions.empty_payload");
         assert_eq!(payload.to_string(), "the bundled payload holds no bytes");
     }
 
@@ -405,7 +370,6 @@ mod tests {
             error,
             BundledKernelError::Payload(BundledPayloadError::ChecksumMismatch { .. })
         ));
-        assert_eq!(error.code(), "versions.checksum_mismatch");
         Ok(())
     }
 
@@ -422,7 +386,6 @@ mod tests {
             error,
             BundledKernelError::Payload(BundledPayloadError::Decompress { .. })
         ));
-        assert_eq!(error.code(), "versions.decompress");
         Ok(())
     }
 

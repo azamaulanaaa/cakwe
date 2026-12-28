@@ -135,41 +135,6 @@ pub enum ConfigError {
     InvalidTimeout(String),
 }
 
-impl ConfigError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::MissingImage => "config.missing_image",
-            Self::Platform(error) => error.code(),
-            Self::MissingStepName { .. } => "config.missing_step_name",
-            Self::DuplicateStepName(_) => "config.duplicate_step_name",
-            Self::MissingStepCommand { .. } => "config.missing_step_command",
-            Self::ConflictingStepCommand { .. } => "config.conflicting_step_command",
-            Self::EmptyStepCmd { .. } => "config.empty_step_cmd",
-            Self::EmptyStepRun { .. } => "config.empty_step_run",
-            Self::ZeroTimeout { .. } => "config.zero_timeout",
-            Self::InvalidEnvironmentVariableName(_) => "config.invalid_environment_variable_name",
-            Self::InvalidEnvironmentVariableValue { .. } => {
-                "config.invalid_environment_variable_value"
-            }
-            Self::DuplicateEnvironmentVariable(_) => "config.duplicate_environment_variable",
-            Self::ConflictingEnvironmentVariable(_) => "config.conflicting_environment_variable",
-            Self::InvalidWorkingDirectory(_) => "config.invalid_working_directory",
-            Self::InvalidVolumeName(_) => "config.invalid_volume_name",
-            Self::InvalidVolumeSize(_) => "config.invalid_volume_size",
-            Self::InvalidSnapshotDir(_) => "config.invalid_snapshot_dir",
-            Self::InvalidMountPath(_) => "config.invalid_mount_path",
-            Self::DuplicateMountPath(_) => "config.duplicate_mount_path",
-            Self::ZeroMemoryMib => "config.zero_memory_mib",
-            Self::InvalidMemorySize(_) => "config.invalid_memory_size",
-            Self::InvalidDiskSize(_) => "config.invalid_disk_size",
-            Self::InvalidSize(_) => "config.invalid_size",
-            Self::InvalidTimeout(_) => "config.invalid_timeout",
-        }
-    }
-}
-
 /// The default number of vCPUs.
 ///
 /// The value matches the `cakwe-vm` default. A caller that does not set
@@ -1219,8 +1184,6 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::{
         CakweConfig, CakweConfigStep, ConfigError, GIB, KIB, MIB, TIB, parse_size, parse_timeout,
         validate_mount_path,
@@ -1277,11 +1240,8 @@ mod tests {
     }
 
     #[test]
-    fn config_codes_are_unique() {
-        let errors = all_config_errors();
-        assert_eq!(errors.len(), 24);
-        let codes: BTreeSet<_> = errors.iter().map(ConfigError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_config_errors_covers_each_variant() {
+        assert_eq!(all_config_errors().len(), 24);
     }
 
     #[test]
@@ -1356,8 +1316,8 @@ mod tests {
             ConfigError::ZeroTimeout {
                 context: "step `test`".to_owned(),
             }
-            .code(),
-            "config.zero_timeout"
+            .to_string(),
+            "the timeout for step `test` is zero. Set a timeout greater than zero."
         );
         assert_eq!(
             ConfigError::DuplicateMountPath("/data".to_owned()).to_string(),
@@ -1417,7 +1377,6 @@ mod tests {
             "", "0", "-1", "1.5GiB", "large", "1KB", "1g", "1m", "1b", "1GiBB",
         ] {
             let error = parse_size(text).err().ok_or("the invalid size must fail")?;
-            assert_eq!(error.code(), "config.invalid_size", "the size: {text}");
             assert!(
                 matches!(error, ConfigError::InvalidSize(value) if value == text),
                 "the error keeps the input: {text}"
@@ -1431,7 +1390,7 @@ mod tests {
         let error = parse_size("18446744073709551615GiB")
             .err()
             .ok_or("the overflowing size must fail")?;
-        assert_eq!(error.code(), "config.invalid_size");
+        assert!(matches!(&error, ConfigError::InvalidSize(_)));
         assert_eq!(
             error.to_string(),
             "`18446744073709551615GiB` is not a valid size. \
@@ -1445,7 +1404,7 @@ mod tests {
         let error = parse_timeout("5M")
             .err()
             .ok_or("the uppercase timeout must fail")?;
-        assert_eq!(error.code(), "config.invalid_timeout");
+        assert!(matches!(error, ConfigError::InvalidTimeout(_)));
         Ok(())
     }
 
@@ -1471,7 +1430,10 @@ mod tests {
         let error = CakweConfig::from_yaml("version: 1\nsteps: []\n")
             .err()
             .ok_or("the missing image must fail")?;
-        assert_eq!(error.code(), "config.missing_image");
+        assert!(matches!(
+            error,
+            crate::config::Error::Config(ConfigError::MissingImage)
+        ));
         Ok(())
     }
 
@@ -1480,7 +1442,7 @@ mod tests {
         let error = CakweConfig::from_yaml("version: 1\nversion: 1\nimage: alpine\n")
             .err()
             .ok_or("the duplicate version must fail")?;
-        assert_eq!(error.code(), "config.yaml");
+        assert!(matches!(error, crate::config::Error::Format(_)));
         Ok(())
     }
 
@@ -1500,7 +1462,7 @@ mod tests {
         let error = CakweConfig::from_yaml(&text)
             .err()
             .ok_or("the deeply nested text must fail")?;
-        assert_eq!(error.code(), "config.yaml");
+        assert!(matches!(error, crate::config::Error::Format(_)));
         Ok(())
     }
 

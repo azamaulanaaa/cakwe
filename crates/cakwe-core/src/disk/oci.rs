@@ -60,22 +60,6 @@ pub enum OciError {
     InvalidLayerPath(PathBuf),
 }
 
-impl OciError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Zstd(_) => "disk.zstd",
-            Self::Store(_) => "disk.store",
-            Self::Digest(_) => "disk.digest",
-            Self::Io(_) => "disk.io",
-            Self::EmptyLayer => "disk.empty_layer",
-            Self::LayerDigest { .. } => "disk.layer_digest",
-            Self::InvalidLayerPath(_) => "disk.invalid_layer_path",
-        }
-    }
-}
-
 impl From<crate::disk::tar::DecompressError> for OciError {
     fn from(error: crate::disk::tar::DecompressError) -> Self {
         match error {
@@ -1275,12 +1259,18 @@ mod tests {
         Ok(())
     }
 
-    fn error_signature(error: &OciError) -> (String, String, Option<std::io::ErrorKind>) {
+    fn error_signature(
+        error: &OciError,
+    ) -> (
+        std::mem::Discriminant<OciError>,
+        String,
+        Option<std::io::ErrorKind>,
+    ) {
         let kind = match error {
             OciError::Io(source) => Some(source.kind()),
             _ => None,
         };
-        (error.code().to_owned(), error.to_string(), kind)
+        (std::mem::discriminant(error), error.to_string(), kind)
     }
 
     fn assert_file_matches_separate_passes(path: &Path) -> Result<()> {
@@ -1954,8 +1944,6 @@ mod tests {
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
-    use std::collections::BTreeSet;
-
     use crate::store::Digest;
 
     use super::OciError;
@@ -1981,11 +1969,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let errors = all_errors()?;
-        assert_eq!(errors.len(), 7);
-        let codes: BTreeSet<_> = errors.iter().map(OciError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 7);
         Ok(())
     }
 
@@ -2024,6 +2009,5 @@ mod error_tests {
                 "the layer with digest `{expected}` has different bytes: actual digest is `{actual}`"
             )
         );
-        assert_eq!(error.code(), "disk.layer_digest");
     }
 }

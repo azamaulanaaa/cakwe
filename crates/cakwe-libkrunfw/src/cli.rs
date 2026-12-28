@@ -62,17 +62,6 @@ pub enum CliError {
     },
 }
 
-impl CliError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::InvalidNumber { .. } => "InvalidNumber",
-            Self::MissingPrebuiltLibrary { .. } => "MissingPrebuiltLibrary",
-            Self::DriverDirNotFound { .. } => "DriverDirNotFound",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<CliError>();
@@ -523,7 +512,7 @@ mod tests {
         let error = CliError::MissingPrebuiltLibrary {
             path: PathBuf::from("/tmp/libkrunfw.so"),
         };
-        assert_eq!(error.name(), "MissingPrebuiltLibrary");
+        assert!(matches!(&error, CliError::MissingPrebuiltLibrary { .. }));
         assert_eq!(
             error.to_string(),
             "the prebuilt library `/tmp/libkrunfw.so` does not exist or holds no bytes. \
@@ -547,28 +536,12 @@ mod tests {
     }
 
     #[test]
-    fn cli_error_names_are_unique() {
-        let errors = all_errors();
-        for (index, error) in errors.iter().enumerate() {
-            for earlier in &errors[..index] {
-                assert_ne!(
-                    error.name(),
-                    earlier.name(),
-                    "duplicate name {}",
-                    error.name()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn cli_error_messages_hold_no_semicolon() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }
@@ -579,8 +552,7 @@ mod tests {
             let message = error.to_string();
             assert!(
                 message.ends_with('.'),
-                "the message for {} must end with a period: {message}",
-                error.name()
+                "the message for {error} must end with a period: {message}"
             );
         }
     }

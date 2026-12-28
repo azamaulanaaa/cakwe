@@ -44,17 +44,6 @@ pub enum VmError {
 }
 
 impl VmError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Config(error) => error.code(),
-            Self::Worker(error) => error.code(),
-            Self::NetworkProxy(error) => error.code(),
-            Self::Io(_) => "vm.io",
-        }
-    }
-
     /// Return the process exit code for this error.
     ///
     /// Configuration errors use code 2. Other errors use code 1.
@@ -71,8 +60,7 @@ impl VmError {
 
 /// An error from libkrun.
 ///
-/// The group keeps one stable code (`vm.krun`) for every libkrun
-/// failure. Callers match this group first. Callers match the
+/// Callers match this group first. Callers match the
 /// detail variant second.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -89,14 +77,6 @@ pub enum KrunError {
     /// The VM control call failed.
     #[error(transparent)]
     VmControl(#[from] krun::VmControlError),
-}
-
-impl KrunError {
-    /// Return the stable code for the libkrun error group.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        "vm.krun"
-    }
 }
 
 /// An error from the worker lifecycle.
@@ -143,10 +123,8 @@ pub enum WorkerError {
     #[error("the guest process wait task ended before it reported a status: {0}")]
     WaitTaskEnded(#[source] std::sync::mpsc::RecvError),
     /// The worker failed while preparing the VM.
-    #[error("the VM worker failed during startup with `{code}`: {message}")]
+    #[error("the VM worker failed during startup: {message}")]
     WorkerStartup {
-        /// The stable code from the worker error.
-        code: String,
         /// The worker error message.
         message: String,
     },
@@ -179,32 +157,6 @@ pub enum WorkerError {
 }
 
 impl WorkerError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::MissingWorkerStdin => "vm.missing_worker_stdin",
-            Self::MissingWorkerConfig => "vm.missing_worker_config",
-            Self::Validation(error) => error.code(),
-            Self::Config(_) => "vm.config",
-            Self::ReadAgent { .. } => "vm.read_agent",
-            Self::EmptyAgent(_) => "vm.empty_agent",
-            Self::WorkerSpawn(_) => "vm.worker_spawn",
-            Self::SignalWrite(_) => "vm.signal_write",
-            Self::InvalidSignal(_) => "vm.invalid_signal",
-            Self::AlreadyWaited => "vm.already_waited",
-            Self::WaitTaskEnded(_) => "vm.wait_task_ended",
-            Self::WorkerStartup { .. } => "vm.worker_startup",
-            Self::WorkerExitedBeforeStart(_) => "vm.worker_exited_before_start",
-            Self::StartupTimeout(_) => "vm.startup_timeout",
-            Self::WorkerExit(_) => "vm.worker_exit",
-            Self::Krun(error) => error.code(),
-            Self::Control(_) => "vm.control",
-            Self::InvalidState { .. } => "vm.invalid_state",
-            Self::Io(_) => "vm.io",
-        }
-    }
-
     /// Return the process exit code for this error.
     ///
     /// The missing worker input, the missing worker configuration,
@@ -990,27 +942,15 @@ fn completed_status(path: &Path) -> std::result::Result<Option<String>, WorkerEr
 
 /// Interpret the startup status line.
 fn parse_ready(line: &str) -> std::result::Result<(), WorkerError> {
-    const STARTUP_CODE: &str = "vm.worker_startup";
-
     if line == "ready" {
         return Ok(());
     }
-    if let Some(rest) = line.strip_prefix("failed ")
-        && let Some((code, message)) = rest.split_once(": ")
-    {
-        return Err(WorkerError::WorkerStartup {
-            code: code.to_owned(),
-            message: message.to_owned(),
-        });
-    }
     if let Some(reason) = line.strip_prefix("failed: ") {
         return Err(WorkerError::WorkerStartup {
-            code: STARTUP_CODE.to_owned(),
             message: reason.to_owned(),
         });
     }
     Err(WorkerError::WorkerStartup {
-        code: STARTUP_CODE.to_owned(),
         message: format!("unexpected startup status: {line}"),
     })
 }
@@ -2295,19 +2235,10 @@ mod tests {
     }
 
     #[test]
-    fn reports_the_worker_failure_code_and_reason() {
-        assert!(matches!(
-            parse_ready("failed vm.krun: no /dev/kvm"),
-            Err(WorkerError::WorkerStartup { code, message })
-                if code == "vm.krun" && message == "no /dev/kvm"
-        ));
-    }
-
-    #[test]
-    fn accepts_the_old_failure_status() {
+    fn reports_the_worker_failure_reason() {
         assert!(matches!(
             parse_ready("failed: no /dev/kvm"),
-            Err(WorkerError::WorkerStartup { message, .. }) if message == "no /dev/kvm"
+            Err(WorkerError::WorkerStartup { message }) if message == "no /dev/kvm"
         ));
     }
 
@@ -2346,7 +2277,7 @@ mod tests {
 
     #[test]
     fn reports_a_worker_startup_failure() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let file = status_file("failed vm.krun: no /dev/kvm\n")?;
+        let file = status_file("failed: no /dev/kvm\n")?;
         let mut child = sleeping_child()?;
         let mut reaped = false;
 
@@ -3100,7 +3031,6 @@ mod tests {
 
 #[cfg(test)]
 mod error_tests {
-    use std::collections::BTreeSet;
     use std::process::{Command, ExitStatus, Stdio};
     use std::time::Duration;
 
@@ -3182,7 +3112,6 @@ mod error_tests {
             WorkerError::AlreadyWaited,
             WorkerError::WaitTaskEnded(recv_error()?),
             WorkerError::WorkerStartup {
-                code: "vm.test".to_owned(),
                 message: "test failure".to_owned(),
             },
             WorkerError::WorkerExitedBeforeStart(exited_status()?),
@@ -3207,12 +3136,10 @@ mod error_tests {
     }
 
     #[test]
-    fn worker_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
+    fn all_worker_errors_covers_each_variant() -> Result<(), Box<dyn std::error::Error>> {
         let errors = all_worker_errors()?;
         let expected = 19;
         assert_eq!(errors.len(), expected);
-        let codes: BTreeSet<_> = errors.iter().map(WorkerError::code).collect();
-        assert_eq!(codes.len(), errors.len());
         Ok(())
     }
 
@@ -3234,11 +3161,9 @@ mod error_tests {
     }
 
     #[test]
-    fn krun_error_details_keep_the_group_code() -> Result<(), Box<dyn std::error::Error>> {
+    fn krun_error_details_keep_the_group_message() -> Result<(), Box<dyn std::error::Error>> {
         let payload = WorkerError::Krun(KrunError::Payload(krun_error()?));
         let configuration = WorkerError::Krun(KrunError::Configuration(configuration_error()?));
-        assert_eq!(payload.code(), "vm.krun");
-        assert_eq!(configuration.code(), "vm.krun");
         assert!(
             payload
                 .to_string()
@@ -3260,7 +3185,6 @@ mod error_tests {
             !configuration_message.ends_with('.'),
             "the configuration message must contain no trailing period: {configuration_message}"
         );
-        assert_eq!(KrunError::Payload(krun_error()?).code(), "vm.krun");
         Ok(())
     }
 
@@ -3271,7 +3195,6 @@ mod error_tests {
             error.to_string(),
             "the signal number 300 is outside the range 0 to 255"
         );
-        assert_eq!(error.code(), "vm.invalid_signal");
     }
 
     #[test]
@@ -3280,13 +3203,11 @@ mod error_tests {
             path: std::path::PathBuf::from("/missing/cakwe-agent"),
             source: std::io::Error::other("test failure"),
         };
-        assert_eq!(read.code(), "vm.read_agent");
         assert!(
             read.to_string().contains("/missing/cakwe-agent"),
             "the error must name the agent path: {read}"
         );
         let empty = WorkerError::EmptyAgent(std::path::PathBuf::from("/empty/cakwe-agent"));
-        assert_eq!(empty.code(), "vm.empty_agent");
         assert!(
             empty.to_string().contains("/empty/cakwe-agent"),
             "the error must name the agent path: {empty}"
@@ -3329,18 +3250,14 @@ mod error_tests {
     }
 
     #[test]
-    fn vm_error_delegates_code_and_exit_code() {
+    fn vm_error_delegates_exit_code() {
         let config: VmError = ConfigError::InvalidVcpus.into();
-        assert_eq!(config.code(), "vm.invalid_vcpus");
         assert_eq!(config.exit_code(), 2);
         let worker: VmError = WorkerError::AlreadyWaited.into();
-        assert_eq!(worker.code(), "vm.already_waited");
         assert_eq!(worker.exit_code(), 1);
         let proxy: VmError = NetworkProxyError::MissingNetworkProxy.into();
-        assert_eq!(proxy.code(), "vm.missing_network_proxy");
         assert_eq!(proxy.exit_code(), 2);
         let io: VmError = std::io::Error::other("test failure").into();
-        assert_eq!(io.code(), "vm.io");
         assert_eq!(io.exit_code(), 1);
     }
 
@@ -3349,7 +3266,7 @@ mod error_tests {
         let error = ensure_state(VmState::Stopped, VmState::Running, "running")
             .err()
             .ok_or("pause from stopped must fail")?;
-        assert_eq!(error.code(), "vm.invalid_state");
+        assert!(matches!(error, WorkerError::InvalidState { .. }));
         Ok(())
     }
 
@@ -3358,7 +3275,7 @@ mod error_tests {
         let error = ensure_state(VmState::Running, VmState::Paused, "paused")
             .err()
             .ok_or("resume from running must fail")?;
-        assert_eq!(error.code(), "vm.invalid_state");
+        assert!(matches!(error, WorkerError::InvalidState { .. }));
         Ok(())
     }
 
@@ -3387,7 +3304,6 @@ mod error_tests {
                 actual: VmState::Stopped,
             }
         ));
-        assert_eq!(error.code(), "vm.invalid_state");
         Ok(())
     }
 }
@@ -3396,7 +3312,7 @@ mod error_tests {
 mod stop_tests {
     use std::cell::RefCell;
 
-    use super::{StopOps, VmError, stop_with};
+    use super::{StopOps, VmError, WorkerError, stop_with};
     use crate::state::VmState;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -3478,7 +3394,10 @@ mod stop_tests {
         let error = stop_with(&mut ops, VmState::Stopped)
             .err()
             .ok_or("stop on stopped must fail")?;
-        assert_eq!(error.code(), "vm.invalid_state");
+        assert!(matches!(
+            error,
+            VmError::Worker(WorkerError::InvalidState { .. })
+        ));
         assert!(ops.calls.borrow().is_empty(), "no stop operation may run");
         Ok(())
     }
@@ -3493,7 +3412,7 @@ mod stop_tests {
         let error = stop_with(&mut ops, VmState::Paused)
             .err()
             .ok_or("the shutdown failure must surface")?;
-        assert_eq!(error.code(), "vm.io");
+        assert!(matches!(&error, VmError::Io(_)));
         assert!(
             error.to_string().contains("shutdown failed"),
             "the shutdown error must surface verbatim: {error}"

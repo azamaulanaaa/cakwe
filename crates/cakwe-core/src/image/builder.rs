@@ -53,18 +53,6 @@ pub enum PullError {
     Resolve(#[from] ResolveError),
 }
 
-impl PullError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Store(_) => "image.store",
-            Self::Stream(_) => "image.stream",
-            Self::Resolve(error) => error.code(),
-        }
-    }
-}
-
 /// Builds an image into the object store.
 ///
 /// The caller chooses the store backend. A local filesystem, a temp-backed
@@ -1348,11 +1336,8 @@ mod tests {
     }
 
     #[test]
-    fn pull_codes_are_unique() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 3);
-        let codes: std::collections::BTreeSet<_> = errors.iter().map(PullError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 3);
     }
 
     #[test]
@@ -1384,7 +1369,6 @@ mod tests {
             error.to_string(),
             "the image transfer stopped with an I/O error: test failure"
         );
-        assert_eq!(error.code(), "image.stream");
     }
 
     fn offline_builder(

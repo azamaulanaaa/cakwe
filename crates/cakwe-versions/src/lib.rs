@@ -124,18 +124,6 @@ pub fn write_invalid_line_message(formatter: &mut fmt::Formatter<'_>, line: usiz
     )
 }
 
-impl VersionsError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::MissingVersionValue { .. } => "versions.missing_value",
-            Self::InvalidVersionLine { .. } => "versions.invalid_line",
-            Self::Read { .. } => "versions.read",
-        }
-    }
-}
-
 impl fmt::Display for VersionsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -426,18 +414,6 @@ license = "Apache-2.0"
                 source: missing(),
             },
         ]
-    }
-
-    #[test]
-    fn error_codes_are_unique() {
-        let errors = all_errors();
-        let mut codes: Vec<&'static str> = Vec::new();
-        for error in &errors {
-            let code = error.code();
-            assert!(!codes.contains(&code), "duplicate error code: {code}");
-            codes.push(code);
-        }
-        assert_eq!(codes.len(), errors.len());
     }
 
     #[test]

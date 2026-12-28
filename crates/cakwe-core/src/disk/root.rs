@@ -72,21 +72,6 @@ pub enum RootError {
     Ext4(#[from] crate::disk::ext4::Ext4Error),
 }
 
-impl RootError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::RootDiskMissing(_) => "disk.root_disk_missing",
-            Self::DuplicateRootDisk(_) => "disk.duplicate_root_disk",
-            Self::TooManyLowers { .. } => "disk.too_many_lowers",
-            Self::Io(_) => "disk.io",
-            Self::Oci(error) => error.code(),
-            Self::Ext4(error) => error.code(),
-        }
-    }
-}
-
 impl From<crate::disk::qcow2::Qcow2Error> for RootError {
     fn from(error: crate::disk::qcow2::Qcow2Error) -> Self {
         match error {
@@ -348,9 +333,11 @@ const _: () = {
 mod tests {
     use std::path::Path;
 
-    use super::{MAX_LOWERS, RootBuilder, check_disk_file, create_blank_upper};
+    use super::{MAX_LOWERS, RootBuilder, RootError, check_disk_file, create_blank_upper};
     use crate::disk::Result;
-    use crate::disk::size::GROUP_ALIGN;
+    use crate::disk::ext4::Ext4Error;
+    use crate::disk::oci::OciError;
+    use crate::disk::size::{GROUP_ALIGN, SizeError};
 
     fn empty_file(directory: &Path, name: &str) -> Result<std::path::PathBuf> {
         let path = directory.join(name);
@@ -408,7 +395,10 @@ mod tests {
             .err()
             .ok_or("the size must fail")?;
 
-        assert_eq!(error.code(), "disk.invalid_size");
+        assert!(matches!(
+            &error,
+            RootError::Ext4(Ext4Error::Size(SizeError::InvalidSize(_)))
+        ));
         assert!(
             error
                 .to_string()
@@ -430,7 +420,10 @@ mod tests {
             .err()
             .ok_or("the digest mismatch must fail")?;
 
-        assert_eq!(error.code(), "disk.layer_digest");
+        assert!(matches!(
+            error,
+            RootError::Oci(OciError::LayerDigest { .. })
+        ));
         Ok(())
     }
 
@@ -481,7 +474,7 @@ mod tests {
             .err()
             .ok_or("the duplicate disk must fail")?;
 
-        assert_eq!(error.code(), "disk.duplicate_root_disk");
+        assert!(matches!(&error, RootError::DuplicateRootDisk(_)));
         assert_eq!(
             error.to_string(),
             format!(
@@ -509,7 +502,7 @@ mod tests {
             .err()
             .ok_or("the lower count must fail")?;
 
-        assert_eq!(error.code(), "disk.too_many_lowers");
+        assert!(matches!(&error, RootError::TooManyLowers { .. }));
         assert_eq!(
             error.to_string(),
             format!(
@@ -534,7 +527,7 @@ mod tests {
             .err()
             .ok_or("the missing disk must fail")?;
 
-        assert_eq!(error.code(), "disk.root_disk_missing");
+        assert!(matches!(&error, RootError::RootDiskMissing(_)));
         assert_eq!(
             error.to_string(),
             format!(
@@ -556,7 +549,7 @@ mod tests {
             .err()
             .ok_or("the missing file must fail")?;
 
-        assert_eq!(error.code(), "disk.root_disk_missing");
+        assert!(matches!(&error, RootError::RootDiskMissing(_)));
         assert!(
             error.to_string().contains(&missing.display().to_string()),
             "the message must name the path: {error}"
@@ -569,7 +562,6 @@ mod tests {
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use super::RootError;
@@ -577,7 +569,7 @@ mod error_tests {
     use crate::disk::oci::OciError;
 
     #[test]
-    fn codes_are_unique() {
+    fn all_errors_covers_each_variant() {
         let errors = vec![
             RootError::RootDiskMissing(PathBuf::from("missing.qcow2")),
             RootError::DuplicateRootDisk(PathBuf::from("upper.qcow2")),
@@ -590,8 +582,6 @@ mod error_tests {
             RootError::Ext4(Ext4Error::SymlinkWithoutTarget("link".to_owned())),
         ];
         assert_eq!(errors.len(), 6);
-        let codes: BTreeSet<_> = errors.iter().map(RootError::code).collect();
-        assert_eq!(codes.len(), errors.len());
         for error in &errors {
             let message = error.to_string();
             assert!(

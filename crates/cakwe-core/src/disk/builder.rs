@@ -23,8 +23,8 @@ pub type Result<T> = std::result::Result<T, DiskError>;
 
 /// An error from the disk build.
 ///
-/// The composing error wraps one error enum per module. The `code`
-/// method delegates each wrapped variant to the inner code.
+/// The composing error wraps one error enum per module and delegates
+/// its message to the inner error.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DiskError {
@@ -91,28 +91,6 @@ pub enum DiskError {
     /// The caller cancelled the operation.
     #[error("the disk operation was cancelled")]
     Cancelled,
-}
-
-impl DiskError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Store(_) => "disk.store",
-            Self::Digest(_) => "disk.digest",
-            Self::Io(_) => "disk.io",
-            Self::OutOfSpace { .. } => "disk.out_of_space",
-            Self::DiskNotFound(_) => "disk.not_found",
-            Self::InvalidPath(_) => "disk.invalid_path",
-            Self::Ext4(error) => error.code(),
-            Self::Oci(error) => error.code(),
-            Self::Snapshot(error) => error.code(),
-            Self::Export(error) => error.code(),
-            Self::Root(error) => error.code(),
-            Self::Size(error) => error.code(),
-            Self::Cancelled => "disk.cancelled",
-        }
-    }
 }
 
 /// Map one io failure to a disk error with path context.
@@ -402,7 +380,6 @@ const _: () = {
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use crate::store::Digest;
@@ -443,11 +420,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let errors = all_errors()?;
-        assert_eq!(errors.len(), 13);
-        let codes: BTreeSet<_> = errors.iter().map(DiskError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 13);
         Ok(())
     }
 
@@ -477,8 +451,14 @@ mod error_tests {
             "compressing the volume archive",
         );
 
-        assert_eq!(mapped.code(), "disk.io", "each other failure keeps disk.io");
-        assert_eq!(full.code(), "disk.out_of_space");
+        assert!(
+            matches!(&mapped, DiskError::Io(_)),
+            "each other failure keeps the io variant"
+        );
+        assert!(
+            matches!(&full, DiskError::OutOfSpace { .. }),
+            "a full filesystem maps to the out-of-space variant"
+        );
         assert_eq!(
             full.to_string(),
             "the disk write to `/cache/volumes/disk.qcow2.zst` failed while \
@@ -492,10 +472,6 @@ mod error_tests {
         assert_eq!(
             DiskError::InvalidPath(PathBuf::from("path")).to_string(),
             "the path is not valid UTF-8: `path`"
-        );
-        assert_eq!(
-            DiskError::InvalidPath(PathBuf::from("path")).code(),
-            "disk.invalid_path"
         );
     }
 

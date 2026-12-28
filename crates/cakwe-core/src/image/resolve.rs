@@ -92,25 +92,6 @@ pub enum ResolveError {
     },
 }
 
-impl ResolveError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Reference(_) => "image.reference",
-            Self::Platform(error) => error.code(),
-            Self::PlatformNotFound { .. } => "image.platform_not_found",
-            Self::NestedIndex { .. } => "image.nested_index",
-            Self::Registry(_) => "image.registry",
-            Self::Digest(_) => "image.digest",
-            Self::ManifestJson(_) => "image.manifest_json",
-            Self::ConfigJson(_) => "image.config_json",
-            Self::LayerCount { .. } => "image.layer_count",
-            Self::InvalidLayerSize { .. } => "image.invalid_layer_size",
-        }
-    }
-}
-
 impl From<oci_client::errors::OciDistributionError> for ResolveError {
     fn from(error: oci_client::errors::OciDistributionError) -> Self {
         Self::Registry(Box::new(error))
@@ -988,11 +969,8 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
-        let errors = all_errors()?;
-        assert_eq!(errors.len(), 10);
-        let codes: std::collections::BTreeSet<_> = errors.iter().map(ResolveError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 10);
         Ok(())
     }
 
@@ -1030,7 +1008,6 @@ mod tests {
             error.to_string(),
             "the image index has no manifest for platform `linux/amd64`: available platforms are linux/arm64"
         );
-        assert_eq!(error.code(), "image.platform_not_found");
     }
 
     #[test]
@@ -1043,7 +1020,6 @@ mod tests {
             error.to_string(),
             "the layer counts differ: manifest `2`, config `1`"
         );
-        assert_eq!(error.code(), "image.layer_count");
     }
 
     #[test]
@@ -1056,7 +1032,6 @@ mod tests {
             error.to_string(),
             "the layer `sha256:layer` has an invalid size `-1`"
         );
-        assert_eq!(error.code(), "image.invalid_layer_size");
     }
 
     #[tokio::test]
@@ -1146,18 +1121,6 @@ mod tests {
     }
 
     #[test]
-    fn platform_codes_are_unique() {
-        use cakwe_platform::PlatformError;
-        let errors = [
-            PlatformError::PartCount { parts: 1 },
-            PlatformError::EmptyPart { part: 1 },
-            PlatformError::Whitespace { part: 1 },
-        ];
-        let codes: std::collections::BTreeSet<_> = errors.iter().map(PlatformError::code).collect();
-        assert_eq!(codes.len(), errors.len());
-    }
-
-    #[test]
     fn platform_reason_names_the_part() {
         use cakwe_platform::PlatformError;
         let error = ResolveError::Platform(cakwe_platform::Error::InvalidPlatform {
@@ -1168,11 +1131,10 @@ mod tests {
             error.to_string(),
             "`linux//amd64` is not a valid platform: part 2 is empty"
         );
-        assert_eq!(error.code(), "platform.invalid");
         if let ResolveError::Platform(cakwe_platform::Error::InvalidPlatform { reason, .. }) =
             &error
         {
-            assert_eq!(reason.code(), "platform.empty_part");
+            assert!(matches!(reason, PlatformError::EmptyPart { part: 2 }));
         }
     }
 }

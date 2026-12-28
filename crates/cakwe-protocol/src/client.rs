@@ -35,8 +35,6 @@ const GUEST_SIGKILL: i32 = 9;
 const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 
 /// An error from the guest control channel.
-///
-/// Each variant has one stable [`code`](Self::code).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ControlError {
@@ -64,23 +62,6 @@ pub enum ControlError {
     /// The caller already waited for the guest process.
     #[error("the caller already waited for the guest process")]
     AlreadyWaited,
-}
-
-impl ControlError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Io(_) => "protocol.io",
-            Self::Timeout => "protocol.timeout",
-            Self::Protocol(_) => "protocol.protocol",
-            Self::ExecutableNotFound(_) => "protocol.executable_not_found",
-            Self::SpawnFailed(_) => "protocol.spawn_failed",
-            Self::Rejected(_) => "protocol.rejected",
-            Self::Disconnected => "protocol.disconnected",
-            Self::AlreadyWaited => "protocol.already_waited",
-        }
-    }
 }
 
 const _: () = {
@@ -725,17 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_are_unique() {
-        let errors = all_errors();
-        let codes: std::collections::BTreeSet<_> = errors.iter().map(ControlError::code).collect();
-        assert_eq!(
-            codes.len(),
-            errors.len(),
-            "each error variant needs a unique code"
-        );
-    }
-
-    #[test]
     fn error_messages_have_no_semicolon_or_trailing_period() {
         for error in all_errors() {
             let message = error.to_string();
@@ -764,24 +734,6 @@ mod tests {
                 "test rejected",
                 "the connection to the guest control server was lost",
                 "the caller already waited for the guest process",
-            ]
-        );
-    }
-
-    #[test]
-    fn error_codes_are_exact() {
-        let codes: Vec<&str> = all_errors().iter().map(ControlError::code).collect();
-        assert_eq!(
-            codes,
-            [
-                "protocol.io",
-                "protocol.timeout",
-                "protocol.protocol",
-                "protocol.executable_not_found",
-                "protocol.spawn_failed",
-                "protocol.rejected",
-                "protocol.disconnected",
-                "protocol.already_waited",
             ]
         );
     }

@@ -275,6 +275,106 @@ fn remote_images_volume_and_stats() -> TestResult {
 }
 
 #[test]
+fn remote_bulk_remove_skips_missing_and_held_items() -> TestResult {
+    if !bundled_payloads_available() {
+        return Ok(());
+    }
+    let (_server, dir, url, _server_log) = start_server("rm-skip", None)?;
+    let manifest_hex = "a".repeat(64);
+    let manifest = format!("sha256:{manifest_hex}");
+    let base_key = "b".repeat(64);
+    let named = dir.join("store").join("named");
+    std::fs::create_dir_all(&named)?;
+    for (name, reference) in [
+        ("images.skip-one", "test:one"),
+        ("images.skip-two", "test:two"),
+    ] {
+        let record = format!(
+            "{{\"reference\":\"{reference}\",\"platform\":\"linux/amd64\",\
+             \"base_key\":\"{base_key}\",\"manifest\":\"{manifest}\",\
+             \"layers\":[],\"size\":0,\"env\":[]}}"
+        );
+        std::fs::write(named.join(name), record)?;
+    }
+    let bases = dir.join("cache").join("bases");
+    std::fs::create_dir_all(&bases)?;
+    let base_file = bases.join(format!("{base_key}.qcow2"));
+    std::fs::write(&base_file, b"disk")?;
+
+    let cache_rm = run_cakwe(&["--server", &url, "cache", "rm", "--all"], None)?;
+    assert!(cache_rm.status.success(), "stderr: {cache_rm:?}");
+    let stdout = String::from_utf8_lossy(&cache_rm.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "skipped base disk {base_key}: used by an indexed image"
+        )),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("removed 0 base disks, skipped 1 base disk"),
+        "stdout: {stdout}"
+    );
+    assert!(base_file.exists(), "the in-use base disk must stay");
+
+    let image_rm = run_cakwe(&["--server", &url, "image", "rm", "--all"], None)?;
+    assert!(image_rm.status.success(), "stderr: {image_rm:?}");
+    let stdout = String::from_utf8_lossy(&image_rm.stdout);
+    assert!(
+        stdout.contains(&format!("skipped image {manifest_hex}: not in the index")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("removed 1 image, skipped 1 image"),
+        "stdout: {stdout}"
+    );
+
+    let created = run_cakwe(
+        &[
+            "--server",
+            &url,
+            "volume",
+            "create",
+            "held-volume",
+            "--size",
+            "128MiB",
+        ],
+        None,
+    )?;
+    assert!(created.status.success(), "stderr: {created:?}");
+    let locks = dir.join("cache").join("locks");
+    std::fs::create_dir_all(&locks)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join("held-volume.lock"))?;
+    let lock_result = lock_file.try_lock();
+    assert!(
+        lock_result.is_ok(),
+        "the test must hold the volume lock: {lock_result:?}"
+    );
+
+    let volume_rm = run_cakwe(&["--server", &url, "volume", "rm", "--all"], None)?;
+    assert!(volume_rm.status.success(), "stderr: {volume_rm:?}");
+    let stdout = String::from_utf8_lossy(&volume_rm.stdout);
+    assert!(
+        stdout.contains("skipped volume held-volume: a session holds the volume"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("removed 0 volumes, skipped 1 volume"),
+        "stdout: {stdout}"
+    );
+
+    drop(lock_file);
+    let removed = run_cakwe(&["--server", &url, "volume", "rm", "held-volume"], None)?;
+    assert!(removed.status.success(), "stderr: {removed:?}");
+    let _removed = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn remote_version_prints_local_and_server_blocks() -> TestResult {
     if !bundled_payloads_available() || !version_payloads_available() {
         return Ok(());
@@ -350,7 +450,10 @@ fn remote_volume_export_writes_a_directory() -> TestResult {
     )?;
     assert!(!missing.status.success(), "missing export must fail");
     let stderr = String::from_utf8_lossy(&missing.stderr);
-    assert!(stderr.contains("core.volume_not_found"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("the volume `build-cache` does not exist"),
+        "stderr: {stderr}"
+    );
     assert!(!target.exists(), "no target stays after a failure");
 
     let created = run_cakwe(

@@ -173,11 +173,11 @@ message StepResult {
   bool stderr_truncated = 7;
 }
 
-// A structured error from the server. The code is a stable code such as
-// `config.zero_timeout` or `core.missing_image`. The message states the
-// problem and the fix.
+// A structured error from the server. The message states the problem
+// and the fix.
 message ErrorInfo {
-  string code = 1;
+  reserved 1;
+  reserved "code";
   string message = 2;
 }
 

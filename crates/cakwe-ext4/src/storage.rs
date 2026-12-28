@@ -24,17 +24,6 @@ pub enum StorageError {
     SizeTooLarge(u64),
 }
 
-impl StorageError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Io(_) => "ext4.storage.io",
-            Self::SizeTooLarge(_) => "ext4.storage.size_too_large",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<StorageError>();
@@ -321,16 +310,15 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn storage_error_messages_and_codes_are_stable() {
+    fn storage_error_messages_are_stable() {
         let io = StorageError::Io(std::io::Error::other("test failure"));
-        assert_eq!(io.code(), "ext4.storage.io");
+        assert_eq!(
+            io.to_string(),
+            "the block storage operation failed: test failure"
+        );
         assert_eq!(
             StorageError::SizeTooLarge(1024).to_string(),
             "the size `1024` in bytes is larger than the 32-bit block limit"
-        );
-        assert_eq!(
-            StorageError::SizeTooLarge(1024).code(),
-            "ext4.storage.size_too_large"
         );
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<StorageError>();

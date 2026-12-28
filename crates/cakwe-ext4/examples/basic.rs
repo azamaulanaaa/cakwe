@@ -39,8 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build(total_bytes);
     match blocked {
         Err(error) => {
-            let code = error.code();
-            println!("blocked: {error} ({code})");
+            println!("blocked: {error}");
         }
         Ok(_) => println!("not blocked"),
     }

@@ -136,8 +136,6 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
             "the disk error must stay in the disk group, got {disk:?}"
         );
     }
-    assert_eq!(disk.code(), "core.disk", "the disk code differs");
-
     let image: Error = ImageError::Resolve(ResolveError::LayerCount {
         manifest: 1,
         config: 2,
@@ -147,7 +145,6 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
         matches!(image, Error::Host(HostError::Image(_))),
         "the image error must stay in the host group, got {image:?}"
     );
-    assert_eq!(image.code(), "core.image", "the image code differs");
 
     let vm: Error = VmError::Worker(WorkerError::InvalidState {
         expected: "running",
@@ -165,14 +162,12 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
             "the VM error must stay in the host group, got {vm:?}"
         );
     }
-    assert_eq!(vm.code(), "core.vm", "the VM code differs");
 
     let store: Error = StoreError::InvalidName("bad/name".to_owned()).into();
     assert!(
         matches!(store, Error::Host(HostError::StoreObject(_))),
         "the store error must stay in the host group, got {store:?}"
     );
-    assert_eq!(store.code(), "core.store", "the store code differs");
 
     let platform: Error = InputError::Platform(WorkloadError::UnsupportedPlatform {
         text: "windows/amd64".to_owned(),
@@ -187,11 +182,6 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
         ),
         "the platform error must stay in the input group, got {platform:?}"
     );
-    assert_eq!(
-        platform.code(),
-        "platform.unsupported",
-        "the platform code differs"
-    );
 
     let guest: Error = GuestError::MonitorSnapshotExit {
         code: 2,
@@ -202,17 +192,11 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
         matches!(guest, Error::Guest(GuestError::MonitorSnapshotExit { .. })),
         "the guest error must stay in the guest group, got {guest:?}"
     );
-    assert_eq!(
-        guest.code(),
-        "core.monitor_snapshot_exit",
-        "the guest code differs"
-    );
 
     let resource: Error = ResourceError::VolumeNotFound("cache".parse()?).into();
-    assert_eq!(
-        resource.code(),
-        "core.volume_not_found",
-        "the resource code differs"
+    assert!(
+        matches!(resource, Error::Resource(ResourceError::VolumeNotFound(_))),
+        "the resource error must stay in the resource group, got {resource:?}"
     );
     Ok(())
 }

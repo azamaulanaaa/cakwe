@@ -289,30 +289,8 @@ fn bundled_from_proto(
 }
 
 /// Convert a gRPC status to a CLI error.
-///
-/// The server sets the `x-cakwe-code` metadata value from the stable
-/// error code. The client keeps that code and the server message.
 fn remote_error(status: Status) -> Error {
-    if let Some(code) = status
-        .metadata()
-        .get("x-cakwe-code")
-        .and_then(|value| value.to_str().ok())
-    {
-        return Error::Remote {
-            code: code.to_owned(),
-            message: status.message().to_owned(),
-        };
-    }
-    let code = match status.code() {
-        Code::Unavailable => "cli.remote_unavailable",
-        Code::Unauthenticated => "cli.unauthenticated",
-        Code::PermissionDenied => "cli.permission_denied",
-        Code::DeadlineExceeded => "cli.deadline_exceeded",
-        Code::InvalidArgument => "cli.invalid_argument",
-        _ => "cli.remote_error",
-    };
     Error::Remote {
-        code: code.to_owned(),
         message: status.message().to_owned(),
     }
 }
@@ -320,23 +298,13 @@ fn remote_error(status: Status) -> Error {
 /// Convert a wire error value to a CLI error.
 fn remote_info(info: pb::ErrorInfo) -> Error {
     Error::Remote {
-        code: info.code,
         message: info.message,
     }
-}
-
-/// Return `true` when `error` carries one of the skip codes.
-///
-/// A bulk removal skips a held or referenced item and continues. Every
-/// other error stops the bulk run.
-fn is_skip_error(error: &Error, codes: &[&str]) -> bool {
-    matches!(error, Error::Remote { code, .. } if codes.contains(&code.as_str()))
 }
 
 /// Return an error for a missing value in a server reply.
 fn remote_missing(what: &str) -> Error {
     Error::Remote {
-        code: "cli.remote_error".to_owned(),
         message: format!("the server sent no {what}. Update the server or the client."),
     }
 }
@@ -925,22 +893,21 @@ async fn remove_all_images(client: &mut Client) -> Result<i32> {
     let mut removed = 0_usize;
     let mut skipped = 0_usize;
     for image in &reply.images {
-        match call(
-            client
-                .remove_image(Request::new(pb::RemoveImageRequest {
-                    id: image.id.clone(),
-                }))
-                .await,
-        ) {
+        match client
+            .remove_image(Request::new(pb::RemoveImageRequest {
+                id: image.id.clone(),
+            }))
+            .await
+        {
             Ok(_) => {
                 removed += 1;
                 crate::line(format!("removed image {}", image.id))?;
             }
-            Err(error) if is_skip_error(&error, &["core.image_not_found"]) => {
+            Err(status) if status.code() == Code::NotFound => {
                 skipped += 1;
                 crate::line(crate::skipped_image_line(&image.id))?;
             }
-            Err(error) => return Err(error),
+            Err(status) => return Err(remote_error(status)),
         }
     }
     crate::line(crate::bulk_summary(removed, skipped, "image", "images"))?;
@@ -960,26 +927,25 @@ async fn remove_all_volumes(client: &mut Client) -> Result<i32> {
     let mut removed = 0_usize;
     let mut skipped = 0_usize;
     for volume in &reply.volumes {
-        match call(
-            client
-                .remove_volume(Request::new(pb::RemoveVolumeRequest {
-                    name: volume.name.clone(),
-                }))
-                .await,
-        ) {
+        match client
+            .remove_volume(Request::new(pb::RemoveVolumeRequest {
+                name: volume.name.clone(),
+            }))
+            .await
+        {
             Ok(_) => {
                 removed += 1;
                 crate::line(format!("removed volume {}", volume.name))?;
             }
-            Err(error) if is_skip_error(&error, &["core.volume_busy"]) => {
+            Err(status) if status.code() == Code::FailedPrecondition => {
                 skipped += 1;
                 crate::line(crate::skipped_volume_held_line(&volume.name))?;
             }
-            Err(error) if is_skip_error(&error, &["core.volume_not_found"]) => {
+            Err(status) if status.code() == Code::NotFound => {
                 skipped += 1;
                 crate::line(crate::skipped_volume_missing_line(&volume.name))?;
             }
-            Err(error) => return Err(error),
+            Err(status) => return Err(remote_error(status)),
         }
     }
     crate::line(crate::bulk_summary(removed, skipped, "volume", "volumes"))?;
@@ -1000,27 +966,26 @@ async fn remove_all_base_disks(client: &mut Client) -> Result<i32> {
     let mut skipped = 0_usize;
     let mut bytes = 0_u64;
     for disk in &reply.disks {
-        match call(
-            client
-                .remove_base_disk(Request::new(pb::RemoveBaseDiskRequest {
-                    key: disk.key.clone(),
-                }))
-                .await,
-        ) {
+        match client
+            .remove_base_disk(Request::new(pb::RemoveBaseDiskRequest {
+                key: disk.key.clone(),
+            }))
+            .await
+        {
             Ok(_) => {
                 removed += 1;
                 bytes = bytes.saturating_add(disk.stored_bytes);
                 crate::line(format!("removed base disk {}", disk.key))?;
             }
-            Err(error) if is_skip_error(&error, &["core.base_disk_in_use"]) => {
+            Err(status) if status.code() == Code::FailedPrecondition => {
                 skipped += 1;
                 crate::line(crate::skipped_base_disk_in_use_line(&disk.key))?;
             }
-            Err(error) if is_skip_error(&error, &["core.base_disk_not_found"]) => {
+            Err(status) if status.code() == Code::NotFound => {
                 skipped += 1;
                 crate::line(crate::skipped_base_disk_missing_line(&disk.key))?;
             }
-            Err(error) => return Err(error),
+            Err(status) => return Err(remote_error(status)),
         }
     }
     crate::line(format!(
@@ -1039,10 +1004,9 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        bundled_from_proto, endpoint_text, is_skip_error, job_request_stream, server_platform_line,
+        bundled_from_proto, endpoint_text, job_request_stream, server_platform_line,
         server_version_lines, snapshot_label,
     };
-    use crate::error::Error;
     use crate::logging::UiLayer;
     use crate::progress::{Mode, TerminalProgress};
 
@@ -1065,25 +1029,6 @@ mod tests {
             license: "GPL-2.0-only".to_owned(),
         };
         assert!(bundled_from_proto(&unknown).is_none());
-    }
-
-    #[test]
-    fn skip_errors_match_the_server_codes() {
-        let busy = Error::Remote {
-            code: "core.volume_busy".to_owned(),
-            message: "a session holds the volume".to_owned(),
-        };
-        assert!(is_skip_error(&busy, &["core.volume_busy"]));
-        assert!(!is_skip_error(&busy, &["core.volume_not_found"]));
-
-        let other = Error::Remote {
-            code: "core.store_error".to_owned(),
-            message: "the store failed".to_owned(),
-        };
-        assert!(!is_skip_error(
-            &other,
-            &["core.volume_busy", "core.volume_not_found"]
-        ));
     }
 
     #[test]

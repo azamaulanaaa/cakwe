@@ -48,20 +48,6 @@ pub enum FormatError {
     InvalidPrintWidth(usize),
 }
 
-impl FormatError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Yaml(_) => "config.yaml",
-            Self::DuplicateKey(_) => "config.duplicate_key",
-            Self::MultipleDocuments => "config.multiple_documents",
-            Self::InvalidIndentWidth(_) => "config.invalid_indent_width",
-            Self::InvalidPrintWidth(_) => "config.invalid_print_width",
-        }
-    }
-}
-
 /// The default indent width, in spaces.
 const DEFAULT_INDENT_WIDTH: usize = 2;
 
@@ -695,7 +681,7 @@ mod tests {
                     return Err(format!("the duplicate key must fail: {formatted}").into());
                 }
             };
-            assert_eq!(error.code(), "config.duplicate_key");
+            assert!(matches!(error, FormatError::DuplicateKey(_)));
         }
         Ok(())
     }
@@ -797,8 +783,6 @@ mod tests {
 
 #[cfg(test)]
 mod error_tests {
-    use std::collections::BTreeSet;
-
     use super::{FormatError, FormatOptions, format_yaml};
     use crate::config::CakweConfig;
 
@@ -831,11 +815,8 @@ mod error_tests {
     }
 
     #[test]
-    fn format_codes_are_unique() -> Result<(), Box<dyn std::error::Error>> {
-        let errors = all_format_errors()?;
-        assert_eq!(errors.len(), 5);
-        let codes: BTreeSet<_> = errors.iter().map(FormatError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_format_errors_covers_each_variant() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_format_errors()?.len(), 5);
         Ok(())
     }
 
@@ -891,7 +872,7 @@ mod error_tests {
         let error = format_yaml(&text, &FormatOptions::default())
             .err()
             .ok_or("the deeply nested text must fail")?;
-        assert_eq!(error.code(), "config.yaml");
+        assert!(matches!(error, FormatError::Yaml(_)));
         Ok(())
     }
 }

@@ -126,9 +126,8 @@
 //! # Errors
 //!
 //! Each module returns its own error type. [`DiskError`] composes the
-//! module errors. Each error type returns one stable `code` string.
-//! The composing error delegates the code of each wrapped variant to
-//! the inner error.
+//! module errors. The composing error delegates its message to the
+//! inner error.
 //!
 //! Most error messages in this module follow the two-sentence style
 //! that states the problem and then the fix. The ext4 wrapper

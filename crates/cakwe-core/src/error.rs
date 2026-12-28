@@ -5,7 +5,7 @@
 //! enums are `#[non_exhaustive]`, so a new failure in one area adds no
 //! variant to the other areas. The stage errors are [`crate::DiskError`],
 //! [`crate::ImageError`], [`crate::StoreError`], and [`crate::VmError`].
-//! Callers read a stage error detail through `Display` and `code`.
+//! Callers read a stage error detail through `Display`.
 //! Callers reach the source error through `source`. A guest message
 //! states a fix when the reader can act on a specific remedy. The
 //! message then ends with a period.
@@ -438,115 +438,6 @@ pub enum GuestError {
     },
 }
 
-impl Error {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Input(error) => error.code(),
-            Self::Resource(error) => error.code(),
-            Self::Host(error) => error.code(),
-            Self::Guest(error) => error.code(),
-            Self::SessionStopped => "core.session_stopped",
-            Self::Cancelled => "core.cancelled",
-        }
-    }
-}
-
-impl InputError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::MissingImage => "core.missing_image",
-            Self::InvalidImageId(_) => "core.invalid_image_id",
-            Self::InvalidVolumeName(_) => "core.invalid_volume_name",
-            Self::InvalidMountPath(_) => "core.invalid_mount_path",
-            Self::InvalidEnvironmentVariableName(_) => "core.invalid_environment_variable_name",
-            Self::InvalidEnvironmentVariableValue { .. } => {
-                "core.invalid_environment_variable_value"
-            }
-            Self::VolumeNotAttached { .. } => "core.volume_not_attached",
-            Self::TooManyVolumes(_) => "core.too_many_volumes",
-            Self::DeviceIdOverflow(_) => "core.device_id_overflow",
-            Self::UnknownSnapshotId(_) => "core.unknown_snapshot_id",
-            Self::MissingSnapshotId(_) => "core.missing_snapshot_id",
-            Self::InvalidBaseDiskKey(_) => "core.invalid_base_disk_key",
-            Self::Platform(error) => error.code(),
-            Self::MissingEmulator { .. } => "core.missing_emulator",
-            Self::InvalidAdmissionPolicy(_) => "core.invalid_admission_policy",
-            Self::InvalidEmulator { .. } => "core.invalid_emulator",
-            Self::MissingAgentBin => "core.missing_agent_bin",
-            Self::InvalidAgent { .. } => "core.invalid_agent",
-        }
-    }
-}
-
-impl ResourceError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::ImageNotFound(_) => "core.image_not_found",
-            Self::VolumeNotFound(_) => "core.volume_not_found",
-            Self::VolumeExists(_) => "core.volume_exists",
-            Self::VolumeBusy(_) => "core.volume_busy",
-            Self::VolumeSizeConflict { .. } => "core.volume_size_conflict",
-            Self::VolumeSizeMismatch { .. } => "core.volume_size_mismatch",
-            Self::BaseDiskNotFound(_) => "core.base_disk_not_found",
-            Self::BaseDiskInUse { .. } => "core.base_disk_in_use",
-            Self::ResourcesExceedHost { .. } => "core.resources_exceed_host",
-            Self::InsufficientResources { .. } => "core.insufficient_resources",
-            Self::TooManyRunningJobs { .. } => "core.too_many_running_jobs",
-            Self::JobQueueFull { .. } => "core.job_queue_full",
-        }
-    }
-}
-
-impl HostError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Image(_) => "core.image",
-            Self::Disk(_) => "core.disk",
-            Self::Vm(_) => "core.vm",
-            Self::VmStart { .. } => "core.vm_start",
-            Self::StoreObject(_) => "core.store",
-            Self::StoreDigest(_) => "core.store_digest",
-            Self::ObjectStore(_) => "core.object_store",
-            Self::RecordJson(_) => "core.image_record_json",
-            Self::ManifestJson(_) => "core.manifest_json",
-            Self::Io(_) => "core.io",
-            Self::InsufficientDiskSpace { .. } => "core.insufficient_disk_space",
-            Self::Join(_) => "core.task_join",
-            Self::Runtime(_) => "core.runtime",
-            Self::ReaderPanicked => "core.reader_panicked",
-        }
-    }
-}
-
-impl GuestError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::AgentNotStarted { .. } => "core.agent_not_started",
-            Self::VolumeMount { .. } => "core.volume_mount",
-            Self::VolumeUnmount { .. } => "core.volume_unmount",
-            Self::VolumeSave { .. } => "core.volume_save",
-            Self::VolumeExport { .. } => "core.volume_export",
-            Self::SnapshotSpoolNotFound(_) => "core.snapshot_spool_not_found",
-            Self::SnapshotMount { .. } => "core.snapshot_mount",
-            Self::SnapshotUnmount { .. } => "core.snapshot_unmount",
-            Self::BinfmtRegister { .. } => "core.binfmt_register",
-            Self::RootCompose { .. } => "core.root_compose",
-            Self::MonitorSnapshot(_) => "core.monitor_snapshot",
-            Self::MonitorSnapshotExit { .. } => "core.monitor_snapshot_exit",
-        }
-    }
-}
-
 impl From<crate::image::PullError> for Error {
     fn from(error: crate::image::PullError) -> Self {
         Self::Host(HostError::Image(error))
@@ -630,7 +521,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use super::{Error, GuestError, HostError, InputError, ResourceError};
@@ -1046,19 +936,11 @@ mod tests {
     {
         let source = object_store_error()?;
         let error = Error::from(HostError::ObjectStore(source));
-        assert_eq!(error.code(), "core.object_store");
+        assert!(matches!(&error, Error::Host(HostError::ObjectStore(_))));
         assert!(
             std::error::Error::source(&error).is_some(),
             "the error must keep the object store error as the source"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn codes_are_unique() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let errors = all_errors()?;
-        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
-        assert_eq!(codes.len(), errors.len());
         Ok(())
     }
 
@@ -1127,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn a_group_keeps_the_message_and_the_code() {
+    fn a_group_keeps_the_message() {
         let error = Error::from(InputError::MissingImage);
 
         assert_eq!(
@@ -1135,7 +1017,7 @@ mod tests {
             "the job image reference is empty or contains only whitespace. \
              Set `image` to an image reference."
         );
-        assert_eq!(error.code(), "core.missing_image");
+        assert!(matches!(error, Error::Input(InputError::MissingImage)));
     }
 
     #[test]
@@ -1159,7 +1041,7 @@ mod tests {
             !message.contains(';'),
             "the message must contain no semicolon: {message}"
         );
-        assert_eq!(error.code(), "core.vm_start");
+        assert!(matches!(&error, Error::Host(HostError::VmStart { .. })));
         assert!(
             std::error::Error::source(&error).is_some(),
             "the error must keep the VM error as the source"

@@ -78,22 +78,6 @@ pub enum UnwindError {
     MissingRanlib,
 }
 
-impl UnwindError {
-    /// Return the stable error code.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Clang(_) => "clang.clang",
-            Self::Download(_) => "clang.download",
-            Self::Exec(_) => "clang.exec",
-            Self::Io { .. } => "clang.io",
-            Self::UnsupportedTarget(_) => "clang.unsupported_target",
-            Self::MissingArtifact(_) => "clang.missing_artifact",
-            Self::MissingRanlib => "clang.missing_ranlib",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<UnwindError>();
@@ -402,7 +386,6 @@ mod tests {
     use crate::clang::ClangError;
     use crate::downloader::DownloaderError;
     use crate::exec::ExecError;
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     fn test_io_error() -> std::io::Error {
@@ -431,20 +414,12 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_are_unique() {
-        let errors = all_errors();
-        let codes: BTreeSet<_> = errors.iter().map(UnwindError::code).collect();
-        assert_eq!(codes.len(), errors.len(), "each error code must be unique");
-    }
-
-    #[test]
     fn error_messages_have_no_semicolon() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.code()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }

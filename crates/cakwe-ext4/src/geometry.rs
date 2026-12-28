@@ -102,26 +102,6 @@ pub enum GeometryError {
     },
 }
 
-impl GeometryError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::UnsupportedBlockSize(_) => "ext4.geometry.unsupported_block_size",
-            Self::InodeSizeTooLarge { .. } => "ext4.geometry.inode_size_too_large",
-            Self::SizeTooSmall(_) => "ext4.geometry.size_too_small",
-            Self::InvalidSize(_) => "ext4.geometry.invalid_size",
-            Self::SizeTooLarge(_) => "ext4.geometry.size_too_large",
-            Self::MetadataTooLarge { .. } => "ext4.geometry.metadata_too_large",
-            Self::UnsupportedSuperblock { .. } => "ext4.geometry.unsupported_superblock",
-            Self::InvalidInodeSize(error) => error.code(),
-            Self::UnsupportedGroupCount(_) => "ext4.geometry.unsupported_group_count",
-            Self::UnsupportedLogGroupsPerFlex(_) => "ext4.geometry.unsupported_log_groups_per_flex",
-            Self::InvalidGroup { .. } => "ext4.geometry.invalid_group",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<GeometryError>();
@@ -1115,16 +1095,12 @@ mod tests {
             "the block group `3` is not less than the group count `3`"
         );
         assert_eq!(
-            GeometryError::UnsupportedBlockSize(8192).code(),
-            "ext4.geometry.unsupported_block_size"
+            GeometryError::UnsupportedBlockSize(8192).to_string(),
+            "the block size `8192` in bytes is not supported"
         );
         assert_eq!(
             GeometryError::UnsupportedLogGroupsPerFlex(5).to_string(),
             "the log groups per flex `5` is not supported"
-        );
-        assert_eq!(
-            GeometryError::UnsupportedLogGroupsPerFlex(5).code(),
-            "ext4.geometry.unsupported_log_groups_per_flex"
         );
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<GeometryError>();

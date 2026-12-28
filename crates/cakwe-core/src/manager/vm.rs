@@ -319,7 +319,7 @@ mod tests {
         let error = start_error(vm_error()?, &path);
         let message = error.to_string();
 
-        assert_eq!(error.code(), "core.vm_start");
+        assert!(matches!(&error, Error::Host(HostError::VmStart { .. })));
         assert!(
             message.contains("guest line one"),
             "the message must carry the first tail line: {message}"
@@ -351,7 +351,6 @@ mod tests {
             matches!(error, Error::Host(HostError::Vm(_))),
             "the error must stay a plain VM error"
         );
-        assert_eq!(error.code(), "core.vm");
         Ok(())
     }
 
@@ -368,7 +367,6 @@ mod tests {
             matches!(error, Error::Host(HostError::Vm(_))),
             "the error must stay a plain VM error"
         );
-        assert_eq!(error.code(), "core.vm");
         Ok(())
     }
 

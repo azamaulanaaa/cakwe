@@ -96,26 +96,6 @@ pub enum ReadError {
     NotSymbolicLink(u32),
 }
 
-impl ReadError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Storage(error) => error.code(),
-            Self::Geometry(error) => error.code(),
-            Self::Parse(error) => error.code(),
-            Self::UnsupportedExtent { .. } => "ext4.reader.unsupported_extent",
-            Self::UnsupportedDirectory(_) => "ext4.reader.unsupported_directory",
-            Self::BlockCountMismatch { .. } => "ext4.reader.block_count_mismatch",
-            Self::InvalidInodeNumber(_) => "ext4.reader.invalid_inode_number",
-            Self::InvalidBlockNumber(_) => "ext4.reader.invalid_block_number",
-            Self::NotDirectory(_) => "ext4.reader.not_directory",
-            Self::NotRegularFile(_) => "ext4.reader.not_regular_file",
-            Self::NotSymbolicLink(_) => "ext4.reader.not_symbolic_link",
-        }
-    }
-}
-
 /// An error from opening one image, carrying the storage back.
 ///
 /// A fallible function that consumes its argument returns it on error,

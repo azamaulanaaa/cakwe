@@ -77,24 +77,6 @@ pub enum BundleError {
     },
 }
 
-impl BundleError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::BundleBadFormat { .. } => "BadFormat",
-            Self::BundleBadPageSize { .. } => "BadPageSize",
-            Self::BundleEmptyInput => "EmptyInput",
-            Self::BundleNotElf64LittleEndian => "NotElf64LittleEndian",
-            Self::BundleNotX86_64 { .. } => "NotX86_64",
-            Self::BundleBadProgramHeader => "BadProgramHeader",
-            Self::BundleBadSegment => "BadSegment",
-            Self::BundleNoLoadSegments => "NoLoadSegments",
-            Self::BundleBadEntryAddress => "BadEntryAddress",
-            Self::BundleInputTooLarge { .. } => "InputTooLarge",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<BundleError>();
@@ -837,28 +819,12 @@ mod tests {
     }
 
     #[test]
-    fn bundle_error_names_are_unique() {
-        let errors = all_errors();
-        for (index, error) in errors.iter().enumerate() {
-            for earlier in &errors[..index] {
-                assert_ne!(
-                    error.name(),
-                    earlier.name(),
-                    "duplicate name {}",
-                    error.name()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn bundle_error_messages_hold_no_semicolon() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }

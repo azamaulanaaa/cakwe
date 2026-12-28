@@ -64,21 +64,6 @@ pub enum ExportError {
     Io(#[from] std::io::Error),
 }
 
-impl ExportError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidExportTarget { .. } => "disk.invalid_export_target",
-            Self::InvalidExportEntry(_) => "disk.invalid_export_entry",
-            Self::InvalidExportName { .. } => "disk.invalid_export_name",
-            Self::Read(_) => "disk.read",
-            Self::Storage(_) => "disk.storage",
-            Self::Io(_) => "disk.io",
-        }
-    }
-}
-
 impl From<crate::disk::qcow2::Qcow2Error> for ExportError {
     fn from(error: crate::disk::qcow2::Qcow2Error) -> Self {
         match error {
@@ -1680,7 +1665,6 @@ mod tests {
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
-    use std::collections::BTreeSet;
     use std::io::{Cursor, Write as _};
     use std::path::PathBuf;
 
@@ -1709,11 +1693,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 6);
-        let codes: BTreeSet<_> = errors.iter().map(ExportError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 6);
     }
 
     #[test]
@@ -1738,7 +1719,6 @@ mod error_tests {
             error.to_string(),
             "`out` is not a valid export target. The target directory is not empty."
         );
-        assert_eq!(error.code(), "disk.invalid_export_target");
     }
 
     #[test]
@@ -1761,14 +1741,14 @@ mod error_tests {
     fn a_missing_parent_is_an_invalid_export_target() {
         let error = std::io::Error::from(std::io::ErrorKind::NotFound);
         let mapped = export_parent_error(error, std::path::Path::new("out"));
-        assert_eq!(mapped.code(), "disk.invalid_export_target");
+        assert!(matches!(mapped, ExportError::InvalidExportTarget { .. }));
     }
 
     #[test]
     fn another_parent_failure_is_an_io_error() {
         let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let mapped = export_parent_error(error, std::path::Path::new("out"));
-        assert_eq!(mapped.code(), "disk.io");
+        assert!(matches!(mapped, ExportError::Io(_)));
     }
 
     #[test]
@@ -1792,10 +1772,6 @@ mod error_tests {
             "the corrupt time must fail as an invalid entry: {result:?}"
         );
         assert!(!target.exists(), "no target stays after the failure");
-        assert_eq!(
-            result.err().map(|error| error.code()),
-            Some("disk.invalid_export_entry")
-        );
         Ok(())
     }
 

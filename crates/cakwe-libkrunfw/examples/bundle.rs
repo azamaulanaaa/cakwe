@@ -73,7 +73,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(ExampleError::Driver(error)) => {
-            eprintln!("{}: {error}", error.name());
+            eprintln!("{error}");
             ExitCode::FAILURE
         }
         Err(error @ (ExampleError::Usage | ExampleError::BadPageSizeText(_))) => {

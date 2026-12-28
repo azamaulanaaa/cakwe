@@ -304,16 +304,6 @@ pub enum LicenseError {
     EmptyLicense,
 }
 
-impl LicenseError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::EmptyLicense => "versions.empty_license",
-        }
-    }
-}
-
 impl fmt::Display for LicenseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -745,7 +735,6 @@ mod tests {
                 .err()
                 .unwrap_or(LicenseError::EmptyLicense);
             assert!(matches!(error, LicenseError::EmptyLicense));
-            assert_eq!(error.code(), "versions.empty_license");
             assert_eq!(
                 error.to_string(),
                 "the license expression is empty. Write at least one license identifier."
@@ -770,18 +759,6 @@ mod tests {
     /// Add each new variant to this list.
     fn all_errors() -> Vec<LicenseError> {
         vec![LicenseError::EmptyLicense]
-    }
-
-    #[test]
-    fn error_codes_are_unique() {
-        let errors = all_errors();
-        let mut codes: Vec<&'static str> = Vec::new();
-        for error in &errors {
-            let code = error.code();
-            assert!(!codes.contains(&code), "duplicate error code: {code}");
-            codes.push(code);
-        }
-        assert_eq!(codes.len(), errors.len());
     }
 
     #[test]

@@ -69,25 +69,6 @@ pub enum Ext4Error {
     Size(#[from] SizeError),
 }
 
-impl Ext4Error {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Format(_) => "disk.format",
-            Self::Zstd(_) => "disk.zstd",
-            Self::Io(_) => "disk.io",
-            Self::Read(_) => "disk.read",
-            Self::Storage(_) => "disk.storage",
-            Self::Geometry(_) => "disk.geometry",
-            Self::SymlinkWithoutTarget(_) => "disk.symlink_without_target",
-            Self::CircularHardLinks(_) => "disk.circular_hard_links",
-            Self::UnsupportedSparseEntry(_) => "disk.unsupported_sparse_entry",
-            Self::Size(error) => error.code(),
-        }
-    }
-}
-
 impl From<crate::disk::tar::DecompressError> for Ext4Error {
     fn from(error: crate::disk::tar::DecompressError) -> Self {
         match error {
@@ -536,8 +517,6 @@ mod tests {
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
-    use std::collections::BTreeSet;
-
     use super::{Ext4Error, is_pax_sparse_key};
     use crate::disk::size::SizeError;
 
@@ -562,11 +541,8 @@ mod error_tests {
     }
 
     #[test]
-    fn codes_are_unique() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 10);
-        let codes: BTreeSet<_> = errors.iter().map(Ext4Error::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 10);
     }
 
     #[test]
@@ -593,10 +569,6 @@ mod error_tests {
         assert_eq!(
             Ext4Error::UnsupportedSparseEntry("/sparse".to_owned()).to_string(),
             "the entry `/sparse` is a POSIX pax sparse entry. Replace the entry with a regular file or a GNU sparse entry."
-        );
-        assert_eq!(
-            Ext4Error::UnsupportedSparseEntry("/sparse".to_owned()).code(),
-            "disk.unsupported_sparse_entry"
         );
     }
 

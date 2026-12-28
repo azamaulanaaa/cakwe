@@ -41,16 +41,6 @@ pub enum KernelError {
     },
 }
 
-impl KernelError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::MissingKernelVersion { .. } => "MissingKernelVersion",
-            Self::MissingAutoConf { .. } => "MissingAutoConf",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<KernelError>();
@@ -555,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_error_names_are_unique() {
+    fn kernel_error_messages_hold_no_semicolon() {
         use super::KernelError;
         let errors = vec![
             KernelError::MissingKernelVersion {
@@ -565,13 +555,11 @@ mod tests {
                 path: PathBuf::from("/tmp/auto.conf"),
             },
         ];
-        assert_ne!(errors[0].name(), errors[1].name());
         for error in &errors {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }

@@ -52,19 +52,6 @@ pub enum FsError {
     },
 }
 
-impl FsError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::ReadFile { .. } => "ReadFile",
-            Self::WriteFile { .. } => "WriteFile",
-            Self::CreateDir { .. } => "CreateDir",
-            Self::LockFailed { .. } => "LockFailed",
-            Self::WorkingDirectory { .. } => "WorkingDirectory",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<FsError>();
@@ -427,23 +414,6 @@ mod tests {
     }
 
     #[test]
-    fn fs_error_names_are_unique() {
-        let errors = all_errors();
-        for (index, error) in errors.iter().enumerate() {
-            for earlier in &errors[..index] {
-                assert_ne!(
-                    error.name(),
-                    earlier.name(),
-                    "duplicate name {} for {} and {}",
-                    error.name(),
-                    error.name(),
-                    earlier.name()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn stamp_input_files_exist_under_the_crate_root() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut seen: Vec<&str> = Vec::new();
@@ -467,8 +437,7 @@ mod tests {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }

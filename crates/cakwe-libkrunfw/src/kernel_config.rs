@@ -34,19 +34,6 @@ pub enum KernelConfigError {
     Fs(#[from] FsError),
 }
 
-impl KernelConfigError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::ConfigSymbolMissing { .. } | Self::ConfigSymbolKeptEnabled { .. } => {
-                "ConfigVerificationFailed"
-            }
-            Self::DuplicateChange { .. } => "DuplicateChange",
-            Self::Fs(error) => error.name(),
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<KernelConfigError>();
@@ -523,24 +510,12 @@ mod tests {
     }
 
     #[test]
-    fn config_error_names_are_unique_apart_from_the_shared_verification_name() {
-        // Both verification variants keep the shared historical name.
-        let errors = all_errors();
-        let mut names: Vec<&str> = errors.iter().map(KernelConfigError::name).collect();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), errors.len() - 1);
-        assert!(names.contains(&"ConfigVerificationFailed"));
-    }
-
-    #[test]
     fn config_error_messages_hold_no_semicolon() {
         for error in all_errors() {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }

@@ -283,21 +283,6 @@ pub enum StoreError {
     InvalidPrefix(String),
 }
 
-impl StoreError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::ObjectStore(_) => "store.object_store",
-            Self::Stream { .. } => "store.stream",
-            Self::DigestMismatch { .. } => "store.digest_mismatch",
-            Self::NotFound { .. } => "store.not_found",
-            Self::InvalidName(_) => "store.invalid_name",
-            Self::InvalidPrefix(_) => "store.invalid_prefix",
-        }
-    }
-}
-
 /// A reader for one object.
 ///
 /// The reader does not verify the digest. Use [`Store::get`] for a verified
@@ -1034,8 +1019,6 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     fn all_errors() -> Vec<StoreError> {
@@ -1061,11 +1044,8 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_unique() {
-        let errors = all_errors();
-        assert_eq!(errors.len(), 6);
-        let codes: BTreeSet<_> = errors.iter().map(StoreError::code).collect();
-        assert_eq!(codes.len(), errors.len());
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 6);
     }
 
     #[test]
@@ -1102,7 +1082,6 @@ mod tests {
             error.to_string(),
             format!("the digest `{expected}` does not match the actual digest `{actual}`")
         );
-        assert_eq!(error.code(), "store.digest_mismatch");
     }
 
     #[test]
@@ -1112,6 +1091,5 @@ mod tests {
             error.to_string(),
             "`bad/name` is not a valid object name: use 1 to 200 letters, digits, `-`, `_`, `.`, or `:`"
         );
-        assert_eq!(error.code(), "store.invalid_name");
     }
 }

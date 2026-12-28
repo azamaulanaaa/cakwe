@@ -49,11 +49,11 @@ fn main() -> ExitCode {
         // The worker must not load a libkrunfw file with the wrong
         // content. The parent checked the same file before the spawn.
         if let Err(error) = payload::check_bundled_libkrunfw() {
-            logging::emit_error("cakwe-vm", error.code(), &error.to_string());
+            logging::emit_error("cakwe-vm", &error.to_string());
             return ExitCode::FAILURE;
         }
         if let Err(error) = cakwe_vm::worker_main() {
-            logging::emit_error("cakwe-vm", error.code(), &error.to_string());
+            logging::emit_error("cakwe-vm", &error.to_string());
             return exit_code(error.exit_code());
         }
         return ExitCode::SUCCESS;
@@ -81,8 +81,7 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => {
             let error = Error::Io(error);
-            let code = error.code();
-            logging::emit_error("cakwe", code.as_str(), &error.to_string());
+            logging::emit_error("cakwe", &error.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -90,8 +89,7 @@ fn main() -> ExitCode {
     match runtime.block_on(dispatch(&cli)) {
         Ok(code) => exit_code(code),
         Err(error) => {
-            let code = error.code();
-            logging::emit_error("cakwe", code.as_str(), &error.to_string());
+            logging::emit_error("cakwe", &error.to_string());
             ExitCode::FAILURE
         }
     }

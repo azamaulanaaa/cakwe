@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{CakweConfig, ConfigError, Error, Resources};
+use super::{CakweConfig, ConfigError, Error, FormatError, Resources};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -245,12 +245,12 @@ steps: []
 }
 
 #[test]
-fn reports_a_code_for_invalid_yaml() {
+fn reports_invalid_yaml() {
     let result = CakweConfig::from_yaml("version: [");
 
     assert!(result.is_err());
     if let Err(error) = result {
-        assert_eq!(error.code(), "config.yaml");
+        assert!(matches!(&error, Error::Format(FormatError::Yaml(_))));
         assert!(error.to_string().contains("not valid YAML"));
     }
 }
@@ -347,36 +347,59 @@ steps:
         &result,
         Err(Error::Config(ConfigError::DuplicateStepName(name))) if name == "test"
     ));
-    if let Err(error) = result {
-        assert_eq!(error.code(), "config.duplicate_step_name");
-    }
 }
 
 #[test]
 fn reject_bad_step_commands() {
-    let cases = [
+    type ErrorPredicate = fn(&Error) -> bool;
+    let cases: [(&str, ErrorPredicate); 5] = [
         // No command field.
-        ("name: test\n", "config.missing_step_command"),
+        ("name: test\n", |error| {
+            matches!(
+                error,
+                Error::Config(ConfigError::MissingStepCommand { step }) if step == "test"
+            )
+        }),
         // Both command fields.
         (
             "name: test\n    cmd: [\"true\"]\n    run: \"true\"\n",
-            "config.conflicting_step_command",
+            |error| {
+                matches!(
+                    error,
+                    Error::Config(ConfigError::ConflictingStepCommand { step }) if step == "test"
+                )
+            },
         ),
         // An empty cmd list.
-        ("name: test\n    cmd: []\n", "config.empty_step_cmd"),
+        ("name: test\n    cmd: []\n", |error| {
+            matches!(
+                error,
+                Error::Config(ConfigError::EmptyStepCmd { step }) if step == "test"
+            )
+        }),
         // An empty first cmd value.
-        ("name: test\n    cmd: [\"\"]\n", "config.empty_step_cmd"),
+        ("name: test\n    cmd: [\"\"]\n", |error| {
+            matches!(
+                error,
+                Error::Config(ConfigError::EmptyStepCmd { step }) if step == "test"
+            )
+        }),
         // An empty run script.
-        ("name: test\n    run: \"\"\n", "config.empty_step_run"),
+        ("name: test\n    run: \"\"\n", |error| {
+            matches!(
+                error,
+                Error::Config(ConfigError::EmptyStepRun { step }) if step == "test"
+            )
+        }),
     ];
 
-    for (step, code) in cases {
+    for (step, matches_variant) in cases {
         let yaml = format!("version: \"1\"\nimage: alpine\nsteps:\n  - {step}");
         let result = CakweConfig::from_yaml(&yaml);
 
         assert!(result.is_err(), "the step command must fail: {yaml}");
         if let Err(error) = result {
-            assert_eq!(error.code(), code, "the step command case: {yaml}");
+            assert!(matches_variant(&error), "the step command case: {yaml}");
             assert!(
                 !error.to_string().contains(';'),
                 "the message must contain no semicolon: {yaml}"
@@ -527,7 +550,6 @@ fn resources_accept_zero_disk_and_reject_zero_memory() -> TestResult {
     let memory_zero = CakweConfig::from_yaml(&resources_yaml("memory: 0"))
         .err()
         .ok_or("zero memory must fail")?;
-    assert_eq!(memory_zero.code(), "config.zero_memory_mib");
     assert!(matches!(
         memory_zero,
         Error::Config(ConfigError::ZeroMemoryMib)
@@ -536,12 +558,18 @@ fn resources_accept_zero_disk_and_reject_zero_memory() -> TestResult {
     let memory_string_zero = CakweConfig::from_yaml(&resources_yaml("memory: \"0\""))
         .err()
         .ok_or("the zero memory string must fail")?;
-    assert_eq!(memory_string_zero.code(), "config.invalid_memory_size");
+    assert!(matches!(
+        memory_string_zero,
+        Error::Config(ConfigError::InvalidMemorySize(_))
+    ));
 
     let disk_string_zero = CakweConfig::from_yaml(&resources_yaml("disk: \"0\""))
         .err()
         .ok_or("the zero disk string must fail")?;
-    assert_eq!(disk_string_zero.code(), "config.invalid_disk_size");
+    assert!(matches!(
+        disk_string_zero,
+        Error::Config(ConfigError::InvalidDiskSize(_))
+    ));
     Ok(())
 }
 
@@ -572,9 +600,8 @@ fn resources_reject_invalid_sizes_with_typed_errors() -> TestResult {
         let error = CakweConfig::from_yaml(&resources_yaml(&format!("memory: {scalar}")))
             .err()
             .ok_or("the invalid memory size must fail")?;
-        assert_eq!(
-            error.code(),
-            "config.invalid_memory_size",
+        assert!(
+            matches!(&error, Error::Config(ConfigError::InvalidMemorySize(_))),
             "memory: {scalar}"
         );
         assert_eq!(error.to_string(), memory_message(text), "memory: {scalar}");
@@ -593,7 +620,10 @@ fn resources_reject_invalid_sizes_with_typed_errors() -> TestResult {
         let error = CakweConfig::from_yaml(&resources_yaml(&format!("disk: {scalar}")))
             .err()
             .ok_or("the invalid disk size must fail")?;
-        assert_eq!(error.code(), "config.invalid_disk_size", "disk: {scalar}");
+        assert!(
+            matches!(&error, Error::Config(ConfigError::InvalidDiskSize(_))),
+            "disk: {scalar}"
+        );
         assert_eq!(error.to_string(), disk_message(text), "disk: {scalar}");
     }
     Ok(())
@@ -606,7 +636,7 @@ fn resources_reject_old_field_names_as_unknown_fields() -> TestResult {
         let error = CakweConfig::from_yaml(&yaml)
             .err()
             .ok_or("the old resource field must fail")?;
-        assert_eq!(error.code(), "config.yaml", "the field: {key}");
+        assert!(matches!(error, Error::Format(FormatError::Yaml(_))));
         let message = error.to_string();
         assert!(
             message.contains("unknown field") && message.contains(key),
@@ -622,7 +652,7 @@ fn resources_reject_duplicate_fields() -> TestResult {
         let error = CakweConfig::from_yaml(&resources_yaml(fields))
             .err()
             .ok_or("the duplicate resource field must fail")?;
-        assert_eq!(error.code(), "config.yaml", "the fields: {fields}");
+        assert!(matches!(error, Error::Format(FormatError::Yaml(_))));
     }
     Ok(())
 }

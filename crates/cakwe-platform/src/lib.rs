@@ -32,17 +32,6 @@ pub enum Error {
     },
 }
 
-impl Error {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidPlatform { .. } => "platform.invalid",
-            Self::UnsupportedPlatform { .. } => "platform.unsupported",
-        }
-    }
-}
-
 /// An error from platform syntax parsing.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -65,18 +54,6 @@ pub enum PlatformError {
         /// The one-based position of the part with whitespace.
         part: usize,
     },
-}
-
-impl PlatformError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::PartCount { .. } => "platform.part_count",
-            Self::EmptyPart { .. } => "platform.empty_part",
-            Self::Whitespace { .. } => "platform.whitespace",
-        }
-    }
 }
 
 /// A result with [`enum@Error`] as the error type.
@@ -845,24 +822,9 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_unique_across_both_enums() {
-        let errors = error_samples();
-        let reasons = reason_samples();
-        assert_eq!(errors.len(), 2);
-        assert_eq!(reasons.len(), 3);
-        let mut codes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for error in &errors {
-            codes.insert(error.code());
-        }
-        for reason in &reasons {
-            codes.insert(reason.code());
-        }
-        assert_eq!(codes.len(), 5);
-        assert!(codes.contains("platform.invalid"));
-        assert!(codes.contains("platform.unsupported"));
-        assert!(codes.contains("platform.part_count"));
-        assert!(codes.contains("platform.empty_part"));
-        assert!(codes.contains("platform.whitespace"));
+    fn error_lists_cover_each_variant() {
+        assert_eq!(error_samples().len(), 2);
+        assert_eq!(reason_samples().len(), 3);
     }
 
     #[test]

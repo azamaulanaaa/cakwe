@@ -5,7 +5,7 @@
 //! The build emits the compatibility directory as a native link search path.
 //!
 //! The `BuildError` type is private to this build script.
-//! The `main` function prints the error code and message once and then exits.
+//! The `main` function prints the error message once and then exits.
 //! A wrapped error keeps the message of the wrapped error.
 //! Cargo does not run tests for a build script, so this type has no unit tests.
 //! The reader cannot set the cargo-owned variables.
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("{}: {error}", error.code());
+        eprintln!("{error}");
         std::process::exit(1);
     }
 }
@@ -59,18 +59,6 @@ const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<BuildError>();
 };
-
-impl BuildError {
-    /// Return the stable error code.
-    fn code(&self) -> &'static str {
-        match self {
-            Self::TargetVariable(_) => "agent.target_variable",
-            Self::MissingOutputDirectory => "agent.missing_output_directory",
-            Self::Clang(_) => "agent.clang",
-            Self::Unwind(_) => "agent.unwind",
-        }
-    }
-}
 
 fn unwind_work_dir() -> Result<PathBuf, BuildError> {
     if let Some(dir) = std::env::var_os("CAKWE_UNWIND_CACHE")

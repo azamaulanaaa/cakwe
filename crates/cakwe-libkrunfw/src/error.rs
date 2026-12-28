@@ -12,7 +12,7 @@
 //!
 //! Each module owns one sub-enum for the errors that the module raises.
 //! The top-level enum wraps each sub-enum in a transparent variant.
-//! The top-level `name` delegates to the sub-enum `name`.
+//! A wrapped error keeps the message of the wrapped error.
 
 use crate::cli::CliError;
 use crate::config::ConfigError;
@@ -58,24 +58,6 @@ pub enum DriverError {
     /// A kernel bundle error.
     #[error(transparent)]
     Bundle(#[from] BundleError),
-}
-
-impl DriverError {
-    /// Return the stable error name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Clang(error) => error.name(),
-            Self::Kernel(error) => error.name(),
-            Self::Cli(error) => error.name(),
-            Self::Downloader(error) => error.name(),
-            Self::Exec(error) => error.name(),
-            Self::Fs(error) => error.name(),
-            Self::Config(error) => error.name(),
-            Self::KernelConfig(error) => error.name(),
-            Self::Linker(error) => error.name(),
-            Self::Bundle(error) => error.name(),
-        }
-    }
 }
 
 const _: () = {
@@ -225,8 +207,7 @@ mod tests {
             let message = error.to_string();
             assert!(
                 !message.contains(';'),
-                "the message for {} holds a semicolon: {message}",
-                error.name()
+                "the message for {error} holds a semicolon: {message}"
             );
         }
     }
@@ -273,8 +254,7 @@ mod tests {
             let message = error.to_string();
             assert!(
                 !message.ends_with('.'),
-                "the problem only message for {} ends with a period: {message}",
-                error.name()
+                "the problem only message for {error} ends with a period: {message}"
             );
         }
     }
@@ -295,11 +275,14 @@ mod tests {
     #[test]
     fn macos_host_message_states_the_fix() {
         let error = DriverError::Clang(ClangError::MacosBuildNeedsMacosHost);
+        assert!(matches!(
+            &error,
+            DriverError::Clang(ClangError::MacosBuildNeedsMacosHost)
+        ));
         assert_eq!(
             error.to_string(),
             "a macOS library build needs a macOS host. Run the build on a macOS host."
         );
-        assert_eq!(error.name(), "MacosBuildNeedsMacosHost");
     }
 
     #[test]
@@ -360,7 +343,7 @@ mod tests {
             ),
         ];
         for (error, expected) in &cases {
-            assert_eq!(error.to_string(), *expected, "error {}", error.name());
+            assert_eq!(error.to_string(), *expected, "error {error}");
         }
     }
 
@@ -389,7 +372,10 @@ mod tests {
     #[test]
     fn invalid_license_message_matches_the_license_text() {
         let error = DriverError::Config(ConfigError::InvalidLicense(LicenseError::EmptyLicense));
-        assert_eq!(error.name(), "InvalidLicense");
+        assert!(matches!(
+            &error,
+            DriverError::Config(ConfigError::InvalidLicense(LicenseError::EmptyLicense))
+        ));
         assert_eq!(
             error.to_string(),
             "the license expression is empty. Write at least one license identifier."

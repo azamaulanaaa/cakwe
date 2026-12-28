@@ -144,12 +144,9 @@ pub(crate) enum Error {
     },
     /// The server returned a structured error.
     ///
-    /// The message is the server message. The code from the server is
-    /// the code of this error.
+    /// The message is the server message.
     #[error("{message}")]
     Remote {
-        /// The stable error code from the server.
-        code: String,
         /// The error message from the server.
         message: String,
     },
@@ -207,67 +204,11 @@ pub(crate) enum Error {
     InvalidLibkrunfwPayload(std::path::PathBuf),
 }
 
-impl Error {
-    /// Return a stable code for this error.
-    ///
-    /// A remote error returns the code from the server.
-    #[must_use]
-    pub(crate) fn code(&self) -> String {
-        match self {
-            Self::Io(_) => "cli.io",
-            Self::Config(error) => error.code(),
-            Self::Format(error) => error.code(),
-            Self::Disk(error) => error.code(),
-            Self::Export(error) => error.code(),
-            Self::Snapshot(error) => error.code(),
-            Self::Core(error) => error.code(),
-            Self::Payload(error) => error.code(),
-            Self::MissingImage => "cli.missing_image",
-            Self::MissingRunCommand => "cli.missing_run_command",
-            Self::ConflictingRunMode => "cli.conflicting_run_mode",
-            Self::UnsupportedConfigVersion => "cli.unsupported_config_version",
-            Self::Platform(error) => error.code(),
-            Self::InvalidResource { .. } => "cli.invalid_resource",
-            Self::ZeroVcpusNoBudget => "cli.zero_vcpus_no_budget",
-            Self::InvalidEnvironmentAssignment(_) => "cli.invalid_environment_assignment",
-            Self::InvalidEnvironmentLine { .. } => "cli.invalid_environment_line",
-            Self::InvalidEnvironmentVariableName(_) => "cli.invalid_environment_variable_name",
-            Self::InvalidVolumeSpec(_) => "cli.invalid_volume_spec",
-            Self::InvalidDataDirSpec(_) => "cli.invalid_data_dir_spec",
-            Self::SnapshotDirNotFound(_) => "cli.snapshot_dir_not_found",
-            Self::SnapshotDirNotDirectory(_) => "cli.snapshot_dir_not_directory",
-            Self::SnapshotDirUnreadable(_) => "cli.snapshot_dir_unreadable",
-            Self::SnapshotSpoolWrite { .. } => "cli.snapshot_spool_write",
-            Self::InvalidMountPath(_) => "cli.invalid_mount_path",
-            Self::DuplicateMountPath(_) => "cli.duplicate_mount_path",
-            Self::UnknownSnapshotId(_) => "cli.unknown_snapshot_id",
-            Self::MissingSnapshotId(_) => "cli.missing_snapshot_id",
-            Self::InvalidWorkingDirectory(_) => "cli.invalid_working_directory",
-            Self::SizeNotMultiple(_) => "cli.size_not_multiple",
-            Self::RemoteUnavailable { .. } => "cli.remote_unavailable",
-            Self::Remote { code, .. } => code.as_str(),
-            Self::Transport { .. } => "cli.transport",
-            Self::JobTaskPanicked => "cli.job_task_panicked",
-            Self::ConflictingServeOptions => "cli.conflicting_serve_options",
-            Self::ConflictingTokens => "cli.conflicting_tokens",
-            Self::InsecureServerBind(_) => "cli.insecure_server_bind",
-            Self::StatsNeedsServer => "cli.stats_needs_server",
-            Self::ConflictingConfigFiles => "cli.conflicting_config_files",
-            Self::MissingAgentPayload => "cli.missing_agent_payload",
-            Self::InvalidAgentPayload(_) => "cli.invalid_agent_payload",
-            Self::InvalidLibkrunfwPayload(_) => "cli.invalid_libkrunfw_payload",
-        }
-        .to_owned()
-    }
-}
-
 /// A result with [`Error`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::Error;
 
     fn all_errors() -> Vec<Error> {
@@ -336,7 +277,6 @@ mod tests {
                 source: None,
             },
             Error::Remote {
-                code: "core.missing_image".to_owned(),
                 message: "the job image reference is empty".to_owned(),
             },
             Error::Transport {
@@ -362,13 +302,11 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_unique() {
+    fn all_errors_covers_each_variant() {
         let errors = all_errors();
         // 42 enum variants. `Platform` is sampled twice, once for each
         // platform error shape. The wrap variants carry one sample each.
         assert_eq!(errors.len(), 43);
-        let codes: BTreeSet<_> = errors.iter().map(Error::code).collect();
-        assert_eq!(codes.len(), errors.len());
     }
 
     /// Build one transport error from a bad endpoint.
@@ -387,7 +325,6 @@ mod tests {
             endpoint: format!("http://127.0.0.1:50051: {source}"),
             source: Some(source),
         };
-        assert_eq!(error.code(), "cli.remote_unavailable");
         assert!(
             std::error::Error::source(&error).is_some(),
             "the transport error must stay the source"
@@ -403,7 +340,6 @@ mod tests {
             message: "transport closed".to_owned(),
             source: Some(source),
         };
-        assert_eq!(error.code(), "cli.transport");
         assert_eq!(
             error.to_string(),
             "the server transport stopped with an error: transport closed"
@@ -451,7 +387,6 @@ mod tests {
             "the `vcpus` value is zero and this host has no vCPU budget. \
              Set `vcpus` to an explicit value."
         );
-        assert_eq!(Error::MissingRunCommand.code(), "cli.missing_run_command");
         assert_eq!(
             Error::MissingAgentPayload.to_string(),
             "the `cakwe-agent` payload is missing. \
@@ -473,10 +408,6 @@ mod tests {
              or build with the `bundle-libkrunfw` feature."
         );
         assert_eq!(
-            Error::MissingAgentPayload.code(),
-            "cli.missing_agent_payload"
-        );
-        assert_eq!(
             Error::SnapshotSpoolWrite {
                 path: std::path::PathBuf::from("/cache/snapshot-0.tar"),
                 source: std::io::Error::other("no space left on device"),
@@ -486,10 +417,8 @@ mod tests {
              `/cache/snapshot-0.tar`: no space left on device"
         );
         let remote = Error::Remote {
-            code: "core.missing_image".to_owned(),
             message: "the job image reference is empty".to_owned(),
         };
-        assert_eq!(remote.code(), "core.missing_image");
         assert_eq!(remote.to_string(), "the job image reference is empty");
     }
 
@@ -527,8 +456,8 @@ mod tests {
                 line: 1,
                 text: "FOO".to_owned(),
             }
-            .code(),
-            "cli.invalid_environment_line"
+            .to_string(),
+            "`FOO` is not a valid environment line at test.env:1. Set the line as `NAME=value`."
         );
     }
 }

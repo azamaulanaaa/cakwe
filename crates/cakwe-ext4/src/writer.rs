@@ -98,26 +98,6 @@ pub enum WriteError {
     UnsupportedXattr(String),
 }
 
-impl WriteError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Storage(error) => error.code(),
-            Self::Geometry(error) => error.code(),
-            Self::Parse(error) => error.code(),
-            Self::Format(error) => error.code(),
-            Self::InvalidPath(_) => "ext4.writer.invalid_path",
-            Self::NotFound(_) => "ext4.writer.not_found",
-            Self::AlreadyExists(_) => "ext4.writer.already_exists",
-            Self::NotDirectory(_) => "ext4.writer.not_directory",
-            Self::OutOfSpace => "ext4.writer.out_of_space",
-            Self::OutOfInodes => "ext4.writer.out_of_inodes",
-            Self::UnsupportedXattr(_) => "ext4.writer.unsupported_xattr",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<WriteError>();

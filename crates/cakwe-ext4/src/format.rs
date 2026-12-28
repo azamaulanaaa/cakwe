@@ -51,19 +51,6 @@ pub enum FormatError {
     },
 }
 
-impl FormatError {
-    /// Return a stable code for this error.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Storage(error) => error.code(),
-            Self::Geometry(error) => error.code(),
-            Self::Parse(error) => error.code(),
-            Self::InvalidLength { .. } => "ext4.format.invalid_length",
-        }
-    }
-}
-
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<FormatError>();

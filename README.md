@@ -155,7 +155,7 @@ cakwe run --file examples/zig/cakwe.yaml     # run it
   - A nonzero disk value rounds up to a whole 128 MiB group.
   - The larger of the base size and that minimum wins.
   - It never changes the cached base disk — see [Base disk cache](#base-disk-cache).
-  - Before volume attach and VM start, the manager checks the cache filesystem free space against the upper disk size. A job fails with `core.insufficient_disk_space` when the filesystem has too little free space. A failed free-space check logs a warning and skips the check.
+  - Before volume attach and VM start, the manager checks the cache filesystem free space against the upper disk size. A job fails with an insufficient-disk-space error when the filesystem has too little free space. A failed free-space check logs a warning and skips the check.
 
 ## Volumes, snapshots, and caches
 
@@ -274,7 +274,7 @@ The CLI selects one qemu directory — the --qemu-dir option or the CAKWE_QEMU_D
 - Accepted guest architectures are amd64, arm64, arm, 386, riscv64, ppc64, ppc64le, and s390x (Linux only); any other architecture is rejected regardless of an external qemu binary.
 - amd64 and arm64 workloads are tested on x86_64 hosts.
 - The bundled copy covers only the opposite architecture.
-- For another guest architecture, provide the interpreter as above, or the job fails with core.missing_emulator.
+- For another guest architecture, provide the interpreter as above, or the job fails with a missing-emulator error.
 - The binary must be statically linked and built for the host architecture (the architecture the guest kernel runs on), not the emulated workload architecture — for example, qemu-aarch64-static on an x86_64 host is an x86_64 binary.
 
 **Limits:**
@@ -313,7 +313,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 - A job over budget fails at once, except in unlimited mode, which skips admission entirely.
 - A job that fits later waits with no timeout.
 - A job also waits while another job holds a named volume.
-- Before a job attaches volumes or starts its VM, cakwe checks the cache filesystem free space against the upper disk size. A job fails with `core.insufficient_disk_space` when the cache filesystem has too little space. A failed free-space check logs a warning and skips the check.
+- Before a job attaches volumes or starts its VM, cakwe checks the cache filesystem free space against the upper disk size. A job fails with an insufficient-disk-space error when the cache filesystem has too little space. A failed free-space check logs a warning and skips the check.
 - Operator limits: --max-vcpus, --max-memory-mib, --max-jobs, --max-queued-jobs.
 - --admission-mode fail-fast returns an error instead of a wait.
 - --admission-mode unlimited skips admission.
@@ -414,7 +414,7 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 
 - RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
 - The standalone builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
-- Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError, ImageError, ResolveError, DigestError, and StoreError in cakwe-core, and Error in the root CLI config module). Each type's rustdoc lists its stable code strings.
+- Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError, ImageError, ResolveError, DigestError, and StoreError in cakwe-core, and Error in the root CLI config module). Each type's rustdoc lists its error variants and messages.
 - `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.cakwe`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts a bundled agent payload when `bundle-agent` is enabled, or uses `CAKWE_AGENT_BIN` or an executable-adjacent `cakwe-agent` file otherwise, and passes the path to `CakweBuilder::agent_bin`; the manager forwards the same path to `VmBuilder::agent_bin` for each VM.
 - Debug output shows environment keys only, never values.
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.

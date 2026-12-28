@@ -645,7 +645,7 @@ impl Cakwe {
     /// The function logs one info message with the volume names
     /// when a sync still runs at the call. The function logs each
     /// failed sync at error level. Each error log line holds the
-    /// stable code, the volume name, and the full message. The
+    /// volume name and the full message. The
     /// function logs each cancelled sync at warning level. The
     /// function returns an error for the first failed sync. A
     /// cancelled sync is not a failure.
@@ -772,7 +772,7 @@ impl Cakwe {
                         volume: name.clone(),
                         source,
                     });
-                    tracing::error!(volume = %name, error_code = error.code(), error = %error, "the volume save failed");
+                    tracing::error!(volume = %name, error = %error, "the volume save failed");
                     if failure.is_none() {
                         failure = Some(error);
                     }
@@ -2076,7 +2076,10 @@ mod tests {
                 .into());
             }
         }
-        assert_eq!(error.code(), "core.insufficient_disk_space");
+        assert!(matches!(
+            error,
+            Error::Host(HostError::InsufficientDiskSpace { .. })
+        ));
         assert!(
             matches!(
                 manager.volume(&name).await,
@@ -3521,11 +3524,7 @@ mod tests {
             "the shutdown must return volume_save for a failed sync: {shutdown:?}"
         );
         if let Err(error) = &shutdown {
-            assert_eq!(
-                error.code(),
-                "core.volume_save",
-                "the shutdown error must carry the stable code"
-            );
+            assert!(matches!(error, Error::Guest(GuestError::VolumeSave { .. })));
             assert!(
                 error
                     .to_string()
