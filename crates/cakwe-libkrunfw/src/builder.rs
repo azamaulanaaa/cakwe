@@ -7,18 +7,16 @@
 
 use crate::abi_link::{lib_stamp_parts, link_libkrunfw};
 use crate::cli::{CliError, print_built_library, print_cached_kernel, print_cached_library};
-use crate::config::{Config, KernelConfig, Pins, seed_config_path};
+use crate::config::{Config, seed_config_path};
 use crate::error::DriverError;
 use crate::fsutil::{Stage, stage_stamp};
 use crate::kernel::KernelBuilder;
 pub(crate) use crate::kernel_build::DEFAULT_JOBS;
 use crate::kernel_build::default_jobs;
 use crate::kernel_bundle::BundlerBuilder;
+use crate::kernel_cache;
 use crate::target::Target;
-use cakwe_clang::fsutil::{
-    FsError, path_exists, sha256_file_hex, stamp_first_line_matches, stamp_matches,
-    stamp_second_line_matches, write_atomic,
-};
+use cakwe_clang::fsutil::{FsError, path_exists, sha256_file_hex, stamp_matches, write_atomic};
 use cakwe_clang::linker::runtime_dir;
 use cakwe_clang::{Clang, ClangBuilder, Downloader, DownloaderBuilder, LlvmTools, RuntimeDir};
 use std::path::{Path, PathBuf};
@@ -182,24 +180,7 @@ impl Driver {
     pub fn run(&self) -> Result<PathBuf, DriverError> {
         // One driver at a time. Every target shares the kernel source tree.
         // The cache path can be a symlink. Accept an existing directory.
-        if !path_exists(&self.paths.cache) {
-            create_dir_all(&self.paths.cache)?;
-        }
-        let lock_path = self.paths.cache.join(".lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|source| FsError::ReadFile {
-                path: lock_path.clone(),
-                source,
-            })?;
-        lock_file.lock().map_err(|source| FsError::LockFailed {
-            path: lock_path.clone(),
-            source,
-        })?;
+        let _lock = kernel_cache::lock_cache(&self.paths.cache)?;
 
         let config_path = seed_config_path(&self.paths.driver, &self.config.kernel.seed_config);
         let config_hash = sha256_file_hex(&config_path)?;
@@ -207,18 +188,19 @@ impl Driver {
         create_dir_all(&self.paths.out)?;
 
         // The clang and LLD versions are kernel inputs for every arch.
+        // The shared kernel cache holds the stamp, the image, and the version.
+        // The kernel tree is deleted on every rebuild, so the cache keeps the
+        // image for a later bundle-only or library-only change.
+        let kernel_cache_dir = kernel_cache::dir(&self.paths.cache, self.target);
+        create_dir_all(&kernel_cache_dir)?;
+        let kernel_stamp_path = kernel_cache_dir.join(kernel_cache::KERNEL_STAMP_FILE);
+        let kernel_artifact = kernel_cache_dir.join(kernel_cache::KERNEL_IMAGE_FILE);
+        let kernel_version_cache = kernel_cache_dir.join(kernel_cache::KERNEL_VERSION_FILE);
+        let kernel_version_path = self.paths.out.join(kernel_cache::KERNEL_VERSION_FILE);
 
-        let kernel_stamp_path = self.paths.out.join(".kernel-stamp");
-        // The built kernel image, preserved outside the shared kernel tree. The
-        // tree is deleted on every kernel rebuild, so without this copy a later
-        // bundle-only or library-only change could not reuse the kernel.
-        let kernel_artifact = self.paths.out.join("kernel-image");
-        let kernel_version_path = self.paths.out.join("kernel-version.txt");
-
-        let kernel_stamp = stage_stamp(
+        let kernel_stamp = kernel_cache::stamp(
             &self.paths.driver,
-            Stage::Kernel,
-            &kernel_stamp_parts(
+            &kernel_cache::stamp_parts(
                 &config_hash,
                 &self.config.pins,
                 self.target,
@@ -228,12 +210,11 @@ impl Driver {
             )?,
         )?;
 
-        let kernel_cached = kernel_is_cached(
-            self.rebuild,
-            &kernel_stamp_path,
-            &kernel_stamp,
-            &kernel_artifact,
-        );
+        let kernel_cached = if self.rebuild.is_force() {
+            None
+        } else {
+            kernel_cache::cached_kernel(&kernel_stamp_path, &kernel_stamp, &kernel_artifact)
+        };
 
         let kernel_builder = KernelBuilder::new(
             &self.config,
@@ -249,13 +230,14 @@ impl Driver {
             Some(sha) => {
                 print_cached_kernel(&kernel_artifact);
                 kernel_builder.check_expected_kernel_image(&sha)?;
-                kernel_builder.ensure_kernel_version(&kernel_version_path)?;
+                kernel_builder
+                    .ensure_kernel_version(&kernel_version_path, &kernel_version_cache)?;
                 sha
             }
-            None => kernel_builder.build_kernel(&kernel_stamp)?,
+            None => kernel_builder.build_kernel(&kernel_stamp, &kernel_cache_dir)?,
         };
 
-        self.bundle_and_link(&artifact_sha, &kernel_stamp)
+        self.bundle_and_link(&artifact_sha, &kernel_stamp, &kernel_artifact)
     }
 
     /// Bundle the kernel image and link the library, with caching.
@@ -267,6 +249,7 @@ impl Driver {
         &self,
         artifact_sha: &str,
         kernel_stamp: &str,
+        kernel_artifact: &Path,
     ) -> Result<PathBuf, DriverError> {
         let paths = &self.paths;
         remove_stale_libkrunfw_outputs(&paths.out, &self.config.link.lib_name)?;
@@ -281,6 +264,7 @@ impl Driver {
         let bundle_stamp = bundler.run_stage(
             &paths.driver,
             &paths.out,
+            kernel_artifact,
             self.target,
             artifact_sha,
             self.rebuild,
@@ -313,58 +297,6 @@ impl Driver {
         print_built_library(&linked);
         Ok(linked)
     }
-}
-
-/// Return the extra stamp parts of the kernel stage, in stamp order.
-///
-/// The parts hold the seed config hash and the kernel pins.
-/// The parts hold the target tag and the canonical kernel section.
-/// The parts hold the clang and LLD versions.
-/// No part holds the bundle, link, or expected section.
-fn kernel_stamp_parts(
-    config_hash: &str,
-    pins: &Pins,
-    target: Target,
-    kernel: &KernelConfig,
-    clang_version: &str,
-    ld_version: &str,
-) -> Result<Vec<String>, DriverError> {
-    Ok(vec![
-        config_hash.to_owned(),
-        pins.kernel_sha256.clone(),
-        pins.kernel_version.clone(),
-        target.name().to_owned(),
-        String::from_utf8_lossy(&kernel.canonical_bytes()?).into_owned(),
-        clang_version.to_owned(),
-        ld_version.to_owned(),
-    ])
-}
-
-/// Return the artifact SHA-256 when the cached kernel is reusable.
-///
-/// The function returns `None` on a forced build.
-/// The function returns `None` on a stamp mismatch.
-/// The function returns `None` on a damaged artifact.
-fn kernel_is_cached(
-    rebuild: Rebuild,
-    stamp_path: &Path,
-    kernel_stamp: &str,
-    kernel_artifact: &Path,
-) -> Option<String> {
-    if rebuild.is_force() {
-        return None;
-    }
-    if !stamp_first_line_matches(stamp_path, kernel_stamp) {
-        return None;
-    }
-    if !path_exists(kernel_artifact) {
-        return None;
-    }
-    let actual = sha256_file_hex(kernel_artifact).ok()?;
-    if !stamp_second_line_matches(stamp_path, &actual) {
-        return None;
-    }
-    Some(actual)
 }
 
 /// Return true when the cached library may be reused.
@@ -436,12 +368,13 @@ pub(crate) fn create_dir_all(path: &Path) -> Result<(), FsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverBuilder, Paths, kernel_stamp_parts};
+    use super::{DriverBuilder, Paths};
     use crate::abi_link::lib_stamp_parts;
     use crate::cli::CliError;
     use crate::config::{Config, Pins, load_config};
     use crate::error::DriverError;
     use crate::kernel_bundle::{BundlerBuilder, bundle_stamp_parts};
+    use crate::kernel_cache;
     use crate::target::Target;
     use cakwe_clang::fsutil::write_stamp_atomic;
     use std::path::PathBuf;
@@ -475,14 +408,14 @@ mod tests {
     }
 
     fn kernel_parts(config: &Config) -> Result<Vec<String>, DriverError> {
-        kernel_stamp_parts(
+        Ok(kernel_cache::stamp_parts(
             "config-hash",
             &test_pins(),
             Target::X86_64_Linux,
             &config.kernel,
             "19.1.7",
             "19.1.7",
-        )
+        )?)
     }
 
     fn bundle_parts(config: &Config) -> Result<Vec<String>, DriverError> {

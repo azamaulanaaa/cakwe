@@ -49,6 +49,7 @@ the glibc headers and libraries.
 | `build.rs` | Optional bundled kernel build when the `bundle-kernel` feature is enabled. |
 | `src/bundle.rs` | Bundled kernel payload wrapper over the zstd-compressed `cakwe-versions` bundled prebuild container behind the `bundle-kernel` feature. |
 | `src/kernel_build.rs` | Shared explicit Kbuild arguments and environment helpers. |
+| `src/kernel_cache.rs` | Shared kernel image cache, stamp check, and cache lock. |
 | `src/bundle_format.rs` | Shared bundle format type used by the config parser and build script. |
 | `../cakwe-clang/src/clang.rs` | Helper clang builder and LLVM tool resolution. The target defaults to the host target. |
 | `src/cli.rs` | Clap options, checks, and spec output. |
@@ -119,6 +120,10 @@ The manifest SHA-256 value and the container metadata SHA-256 value are the
 hashes of the logical raw kernel image, not the compressed bytes.
 The build compresses the raw kernel image with zstd level 19 and writes the
 payload and its manifest under `OUT_DIR`.
+The build script uses the shared kernel cache under
+`CAKWE_LIBKRUNFW_CACHE` when the variable is set.
+A warm build script run reuses the cached `kernel-image` and skips Kbuild.
+The build script and the driver share the same kernel stamp and cache lock.
 
 The feature needs clang, LLD, the LLVM tools, `make`, `tar`, `xz`, `bc`,
 `bison`, `flex`, `perl`, and network access. The build script runs Kbuild
@@ -347,8 +352,8 @@ Helper files live under the sibling `cakwe-clang` crate.
 (`src/kernel.rs`, `src/kernel_build.rs`, `src/kernel_config.rs`,
 `src/config.rs`, `../cakwe-clang/src/exec.rs`,
 `../cakwe-clang/src/downloader.rs`, `../cakwe-clang/src/fsutil.rs`,
-`src/fsutil.rs`, `src/target.rs`, `../cakwe-clang/src/clang.rs`, and
-`src/builder.rs` for the kernel;
+`src/fsutil.rs`, `src/target.rs`, `../cakwe-clang/src/clang.rs`,
+`src/builder.rs`, `src/kernel_cache.rs`, and `build.rs` for the kernel;
 `src/bundle.rs`, `src/bundle_format.rs`, `src/config.rs`,
 `../cakwe-clang/src/fsutil.rs`, `src/fsutil.rs`, and `src/builder.rs` for
 the bundle;
@@ -376,9 +381,12 @@ A bundler-only or wrapper-only change does not recompile the kernel.
 Changes to files outside the stage input lists, such as `src/lib.rs`,
 `src/cli.rs`, `src/main.rs`, and `src/error.rs`, rebuild nothing.
 
-The built kernel image is preserved as `kernel-image` in the output
-directory, outside the shared kernel tree that is deleted on every
-kernel rebuild.
+The built kernel image is preserved as `kernel-image` in the shared
+kernel cache directory under `CAKWE_LIBKRUNFW_CACHE/kernel/<target>`,
+outside the shared kernel tree that is deleted on every kernel rebuild.
+The kernel cache directory holds `.kernel-stamp`, `kernel-image`, and
+`kernel-version.txt` for each target.
+The driver and the `bundle-kernel` build script share this directory.
 The kernel stamp file records the SHA-256 of that image.
 The bundle stamp file records the SHA-256 of `blob.bin`.
 A damaged cached kernel image or blob is detected and rebuilt.
@@ -395,9 +403,10 @@ crate `versions.toml`.
 The driver directory is explicit in every stamp.
 It cannot accidentally walk the repository.
 
-The driver takes an exclusive lock on `.lock` in the cache directory
-(default `target/libkrunfw/.lock`) around the whole build.
-Two targets cannot delete each other's kernel tree.
+The driver and the build script take an exclusive lock on `.lock` in the
+cache directory (default `target/libkrunfw/.lock`) around the whole build.
+Two targets cannot delete each other's kernel tree, and the driver and the
+build script cannot change the shared kernel cache at the same time.
 The kernel tarball downloads to a temporary file, is SHA-256 verified,
 then renamed.
 The download runs in process through `ureq`.

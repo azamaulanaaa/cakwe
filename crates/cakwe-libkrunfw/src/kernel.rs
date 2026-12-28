@@ -10,11 +10,10 @@ use crate::builder::{Paths, create_dir_all};
 use crate::config::{Config, kernel_tarball_url, seed_config_path};
 use crate::error::DriverError;
 use crate::kernel_build::{self, expected_kernel_image_warning};
+use crate::kernel_cache;
 use crate::kernel_config as kernel_editor;
 use crate::target::{KERNEL_DIR, KERNEL_TARBALL};
-use cakwe_clang::fsutil::{
-    FsError, path_exists, read_file_limited, sha256_file_hex, write_atomic, write_stamp_atomic,
-};
+use cakwe_clang::fsutil::{FsError, path_exists, read_file_limited, sha256_file_hex, write_atomic};
 use cakwe_clang::{Clang, Downloader, DownloaderError, LlvmTools, run};
 use std::path::{Path, PathBuf};
 
@@ -122,23 +121,34 @@ impl<'a> KernelBuilder<'a> {
     /// Keep the kernel version file on a cache hit.
     ///
     /// The function returns at once when the file holds a version.
+    /// The function writes the cached version when the cache holds one.
     /// The function reads the version from the extracted tree when absent.
     ///
     /// # Errors
     ///
     /// The function returns `MissingKernelVersion` with no version source.
-    pub fn ensure_kernel_version(&self, version_path: &Path) -> Result<(), DriverError> {
-        ensure_kernel_version(self.paths, version_path)
+    pub fn ensure_kernel_version(
+        &self,
+        version_path: &Path,
+        version_cache: &Path,
+    ) -> Result<(), DriverError> {
+        ensure_kernel_version(self.paths, version_path, version_cache)
     }
 
     /// Build the guest kernel with Kbuild and the LLVM tools.
     ///
-    /// The function returns the SHA-256 of the preserved kernel image.
+    /// The function returns the SHA-256 of the cached kernel image.
+    /// The function stores the image, the stamp, and the version in
+    /// `kernel_cache_dir`.
     ///
     /// # Errors
     ///
     /// The function returns the error of the first failed step.
-    pub fn build_kernel(&self, kernel_stamp: &str) -> Result<String, DriverError> {
+    pub fn build_kernel(
+        &self,
+        kernel_stamp: &str,
+        kernel_cache_dir: &Path,
+    ) -> Result<String, DriverError> {
         kernel_build::require_build_tools()?;
 
         let tarball = self.paths.src.join(KERNEL_TARBALL);
@@ -186,24 +196,23 @@ impl<'a> KernelBuilder<'a> {
 
         let utsrelease = kernel_dir.join("include/generated/utsrelease.h");
         let kernel_version_text = read_kernel_version(&utsrelease)?;
-        let kernel_version_file = self.paths.out.join("kernel-version.txt");
+        let kernel_version_file = self.paths.out.join(kernel_cache::KERNEL_VERSION_FILE);
         write_kernel_version(&kernel_version_file, &kernel_version_text)?;
+        let kernel_version_cache = kernel_cache_dir.join(kernel_cache::KERNEL_VERSION_FILE);
+        kernel_cache::write_version(&kernel_version_cache, &kernel_version_text)?;
 
         // Preserve the kernel image before the shared tree is deleted by the
-        // next kernel rebuild. Later stages read only this copy.
+        // next kernel rebuild. Later stages read only the cached copy.
         let built_kernel = kernel_dir.join(&self.config.bundle.input);
-        let kernel_artifact = self.paths.out.join("kernel-image");
+        let kernel_artifact = kernel_cache_dir.join(kernel_cache::KERNEL_IMAGE_FILE);
         std::fs::copy(&built_kernel, &kernel_artifact).map_err(|source| FsError::WriteFile {
             path: kernel_artifact.clone(),
             source,
         })?;
         let artifact_sha = sha256_file_hex(&kernel_artifact)?;
         self.check_expected_kernel_image(&artifact_sha)?;
-        let kernel_stamp_path = self.paths.out.join(".kernel-stamp");
-        write_atomic(
-            &kernel_stamp_path,
-            format!("{kernel_stamp}\n{artifact_sha}\n").as_bytes(),
-        )?;
+        let kernel_stamp_path = kernel_cache_dir.join(kernel_cache::KERNEL_STAMP_FILE);
+        kernel_cache::write_stamp(&kernel_stamp_path, kernel_stamp, &artifact_sha)?;
         Ok(artifact_sha)
     }
 
@@ -261,12 +270,17 @@ impl<'a> KernelBuilder<'a> {
 /// Keep the kernel version file on a cache hit.
 ///
 /// The function returns at once when the file holds a version.
+/// The function writes the cached version when the cache holds one.
 /// The function reads the version from the extracted tree when absent.
 ///
 /// # Errors
 ///
 /// The function returns `MissingKernelVersion` with no version source.
-fn ensure_kernel_version(paths: &Paths, version_path: &Path) -> Result<(), DriverError> {
+fn ensure_kernel_version(
+    paths: &Paths,
+    version_path: &Path,
+    version_cache: &Path,
+) -> Result<(), DriverError> {
     if path_exists(version_path) {
         match read_file_limited(version_path, 4096) {
             Ok(data) => {
@@ -283,10 +297,15 @@ fn ensure_kernel_version(paths: &Paths, version_path: &Path) -> Result<(), Drive
             }
         }
     }
+    if let Some(version) = kernel_cache::read_version(version_cache) {
+        write_kernel_version(version_path, &version)?;
+        return Ok(());
+    }
     let kernel_dir = paths.src.join(KERNEL_DIR);
     let utsrelease = kernel_dir.join("include/generated/utsrelease.h");
     let version = read_kernel_version(&utsrelease)?;
     write_kernel_version(version_path, &version)?;
+    kernel_cache::write_version(version_cache, &version)?;
     Ok(())
 }
 
@@ -303,16 +322,7 @@ pub fn read_kernel_version(path: &Path) -> Result<String, KernelError> {
     };
     let data = read_file_limited(path, COPY_CHUNK_SIZE as u64).map_err(|_| missing())?;
     let text = String::from_utf8_lossy(&data);
-    let marker_at = text.find("UTS_RELEASE").ok_or_else(missing)?;
-    let after_marker = &text[marker_at + "UTS_RELEASE".len()..];
-    let open_at = after_marker.find('"').ok_or_else(missing)?;
-    let rest = &after_marker[open_at + 1..];
-    let close_at = rest.find('"').ok_or_else(missing)?;
-    let version = rest[..close_at].trim_matches([' ', '\t', '\r', '\n']);
-    if version.is_empty() {
-        return Err(missing());
-    }
-    Ok(version.to_owned())
+    kernel_cache::parse_kernel_release(&text).ok_or_else(missing)
 }
 
 /// Write the guest kernel version to one file.
@@ -320,7 +330,7 @@ pub fn read_kernel_version(path: &Path) -> Result<String, KernelError> {
 /// The function writes the version text plus one newline.
 /// The write is atomic.
 fn write_kernel_version(path: &Path, version: &str) -> Result<(), FsError> {
-    write_stamp_atomic(path, &format!("{version}\n"))
+    kernel_cache::write_version(path, version)
 }
 
 #[cfg(test)]

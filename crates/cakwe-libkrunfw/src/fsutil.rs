@@ -78,6 +78,8 @@ impl Stage {
                 inputs.push("src/target.rs".to_owned());
                 inputs.extend(toolkit_inputs(cakwe_clang::fsutil::clang_stamp_inputs()));
                 inputs.push("src/builder.rs".to_owned());
+                inputs.push("src/kernel_cache.rs".to_owned());
+                inputs.push("build.rs".to_owned());
                 inputs
             }
             // The bundler code, the merged config, the stamp
@@ -294,6 +296,8 @@ mod tests {
             "src/target.rs",
             "../cakwe-clang/src/clang.rs",
             "src/builder.rs",
+            "src/kernel_cache.rs",
+            "build.rs",
         ] {
             assert!(
                 kernel.contains(&expected.to_owned()),

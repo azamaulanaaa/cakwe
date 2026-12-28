@@ -26,6 +26,7 @@
 //! - `abi_link` holds the libkrunfw link wrapper over the `cakwe-clang` linker.
 //! - `builder` holds the build orchestration.
 //! - `kernel` holds the kernel stage.
+//! - `kernel_cache` holds the shared kernel image cache.
 //! - `kernel_config` holds the kernel `.config` editor.
 //! - `cli` holds the clap options, the checks, and the output.
 //! - `fsutil` holds the stage stamp helpers.
@@ -50,6 +51,7 @@ pub(crate) mod error;
 pub(crate) mod fsutil;
 pub(crate) mod kernel;
 pub(crate) mod kernel_build;
+pub(crate) mod kernel_cache;
 pub(crate) mod kernel_config;
 
 #[cfg(feature = "bundle-kernel")]
@@ -177,7 +179,7 @@ pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
 
     let cache = match &args.cache {
         Some(dir) => absolute_path(&workspace, dir),
-        None => match std::env::var_os("CAKWE_LIBKRUNFW_CACHE") {
+        None => match std::env::var_os("CAKWE_LIBKRUNFW_CACHE").filter(|dir| !dir.is_empty()) {
             Some(dir) => absolute_path(&workspace, &PathBuf::from(dir)),
             None => workspace.join("target/libkrunfw"),
         },

@@ -295,7 +295,7 @@ impl Bundler {
     /// The function returns the bundle stamp text.
     /// The function reuses `blob.bin` and `meta.h` on a stamp match.
     /// The function bundles the preserved kernel image on a miss.
-    /// The preserved kernel image sits at `kernel-image` in `out_dir`.
+    /// The function reads the preserved kernel image from `kernel_artifact`.
     ///
     /// # Errors
     ///
@@ -304,11 +304,11 @@ impl Bundler {
         &self,
         driver_dir: &Path,
         out_dir: &Path,
+        kernel_artifact: &Path,
         target: Target,
         artifact_sha: &str,
         rebuild: Rebuild,
     ) -> Result<String, DriverError> {
-        let kernel_artifact = out_dir.join("kernel-image");
         let blob = out_dir.join("blob.bin");
         let meta = out_dir.join("meta.h");
         let bundle_stamp_path = out_dir.join(".bundle-stamp");
@@ -331,11 +331,11 @@ impl Bundler {
         }
 
         let too_large = BundleError::BundleInputTooLarge {
-            path: kernel_artifact.clone(),
+            path: kernel_artifact.to_path_buf(),
         };
-        if std::fs::metadata(&kernel_artifact)
+        if std::fs::metadata(kernel_artifact)
             .map_err(|source| FsError::ReadFile {
-                path: kernel_artifact.clone(),
+                path: kernel_artifact.to_path_buf(),
                 source,
             })?
             .len()
@@ -343,7 +343,7 @@ impl Bundler {
         {
             return Err(too_large.into());
         }
-        let data = read_file_limited(&kernel_artifact, MAX_BUNDLE_INPUT_BYTES)?;
+        let data = read_file_limited(kernel_artifact, MAX_BUNDLE_INPUT_BYTES)?;
         let output = self.bundle(&data)?;
         write_atomic(&blob, &output.blob)?;
         write_atomic(&meta, output.meta_text().as_bytes())?;

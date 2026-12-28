@@ -16,11 +16,13 @@
 # downloaded Debian packages between runs. The mise volume mounts at
 # the default mise location and is shared by every job in this
 # directory. The payload volume holds the verified libkrunfw and
-# kernel sources and the built kernel between runs. The cargo cache
-# volume holds cargo build artifacts between runs. The output volume
-# mounts fresh at the build step and mirrors target/libkrunfw, so each
-# run holds only target/libkrunfw/<triple>/release/libkrunfw.so.6 for
-# TARGET_PLATFORM. Export it with:
+# kernel sources, the shared kernel cache, and the built kernel between
+# runs. The cargo cache volume holds cargo build artifacts between runs.
+# The output volume mounts fresh at the build step and mirrors
+# target/libkrunfw, so each run holds only target/libkrunfw/<triple>/release
+# for TARGET_PLATFORM. The kernel cache lives in the payload volume under
+# CAKWE_LIBKRUNFW_CACHE, so the fresh output volume never wipes the cached
+# kernel image. Export the output volume with:
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out-libkrunfw ./target/libkrunfw
 version: "1"
 image: debian:13-slim

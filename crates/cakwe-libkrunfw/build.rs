@@ -11,9 +11,15 @@ mod bundle_format;
 #[path = "src/config.rs"]
 #[allow(dead_code)]
 mod config;
+#[path = "src/fsutil.rs"]
+#[allow(dead_code)]
+mod fsutil;
 #[path = "src/kernel_build.rs"]
 #[allow(dead_code)]
 mod kernel_build;
+#[path = "src/kernel_cache.rs"]
+#[allow(dead_code)]
+mod kernel_cache;
 #[path = "src/kernel_config.rs"]
 #[allow(dead_code)]
 mod kernel_config;
@@ -31,6 +37,9 @@ use target::{KERNEL_DIR, KERNEL_TARBALL, Target};
 
 /// The largest kernel seed config file the build script reads, in bytes.
 const MAX_SEED_CONFIG_BYTES: u64 = 1 << 20;
+
+/// The largest kernel release file the build script reads, in bytes.
+const MAX_KERNEL_RELEASE_BYTES: u64 = 4096;
 
 /// The zstd compression level for the bundled kernel payload.
 const PAYLOAD_COMPRESSION_LEVEL: i32 = 19;
@@ -85,6 +94,12 @@ enum BuildError {
     #[error("the kernel image `{path}` does not exist after Kbuild")]
     MissingKernelImage {
         /// The expected kernel image path.
+        path: PathBuf,
+    },
+    /// The built kernel tree has no kernel release text.
+    #[error("the build cannot read the kernel release from `{path}`. Run the build again.")]
+    MissingKernelVersion {
+        /// The utsrelease file path.
         path: PathBuf,
     },
     /// The built kernel image holds no bytes.
@@ -171,112 +186,173 @@ fn run() -> Result<(), BuildError> {
     let clang = ClangBuilder::new().target(target.clang_target()).build()?;
     let tools = LlvmTools::resolve()?;
     let downloader = DownloaderBuilder::new().build()?;
-    kernel_build::require_build_tools()?;
-
-    let work_dir = out_dir.join("bundle-kernel");
-    let src_dir = work_dir.join("src");
-    let log_dir = work_dir.join("out");
-    create_dir_all(&src_dir)?;
-    create_dir_all(&log_dir)?;
-    let kbuild_env = kernel_build::environment();
-
-    let tarball = src_dir.join(KERNEL_TARBALL);
-    let kernel_url = config::kernel_tarball_url(&config.pins.kernel_version);
-    downloader.ensure_tarball(&tarball, &kernel_url, &config.pins.kernel_sha256)?;
-
-    let kernel_dir = src_dir.join(KERNEL_DIR);
-    if path_exists(&kernel_dir) {
-        std::fs::remove_dir_all(&kernel_dir).map_err(|source| FsError::WriteFile {
-            path: kernel_dir.clone(),
-            source,
-        })?;
-    }
-    let env_refs = env_refs(&kbuild_env);
-    let tarball_text = tarball.display().to_string();
-    let src_text = src_dir.display().to_string();
-    run_env_cleared(
-        &[
-            "tar",
-            "--no-same-owner",
-            "-xf",
-            &tarball_text,
-            "-C",
-            &src_text,
-        ],
-        &env_refs,
-    )?;
-    let archive_dir = src_dir.join(format!("linux-{}", config.pins.kernel_version));
-    if archive_dir != kernel_dir {
-        std::fs::rename(&archive_dir, &kernel_dir).map_err(|source| FsError::WriteFile {
-            path: kernel_dir.clone(),
-            source,
-        })?;
-    }
 
     let seed_path = config::seed_config_path(&manifest_dir, &config.kernel.seed_config);
-    let seed_data = read_file_limited(&seed_path, MAX_SEED_CONFIG_BYTES)?;
-    let dot_config = kernel_dir.join(".config");
-    write_atomic(&dot_config, &seed_data)?;
-    let changes = config.kernel.changes();
-    kernel_config::apply(&dot_config, &changes)?;
+    let config_hash = sha256_file_hex(&seed_path)?;
+    let cache_root = resolve_cache_root(&manifest_dir, &out_dir);
+    let _lock = kernel_cache::lock_cache(&cache_root)?;
+    let kernel_cache_dir = kernel_cache::dir(&cache_root, target);
+    create_dir_all(&kernel_cache_dir)?;
+    let kernel_stamp_path = kernel_cache_dir.join(kernel_cache::KERNEL_STAMP_FILE);
+    let kernel_artifact = kernel_cache_dir.join(kernel_cache::KERNEL_IMAGE_FILE);
+    let kernel_version_cache = kernel_cache_dir.join(kernel_cache::KERNEL_VERSION_FILE);
+    let kernel_stamp = kernel_cache::stamp(
+        &manifest_dir,
+        &kernel_cache::stamp_parts(
+            &config_hash,
+            &config.pins,
+            target,
+            &config.kernel,
+            clang.version(),
+            tools.ld_version(),
+        )?,
+    )?;
 
-    let settings = kernel_build::KbuildSettings {
-        arch: &config.kernel.arch,
-        cross_compile: &config.kernel.cross_compile,
-        jobs: kernel_build::default_jobs(),
-        clang_program: clang.program(),
-        tools: &tools,
-    };
-    let olddef_args = kernel_build::olddefconfig_args(&settings, &kernel_dir);
-    kernel_build::run_build_step(&olddef_args, &log_dir.join("olddefconfig.log"), &kbuild_env)?;
-    kernel_config::apply(&dot_config, &changes)?;
-    let make_args = kernel_build::make_args(&settings, &kernel_dir);
-    kernel_build::run_build_step(&make_args, &log_dir.join("kernel-build.log"), &kbuild_env)?;
+    let actual_sha =
+        match kernel_cache::cached_kernel(&kernel_stamp_path, &kernel_stamp, &kernel_artifact) {
+            Some(sha) => {
+                eprintln!(
+                    "The build reuses the cached kernel image: {}",
+                    kernel_artifact.display()
+                );
+                check_expected_kernel_image(&config, clang.version(), tools.ld_version(), &sha)?;
+                if kernel_cache::read_version(&kernel_version_cache).is_none() {
+                    kernel_cache::write_version(
+                        &kernel_version_cache,
+                        &config.pins.kernel_version,
+                    )?;
+                }
+                sha
+            }
+            None => {
+                kernel_build::require_build_tools()?;
+                let work_dir = out_dir.join("bundle-kernel");
+                let src_dir = work_dir.join("src");
+                let log_dir = work_dir.join("out");
+                create_dir_all(&src_dir)?;
+                create_dir_all(&log_dir)?;
+                let kbuild_env = kernel_build::environment();
 
-    let auto_conf = kernel_dir.join("include/config/auto.conf");
-    if !path_exists(&auto_conf) {
-        return Err(BuildError::MissingAutoConf { path: auto_conf });
-    }
-    kernel_config::verify(&auto_conf, &changes)?;
+                let tarball = src_dir.join(KERNEL_TARBALL);
+                let kernel_url = config::kernel_tarball_url(&config.pins.kernel_version);
+                downloader.ensure_tarball(&tarball, &kernel_url, &config.pins.kernel_sha256)?;
 
-    let built_image = kernel_dir.join(&config.bundle.input);
-    if !path_exists(&built_image) {
-        return Err(BuildError::MissingKernelImage { path: built_image });
-    }
-    let metadata = std::fs::metadata(&built_image).map_err(|source| FsError::ReadFile {
-        path: built_image.clone(),
+                let kernel_dir = src_dir.join(KERNEL_DIR);
+                if path_exists(&kernel_dir) {
+                    std::fs::remove_dir_all(&kernel_dir).map_err(|source| FsError::WriteFile {
+                        path: kernel_dir.clone(),
+                        source,
+                    })?;
+                }
+                let env_refs = env_refs(&kbuild_env);
+                let tarball_text = tarball.display().to_string();
+                let src_text = src_dir.display().to_string();
+                run_env_cleared(
+                    &[
+                        "tar",
+                        "--no-same-owner",
+                        "-xf",
+                        &tarball_text,
+                        "-C",
+                        &src_text,
+                    ],
+                    &env_refs,
+                )?;
+                let archive_dir = src_dir.join(format!("linux-{}", config.pins.kernel_version));
+                if archive_dir != kernel_dir {
+                    std::fs::rename(&archive_dir, &kernel_dir).map_err(|source| {
+                        FsError::WriteFile {
+                            path: kernel_dir.clone(),
+                            source,
+                        }
+                    })?;
+                }
+
+                let seed_data = read_file_limited(&seed_path, MAX_SEED_CONFIG_BYTES)?;
+                let dot_config = kernel_dir.join(".config");
+                write_atomic(&dot_config, &seed_data)?;
+                let changes = config.kernel.changes();
+                kernel_config::apply(&dot_config, &changes)?;
+
+                let settings = kernel_build::KbuildSettings {
+                    arch: &config.kernel.arch,
+                    cross_compile: &config.kernel.cross_compile,
+                    jobs: kernel_build::default_jobs(),
+                    clang_program: clang.program(),
+                    tools: &tools,
+                };
+                let olddef_args = kernel_build::olddefconfig_args(&settings, &kernel_dir);
+                kernel_build::run_build_step(
+                    &olddef_args,
+                    &log_dir.join("olddefconfig.log"),
+                    &kbuild_env,
+                )?;
+                kernel_config::apply(&dot_config, &changes)?;
+                let make_args = kernel_build::make_args(&settings, &kernel_dir);
+                kernel_build::run_build_step(
+                    &make_args,
+                    &log_dir.join("kernel-build.log"),
+                    &kbuild_env,
+                )?;
+
+                let auto_conf = kernel_dir.join("include/config/auto.conf");
+                if !path_exists(&auto_conf) {
+                    return Err(BuildError::MissingAutoConf { path: auto_conf });
+                }
+                kernel_config::verify(&auto_conf, &changes)?;
+
+                let built_image = kernel_dir.join(&config.bundle.input);
+                if !path_exists(&built_image) {
+                    return Err(BuildError::MissingKernelImage { path: built_image });
+                }
+                let metadata =
+                    std::fs::metadata(&built_image).map_err(|source| FsError::ReadFile {
+                        path: built_image.clone(),
+                        source,
+                    })?;
+                if !metadata.is_file() || metadata.len() == 0 {
+                    return Err(BuildError::EmptyKernelImage { path: built_image });
+                }
+                let utsrelease = kernel_dir.join("include/generated/utsrelease.h");
+                let release_data = read_file_limited(&utsrelease, MAX_KERNEL_RELEASE_BYTES)?;
+                let release_text = String::from_utf8_lossy(&release_data);
+                let kernel_version =
+                    kernel_cache::parse_kernel_release(&release_text).ok_or_else(|| {
+                        BuildError::MissingKernelVersion {
+                            path: utsrelease.clone(),
+                        }
+                    })?;
+                std::fs::copy(&built_image, &kernel_artifact).map_err(|source| {
+                    FsError::WriteFile {
+                        path: kernel_artifact.clone(),
+                        source,
+                    }
+                })?;
+                let sha = sha256_file_hex(&kernel_artifact)?;
+                check_expected_kernel_image(&config, clang.version(), tools.ld_version(), &sha)?;
+                kernel_cache::write_version(&kernel_version_cache, &kernel_version)?;
+                kernel_cache::write_stamp(&kernel_stamp_path, &kernel_stamp, &sha)?;
+                sha
+            }
+        };
+
+    let metadata = std::fs::metadata(&kernel_artifact).map_err(|source| FsError::ReadFile {
+        path: kernel_artifact.clone(),
         source,
     })?;
     if !metadata.is_file() || metadata.len() == 0 {
-        return Err(BuildError::EmptyKernelImage { path: built_image });
-    }
-    let actual_sha = sha256_file_hex(&built_image)?;
-    if let Some(warning) = kernel_build::expected_kernel_image_warning(
-        &actual_sha,
-        config.expected.kernel_image_sha256.as_deref(),
-        config.expected.clang_version.as_deref(),
-        config.expected.lld_version.as_deref(),
-        clang.version(),
-        tools.ld_version(),
-    ) {
-        eprintln!("{warning}");
-        return Err(BuildError::KernelImageMismatch {
-            actual: actual_sha,
-            expected: config
-                .expected
-                .kernel_image_sha256
-                .clone()
-                .unwrap_or_default(),
+        return Err(BuildError::EmptyKernelImage {
+            path: kernel_artifact,
         });
     }
-    let raw_image = std::fs::read(&built_image).map_err(|source| FsError::ReadFile {
-        path: built_image.clone(),
+    let raw_image = std::fs::read(&kernel_artifact).map_err(|source| FsError::ReadFile {
+        path: kernel_artifact.clone(),
         source,
     })?;
     let compressed =
         zstd::bulk::compress(&raw_image, PAYLOAD_COMPRESSION_LEVEL).map_err(|source| {
             BuildError::CompressKernelImage {
-                path: built_image.clone(),
+                path: kernel_artifact.clone(),
                 source,
             }
         })?;
@@ -291,6 +367,75 @@ fn run() -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Check one kernel image hash against the expected hash.
+///
+/// The function passes for a match and with no expected hash.
+///
+/// # Errors
+///
+/// The function returns `KernelImageMismatch` for a mismatch.
+fn check_expected_kernel_image(
+    config: &config::Config,
+    clang_version: &str,
+    lld_version: &str,
+    actual_sha: &str,
+) -> Result<(), BuildError> {
+    if let Some(warning) = kernel_build::expected_kernel_image_warning(
+        actual_sha,
+        config.expected.kernel_image_sha256.as_deref(),
+        config.expected.clang_version.as_deref(),
+        config.expected.lld_version.as_deref(),
+        clang_version,
+        lld_version,
+    ) {
+        eprintln!("{warning}");
+        return Err(BuildError::KernelImageMismatch {
+            actual: actual_sha.to_owned(),
+            expected: config
+                .expected
+                .kernel_image_sha256
+                .clone()
+                .unwrap_or_default(),
+        });
+    }
+    Ok(())
+}
+
+/// Resolve the shared kernel cache root.
+///
+/// The function reads `CAKWE_LIBKRUNFW_CACHE` first.
+/// A relative value resolves against the workspace root.
+/// Without a workspace a relative value resolves against `manifest_dir`.
+/// Without the variable the function uses `target/libkrunfw` in a checkout.
+/// Without the variable the function uses `out_dir/libkrunfw-cache` outside a
+/// checkout.
+fn resolve_cache_root(manifest_dir: &Path, out_dir: &Path) -> PathBuf {
+    if let Some(value) = env::var_os("CAKWE_LIBKRUNFW_CACHE").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return path;
+        }
+        let base = workspace_root(manifest_dir).unwrap_or_else(|| manifest_dir.to_path_buf());
+        return base.join(path);
+    }
+    match workspace_root(manifest_dir) {
+        Some(root) => root.join("target/libkrunfw"),
+        None => out_dir.join("libkrunfw-cache"),
+    }
+}
+
+/// Return the workspace root for the conventional driver location.
+fn workspace_root(manifest_dir: &Path) -> Option<PathBuf> {
+    if manifest_dir.file_name()? != "cakwe-libkrunfw" {
+        return None;
+    }
+    let crates_dir = manifest_dir.parent()?;
+    if crates_dir.file_name()? != "crates" {
+        return None;
+    }
+    crates_dir.parent().map(Path::to_path_buf)
+}
+
 /// Emit the build script input change directives.
 fn emit_directives() {
     for file in [
@@ -298,10 +443,18 @@ fn emit_directives() {
         "config/kernel-x86_64.config",
         "config/kernel-aarch64.config",
         "src/bundle_format.rs",
+        "src/builder.rs",
         "src/config.rs",
+        "src/fsutil.rs",
+        "src/kernel.rs",
         "src/kernel_build.rs",
+        "src/kernel_cache.rs",
         "src/kernel_config.rs",
         "src/target.rs",
+        "../cakwe-clang/src/exec.rs",
+        "../cakwe-clang/src/downloader.rs",
+        "../cakwe-clang/src/fsutil.rs",
+        "../cakwe-clang/src/clang.rs",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -309,6 +462,7 @@ fn emit_directives() {
         "DOCS_RS",
         "TARGET",
         "CAKWE_LIBKRUNFW_VERSIONS",
+        "CAKWE_LIBKRUNFW_CACHE",
         "PATH",
         "PKG_CONFIG_PATH",
         "LD_LIBRARY_PATH",

@@ -21,8 +21,9 @@
 # directory. The all-features clippy and test steps mount the payload
 # volume, which holds the cached libkrunfw, qemu, and gvproxy payloads
 # between runs, and the libkrunfw output volume. The shared cargo cache
-# volume holds cargo build artifacts between runs. The driver-test step uses
-# its own driver cache volume.
+# volume holds cargo build artifacts between runs. The driver-test step
+# uses its own driver cache volume and shares the payload volume for the
+# kernel cache.
 version: "1"
 image: debian:13-slim
 cwd: /work
@@ -210,12 +211,16 @@ steps:
   - name: driver-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
+      CAKWE_LIBKRUNFW_CACHE: "/payload/libkrunfw"
     run: cargo test --locked -p cakwe-libkrunfw --all-features
     timeout: "3600s"
     volumes:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
+      - name: cakwe-payload
+        path: /payload
+        size: 16GiB
       - name: cakwe-driver-cache
         path: /cargo-cache
         size: 20GiB
