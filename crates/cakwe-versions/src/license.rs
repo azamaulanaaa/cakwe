@@ -297,24 +297,13 @@ impl From<LicenseExpression> for Licenses {
 /// The message states one problem and one fix.
 /// The message ends with a period.
 /// The message holds no semicolon.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LicenseError {
     /// The license expression holds no text.
+    #[error("the license expression is empty. Write at least one license identifier.")]
     EmptyLicense,
 }
-
-impl fmt::Display for LicenseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyLicense => formatter.write_str(
-                "the license expression is empty. Write at least one license identifier.",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for LicenseError {}
 
 /// Return one parsed expression or `None` for malformed syntax.
 fn parse_expression(text: &str) -> Option<LicenseExpression> {

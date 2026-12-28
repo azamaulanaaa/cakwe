@@ -9,7 +9,6 @@
 //! Errors in this module state one problem only.
 //! Messages start in lowercase and carry no trailing period.
 
-use std::fmt;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -329,12 +328,14 @@ fn set_payload_permissions(_path: &Path) -> Result<(), BundledPayloadError> {
 ///
 /// Messages state one problem only.
 /// Messages start in lowercase and carry no trailing period.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BundledPayloadError {
     /// The bundled payload holds no bytes.
+    #[error("the bundled payload holds no bytes")]
     EmptyPayload,
     /// The bundled payload does not match the metadata SHA-256 value.
+    #[error("the bundled payload sha256 is `{actual}` but the metadata pins `{expected}`")]
     ChecksumMismatch {
         /// The SHA-256 of the bundled bytes.
         actual: String,
@@ -342,11 +343,16 @@ pub enum BundledPayloadError {
         expected: String,
     },
     /// The bundled payload cannot be decompressed.
+    #[error("the bundled payload cannot be decompressed: {source}")]
     Decompress {
         /// The zstd or read error.
         source: std::io::Error,
     },
     /// The payload cannot create the output parent directory.
+    #[error(
+        "the bundled payload cannot create the directory `{}`: {source}",
+        path.display()
+    )]
     CreateDirectory {
         /// The directory that the payload cannot create.
         path: PathBuf,
@@ -354,6 +360,7 @@ pub enum BundledPayloadError {
         source: std::io::Error,
     },
     /// The payload cannot write the temporary file.
+    #[error("the bundled payload cannot write `{}`: {source}", path.display())]
     WriteFile {
         /// The file that the payload cannot write.
         path: PathBuf,
@@ -361,6 +368,10 @@ pub enum BundledPayloadError {
         source: std::io::Error,
     },
     /// The payload cannot set the output file permissions.
+    #[error(
+        "the bundled payload cannot set permissions on `{}`: {source}",
+        path.display()
+    )]
     SetPermissions {
         /// The file whose permissions failed.
         path: PathBuf,
@@ -368,6 +379,11 @@ pub enum BundledPayloadError {
         source: std::io::Error,
     },
     /// The payload cannot move the temporary file into place.
+    #[error(
+        "the bundled payload cannot rename `{}` to `{}`: {source}",
+        from.display(),
+        to.display()
+    )]
     RenameFile {
         /// The temporary file path.
         from: PathBuf,
@@ -376,56 +392,6 @@ pub enum BundledPayloadError {
         /// The OS error.
         source: std::io::Error,
     },
-}
-
-impl fmt::Display for BundledPayloadError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyPayload => formatter.write_str("the bundled payload holds no bytes"),
-            Self::ChecksumMismatch { actual, expected } => write!(
-                formatter,
-                "the bundled payload sha256 is `{actual}` but the metadata pins `{expected}`"
-            ),
-            Self::Decompress { source } => write!(
-                formatter,
-                "the bundled payload cannot be decompressed: {source}"
-            ),
-            Self::CreateDirectory { path, source } => write!(
-                formatter,
-                "the bundled payload cannot create the directory `{}`: {source}",
-                path.display()
-            ),
-            Self::WriteFile { path, source } => write!(
-                formatter,
-                "the bundled payload cannot write `{}`: {source}",
-                path.display()
-            ),
-            Self::SetPermissions { path, source } => write!(
-                formatter,
-                "the bundled payload cannot set permissions on `{}`: {source}",
-                path.display()
-            ),
-            Self::RenameFile { from, to, source } => write!(
-                formatter,
-                "the bundled payload cannot rename `{}` to `{}`: {source}",
-                from.display(),
-                to.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for BundledPayloadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::EmptyPayload | Self::ChecksumMismatch { .. } => None,
-            Self::Decompress { source }
-            | Self::CreateDirectory { source, .. }
-            | Self::WriteFile { source, .. }
-            | Self::SetPermissions { source, .. }
-            | Self::RenameFile { source, .. } => Some(source),
-        }
-    }
 }
 
 const _: () = {

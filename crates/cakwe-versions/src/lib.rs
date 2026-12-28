@@ -79,26 +79,39 @@ impl Versions {
 }
 
 /// One error of the shared pin file parser.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VersionsError {
     /// The pin file has no value for one required key.
+    #[error(fmt = fmt_missing_version_value)]
     MissingVersionValue {
         /// The dotted name of the missing value.
         name: String,
     },
     /// One line in the pin file is outside the subset.
+    #[error(fmt = fmt_invalid_version_line)]
     InvalidVersionLine {
         /// The line number in the pin file.
         line: usize,
     },
     /// The pin file cannot be read.
+    #[error("the pin file `{}` cannot be read: {source}", path.display())]
     Read {
         /// The file that cannot be read.
         path: PathBuf,
         /// The OS error.
         source: std::io::Error,
     },
+}
+
+/// Write the missing value message for `name`.
+fn fmt_missing_version_value(name: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write_missing_value_message(formatter, name)
+}
+
+/// Write the invalid line message for `line`.
+fn fmt_invalid_version_line(line: &usize, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write_invalid_line_message(formatter, *line)
 }
 
 /// Write the missing value message for `name`.
@@ -122,31 +135,6 @@ pub fn write_invalid_line_message(formatter: &mut fmt::Formatter<'_>, line: usiz
         "`versions.toml` line `{line}` is not a valid assignment. \
          Write the line as a section header or a quoted `key = \"value\"` assignment."
     )
-}
-
-impl fmt::Display for VersionsError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingVersionValue { name } => write_missing_value_message(formatter, name),
-            Self::InvalidVersionLine { line } => write_invalid_line_message(formatter, *line),
-            Self::Read { path, source } => {
-                write!(
-                    formatter,
-                    "the pin file `{}` cannot be read: {source}",
-                    path.display()
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for VersionsError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Read { source, .. } => Some(source),
-            Self::MissingVersionValue { .. } | Self::InvalidVersionLine { .. } => None,
-        }
-    }
 }
 
 /// Read the shared pin file at `path`.

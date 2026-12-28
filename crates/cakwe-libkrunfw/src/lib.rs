@@ -81,42 +81,24 @@ pub use target::Target;
 /// A parse failure is a command line problem.
 /// A config failure is a config file problem.
 /// A driver failure is a build problem.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RunError {
     /// A command line parse failure.
-    Parse(cli::CliError),
+    #[error("{0}")]
+    Parse(#[source] cli::CliError),
     /// A merged config failure.
-    Config(ConfigError),
+    #[error("{0}")]
+    Config(#[source] ConfigError),
     /// A build driver failure.
-    Driver(DriverError),
+    #[error("{0}")]
+    Driver(#[from] DriverError),
 }
 
-impl std::fmt::Display for RunError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Parse(error) => write!(formatter, "{error}"),
-            Self::Config(error) => write!(formatter, "{error}"),
-            Self::Driver(error) => write!(formatter, "{error}"),
-        }
-    }
-}
-
-impl std::error::Error for RunError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Parse(error) => Some(error),
-            Self::Config(error) => Some(error),
-            Self::Driver(error) => Some(error),
-        }
-    }
-}
-
-impl From<DriverError> for RunError {
-    fn from(error: DriverError) -> Self {
-        Self::Driver(error)
-    }
-}
+const _: () = {
+    const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+    assert_send_sync_static::<RunError>();
+};
 
 use cakwe_clang::fsutil::{path_exists, write_atomic};
 use std::path::{Path, PathBuf};
@@ -372,10 +354,83 @@ fn is_driver_dir(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{install_prebuilt_library, is_driver_dir, workspace_root};
+    use super::{RunError, install_prebuilt_library, is_driver_dir, workspace_root};
+    use crate::cli::CliError;
+    use crate::config::ConfigError;
+    use crate::error::DriverError;
+    use crate::kernel::KernelError;
     use std::path::PathBuf;
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    /// Return one value per error variant.
+    ///
+    /// Add each new variant to this list.
+    fn all_errors() -> Vec<RunError> {
+        vec![
+            RunError::Parse(CliError::InvalidNumber {
+                value: "many".to_owned(),
+            }),
+            RunError::Config(ConfigError::InvalidVersionLine { line: 2 }),
+            RunError::Driver(DriverError::Kernel(KernelError::MissingKernelVersion {
+                path: PathBuf::from("/tmp/kernel-version.txt"),
+            })),
+        ]
+    }
+
+    #[test]
+    fn error_messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "error message contains a semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_exposes_the_wrapped_error() {
+        use std::error::Error;
+
+        for error in all_errors() {
+            assert!(error.source().is_some(), "error: {error}");
+        }
+    }
+
+    #[test]
+    fn parse_error_message_is_exact() {
+        let error = RunError::Parse(CliError::InvalidNumber {
+            value: "many".to_owned(),
+        });
+        assert_eq!(
+            error.to_string(),
+            "the value `many` is not a valid job count. \
+             Set JOBS to a positive integer."
+        );
+    }
+
+    #[test]
+    fn config_error_message_is_exact() {
+        let error = RunError::Config(ConfigError::InvalidVersionLine { line: 2 });
+        assert_eq!(
+            error.to_string(),
+            "`versions.toml` line `2` is not a valid assignment. \
+             Write the line as a section header or a quoted `key = \"value\"` assignment."
+        );
+    }
+
+    #[test]
+    fn driver_error_message_is_exact() {
+        let error = RunError::Driver(DriverError::Kernel(KernelError::MissingKernelVersion {
+            path: PathBuf::from("/tmp/kernel-version.txt"),
+        }));
+        assert_eq!(
+            error.to_string(),
+            "the build cannot read the guest kernel version from \
+             `/tmp/kernel-version.txt`. Run the build again."
+        );
+    }
 
     fn temp_dir(label: &str) -> TestResult<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
