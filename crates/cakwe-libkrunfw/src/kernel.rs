@@ -45,13 +45,13 @@ const _: () = {
     assert_send_sync_static::<KernelError>();
 };
 
-/// The kernel stage builder.
+/// The kernel stage context.
 ///
-/// The builder holds the merged config.
+/// The stage holds the merged config and the resolved build inputs.
 /// The kernel stage reads the kernel section from the config.
 /// The kernel copy step reads the bundle input path from the config.
 /// The expected-hash check reads the expected section from the config.
-pub struct KernelBuilder<'a> {
+pub struct KernelStage<'a> {
     config: &'a Config,
     clang: &'a Clang,
     lld_version: &'a str,
@@ -61,8 +61,8 @@ pub struct KernelBuilder<'a> {
     downloader: &'a Downloader,
 }
 
-impl<'a> KernelBuilder<'a> {
-    /// Build a kernel stage builder from the merged config.
+impl<'a> KernelStage<'a> {
+    /// Create a kernel stage from the build inputs.
     pub fn new(
         config: &'a Config,
         clang: &'a Clang,
@@ -530,17 +530,17 @@ mod tests {
         };
         let clang = match ClangBuilder::new()
             .target(Target::X86_64_Linux.clang_target())
-            .build()
+            .resolve()
         {
             Ok(clang) => clang,
             Err(_) => return Ok(()),
         };
         let downloader = DownloaderBuilder::new().build()?;
-        let builder =
-            super::KernelBuilder::new(&config, &clang, "20.1.0", &paths, &tools, 2, &downloader);
+        let stage =
+            super::KernelStage::new(&config, &clang, "20.1.0", &paths, &tools, 2, &downloader);
 
-        assert!(builder.check_expected_kernel_image("expected123").is_ok());
-        let result = builder.check_expected_kernel_image("actual999");
+        assert!(stage.check_expected_kernel_image("expected123").is_ok());
+        let result = stage.check_expected_kernel_image("actual999");
         match result {
             Err(DriverError::Downloader(DownloaderError::ChecksumMismatch {
                 actual,

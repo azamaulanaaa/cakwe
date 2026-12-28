@@ -11,12 +11,11 @@
 //! Resolve one clang program and link one shared library:
 //!
 //! ```text
-//! let clang = ClangBuilder::new().build()?;
+//! let clang = ClangBuilder::new().resolve()?;
 //! let linker = LinkerBuilder::new()
 //!     .clang(clang)
-//!     .output_name("libfoo.so")
 //!     .sources(vec![PathBuf::from("foo.c")])
-//!     .build()?;
+//!     .resolve("libfoo.so")?;
 //! let output = linker.link(Path::new("out"))?;
 //! ```
 //!

@@ -46,9 +46,11 @@ async fn run() -> anyhow::Result<()> {
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "gcr.io/distroless/static-debian12:latest".to_owned());
 
-    let manager = CakweBuilder::new()
-        .agent_bin("/path/to/cakwe-agent")
-        .build(StoreSource::Directory(store.into()), cache)?;
+    let manager = CakweBuilder::new().prepare(
+        StoreSource::Directory(store.into()),
+        cache,
+        "/path/to/cakwe-agent",
+    )?;
 
     let image = manager.pull(&reference).await?;
     println!(

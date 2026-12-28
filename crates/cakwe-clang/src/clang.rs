@@ -66,7 +66,7 @@ pub struct ClangBuilder {
 }
 
 impl ClangBuilder {
-    /// Build a clang builder with the default target and program.
+    /// Create a clang builder with the default target and program.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -94,11 +94,13 @@ impl ClangBuilder {
         self
     }
 
-    /// Build the clang value.
+    /// Resolve the clang value.
     ///
     /// The function resolves the target and the program.
     /// The function rejects a macOS target on a non-macOS host.
     /// The function captures the normalized clang version.
+    /// The function probes the filesystem for the clang program and runs
+    /// `clang --version`.
     ///
     /// # Errors
     ///
@@ -108,7 +110,7 @@ impl ClangBuilder {
     /// another host.
     /// The function returns `MissingTool` for a missing clang program.
     /// The function returns the command error of the version probe.
-    pub fn build(self) -> Result<Clang, ClangError> {
+    pub fn resolve(self) -> Result<Clang, ClangError> {
         let target = match self.target {
             Some(target) => target,
             None => Target::host().ok_or_else(|| ClangError::HostTargetUnknown {
@@ -647,7 +649,7 @@ mod tests {
     fn clang_builder_rejects_a_macos_target_on_this_host() {
         let result = ClangBuilder::new()
             .target(Target::new(Arch::Aarch64, Os::Macos))
-            .build();
+            .resolve();
         assert!(result.is_err(), "a macOS target on this host must fail");
         if let Err(error) = result {
             assert!(matches!(error, ClangError::MacosBuildNeedsMacosHost));

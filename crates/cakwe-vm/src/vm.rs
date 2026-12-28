@@ -857,13 +857,21 @@ impl Drop for Vm {
 impl VmBuilder {
     /// Build the configuration and start the supervised VM.
     ///
-    /// The method takes the root disk path and the control endpoint.
+    /// The method takes the root disk path, the control endpoint, and the
+    /// static guest agent file.
+    /// The method runs the I/O of the VM start.
     ///
     /// # Errors
     ///
+    /// Returns the configuration errors that [`VmBuilder::build`] returns.
     /// Returns the errors that [`Vm::start`] returns.
-    pub fn start(self, root_disk: impl Into<PathBuf>, control: Control) -> Result<Vm> {
-        let config = self.build(root_disk, control)?;
+    pub fn start(
+        self,
+        root_disk: impl Into<PathBuf>,
+        control: Control,
+        agent_bin: impl Into<PathBuf>,
+    ) -> Result<Vm> {
+        let config = self.build(root_disk, control, agent_bin)?;
         Vm::start(&config)
     }
 }

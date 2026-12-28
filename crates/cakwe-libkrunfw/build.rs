@@ -183,7 +183,9 @@ fn run() -> Result<(), BuildError> {
     println!("cargo:rerun-if-changed={}", versions_path.display());
     let config = config::load_config(&manifest_dir, &versions_path, target)?;
 
-    let clang = ClangBuilder::new().target(target.clang_target()).build()?;
+    let clang = ClangBuilder::new()
+        .target(target.clang_target())
+        .resolve()?;
     let tools = LlvmTools::resolve()?;
     let downloader = DownloaderBuilder::new().build()?;
 

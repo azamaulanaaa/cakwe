@@ -23,9 +23,12 @@
 //! let builder = VmBuilder::new()
 //!     .vcpus(2)
 //!     .memory_mib(2048)
-//!     .agent_bin("/path/to/cakwe-agent")
 //!     .control_timeout(Duration::from_secs(30));
-//! let vm = builder.start("/work/job.qcow2", Control::unix_socket(socket))?;
+//! let vm = builder.start(
+//!     "/work/job.qcow2",
+//!     Control::unix_socket(socket),
+//!     "/path/to/cakwe-agent",
+//! )?;
 //!
 //! // The first argument is `argv[0]`; without one, the program path is used.
 //! let mut request = ExecRequest::new("/bin/echo");
@@ -122,11 +125,10 @@
 //! its loader search path. The `cakwe` CLI owns the bundled copy and passes
 //! the directory through the builder.
 //!
-//! This crate does not build or bundle the guest agent. The application calls
-//! [`VmBuilder::agent_bin`] with the static guest agent file. The worker reads
-//! that file at VM start and uses its bytes as the guest init. The `cakwe`
-//! CLI owns the agent payload and passes the extracted path through the
-//! builder.
+//! This crate does not build or bundle the guest agent. The application passes
+//! the static guest agent file to [`VmBuilder::build`] or [`VmBuilder::start`].
+//! The worker reads that file at VM start and uses its bytes as the guest init.
+//! The `cakwe` CLI owns the agent payload and passes the extracted path.
 //!
 //! # Terms
 //!

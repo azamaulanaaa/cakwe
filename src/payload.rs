@@ -72,8 +72,8 @@ pub(crate) mod build {
     /// A builder for one payload that the build bundles.
     ///
     /// Each setter consumes the builder and returns it.
-    /// [`BuildPayloadBuilder::build`] consumes the builder.
-    /// A builder cannot build twice.
+    /// [`BuildPayloadBuilder::resolve`] consumes the builder.
+    /// A builder cannot resolve twice.
     /// The `new` value holds no cache root.
     pub(crate) struct BuildPayloadBuilder {
         /// The build cache directory for downloads.
@@ -102,6 +102,8 @@ pub(crate) mod build {
         /// The file name names the file on disk.
         /// The call reads a host file, downloads a payload, or extracts a Debian package.
         /// The call writes verified downloads into the build cache.
+        /// The call writes `cargo:rerun-if-changed` lines to standard output
+        /// for host files.
         ///
         /// # Errors
         ///
@@ -118,7 +120,7 @@ pub(crate) mod build {
         /// Returns [`BuildError::ReadDeb`] when a Debian package cannot be read.
         /// Returns [`BuildError::MissingDebMember`] when a Debian package has no `data.tar.xz` member.
         /// Returns [`BuildError::MissingDebFile`] when a Debian package has no matching binary.
-        pub(crate) fn build(
+        pub(crate) fn resolve(
             self,
             cache: &'static str,
             file_name: impl Into<String>,

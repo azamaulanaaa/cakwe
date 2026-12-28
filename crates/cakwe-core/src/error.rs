@@ -146,14 +146,9 @@ pub enum InputError {
         /// Why the file cannot be used.
         reason: String,
     },
-    /// The manager has no guest agent path.
-    #[error(
-        "the manager has no `agent_bin` path. Call `CakweBuilder::agent_bin` with the static guest agent file."
-    )]
-    MissingAgentBin,
     /// The guest agent file is not usable.
     #[error(
-        "the agent binary `{path}` is not valid: {reason}. Set `CakweBuilder::agent_bin` to a non-empty static guest agent file."
+        "the agent binary `{path}` is not valid: {reason}. Pass a non-empty static guest agent file to `CakweBuilder::prepare`."
     )]
     InvalidAgent {
         /// The host path.
@@ -566,13 +561,12 @@ mod tests {
 
     /// Build one VM error.
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
-        let builder = cakwe_vm::VmBuilder::new()
-            .vcpus(0)
-            .agent_bin("/missing/cakwe-agent");
+        let builder = cakwe_vm::VmBuilder::new().vcpus(0);
         builder
             .build(
                 "/missing/job.qcow2",
                 cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"),
+                "/missing/cakwe-agent",
             )
             .map_err(cakwe_vm::VmError::from)
             .err()
@@ -659,7 +653,6 @@ mod tests {
                 "Set `max_vcpus` to a value greater than zero.".to_owned(),
             )
             .into(),
-            InputError::MissingAgentBin.into(),
             InputError::InvalidAgent {
                 path: "/missing/cakwe-agent".to_owned(),
                 reason: "the file is empty".to_owned(),
@@ -819,11 +812,11 @@ mod tests {
             .iter()
             .filter(|error| matches!(error, Error::Guest(_)))
             .count();
-        assert_eq!(inputs, 18);
+        assert_eq!(inputs, 17);
         assert_eq!(resources, 12);
         assert_eq!(hosts, 14);
         assert_eq!(guests, 12);
-        assert_eq!(errors.len(), 58);
+        assert_eq!(errors.len(), 57);
         Ok(())
     }
 
@@ -1012,18 +1005,13 @@ mod tests {
              Reduce the number of volumes in the job."
         );
         assert_eq!(
-            InputError::MissingAgentBin.to_string(),
-            "the manager has no `agent_bin` path. \
-             Call `CakweBuilder::agent_bin` with the static guest agent file."
-        );
-        assert_eq!(
             InputError::InvalidAgent {
                 path: "/missing/cakwe-agent".to_owned(),
                 reason: "the file is empty".to_owned(),
             }
             .to_string(),
             "the agent binary `/missing/cakwe-agent` is not valid: the file is empty. \
-             Set `CakweBuilder::agent_bin` to a non-empty static guest agent file."
+             Pass a non-empty static guest agent file to `CakweBuilder::prepare`."
         );
     }
 

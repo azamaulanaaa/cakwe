@@ -91,12 +91,6 @@ impl RuntimeDir {
 /// One error of the linker.
 #[derive(Debug, thiserror::Error)]
 pub enum LinkerError {
-    /// The link step has no output name.
-    #[error(
-        "the link step has no output name. \
-         Set the output name with the linker builder."
-    )]
-    MissingOutputName,
     /// The output name is not one plain file name.
     #[error(
         "the output name `{name}` is not one plain file name. \
@@ -126,12 +120,12 @@ const _: () = {
 /// The kind defaults to a shared library.
 /// Each setter consumes the builder and returns it.
 /// The last call to one setter wins.
+/// The output name is a required parameter of [`LinkerBuilder::resolve`].
 #[derive(Clone, Debug, Default, Hash)]
 pub struct LinkerBuilder {
     clang: Option<Clang>,
     target: Option<Target>,
     kind: LinkKind,
-    output_name: Option<String>,
     soname: Option<String>,
     sources: Vec<PathBuf>,
     compile_args: Vec<String>,
@@ -140,7 +134,7 @@ pub struct LinkerBuilder {
 }
 
 impl LinkerBuilder {
-    /// Build a linker builder with the default clang value and kind.
+    /// Create a linker builder with the default clang value and kind.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -148,7 +142,7 @@ impl LinkerBuilder {
 
     /// Set the clang value for the link.
     ///
-    /// The default builds a host clang value.
+    /// The default resolves a host clang value.
     /// The last call wins.
     #[must_use]
     pub fn clang(mut self, clang: Clang) -> Self {
@@ -173,16 +167,6 @@ impl LinkerBuilder {
     #[must_use]
     pub fn kind(mut self, kind: LinkKind) -> Self {
         self.kind = kind;
-        self
-    }
-
-    /// Set the output file name.
-    ///
-    /// The name must be one plain file name.
-    /// The last call wins.
-    #[must_use]
-    pub fn output_name(mut self, output_name: impl Into<String>) -> Self {
-        self.output_name = Some(output_name.into());
         self
     }
 
@@ -238,27 +222,30 @@ impl LinkerBuilder {
         self
     }
 
-    /// Build the linker.
+    /// Resolve the linker.
     ///
-    /// The function rejects a missing output name.
+    /// The method takes the output file name as a required parameter.
+    /// The name must be one plain file name.
     /// The function rejects an output name with a directory segment.
+    /// The function resolves the host clang value and runs `clang --version`
+    /// when the caller sets no clang value.
     /// The function probes the runtime directory for an aarch64 Linux
-    /// target when the caller sets no directory.
+    /// target when the caller sets no directory. The probe runs
+    /// `clang -print-resource-dir` and reads the filesystem.
     ///
     /// # Errors
     ///
-    /// The function returns `MissingOutputName` with no output name.
     /// The function returns `InvalidOutputName` for a bad output name.
     /// The function returns `MissingTool` for a missing compiler-rt
     /// runtime or a missing cross sysroot.
-    /// The function returns the clang error of a default clang build.
-    pub fn build(self) -> Result<Linker, LinkerError> {
+    /// The function returns the clang error of a default clang resolve.
+    pub fn resolve(self, output_name: impl Into<String>) -> Result<Linker, LinkerError> {
         let clang = match self.clang {
             Some(clang) => clang,
-            None => ClangBuilder::new().build()?,
+            None => ClangBuilder::new().resolve()?,
         };
         let target = self.target.unwrap_or_else(|| clang.target());
-        let output_name = self.output_name.ok_or(LinkerError::MissingOutputName)?;
+        let output_name = output_name.into();
         validate_output_name(&output_name)?;
         let runtime_dir = if target == Target::new(Arch::Aarch64, Os::Linux) {
             match self.runtime_dir {
@@ -599,7 +586,6 @@ mod tests {
         let clang = Clang::new("clang", target, "19.1.7");
         let mut builder = LinkerBuilder::new()
             .clang(clang)
-            .output_name(output_name)
             .sources(vec![PathBuf::from("/tmp/out/foo.c")]);
         if target == Target::new(Arch::Aarch64, Os::Linux) {
             builder = builder.runtime_dir(RuntimeDir::new(
@@ -610,7 +596,7 @@ mod tests {
         if output_name.ends_with(".so.6.0.0") {
             builder = builder.soname("libfoo.so.6");
         }
-        Ok(builder.build()?)
+        Ok(builder.resolve(output_name)?)
     }
 
     fn args_of(target: Target, output_name: &str) -> TestResult<Vec<String>> {
@@ -724,27 +710,9 @@ mod tests {
     }
 
     #[test]
-    fn linker_builder_rejects_a_missing_output_name() {
-        let clang = Clang::new("clang", Target::new(Arch::X86_64, Os::Linux), "19.1.7");
-        let result = LinkerBuilder::new().clang(clang).build();
-        assert!(result.is_err(), "a missing output name must fail");
-        if let Err(error) = result {
-            assert!(matches!(error, LinkerError::MissingOutputName));
-            assert_eq!(
-                error.to_string(),
-                "the link step has no output name. \
-                 Set the output name with the linker builder."
-            );
-        }
-    }
-
-    #[test]
     fn linker_builder_rejects_a_path_output_name() {
         let clang = Clang::new("clang", Target::new(Arch::X86_64, Os::Linux), "19.1.7");
-        let result = LinkerBuilder::new()
-            .clang(clang)
-            .output_name("sub/libfoo.so")
-            .build();
+        let result = LinkerBuilder::new().clang(clang).resolve("sub/libfoo.so");
         assert!(result.is_err(), "a path output name must fail");
         if let Err(error) = result {
             assert!(matches!(error, LinkerError::InvalidOutputName { .. }));
@@ -752,6 +720,17 @@ mod tests {
                 error.to_string().contains("`sub/libfoo.so`"),
                 "message: {error}"
             );
+            assert!(!error.to_string().contains(';'), "message: {error}");
+        }
+    }
+
+    #[test]
+    fn linker_builder_rejects_an_empty_output_name() {
+        let clang = Clang::new("clang", Target::new(Arch::X86_64, Os::Linux), "19.1.7");
+        let result = LinkerBuilder::new().clang(clang).resolve("");
+        assert!(result.is_err(), "an empty output name must fail");
+        if let Err(error) = result {
+            assert!(matches!(error, LinkerError::InvalidOutputName { .. }));
             assert!(!error.to_string().contains(';'), "message: {error}");
         }
     }

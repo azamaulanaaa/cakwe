@@ -28,7 +28,7 @@ fn run() -> Result<(), BuildError> {
         return Ok(());
     }
     let target = Target::new(Arch::Aarch64, Os::Linux);
-    let clang = ClangBuilder::new().target(target).build()?;
+    let clang = ClangBuilder::new().target(target).resolve()?;
     let work_dir = unwind_work_dir()?;
     let compatibility_dir = prepare_unwind(&clang, &target, &work_dir)?;
     println!(

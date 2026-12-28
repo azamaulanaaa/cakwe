@@ -227,19 +227,19 @@ pub fn run_with_args(args: cli::Args) -> Result<(), RunError> {
         Rebuild::Reuse
     };
 
-    let driver = builder::DriverBuilder::new(
-        target,
-        builder::Paths {
-            cache,
-            src,
-            driver,
-            out,
-        },
-        config,
-    )
-    .jobs(jobs)
-    .rebuild(rebuild)
-    .build()?;
+    let driver = builder::DriverBuilder::new()
+        .jobs(jobs)
+        .rebuild(rebuild)
+        .build(
+            target,
+            builder::Paths {
+                cache,
+                src,
+                driver,
+                out,
+            },
+            config,
+        )?;
     driver.run()?;
     Ok(())
 }

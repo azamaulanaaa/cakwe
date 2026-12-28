@@ -385,15 +385,17 @@ In file mode, the env and resource options below override the matching file valu
 
 ## Rust SDK
 
-The workspace crates are libraries too. `cakwe-agent` builds both the guest agent binary and a library helper that returns its package source directory, package version, and package license. The root `cakwe` CLI bundles the static guest agent with the `bundle-agent` feature and resolves an external agent file without it. The `cakwe-vm` and `cakwe-core` libraries do not bundle the agent. The application supplies the agent file through `CakweBuilder::agent_bin` or `VmBuilder::agent_bin`. cakwe-core runs a job against one store and one cache:
+The workspace crates are libraries too. `cakwe-agent` builds both the guest agent binary and a library helper that returns its package source directory, package version, and package license. The root `cakwe` CLI bundles the static guest agent with the `bundle-agent` feature and resolves an external agent file without it. The `cakwe-vm` and `cakwe-core` libraries do not bundle the agent. The application supplies the agent file to `CakweBuilder::prepare`, `VmBuilder::build`, or `VmBuilder::start`. cakwe-core runs a job against one store and one cache:
 
 ```rust
 use cakwe_core::{CakweBuilder, Job, RunOptions, Step, StoreSource};
 
 async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    let manager = CakweBuilder::new()
-        .agent_bin("/path/to/cakwe-agent")
-        .build(StoreSource::Directory("./store".into()), "./cache")?;
+    let manager = CakweBuilder::new().prepare(
+        StoreSource::Directory("./store".into()),
+        "./cache",
+        "/path/to/cakwe-agent",
+    )?;
     let job = Job::new("alpine:3.22").step(Step::sh("echo hello"));
 
     // Run with the defaults.
@@ -413,9 +415,9 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
-- The standalone builders are consuming: setters take ownership and return it, and build, start, and pull take ownership too — so a builder cannot build or pull twice; construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
+- The standalone builders are consuming: setters take ownership and return it. Each terminal method takes ownership too. The terminal methods include `build`, `prepare`, `resolve`, `start`, and `pull`. A builder cannot run its terminal method twice. Construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
 - Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError, ImageError, ResolveError, DigestError, and StoreError in cakwe-core, and Error in the root CLI config module). Each type's rustdoc lists its error variants and messages.
-- `CakweBuilder::agent_bin` and `VmBuilder::agent_bin` take the static guest agent file. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.cakwe`. Without a path, the builder fails with an error that names `agent_bin`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts a bundled agent payload when `bundle-agent` is enabled, or uses `CAKWE_AGENT_BIN` or an executable-adjacent `cakwe-agent` file otherwise, and passes the path to `CakweBuilder::agent_bin`; the manager forwards the same path to `VmBuilder::agent_bin` for each VM.
+- `CakweBuilder::prepare`, `VmBuilder::build`, and `VmBuilder::start` take the static guest agent file as a required parameter. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.cakwe`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts a bundled agent payload when `bundle-agent` is enabled, or uses `CAKWE_AGENT_BIN` or an executable-adjacent `cakwe-agent` file otherwise, and passes the path to `CakweBuilder::prepare`; the manager forwards the same path to `VmBuilder::start` for each VM.
 - Debug output shows environment keys only, never values.
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.
 - with_progress returns a manager with another progress sink.
@@ -455,7 +457,7 @@ The apt package names below are Debian 13 names.
 - Clang and LLD also build the guest kernel, the guest agent, and the libkrunfw wrapper in the driver.
 - A `bundle-agent` build uses the guest agent source build on a Linux host. The guest agent is built by a nested static GNU build from the root `cakwe` build script with generated clang wrappers on a Linux host.
 - The root `cakwe` crate has a `cakwe-agent` build dependency with a version and a path. A packaged `cakwe` crate gets the `cakwe-agent` source from crates.io and builds the agent from that source when `bundle-agent` is enabled.
-- The `cakwe-vm` and `cakwe-core` libraries do not build or bundle the guest agent. The application passes the agent file through `agent_bin`.
+- The `cakwe-vm` and `cakwe-core` libraries do not build or bundle the guest agent. The application passes the agent file as a required parameter to the terminal builder method.
 - You normally do not run the agent build yourself.
 - cargo fmt and cargo deny stay plain cargo: they do not compile or link.
 

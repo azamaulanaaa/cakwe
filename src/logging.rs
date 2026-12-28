@@ -206,11 +206,11 @@ impl Logging {
 
 /// A builder for the logging configuration.
 ///
-/// Set each field with one call. Call [`Self::build`] for the config.
-/// The `build` call reads the `RUST_LOG` variable and the
+/// Set each field with one call. Call [`Self::resolve`] for the config.
+/// The `resolve` call reads the `RUST_LOG` variable and the
 /// `CAKWE_LOG_FORMAT` variable.
 /// The `new` value starts with the default values.
-/// A builder cannot build twice.
+/// A builder cannot resolve twice.
 #[derive(Debug)]
 pub(crate) struct LoggingBuilder {
     /// The process mode.
@@ -248,7 +248,7 @@ impl LoggingBuilder {
     /// Resolve the environment value and return the configuration.
     ///
     /// The call reads the `RUST_LOG` variable and the `CAKWE_LOG_FORMAT` variable.
-    pub(crate) fn build(self) -> Logging {
+    pub(crate) fn resolve(self) -> Logging {
         let rust_log = std::env::var("RUST_LOG")
             .ok()
             .filter(|value| !value.trim().is_empty());
@@ -381,8 +381,9 @@ where
 ///
 /// A second call keeps the first subscriber. The call never panics.
 /// The client mode records the renderer for later call sites.
+/// The call reads the `RUST_LOG` and `CAKWE_LOG_FORMAT` environment values.
 pub(crate) fn init(builder: LoggingBuilder) {
-    let logging = builder.build();
+    let logging = builder.resolve();
     let filter = EnvFilter::try_new(logging.directive())
         .unwrap_or_else(|_| EnvFilter::new(fallback_directive(logging.mode)));
     match logging.mode {

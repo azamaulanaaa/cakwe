@@ -46,7 +46,6 @@ pub fn link_libkrunfw(
         .clang(clang.clone())
         .target(toolkit_target)
         .kind(kind)
-        .output_name(config.lib_name.clone())
         .sources(vec![lib_c])
         .compile_args(vec!["-O2".to_owned(), "-fvisibility=hidden".to_owned()])
         .args(config.args.clone());
@@ -56,7 +55,7 @@ pub fn link_libkrunfw(
     if let Some(runtime) = runtime_dir {
         builder = builder.runtime_dir(runtime.clone());
     }
-    let linker = builder.build()?;
+    let linker = builder.resolve(config.lib_name.clone())?;
     Ok(linker.link(out_dir)?)
 }
 

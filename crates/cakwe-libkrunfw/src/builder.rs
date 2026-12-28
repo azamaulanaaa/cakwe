@@ -10,7 +10,7 @@ use crate::cli::{CliError, print_built_library, print_cached_kernel, print_cache
 use crate::config::{Config, seed_config_path};
 use crate::error::DriverError;
 use crate::fsutil::{Stage, stage_stamp};
-use crate::kernel::KernelBuilder;
+use crate::kernel::KernelStage;
 pub(crate) use crate::kernel_build::DEFAULT_JOBS;
 use crate::kernel_build::default_jobs;
 use crate::kernel_bundle::BundlerBuilder;
@@ -18,7 +18,7 @@ use crate::kernel_cache;
 use crate::target::Target;
 use cakwe_clang::fsutil::{FsError, path_exists, sha256_file_hex, stamp_matches, write_atomic};
 use cakwe_clang::linker::runtime_dir;
-use cakwe_clang::{Clang, ClangBuilder, Downloader, DownloaderBuilder, LlvmTools, RuntimeDir};
+use cakwe_clang::{Clang, ClangBuilder, DownloaderBuilder, LlvmTools, RuntimeDir};
 use std::path::{Path, PathBuf};
 
 /// The paths of one build.
@@ -57,26 +57,26 @@ impl Rebuild {
 }
 
 /// The builder of one [`Driver`].
+///
+/// Each setter consumes the builder and returns it.
+/// The last call to one setter wins.
+/// [`DriverBuilder::build`] consumes the builder.
+/// A builder cannot build twice.
+/// The `new` value starts with the default values.
 pub struct DriverBuilder {
-    target: Target,
-    paths: Paths,
-    config: Config,
     jobs: usize,
     rebuild: Rebuild,
 }
 
 impl DriverBuilder {
-    /// Build a driver builder for one target and one merged config.
+    /// Create a driver builder with the default values.
     ///
     /// The job count defaults to the CPU count.
     /// The job count defaults to 4 when the CPU count is not available.
     /// The rebuild mode defaults to reuse.
     #[must_use]
-    pub fn new(target: Target, paths: Paths, config: Config) -> Self {
+    pub fn new() -> Self {
         Self {
-            target,
-            paths,
-            config,
             jobs: default_jobs(),
             rebuild: Rebuild::Reuse,
         }
@@ -103,16 +103,19 @@ impl DriverBuilder {
 
     /// Build the driver for one target.
     ///
+    /// The method takes the target, the paths, and the merged config.
     /// The function rejects a zero job count.
-    /// The function builds the clang value for the target.
-    /// The function resolves the LLVM tools before any fetch.
-    /// The function captures the clang and LLD versions.
-    /// The function probes the aarch64 runtime directory for a Linux arm64 target.
+    /// The method runs no I/O and changes no external state.
     ///
     /// # Errors
     ///
-    /// The function returns the error of the first failed step.
-    pub fn build(self) -> Result<Driver, DriverError> {
+    /// The function returns `InvalidNumber` for a zero job count.
+    pub fn build(
+        self,
+        target: Target,
+        paths: Paths,
+        config: Config,
+    ) -> Result<Driver, DriverError> {
         if self.jobs == 0 {
             return Err(CliError::InvalidNumber {
                 value: "0".to_owned(),
@@ -120,9 +123,57 @@ impl DriverBuilder {
             .into());
         }
 
+        Ok(Driver {
+            target,
+            config,
+            paths,
+            jobs: self.jobs,
+            rebuild: self.rebuild,
+        })
+    }
+}
+
+impl Default for DriverBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The driver of one libkrunfw build.
+///
+/// The driver holds the merged config and the build inputs.
+/// The driver resolves the tools when [`Driver::run`] starts.
+/// The stage methods take `&self`.
+/// The stage outputs stay explicit parameters and return values.
+#[derive(Debug)]
+pub struct Driver {
+    target: Target,
+    config: Config,
+    paths: Paths,
+    jobs: usize,
+    rebuild: Rebuild,
+}
+
+impl Driver {
+    /// Build the target library.
+    ///
+    /// The function resolves the clang value, the LLVM tools, and the
+    /// aarch64 runtime directory.
+    /// The function probes the clang program, runs `clang --version`,
+    /// `ld.lld --version`, and `clang -print-resource-dir`, and reads the
+    /// filesystem.
+    /// The function locks the cache for the whole build.
+    /// The function reuses a cached kernel when the stamp matches.
+    /// The function bundles the kernel and links the library.
+    /// The function returns the library path.
+    ///
+    /// # Errors
+    ///
+    /// The function returns the error of the first failed step.
+    pub fn run(&self) -> Result<PathBuf, DriverError> {
         let clang = ClangBuilder::new()
             .target(self.target.clang_target())
-            .build()?;
+            .resolve()?;
         let tools = LlvmTools::resolve()?;
         let downloader = DownloaderBuilder::new().build()?;
         // The aarch64 Linux link needs the cross runtime directory.
@@ -134,50 +185,6 @@ impl DriverBuilder {
             None
         };
 
-        Ok(Driver {
-            target: self.target,
-            config: self.config,
-            paths: self.paths,
-            jobs: self.jobs,
-            rebuild: self.rebuild,
-            clang,
-            tools,
-            downloader,
-            aarch64_runtime_dir,
-        })
-    }
-}
-
-/// The driver of one libkrunfw build.
-///
-/// The driver holds the merged config and the resolved tools.
-/// The stage methods take `&self`.
-/// The stage outputs stay explicit parameters and return values.
-#[derive(Debug)]
-pub struct Driver {
-    target: Target,
-    config: Config,
-    paths: Paths,
-    jobs: usize,
-    rebuild: Rebuild,
-    clang: Clang,
-    tools: LlvmTools,
-    downloader: Downloader,
-    aarch64_runtime_dir: Option<RuntimeDir>,
-}
-
-impl Driver {
-    /// Build the target library.
-    ///
-    /// The function locks the cache for the whole build.
-    /// The function reuses a cached kernel when the stamp matches.
-    /// The function bundles the kernel and links the library.
-    /// The function returns the library path.
-    ///
-    /// # Errors
-    ///
-    /// The function returns the error of the first failed step.
-    pub fn run(&self) -> Result<PathBuf, DriverError> {
         // One driver at a time. Every target shares the kernel source tree.
         // The cache path can be a symlink. Accept an existing directory.
         let _lock = kernel_cache::lock_cache(&self.paths.cache)?;
@@ -205,8 +212,8 @@ impl Driver {
                 &self.config.pins,
                 self.target,
                 &self.config.kernel,
-                self.clang.version(),
-                self.tools.ld_version(),
+                clang.version(),
+                tools.ld_version(),
             )?,
         )?;
 
@@ -216,28 +223,33 @@ impl Driver {
             kernel_cache::cached_kernel(&kernel_stamp_path, &kernel_stamp, &kernel_artifact)
         };
 
-        let kernel_builder = KernelBuilder::new(
+        let kernel_stage = KernelStage::new(
             &self.config,
-            &self.clang,
-            self.tools.ld_version(),
+            &clang,
+            tools.ld_version(),
             &self.paths,
-            &self.tools,
+            &tools,
             self.jobs,
-            &self.downloader,
+            &downloader,
         );
 
         let artifact_sha = match kernel_cached {
             Some(sha) => {
                 print_cached_kernel(&kernel_artifact);
-                kernel_builder.check_expected_kernel_image(&sha)?;
-                kernel_builder
-                    .ensure_kernel_version(&kernel_version_path, &kernel_version_cache)?;
+                kernel_stage.check_expected_kernel_image(&sha)?;
+                kernel_stage.ensure_kernel_version(&kernel_version_path, &kernel_version_cache)?;
                 sha
             }
-            None => kernel_builder.build_kernel(&kernel_stamp, &kernel_cache_dir)?,
+            None => kernel_stage.build_kernel(&kernel_stamp, &kernel_cache_dir)?,
         };
 
-        self.bundle_and_link(&artifact_sha, &kernel_stamp, &kernel_artifact)
+        self.bundle_and_link(
+            &artifact_sha,
+            &kernel_stamp,
+            &kernel_artifact,
+            &clang,
+            aarch64_runtime_dir.as_ref(),
+        )
     }
 
     /// Bundle the kernel image and link the library, with caching.
@@ -250,6 +262,8 @@ impl Driver {
         artifact_sha: &str,
         kernel_stamp: &str,
         kernel_artifact: &Path,
+        clang: &Clang,
+        aarch64_runtime_dir: Option<&RuntimeDir>,
     ) -> Result<PathBuf, DriverError> {
         let paths = &self.paths;
         remove_stale_libkrunfw_outputs(&paths.out, &self.config.link.lib_name)?;
@@ -285,12 +299,12 @@ impl Driver {
         }
 
         let linked = link_libkrunfw(
-            &self.clang,
+            clang,
             self.target,
             &self.config.link,
             &paths.driver,
             &paths.out,
-            self.aarch64_runtime_dir.as_ref(),
+            aarch64_runtime_dir,
         )?;
 
         write_atomic(&stamp_path, lib_stamp.as_bytes())?;
@@ -494,7 +508,7 @@ mod tests {
 
     #[test]
     fn driver_builder_defaults_to_the_cpu_count_and_no_force() -> TestResult<()> {
-        let builder = DriverBuilder::new(Target::X86_64_Linux, test_paths(), linux_config()?);
+        let builder = DriverBuilder::new();
         let expected =
             std::thread::available_parallelism().map_or(super::DEFAULT_JOBS, |count| count.get());
         assert_eq!(builder.jobs, expected);
@@ -577,9 +591,11 @@ mod tests {
 
     #[test]
     fn driver_builder_rejects_a_zero_job_count() -> TestResult<()> {
-        let builder =
-            DriverBuilder::new(Target::X86_64_Linux, test_paths(), linux_config()?).jobs(0);
-        let error = builder.build().err().ok_or("a zero job count must fail")?;
+        let builder = DriverBuilder::new().jobs(0);
+        let error = builder
+            .build(Target::X86_64_Linux, test_paths(), linux_config()?)
+            .err()
+            .ok_or("a zero job count must fail")?;
         assert!(matches!(
             error,
             DriverError::Cli(CliError::InvalidNumber { .. })

@@ -418,7 +418,7 @@ fn try_main() -> Result<(), BuildError> {
                     }
                 }
             };
-            let payload = payload::build::BuildPayloadBuilder::new().build(
+            let payload = payload::build::BuildPayloadBuilder::new().resolve(
                 "cakwe-libkrunfw",
                 libkrunfw_file_name(&target),
                 payload::build::Source::Bytes(data),
@@ -483,7 +483,7 @@ fn prepare_target_unwind(manifest: &Path, out_dir: &Path) -> Result<(), BuildErr
         return Ok(());
     }
     let target = cakwe_clang::Target::new(cakwe_clang::Arch::Aarch64, cakwe_clang::Os::Linux);
-    let clang = cakwe_clang::ClangBuilder::new().target(target).build()?;
+    let clang = cakwe_clang::ClangBuilder::new().target(target).resolve()?;
     let work_dir = unwind_cache_dir(manifest, out_dir);
     let compatibility_dir = cakwe_clang::prepare_unwind(&clang, &target, &work_dir)?;
     println!(
@@ -559,7 +559,7 @@ fn bundled_kernel_payload() -> Result<(BundledPayloadBuild, VersionInfo), BuildE
     let license = metadata.licenses().clone();
     let kernel_bytes =
         zstd::stream::decode_all(kernel.bytes()).map_err(BuildError::BundledKernelDecompress)?;
-    let payload = payload::build::BuildPayloadBuilder::new().build(
+    let payload = payload::build::BuildPayloadBuilder::new().resolve(
         "cakwe-kernel",
         "kernel-image",
         payload::build::Source::Bytes(kernel_bytes),
@@ -939,7 +939,7 @@ fn qemu_payload(
     };
     let payload = payload::build::BuildPayloadBuilder::new()
         .cache_root(qemu_cache_dir(manifest, out_dir, target))
-        .build("cakwe-qemu", file_name, source)?;
+        .resolve("cakwe-qemu", file_name, source)?;
     validate_qemu_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: BundledKind::QemuUser,
@@ -1044,7 +1044,7 @@ fn gvproxy_payload(
     };
     let payload = payload::build::BuildPayloadBuilder::new()
         .cache_root(gvproxy_cache_dir(manifest, out_dir, target))
-        .build("cakwe-gvproxy", asset.file_name, source)?;
+        .resolve("cakwe-gvproxy", asset.file_name, source)?;
     validate_gvproxy_binary(&payload.bytes, Path::new(&payload.file_name), target)?;
     let version_info = VersionInfo {
         kind: BundledKind::Gvproxy,
@@ -1099,7 +1099,7 @@ fn agent_payload(target: &BuildTarget, out_dir: &Path) -> Result<BundledPayloadB
         }
     };
     let payload =
-        payload::build::BuildPayloadBuilder::new().build("cakwe-agent", "cakwe-agent", source)?;
+        payload::build::BuildPayloadBuilder::new().resolve("cakwe-agent", "cakwe-agent", source)?;
     let licenses = cakwe_agent::package_license().parse::<Licenses>()?;
     Ok(BundledPayloadBuild {
         payload,
@@ -1399,7 +1399,7 @@ fn write_clang_wrapper(
         let clang_value = cakwe_clang::ClangBuilder::new()
             .target(target)
             .program(clang.to_owned())
-            .build()?;
+            .resolve()?;
         let runtime = cakwe_clang::aarch64_runtime_dir(&clang_value)?;
         let sysroot_arg = runtime
             .sysroot()

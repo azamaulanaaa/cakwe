@@ -156,7 +156,7 @@ pub enum AdmissionMode {
 /// Each setter consumes the policy and returns it.
 /// The last call for one field wins.
 /// A missing limit means the host budget alone applies.
-/// `CakweBuilder::build` rejects a zero limit.
+/// `CakweBuilder::prepare` rejects a zero limit.
 /// The CPU overcommit factor scales the host CPU budget.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]

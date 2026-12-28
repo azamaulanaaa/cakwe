@@ -159,11 +159,7 @@ fn install_panic_capture() {
 /// Build and run the VMM on the current thread.
 fn run(config: VmConfig) -> Result<()> {
     config.validate()?;
-    let agent_bin = config
-        .agent_bin
-        .as_deref()
-        .ok_or(WorkerError::Validation(crate::ConfigError::MissingAgentBin))?;
-    let agent = read_agent(agent_bin)?;
+    let agent = read_agent(&config.agent_bin)?;
 
     // Windows worker logging. Libkrun writes log records to stderr.
     // The parent sends the worker stderr to the guest console file.

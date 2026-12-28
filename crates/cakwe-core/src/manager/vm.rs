@@ -71,7 +71,6 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
     let mut builder = VmBuilder::new();
     builder = builder
         .network(network)
-        .agent_bin(agent_bin)
         .vcpus(resources.vcpus)
         .memory_mib(resources.memory_mib)
         .dns_servers(guest_dns_servers())
@@ -94,6 +93,7 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
     let vm = builder.start(
         root.upper().to_path_buf(),
         Control::unix_socket(socket.to_path_buf()),
+        agent_bin,
     )?;
     vm.probe()?;
     Ok(vm)
@@ -185,13 +185,12 @@ mod tests {
     use super::*;
 
     fn vm_error() -> std::result::Result<cakwe_vm::VmError, Box<dyn std::error::Error>> {
-        let builder = cakwe_vm::VmBuilder::new()
-            .vcpus(0)
-            .agent_bin("/missing/cakwe-agent");
+        let builder = cakwe_vm::VmBuilder::new().vcpus(0);
         builder
             .build(
                 "/missing/job.qcow2",
                 cakwe_vm::Control::unix_socket("/tmp/cakwe.sock"),
+                "/missing/cakwe-agent",
             )
             .map_err(cakwe_vm::VmError::from)
             .err()

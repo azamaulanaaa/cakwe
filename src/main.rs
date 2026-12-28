@@ -360,13 +360,18 @@ fn build_cakwe_with_progress(
     let mut builder = CakweBuilder::new();
     builder = builder.network(network);
     builder = builder.progress(progress_sink);
-    let builder = configure_cakwe_builder(builder, cli)?;
-    Ok(builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?)
+    let (builder, agent_bin) = configure_cakwe_builder(builder, cli)?;
+    Ok(builder.prepare(
+        StoreSource::Directory(cli.store_dir()),
+        cli.cache_dir(),
+        agent_bin,
+    )?)
 }
 
-/// Add the bundled or external payload paths to one manager builder.
+/// Configure a manager builder and resolve the static guest agent file.
 ///
-/// The function extracts the bundled guest agent when this build has one.
+/// The function returns the builder and the static guest agent file. The
+/// function extracts the bundled guest agent when this build has one.
 /// The libkrunfw path needs no extraction until a job runs. A payload with no
 /// bundled record resolves an external runtime file when its command needs
 /// one.
@@ -381,7 +386,7 @@ fn build_cakwe_with_progress(
 pub(crate) fn configure_cakwe_builder(
     mut builder: CakweBuilder,
     cli: &Cli,
-) -> Result<CakweBuilder> {
+) -> Result<(CakweBuilder, std::path::PathBuf)> {
     let cache_dir = cli.cache_dir();
     if let Some(binary) = cli.gvproxy_bin() {
         builder = builder.gvproxy_bin(binary);
@@ -412,8 +417,7 @@ pub(crate) fn configure_cakwe_builder(
             executable_directory.as_deref(),
         )?
     };
-    builder = builder.agent_bin(agent);
-    Ok(builder)
+    Ok((builder, agent))
 }
 
 /// Read a configuration file as YAML text. Use `-` for the standard input.
@@ -659,8 +663,12 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     // job. The core combines the manager gate with the job state.
     let mut builder = CakweBuilder::new();
     builder = builder.progress(logging::progress_sink(Some(span.clone())));
-    let builder = configure_cakwe_builder(builder, cli)?;
-    let manager = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
+    let (builder, agent_bin) = configure_cakwe_builder(builder, cli)?;
+    let manager = builder.prepare(
+        StoreSource::Directory(cli.store_dir()),
+        cli.cache_dir(),
+        agent_bin,
+    )?;
     job.resources.vcpus = convert::resolve_vcpus(job.resources.vcpus, manager.budget_vcpus())?;
     ensure_job_payloads(&job, &cli.cache_dir(), manager.network_enabled())?;
     let queued_renderer = renderer.clone();

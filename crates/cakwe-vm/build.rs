@@ -15,7 +15,8 @@
 //! soname, or a directory that the application sets at runtime.
 //!
 //! The guest agent is not built or bundled here. The application supplies
-//! the static agent file through `cakwe_vm::VmBuilder::agent_bin`.
+//! the static agent file to `cakwe_vm::VmBuilder::build` or
+//! `cakwe_vm::VmBuilder::start`.
 
 use std::env;
 

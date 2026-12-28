@@ -85,7 +85,7 @@ Without the feature, the CLI resolves `CAKWE_AGENT_BIN` or an
 executable-adjacent `cakwe-agent` file at runtime. `cakwe-agent` is
 licensed under **MIT OR Apache-2.0**. The `cakwe-vm` and `cakwe-core`
 libraries do not build or bundle the guest agent. The application supplies
-the agent file through `agent_bin`.
+the agent file as a required terminal builder parameter.
 
 An aarch64 Linux agent build statically links libunwind 1.8.3 for its
 unwinding entry points. libunwind is licensed under **MIT**. The build

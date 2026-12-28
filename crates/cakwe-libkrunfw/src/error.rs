@@ -171,7 +171,6 @@ mod tests {
             DriverError::KernelConfig(KernelConfigError::DuplicateChange {
                 symbol: "KVM".to_owned(),
             }),
-            DriverError::Linker(LinkerError::MissingOutputName),
             DriverError::Linker(LinkerError::InvalidOutputName {
                 name: "a/b.so".to_owned(),
             }),
@@ -195,10 +194,10 @@ mod tests {
     #[test]
     fn all_errors_cover_every_leaf_variant() {
         // Clang 3 + Kernel 2 + Cli 3 + Downloader 4 + Exec 2 + Fs 5 +
-        // Config 4 + KernelConfig 3 + Linker 2 + Bundle 10 = 38 leaf
+        // Config 4 + KernelConfig 3 + Linker 1 + Bundle 10 = 37 leaf
         // variants. The wrapper variants of Clang, Downloader, Config,
         // KernelConfig, and Linker delegate to these leaves and add none.
-        assert_eq!(all_errors().len(), 38);
+        assert_eq!(all_errors().len(), 37);
     }
 
     #[test]

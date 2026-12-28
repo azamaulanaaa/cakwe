@@ -25,12 +25,11 @@ use std::path::{Path, PathBuf};
 
 fn example() -> Result<(), Box<dyn std::error::Error>> {
     // Host defaults: host target, resolved clang program.
-    let clang = ClangBuilder::new().build()?;
+    let clang = ClangBuilder::new().resolve()?;
     let linker = LinkerBuilder::new()
         .clang(clang)
-        .output_name("libfoo.so")
         .sources(vec![PathBuf::from("foo.c")])
-        .build()?;
+        .resolve("libfoo.so")?;
     let output = linker.link(Path::new("out"))?;
     println!("{}", output.display());
     Ok(())

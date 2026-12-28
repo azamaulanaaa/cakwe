@@ -107,8 +107,12 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let mut builder = CakweBuilder::new();
     builder = builder.network(!args.no_network);
     builder = builder.admission_policy(serve_admission_policy(args));
-    let builder = crate::configure_cakwe_builder(builder, cli)?;
-    let cakwe = builder.build(StoreSource::Directory(cli.store_dir()), cli.cache_dir())?;
+    let (builder, agent_bin) = crate::configure_cakwe_builder(builder, cli)?;
+    let cakwe = builder.prepare(
+        StoreSource::Directory(cli.store_dir()),
+        cli.cache_dir(),
+        agent_bin,
+    )?;
     cleanup_stale_cache_temps(&cli.cache_dir());
     let cache_available_bytes = available_space(&cli.cache_dir()).ok();
     let sync_manager = cakwe.clone();
