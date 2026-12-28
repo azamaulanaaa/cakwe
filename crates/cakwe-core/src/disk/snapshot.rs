@@ -95,7 +95,7 @@ pub enum SnapshotError {
 
     /// A digest operation returned an error.
     #[error("the object store returned an error: {0}")]
-    Digest(#[from] cakwe_store::DigestError),
+    Digest(#[from] crate::store::DigestError),
 
     /// The filesystem has no space for a snapshot write. The text
     /// matches `DiskError::OutOfSpace`. A pin test in each module
@@ -1928,7 +1928,7 @@ mod error_tests {
     use super::{SnapshotError, ignore_metadata_error, read_ignore_rules, snapshot_dir_error};
 
     fn all_errors() -> std::result::Result<Vec<SnapshotError>, Box<dyn std::error::Error>> {
-        let digest = cakwe_store::Digest::parse("bad")
+        let digest = crate::store::Digest::parse("bad")
             .err()
             .ok_or("the digest parse must fail")?;
         Ok(vec![

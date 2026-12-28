@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cakwe_store::{Digest, Store, StoreError};
+use cakwe_core::{Digest, Store, StoreError};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;

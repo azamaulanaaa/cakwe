@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crate::Platform;
 use crate::image::{ImageBuilder, LayerDedup, PulledImage};
+use crate::store::{Digest, Store};
 use cakwe_progress::{Progress, ProgressEvent};
-use cakwe_store::{Digest, Store};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, HostError, ResourceError, Result};
@@ -294,7 +294,7 @@ mod platform_text {
 
 /// Serialize a digest as its OCI text form.
 mod digest_text {
-    use cakwe_store::Digest;
+    use crate::store::Digest;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(digest: &Digest, serializer: S) -> Result<S::Ok, S::Error> {
@@ -309,7 +309,7 @@ mod digest_text {
 
 /// Serialize a list of digests as their OCI text forms.
 mod digest_list {
-    use cakwe_store::Digest;
+    use crate::store::Digest;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(digests: &[Digest], serializer: S) -> Result<S::Ok, S::Error> {

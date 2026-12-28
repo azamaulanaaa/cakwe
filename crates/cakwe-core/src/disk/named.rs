@@ -30,8 +30,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
+use crate::store::{Digest, Store, StoreError, StreamOperation};
 use cakwe_progress::{Progress, ProgressEvent};
-use cakwe_store::{Digest, Store, StoreError, StreamOperation};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::mpsc;
 
@@ -271,7 +271,7 @@ impl NamedArchive {
                 path,
                 "decompressing the volume archive",
             )),
-            Err(DiskError::Store(cakwe_store::StoreError::Stream { source, .. }))
+            Err(DiskError::Store(crate::store::StoreError::Stream { source, .. }))
                 if source.kind() == std::io::ErrorKind::StorageFull =>
             {
                 Err(write_error(source, path, "downloading the volume archive"))

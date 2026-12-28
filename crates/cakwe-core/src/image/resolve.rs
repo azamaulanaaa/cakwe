@@ -63,7 +63,7 @@ pub enum ResolveError {
 
     /// A digest is not valid.
     #[error(transparent)]
-    Digest(#[from] cakwe_store::DigestError),
+    Digest(#[from] crate::store::DigestError),
 
     /// The image manifest is not valid JSON.
     #[error("the image manifest is not valid JSON: {0}")]
@@ -967,7 +967,7 @@ mod tests {
             ResolveError::Registry(Box::new(
                 oci_client::errors::OciDistributionError::GenericError(None),
             )),
-            ResolveError::Digest(cakwe_store::DigestError::InvalidDigest("bad".to_owned())),
+            ResolveError::Digest(crate::store::DigestError::InvalidDigest("bad".to_owned())),
             ResolveError::ManifestJson(json_error()?),
             ResolveError::ConfigJson(json_error()?),
             ResolveError::LayerCount {

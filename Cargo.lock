@@ -287,10 +287,10 @@ dependencies = [
  "cakwe-platform",
  "cakwe-progress",
  "cakwe-protocol",
- "cakwe-store",
  "cakwe-vm",
  "flate2",
  "futures-util",
+ "hex",
  "imago",
  "libc",
  "object_store",
@@ -299,7 +299,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror",
@@ -354,21 +354,6 @@ dependencies = [
  "protoc-bin-vendored",
  "socket2",
  "thiserror",
-]
-
-[[package]]
-name = "cakwe-store"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "bytes",
- "futures-util",
- "hex",
- "object_store",
- "sha2 0.11.3",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::disk::DiskBuilder;
+use crate::store::{Digest, Store};
 use cakwe_progress::{Progress, ProgressEvent};
-use cakwe_store::{Digest, Store};
 
 use super::agent::Agent;
 use super::image::ImageRecord;
@@ -198,7 +198,7 @@ fn base_stem(path: &Path) -> Option<&str> {
 mod tests {
     use std::path::Path;
 
-    use cakwe_store::Digest;
+    use crate::store::Digest;
 
     use super::{base_key, base_stem};
     use crate::error::Result;

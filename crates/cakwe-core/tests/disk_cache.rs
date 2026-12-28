@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use cakwe_core::Store;
 use cakwe_core::{DiskCache, DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE};
 use cakwe_progress::{Progress, ProgressEvent};
-use cakwe_store::Store;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use imago::file::File as ImagoFile;
@@ -188,7 +188,7 @@ async fn assert_save_uses_original(store: &Store, source: &Path, name: &str) -> 
     assert!(stored > 0, "the save must store the archive for {name}");
     assert_eq!(
         digest,
-        cakwe_store::Digest::hash_bytes(&original),
+        cakwe_core::Digest::hash_bytes(&original),
         "the digest must cover the unchanged input for {name}"
     );
     assert!(
@@ -430,7 +430,7 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
     );
     assert_eq!(
         digest,
-        cakwe_store::Digest::hash_bytes(&compacted_source),
+        cakwe_core::Digest::hash_bytes(&compacted_source),
         "the digest must cover the compacted qcow2 input now at the source path"
     );
     assert_eq!(
@@ -457,7 +457,7 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
     );
     assert_eq!(
         digest,
-        cakwe_store::Digest::hash_bytes(&loaded_bytes),
+        cakwe_core::Digest::hash_bytes(&loaded_bytes),
         "the digest must cover the compacted qcow2 input"
     );
     assert_eq!(
@@ -682,7 +682,7 @@ async fn save_uses_original_when_compaction_is_not_smaller() -> Result<()> {
     );
     assert_eq!(
         digest,
-        cakwe_store::Digest::hash_bytes(&original),
+        cakwe_core::Digest::hash_bytes(&original),
         "the digest must cover the unchanged input"
     );
     assert_eq!(

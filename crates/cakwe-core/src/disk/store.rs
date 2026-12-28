@@ -8,8 +8,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
+use crate::store::{Digest, Store, StoreError, StreamOperation};
 use cakwe_progress::{Progress, ProgressEvent};
-use cakwe_store::{Digest, Store, StoreError, StreamOperation};
 use sha2::Digest as _;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -1164,7 +1164,7 @@ mod tests {
 
         assert_eq!(
             digest,
-            cakwe_store::Digest::hash_bytes(content),
+            crate::store::Digest::hash_bytes(content),
             "the digest covers the raw input bytes"
         );
         Ok(())
@@ -1185,12 +1185,12 @@ mod tests {
 
         assert_eq!(
             digest,
-            cakwe_store::Digest::hash_bytes(&content),
+            crate::store::Digest::hash_bytes(&content),
             "the raw digest covers the input bytes"
         );
         assert_eq!(
             archive_digest,
-            cakwe_store::Digest::hash_reader(std::fs::File::open(&archive)?)?,
+            crate::store::Digest::hash_reader(std::fs::File::open(&archive)?)?,
             "the archive digest covers the bytes written to the file"
         );
         assert_eq!(
@@ -1261,8 +1261,8 @@ mod tests {
             "both worker-path compressions must write the same archive bytes"
         );
         assert_eq!(
-            cakwe_store::Digest::hash_bytes(&first_bytes),
-            cakwe_store::Digest::hash_bytes(&second_bytes),
+            crate::store::Digest::hash_bytes(&first_bytes),
+            crate::store::Digest::hash_bytes(&second_bytes),
             "both worker-path compressions must produce the same archive digest"
         );
         assert_eq!(
@@ -1271,7 +1271,7 @@ mod tests {
         );
         assert_eq!(
             first_digest,
-            cakwe_store::Digest::hash_bytes(&content),
+            crate::store::Digest::hash_bytes(&content),
             "the raw digest must cover the input"
         );
         Ok(())
@@ -1298,7 +1298,7 @@ mod tests {
 
         assert_eq!(
             digest,
-            cakwe_store::Digest::hash_bytes(&content),
+            crate::store::Digest::hash_bytes(&content),
             "the raw digest must cover the large input"
         );
         assert!(stored > 0, "the large archive must hold bytes");
@@ -1334,7 +1334,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stored_disk_write_rejects_a_legacy_gzip_object()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use cakwe_store::{Digest, Store};
+        use crate::store::{Digest, Store};
         use flate2::Compression;
         use flate2::write::GzEncoder;
         use object_store::memory::InMemory;
@@ -1386,13 +1386,13 @@ mod tests {
         let archive = directory.path().join("valid.zst");
         super::compress(&source, &archive, &mut |_done| {}, None)?;
         let archive_bytes = std::fs::read(&archive)?;
-        let digest = cakwe_store::Digest::hash_bytes(&archive_bytes);
+        let digest = crate::store::Digest::hash_bytes(&archive_bytes);
         let mut corrupt = archive_bytes;
         corrupt[4] ^= 0xff;
         let backend = InMemory::new();
         let path = ObjectPath::from(format!("blobs/sha256/{}", digest.hex()));
         backend.put(&path, PutPayload::from(corrupt)).await?;
-        let store = cakwe_store::Store::new(backend);
+        let store = crate::store::Store::new(backend);
         let disk = super::StoredDisk {
             store,
             digest: digest.clone(),
@@ -1408,7 +1408,7 @@ mod tests {
             matches!(
                 &result,
                 Err(crate::DiskError::Store(
-                    cakwe_store::StoreError::DigestMismatch { expected, .. }
+                    crate::store::StoreError::DigestMismatch { expected, .. }
                 )) if expected == &digest
             ),
             "the corrupt disk object must fail digest verification: {result:?}"
@@ -1425,7 +1425,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stored_disk_write_reports_not_found_before_a_target_error()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use cakwe_store::{Digest, Store};
+        use crate::store::{Digest, Store};
         use object_store::memory::InMemory;
 
         let directory = tempfile::tempdir()?;
@@ -1453,7 +1453,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stored_disk_write_keeps_a_target_error_for_a_present_object()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use cakwe_store::{Digest, Store};
+        use crate::store::{Digest, Store};
         use object_store::memory::InMemory;
 
         let directory = tempfile::tempdir()?;

@@ -45,7 +45,6 @@ cakwe-libkrunfw = { version = "0.2.0", path = "crates/cakwe-libkrunfw" }
 cakwe-platform = { version = "0.2.0", path = "crates/cakwe-platform" }
 cakwe-progress = { version = "0.2.0", path = "crates/cakwe-progress" }
 cakwe-protocol = { version = "0.2.0", path = "crates/cakwe-protocol" }
-cakwe-store = { version = "0.2.0", path = "crates/cakwe-store" }
 cakwe-versions = { version = "0.2.0", path = "crates/cakwe-versions" }
 cakwe-vm = { version = "0.2.0", path = "crates/cakwe-vm" }
 

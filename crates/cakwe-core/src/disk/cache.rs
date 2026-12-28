@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::store::{Digest, Store};
 use cakwe_progress::Progress;
-use cakwe_store::{Digest, Store};
 
 use crate::disk::builder::Result;
 use crate::disk::ext4::Ext4Disk;
@@ -310,8 +310,8 @@ const _: () = {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use crate::store::{Digest, Store};
     use cakwe_progress::{Progress, ProgressEvent};
-    use cakwe_store::{Digest, Store};
     use object_store::memory::InMemory;
 
     use super::DiskCache;

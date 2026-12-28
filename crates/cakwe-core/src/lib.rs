@@ -224,6 +224,7 @@ mod job;
 mod manager;
 mod monitoring;
 mod resource;
+mod store;
 
 pub use admission::{AdmissionMode, AdmissionPolicy, CancelToken, QueuedNotice, QueuedReason};
 pub use cache_temp::{
@@ -234,7 +235,6 @@ pub use cakwe_platform::{
     Architecture, Binfmt, Error as WorkloadError, Execution, Os, Platform, PlatformError,
 };
 pub use cakwe_progress::{Progress, ProgressEvent, ProgressSink};
-pub use cakwe_store::{Digest, DigestError, Reader, Store, StoreError, Writer};
 pub use cakwe_vm::{VmError, VmState, WorkerError, is_worker, worker_main};
 pub use disk::cakwe_ext4;
 pub use disk::{
@@ -272,4 +272,6 @@ pub use resource::{
     Stats, VmId, VmStatus, Volume, VolumeName,
 };
 pub use serde_json::Error as JsonError;
+pub use store::object_store;
+pub use store::{Digest, DigestError, Reader, Store, StoreError, StreamOperation, Writer};
 pub use tokio::task::JoinError;

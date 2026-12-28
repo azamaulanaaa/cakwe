@@ -9,8 +9,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::store::{Digest, Store};
 use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
-use cakwe_store::{Digest, Store};
 use sha2::Digest as _;
 use tar::Archive;
 use tokio::task::JoinSet;
@@ -32,11 +32,11 @@ pub enum OciError {
 
     /// The object store returned an error.
     #[error("the object store returned an error: {0}")]
-    Store(#[from] cakwe_store::StoreError),
+    Store(#[from] crate::store::StoreError),
 
     /// A digest operation returned an error.
     #[error("the object store returned an error: {0}")]
-    Digest(#[from] cakwe_store::DigestError),
+    Digest(#[from] crate::store::DigestError),
 
     /// A file read or write failed.
     #[error("the disk builder could not read or write a file: {0}")]
@@ -906,7 +906,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use cakwe_store::{Digest, Store};
+    use crate::store::{Digest, Store};
     use object_store::memory::InMemory;
     use tar::Archive;
 
@@ -1500,7 +1500,7 @@ mod tests {
             fail_at,
             std::io::ErrorKind::BrokenPipe,
         )) {
-            Err(cakwe_store::DigestError::Io(error)) => error,
+            Err(crate::store::DigestError::Io(error)) => error,
             other => {
                 return Err(OciError::Io(std::io::Error::other(format!(
                     "the separate digest must fail with an I/O error: {other:?}"
@@ -1956,7 +1956,7 @@ mod error_tests {
     // documented exception in the module docs in mod.rs.
     use std::collections::BTreeSet;
 
-    use cakwe_store::Digest;
+    use crate::store::Digest;
 
     use super::OciError;
 
@@ -1966,7 +1966,7 @@ mod error_tests {
             .ok_or("the digest parse must fail")?;
         Ok(vec![
             OciError::Zstd(ruzstd::decoding::errors::FrameDecoderError::NotYetInitialized),
-            OciError::Store(cakwe_store::StoreError::NotFound {
+            OciError::Store(crate::store::StoreError::NotFound {
                 key: "key".to_owned(),
             }),
             OciError::Digest(store),

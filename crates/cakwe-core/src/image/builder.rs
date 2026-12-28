@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use crate::store::{Digest, Store};
 use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
-use cakwe_store::{Digest, Store};
 use oci_client::Reference;
 use oci_client::secrets::RegistryAuth;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-use cakwe_store::StoreError;
+use crate::store::StoreError;
 
 use crate::image::metadata::{ImageMetadata, ImageSource, LayerMetadata};
 use crate::image::platform::Platform;
@@ -786,7 +786,7 @@ mod tests {
     use crate::Digest;
     use crate::image::platform::Platform;
     use crate::image::resolve::{FakeRegistryClient, ResolveError, seeded_fake_image};
-    use cakwe_store::{Store, StoreError};
+    use crate::store::{Store, StoreError};
     use object_store::memory::InMemory;
     use oci_client::secrets::RegistryAuth;
 

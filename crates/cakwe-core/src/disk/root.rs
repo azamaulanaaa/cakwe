@@ -19,7 +19,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use cakwe_store::Digest;
+use crate::store::Digest;
 
 use crate::disk::ext4::Ext4Disk;
 
@@ -358,7 +358,7 @@ mod tests {
         Ok(path)
     }
 
-    fn agent_layer() -> Result<(Vec<u8>, cakwe_store::Digest)> {
+    fn agent_layer() -> Result<(Vec<u8>, crate::store::Digest)> {
         let (digest, bytes) = crate::disk::oci::file_layer("/.cakwe/agent", 0o755, b"test agent")?;
         Ok((bytes, digest))
     }
@@ -424,7 +424,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("upper.qcow2");
         let (agent_tar, _digest) = agent_layer()?;
-        let wrong = cakwe_store::Digest::hash_bytes(b"other agent");
+        let wrong = crate::store::Digest::hash_bytes(b"other agent");
 
         let error = create_blank_upper(&path, GROUP_ALIGN, &agent_tar, &wrong)
             .err()

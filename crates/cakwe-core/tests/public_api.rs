@@ -10,9 +10,9 @@ use cakwe_core::{
     Architecture, Binfmt, CACHE_TEMP_PREFIXES, Digest, DiskError, Error, Execution, GuestError,
     HostError, ImageError, InputError, JoinError, JsonError, MIN_IMAGE_SIZE, Os, Platform,
     PlatformError, Progress, ProgressEvent, ProgressSink, Reader, ResolveError, ResourceError,
-    SizeError, SnapshotError, Store, StoreError, VmError, VmState, WorkerError, WorkloadError,
-    Writer, available_space, is_cache_temp_name, is_worker, spool_dir, spool_dir_with_progress,
-    worker_main,
+    SizeError, SnapshotError, Store, StoreError, StreamOperation, VmError, VmState, WorkerError,
+    WorkloadError, Writer, available_space, is_cache_temp_name, is_worker, spool_dir,
+    spool_dir_with_progress, worker_main,
 };
 
 /// One progress sink that stores the events it receives.
@@ -37,8 +37,10 @@ fn dependency_names_resolve_at_the_crate_root() {
     let _: Option<Writer> = None;
     let _: Option<DiskError> = None;
     let _: Option<cakwe_core::cakwe_ext4::FileStorage> = None;
+    let _: Option<cakwe_core::object_store::memory::InMemory> = None;
     let _: Option<ImageError> = None;
     let _: Option<StoreError> = None;
+    let _: Option<StreamOperation> = None;
     let _: Option<VmError> = None;
     let _: Option<VmState> = None;
     let _: Option<JsonError> = None;

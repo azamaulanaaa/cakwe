@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use cakwe_store::{Digest, Store};
+use crate::store::{Digest, Store};
 use serde::Deserialize;
 
 use super::image::ImageRecord;
@@ -114,7 +114,7 @@ fn manifest_links(bytes: &[u8]) -> Result<ManifestLinks> {
 #[cfg(test)]
 mod tests {
 
-    use cakwe_store::{Digest, Store};
+    use crate::store::{Digest, Store};
     use object_store::memory::InMemory;
 
     use super::remove_unreachable;

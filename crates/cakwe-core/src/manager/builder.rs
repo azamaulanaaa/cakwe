@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::store::Store;
 use cakwe_progress::Progress;
-use cakwe_store::Store;
 use object_store::local::LocalFileSystem;
 
 use super::Cakwe;

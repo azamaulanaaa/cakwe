@@ -3,8 +3,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::store::{Digest, Store};
 use cakwe_progress::Progress;
-use cakwe_store::{Digest, Store};
 
 use crate::disk::ext4::Ext4Disk;
 use crate::disk::oci::OciLayers;
@@ -30,11 +30,11 @@ pub type Result<T> = std::result::Result<T, DiskError>;
 pub enum DiskError {
     /// The object store returned an error.
     #[error("the object store returned an error: {0}")]
-    Store(#[from] cakwe_store::StoreError),
+    Store(#[from] crate::store::StoreError),
 
     /// A digest operation returned an error.
     #[error("the object store returned an error: {0}")]
-    Digest(#[from] cakwe_store::DigestError),
+    Digest(#[from] crate::store::DigestError),
 
     /// A file read or write failed.
     #[error("the disk builder could not read or write a file: {0}")]
@@ -405,7 +405,7 @@ mod error_tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
-    use cakwe_store::Digest;
+    use crate::store::Digest;
 
     use super::DiskError;
     use crate::disk::export::ExportError;
@@ -420,7 +420,7 @@ mod error_tests {
             .err()
             .ok_or("the digest parse must fail")?;
         Ok(vec![
-            DiskError::Store(cakwe_store::StoreError::NotFound {
+            DiskError::Store(crate::store::StoreError::NotFound {
                 key: "key".to_owned(),
             }),
             DiskError::Digest(store),
@@ -507,7 +507,7 @@ mod error_tests {
         use super::DiskBuilder;
 
         let planned = crate::disk::size::plan_size(0);
-        let store = cakwe_store::Store::new(InMemory::new());
+        let store = crate::store::Store::new(InMemory::new());
         let builder = DiskBuilder::new().size(1).size(planned);
         let disk = builder.build(store).await?;
         assert_eq!(disk.size(), planned);
@@ -554,7 +554,7 @@ mod error_tests {
         use super::DiskBuilder;
 
         let planned = crate::disk::size::plan_size(0);
-        let store = cakwe_store::Store::new(InMemory::new());
+        let store = crate::store::Store::new(InMemory::new());
         let disk = DiskBuilder::new().build(store).await?;
         assert_eq!(disk.size(), planned);
         Ok(())
@@ -568,7 +568,7 @@ mod error_tests {
 
         let planned = crate::disk::size::plan_size(0);
         let minimum = planned + crate::GROUP_ALIGN;
-        let store = cakwe_store::Store::new(InMemory::new());
+        let store = crate::store::Store::new(InMemory::new());
         let builder = DiskBuilder::new().min_size(planned).min_size(minimum);
         let disk = builder.build(store).await?;
         assert_eq!(disk.size(), minimum);
@@ -623,7 +623,7 @@ mod error_tests {
 
         use super::{DiskBuilder, DiskError};
 
-        let store = cakwe_store::Store::new(InMemory::new());
+        let store = crate::store::Store::new(InMemory::new());
         let result = DiskBuilder::new().size(1).build(store).await;
         assert!(
             matches!(

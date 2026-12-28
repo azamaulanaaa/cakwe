@@ -11,7 +11,7 @@ pub(crate) const BUFFER_SIZE: usize = 1024 * 1024;
 /// An error from digest parsing and hashing.
 ///
 /// This is the digest situation only. Store failures use
-/// [`crate::StoreError`] and wrap this type where sound.
+/// [`crate::store::StoreError`] and wrap this type where sound.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DigestError {
@@ -42,8 +42,8 @@ impl DigestError {
 
 /// A content digest in the OCI form `algorithm:hex`.
 ///
-/// The crate accepts only SHA-256. Registries and image manifests use SHA-256.
-/// The crate can verify SHA-256.
+/// The module accepts only SHA-256. Registries and image manifests use SHA-256.
+/// The module can verify SHA-256.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest {
     hex: String,

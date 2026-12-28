@@ -21,9 +21,9 @@ use crate::Platform;
 use crate::disk::{
     CACHE_PREFIX, DiskCache, GROUP_ALIGN, RootBuilder, RootDisks, create_blank_upper,
 };
+use crate::store::Store;
 use cakwe_platform::{Error as WorkloadError, Execution};
 use cakwe_progress::Progress;
-use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
 
 use crate::admission::{
@@ -2593,7 +2593,7 @@ mod tests {
             reference: "test:image".to_owned(),
             platform: Platform::linux_amd64(),
             base_key: None,
-            manifest: cakwe_store::Digest::hash_bytes(b"image"),
+            manifest: crate::store::Digest::hash_bytes(b"image"),
             layers: Vec::new(),
             size: 0,
             env: Vec::new(),
@@ -2634,7 +2634,7 @@ mod tests {
             reference: "docker.io/library/alpine:3.22".to_owned(),
             platform,
             base_key: None,
-            manifest: cakwe_store::Digest::hash_bytes(b"foreign"),
+            manifest: crate::store::Digest::hash_bytes(b"foreign"),
             layers: Vec::new(),
             size: 0,
             env: Vec::new(),
@@ -3044,7 +3044,7 @@ mod tests {
         drop(attached);
 
         let stable = volume::stable_path(manager.cache_dir(), &name);
-        let before = cakwe_store::Digest::hash_bytes(std::fs::read(&stable)?);
+        let before = crate::store::Digest::hash_bytes(std::fs::read(&stable)?);
         DiskCache::new(manager.store.clone(), name.as_str())
             .delete()
             .await?;
@@ -3063,7 +3063,7 @@ mod tests {
         drop(attached);
 
         assert_eq!(
-            cakwe_store::Digest::hash_bytes(std::fs::read(&stable)?),
+            crate::store::Digest::hash_bytes(std::fs::read(&stable)?),
             before,
             "a present valid local copy must hit without a store load"
         );
@@ -3733,14 +3733,14 @@ mod tests {
                 StoreSource::Directory(root.path().join("objects")),
                 root.path().join("cache"),
             )?;
-        let shared = cakwe_store::Digest::hash_bytes(b"shared");
-        let only_a = cakwe_store::Digest::hash_bytes(b"only-a");
+        let shared = crate::store::Digest::hash_bytes(b"shared");
+        let only_a = crate::store::Digest::hash_bytes(b"only-a");
         let manifest_a_bytes =
             format!(r#"{{"layers":[{{"digest":"{shared}"}},{{"digest":"{only_a}"}}]}}"#)
                 .into_bytes();
         let manifest_b_bytes = format!(r#"{{"layers":[{{"digest":"{shared}"}}]}}"#).into_bytes();
-        let manifest_a = cakwe_store::Digest::hash_bytes(&manifest_a_bytes);
-        let manifest_b = cakwe_store::Digest::hash_bytes(&manifest_b_bytes);
+        let manifest_a = crate::store::Digest::hash_bytes(&manifest_a_bytes);
+        let manifest_b = crate::store::Digest::hash_bytes(&manifest_b_bytes);
         manager
             .store()
             .put_bytes(&manifest_a, &manifest_a_bytes)
@@ -3813,7 +3813,7 @@ mod tests {
                 StoreSource::Directory(root.path().join("objects")),
                 root.path().join("cache"),
             )?;
-        let orphan = cakwe_store::Digest::hash_bytes(b"orphan");
+        let orphan = crate::store::Digest::hash_bytes(b"orphan");
         manager
             .store()
             .put_bytes(&orphan, b"orphan")
@@ -3823,7 +3823,7 @@ mod tests {
             reference: "test:image".to_owned(),
             platform: Platform::linux_amd64(),
             base_key: None,
-            manifest: cakwe_store::Digest::hash_bytes(b"manifest"),
+            manifest: crate::store::Digest::hash_bytes(b"manifest"),
             layers: Vec::new(),
             size: 0,
             env: Vec::new(),
@@ -3869,7 +3869,7 @@ mod tests {
                 reference: reference.to_owned(),
                 platform: Platform::linux_amd64(),
                 base_key: None,
-                manifest: cakwe_store::Digest::hash_bytes(reference.as_bytes()),
+                manifest: crate::store::Digest::hash_bytes(reference.as_bytes()),
                 layers: Vec::new(),
                 size: 0,
                 env: Vec::new(),
@@ -3928,7 +3928,7 @@ mod tests {
             reference: "docker.io/library/alpine:3.22".to_owned(),
             platform: Platform::linux_amd64(),
             base_key: None,
-            manifest: cakwe_store::Digest::hash_bytes(b"manifest"),
+            manifest: crate::store::Digest::hash_bytes(b"manifest"),
             layers: Vec::new(),
             size: 0,
             env: Vec::new(),

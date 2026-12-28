@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::disk::DiskCache;
+use crate::store::Store;
 use cakwe_progress::Progress;
-use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
 
 use super::volume_sync::{VolumeRegistry, VolumeSnapshot};

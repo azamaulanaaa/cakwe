@@ -1856,8 +1856,8 @@ fn request(command: &Command) -> ExecRequest {
 #[cfg(test)]
 mod tests {
     use crate::disk::DiskCache;
+    use crate::store::Store;
     use cakwe_progress::Progress;
-    use cakwe_store::Store;
     use object_store::memory::InMemory;
 
     use std::sync::Mutex;

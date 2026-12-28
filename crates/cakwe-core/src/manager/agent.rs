@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::disk::{LayerFile, file_layer, files_layer};
-use cakwe_store::Digest;
+use crate::store::Digest;
 
 use super::emulator::Emulator;
 use crate::error::{Error, InputError, Result};

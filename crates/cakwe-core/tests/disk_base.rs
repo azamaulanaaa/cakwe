@@ -5,7 +5,7 @@ use std::io::{Cursor, Read};
 
 use anyhow::Result;
 use cakwe_core::DiskBuilder;
-use cakwe_store::{Digest, Store};
+use cakwe_core::{Digest, Store};
 use object_store::memory::InMemory;
 use tar::{Builder as TarBuilder, EntryType, Header};
 

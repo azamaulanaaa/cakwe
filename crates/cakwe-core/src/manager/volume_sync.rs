@@ -607,7 +607,7 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use cakwe_store::Store;
+    use crate::store::Store;
     use object_store::memory::InMemory;
 
     use super::*;

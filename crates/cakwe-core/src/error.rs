@@ -280,10 +280,10 @@ pub enum HostError {
     },
     /// The object store failed.
     #[error("the object store returned an error: {0}")]
-    StoreObject(#[from] cakwe_store::StoreError),
+    StoreObject(#[from] crate::store::StoreError),
     /// A digest operation failed.
     #[error("the object store returned an error: {0}")]
-    StoreDigest(#[from] cakwe_store::DigestError),
+    StoreDigest(#[from] crate::store::DigestError),
     /// The local object store could not be created.
     #[error("the object store returned an error: {0}")]
     ObjectStore(#[from] object_store::Error),
@@ -601,14 +601,14 @@ impl From<cakwe_vm::VmError> for Error {
     }
 }
 
-impl From<cakwe_store::StoreError> for Error {
-    fn from(error: cakwe_store::StoreError) -> Self {
+impl From<crate::store::StoreError> for Error {
+    fn from(error: crate::store::StoreError) -> Self {
         Self::Host(HostError::StoreObject(error))
     }
 }
 
-impl From<cakwe_store::DigestError> for Error {
-    fn from(error: cakwe_store::DigestError) -> Self {
+impl From<crate::store::DigestError> for Error {
+    fn from(error: crate::store::DigestError) -> Self {
         Self::Host(HostError::StoreDigest(error))
     }
 }
@@ -694,8 +694,8 @@ mod tests {
     }
 
     /// Build one store error.
-    fn store_error() -> cakwe_store::StoreError {
-        cakwe_store::StoreError::NotFound {
+    fn store_error() -> crate::store::StoreError {
+        crate::store::StoreError::NotFound {
             key: "key".to_owned(),
         }
     }
@@ -713,8 +713,9 @@ mod tests {
             .ok_or_else(|| "the local store creation must fail".into())
     }
 
-    fn digest_error() -> std::result::Result<cakwe_store::DigestError, Box<dyn std::error::Error>> {
-        cakwe_store::Digest::parse("bad")
+    fn digest_error() -> std::result::Result<crate::store::DigestError, Box<dyn std::error::Error>>
+    {
+        crate::store::Digest::parse("bad")
             .err()
             .ok_or("the digest must fail".into())
     }

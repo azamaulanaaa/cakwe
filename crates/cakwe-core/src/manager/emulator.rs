@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::store::Store;
 use cakwe_platform::{Binfmt, Platform};
-use cakwe_store::Store;
 
 use crate::error::{Error, InputError, Result};
 
@@ -317,8 +317,8 @@ fn read_u64(bytes: &[u8], offset: usize, little: bool) -> u64 {
 mod tests {
 
     use super::{BinfmtRegistration, Emulator, guest_path, hex, resolve_with, validate_elf};
+    use crate::store::Store;
     use cakwe_platform::{Execution, Platform};
-    use cakwe_store::Store;
     use object_store::memory::InMemory;
 
     fn elf64(machine: u16, phdrs: &[u32]) -> Vec<u8> {
