@@ -32,6 +32,7 @@ fn toolkit_inputs(list: &[&str]) -> Vec<String> {
 
 /// One build stage with its own stamp.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stage {
     /// The kernel build stage.
     Kernel,

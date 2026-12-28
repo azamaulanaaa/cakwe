@@ -1,4 +1,7 @@
 //! Build, boot, and control a supervised job VM.
+//!
+//! The `ExecCapture` struct is a deliberate data record and exposes public
+//! fields.
 
 use std::io::{Read, Write};
 #[cfg(unix)]

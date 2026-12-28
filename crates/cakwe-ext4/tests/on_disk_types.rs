@@ -510,8 +510,8 @@ mod inode {
             let encoded = cakwe_ext4::encode_extra_time(seconds, nanos)?;
             let decoded = cakwe_ext4::decode_extra_time(encoded.raw_seconds, encoded.extra);
             assert_eq!(
-                decoded,
-                cakwe_ext4::ExtraTime { seconds, nanos },
+                (decoded.seconds, decoded.nanos),
+                (seconds, nanos),
                 "seconds {seconds} nanos {nanos}"
             );
         }

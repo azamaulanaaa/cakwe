@@ -1,5 +1,8 @@
 //! Build orchestration for the libkrunfw driver.
 //!
+//! `Paths` is a plain data record with public fields.
+//! The driver builder takes one `Paths` value for all four build paths.
+//!
 //! The stitch code in `lib` loads the merged config.
 //! This module builds the clang value and the LLVM tools.
 //! This module runs the kernel, bundle, and link stages.
@@ -23,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 /// The paths of one build.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Paths {
     /// The cache directory that holds the sources and the outputs.
     pub cache: PathBuf,

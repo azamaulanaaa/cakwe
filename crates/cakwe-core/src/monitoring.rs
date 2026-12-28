@@ -1,5 +1,11 @@
 //! Measured VM data from the guest agent.
 //!
+//! The `GuestSnapshot`, `CpuSnapshot`, `NetInterfaceSnapshot`, `DiskSnapshot`,
+//! `MountSnapshot`, `CgroupSnapshot`, `VmAllocation`, `VmMonitorSample`,
+//! `MountUsage`, `StepReport`, `MountStepReport`, `JobReport`, and
+//! `HostDiskUsage` structs are deliberate data records and expose public
+//! fields.
+//!
 //! The accumulator stores data only.
 //! The accumulator prints nothing.
 //! The caller prints the data or uses the data in code.

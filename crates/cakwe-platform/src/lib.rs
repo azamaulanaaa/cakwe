@@ -61,6 +61,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// An operating system in OCI spelling.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Os {
     /// Linux.
     Linux,
@@ -124,6 +125,7 @@ impl fmt::Display for Os {
 
 /// A CPU architecture in OCI spelling.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Architecture {
     /// 64-bit x86.
     Amd64,

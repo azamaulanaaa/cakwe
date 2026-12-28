@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// One file system error of the cakwe-clang helper.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum FsError {
     /// The build cannot read a file.
     #[error("the build cannot read `{path}`: {source}")]

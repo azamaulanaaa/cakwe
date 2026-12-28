@@ -1,6 +1,11 @@
 //! Command line interface for the libkrunfw driver.
 //!
-//! Clap parses the command line.
+//! Clap parses the command line into [`Args`].
+//! `Args` is a deliberate data record with public fields.
+//! Clap fills the fields and callers read them directly.
+//! `Args` is `#[non_exhaustive]` so new options can be added later.
+//! Callers outside the crate parse [`Args`] with clap or build it with
+//! [`ArgsBuilder`].
 //! The flags are the contract with the root build script.
 //! The contract holds the target, the driver directory, and the output
 //! directory.
@@ -34,6 +39,7 @@ use std::path::{Path, PathBuf};
 /// A message states one fix.
 /// A message ends with a period.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CliError {
     /// The driver cannot read a numeric option as a job count.
     #[error(
@@ -73,6 +79,7 @@ const _: () = {
 /// The driver builds from source when no usable library exists.
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
 #[command(version)]
+#[non_exhaustive]
 pub struct Args {
     /// The target name or a Rust triple.
     ///
@@ -141,6 +148,150 @@ pub struct Args {
     /// `<workspace>/target/libkrunfw`. The last call wins.
     #[arg(skip)]
     pub cache: Option<PathBuf>,
+}
+
+/// The builder of one [`Args`].
+///
+/// The optional fields default to `None`.
+/// The `force` and `print_spec` flags default to `false`.
+/// Each setter consumes the builder and returns it.
+/// The last call to one setter wins.
+/// [`ArgsBuilder::build`] consumes the builder.
+/// A builder cannot build twice.
+/// The `new` value starts with the default values.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ArgsBuilder {
+    out_dir: Option<PathBuf>,
+    driver_dir: Option<PathBuf>,
+    libkrunfw_bin: Option<PathBuf>,
+    jobs: Option<usize>,
+    force: bool,
+    print_spec: bool,
+    workspace: Option<PathBuf>,
+    versions: Option<PathBuf>,
+    cache: Option<PathBuf>,
+}
+
+impl ArgsBuilder {
+    /// Create an args builder with the default values.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the output directory.
+    ///
+    /// The default is `None`.
+    /// The last call wins.
+    #[must_use]
+    pub fn out_dir(mut self, out_dir: impl Into<PathBuf>) -> Self {
+        self.out_dir = Some(out_dir.into());
+        self
+    }
+
+    /// Set the driver source directory.
+    ///
+    /// The default is `None`.
+    /// The last call wins.
+    #[must_use]
+    pub fn driver_dir(mut self, driver_dir: impl Into<PathBuf>) -> Self {
+        self.driver_dir = Some(driver_dir.into());
+        self
+    }
+
+    /// Set the prebuilt libkrunfw library file.
+    ///
+    /// The default is `None`.
+    /// The last call wins.
+    #[must_use]
+    pub fn libkrunfw_bin(mut self, libkrunfw_bin: impl Into<PathBuf>) -> Self {
+        self.libkrunfw_bin = Some(libkrunfw_bin.into());
+        self
+    }
+
+    /// Set the parallel job count for the kernel build.
+    ///
+    /// The default is `None`.
+    /// The last call wins.
+    #[must_use]
+    pub fn jobs(mut self, jobs: usize) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Set the rebuild of the library from source.
+    ///
+    /// The default is `false`.
+    /// Pass `true` to rebuild the library from source.
+    /// Pass `false` to reuse a built library in the output directory.
+    /// The last call wins.
+    #[must_use]
+    pub fn force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    /// Set the print specification setting.
+    ///
+    /// The default is `false`.
+    /// Pass `true` to print the target specification and stop.
+    /// Pass `false` to run the requested driver action.
+    /// The last call wins.
+    #[must_use]
+    pub fn print_spec(mut self, print_spec: bool) -> Self {
+        self.print_spec = print_spec;
+        self
+    }
+
+    /// Set the workspace root for a library caller.
+    ///
+    /// The default is `None`.
+    /// The last call wins.
+    #[must_use]
+    pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
+
+    /// Set the shared pin file for a library caller.
+    ///
+    /// The default is `None`.
+    /// The last call wins.
+    #[must_use]
+    pub fn versions(mut self, versions: impl Into<PathBuf>) -> Self {
+        self.versions = Some(versions.into());
+        self
+    }
+
+    /// Set the build cache root for a library caller.
+    ///
+    /// The default is `None`.
+    /// The last call wins.
+    #[must_use]
+    pub fn cache(mut self, cache: impl Into<PathBuf>) -> Self {
+        self.cache = Some(cache.into());
+        self
+    }
+
+    /// Build the arguments for one target.
+    ///
+    /// The method consumes the builder.
+    /// The `target` parameter is the required build target.
+    #[must_use]
+    pub fn build(self, target: Target) -> Args {
+        Args {
+            target,
+            out_dir: self.out_dir,
+            driver_dir: self.driver_dir,
+            libkrunfw_bin: self.libkrunfw_bin,
+            jobs: self.jobs,
+            force: self.force,
+            print_spec: self.print_spec,
+            workspace: self.workspace,
+            versions: self.versions,
+            cache: self.cache,
+        }
+    }
 }
 
 /// Read one target from a target name, an alias, or a Rust triple.
@@ -287,7 +438,7 @@ fn print_bundle_hint(library: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, CliError, check_prebuilt_library, parse_target, spec_text};
+    use super::{Args, ArgsBuilder, CliError, check_prebuilt_library, parse_target, spec_text};
     use crate::config::{Config, ConfigError, load_config};
     use crate::target::Target;
     use clap::Parser;
@@ -360,6 +511,57 @@ mod tests {
         assert!(!opts.force);
         assert!(!opts.print_spec);
         Ok(())
+    }
+
+    #[test]
+    fn args_builder_new_builds_with_defaults() {
+        let args = ArgsBuilder::new().build(Target::Aarch64_Linux);
+        assert_eq!(args.target, Target::Aarch64_Linux);
+        assert_eq!(args.out_dir, None);
+        assert_eq!(args.driver_dir, None);
+        assert_eq!(args.libkrunfw_bin, None);
+        assert_eq!(args.jobs, None);
+        assert!(!args.force);
+        assert!(!args.print_spec);
+        assert_eq!(args.workspace, None);
+        assert_eq!(args.versions, None);
+        assert_eq!(args.cache, None);
+    }
+
+    #[test]
+    fn args_builder_setters_keep_the_last_call() {
+        let first = PathBuf::from("/tmp/first");
+        let second = PathBuf::from("/tmp/second");
+        let args = ArgsBuilder::new()
+            .out_dir(first.clone())
+            .out_dir(second.clone())
+            .driver_dir(first.clone())
+            .driver_dir(second.clone())
+            .libkrunfw_bin(first.clone())
+            .libkrunfw_bin(second.clone())
+            .jobs(1)
+            .jobs(2)
+            .force(true)
+            .force(false)
+            .print_spec(false)
+            .print_spec(true)
+            .workspace(first.clone())
+            .workspace(second.clone())
+            .versions(first.clone())
+            .versions(second.clone())
+            .cache(first)
+            .cache(second.clone())
+            .build(Target::X86_64_Linux);
+        assert_eq!(args.target, Target::X86_64_Linux);
+        assert_eq!(args.out_dir, Some(second.clone()));
+        assert_eq!(args.driver_dir, Some(second.clone()));
+        assert_eq!(args.libkrunfw_bin, Some(second.clone()));
+        assert_eq!(args.jobs, Some(2));
+        assert!(!args.force);
+        assert!(args.print_spec);
+        assert_eq!(args.workspace, Some(second.clone()));
+        assert_eq!(args.versions, Some(second.clone()));
+        assert_eq!(args.cache, Some(second));
     }
 
     #[test]

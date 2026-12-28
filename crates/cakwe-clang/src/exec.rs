@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 /// One error of the process helpers.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ExecError {
     /// A build command failed.
     #[error("the command `{program}` failed with {status}")]

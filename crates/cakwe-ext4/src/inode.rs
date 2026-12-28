@@ -1,5 +1,8 @@
 //! One ext4 inode.
 //!
+//! `EncodedExtraTime` and `ExtraTime` are plain data records with public fields.
+//! The fields carry the stored and decoded timestamp parts.
+//!
 //! The inode size is 128 to 4096 bytes.
 //! The first 128 bytes use the kernel field offsets.
 //! The extra fields start at byte 128 in larger inodes.
@@ -486,6 +489,7 @@ impl Inode {
 
 /// One timestamp encoded for the stored seconds and extra fields.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
 pub struct EncodedExtraTime {
     /// The stored seconds field.
     pub raw_seconds: u32,
@@ -495,6 +499,7 @@ pub struct EncodedExtraTime {
 
 /// One timestamp decoded from the stored seconds and extra fields.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
 pub struct ExtraTime {
     /// The time in seconds since the Unix epoch.
     pub seconds: i64,

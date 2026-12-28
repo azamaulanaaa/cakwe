@@ -1,5 +1,7 @@
 //! Host CPU and memory facts for admission.
 //!
+//! The `HostInfo` struct is a deliberate data record and exposes public fields.
+//!
 //! The probe reads the host facts one time at build time.
 //! The parsers accept text fixtures in tests.
 //! A missing value disables one check.

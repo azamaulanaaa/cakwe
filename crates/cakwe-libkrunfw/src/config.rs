@@ -1,5 +1,9 @@
 //! Merged driver configuration.
 //!
+//! The `DriverConfig`, `KernelConfig`, `BundleConfig`, `LinkConfig`,
+//! `ExpectedConfig`, `Pins`, and `Config` structs are deliberate data records
+//! and expose public fields.
+//!
 //! One [`Config`] value holds the per-target settings and the shared pins.
 //! One TOML file per target lives in the `config` directory.
 //! The loader reads one file for the requested target.
@@ -50,6 +54,7 @@ const SUPPORTED_SCHEMA: u32 = 1;
 /// A message holds no semicolon.
 /// A value that failed stands in backticks.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// The target config file is not valid.
     #[error(
@@ -102,6 +107,7 @@ fn fmt_missing_version_value(name: &str, formatter: &mut fmt::Formatter<'_>) -> 
 /// The values match the TOML `status` values in the config files.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Status {
     /// The target passed a build and a boot check.
     #[default]

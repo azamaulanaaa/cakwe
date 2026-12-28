@@ -1,4 +1,7 @@
 //! This module resolves a reference and a platform to image metadata.
+//!
+//! The `ResolvedImage` struct is a deliberate data record and exposes public
+//! fields.
 
 use oci_client::client::ClientConfig;
 use oci_client::manifest::{

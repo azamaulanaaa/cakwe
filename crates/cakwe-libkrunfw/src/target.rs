@@ -21,6 +21,7 @@ pub const KBUILD_BUILD_HOST: &str = "libkrunfw";
     non_camel_case_types,
     reason = "variant names spell the architecture and the operating system"
 )]
+#[non_exhaustive]
 pub enum Target {
     /// The x86_64 Linux target.
     X86_64_Linux,

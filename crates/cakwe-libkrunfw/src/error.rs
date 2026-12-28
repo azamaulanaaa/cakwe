@@ -27,6 +27,7 @@ use cakwe_clang::fsutil::FsError;
 
 /// One error of the libkrunfw driver.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DriverError {
     /// A clang error.
     #[error(transparent)]

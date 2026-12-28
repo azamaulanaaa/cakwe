@@ -22,6 +22,7 @@ const COPY_CHUNK_SIZE: usize = 1 << 20;
 
 /// One error of the kernel stage.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum KernelError {
     /// The build cannot read the guest kernel version.
     #[error(

@@ -7,6 +7,7 @@
 
 /// One target architecture.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Arch {
     /// The 64-bit x86 architecture.
     X86_64,
@@ -39,6 +40,7 @@ impl Arch {
 
 /// One target operating system.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Os {
     /// The Linux operating system.
     Linux,

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 /// The config `format` values are `elf` and `raw`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum BundleFormat {
     /// An ELF64 x86_64 `vmlinux` file.
     #[default]

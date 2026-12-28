@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// One error of the clang access.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ClangError {
     /// A required tool is not available.
     #[error(

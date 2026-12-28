@@ -1845,18 +1845,13 @@ impl Source {
                 // the current directory.
                 let driver_target = cakwe_libkrunfw::Target::from_name_or_triple(target.raw)
                     .ok_or_else(|| BuildError::UnsupportedTarget(target.raw.to_owned()))?;
-                let args = cakwe_libkrunfw::Args {
-                    target: driver_target,
-                    out_dir: Some(out.clone()),
-                    driver_dir: Some(cakwe_libkrunfw::driver_dir()),
-                    libkrunfw_bin: None,
-                    jobs: None,
-                    force: false,
-                    print_spec: false,
-                    workspace: Some(workspace.clone()),
-                    versions: Some(versions.clone()),
-                    cache: Some(cache.clone()),
-                };
+                let args = cakwe_libkrunfw::ArgsBuilder::new()
+                    .out_dir(out.clone())
+                    .driver_dir(cakwe_libkrunfw::driver_dir())
+                    .workspace(workspace.clone())
+                    .versions(versions.clone())
+                    .cache(cache.clone())
+                    .build(driver_target);
                 cakwe_libkrunfw::run_with_args(args).map_err(|error| {
                     BuildError::DriverRunFailed {
                         target: target.raw.to_owned(),

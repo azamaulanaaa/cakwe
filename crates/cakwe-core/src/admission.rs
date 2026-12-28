@@ -1,5 +1,8 @@
 //! Host admission for jobs.
 //!
+//! The `QueuedNotice` and `AdmissionPolicy` structs are deliberate data records
+//! and expose public fields.
+//!
 //! The scheduler grants a job only when all checks pass.
 //! The checks cover CPU, memory, the job count, and volumes.
 //! A waiter holds no resources and no volume locks.

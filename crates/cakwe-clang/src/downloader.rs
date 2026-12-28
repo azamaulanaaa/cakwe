@@ -31,6 +31,7 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// One error of the downloader.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DownloaderError {
     /// The downloaded file does not match the expected SHA-256 value.
     #[error("the download sha256 is `{actual}` but the pin is `{expected}`")]

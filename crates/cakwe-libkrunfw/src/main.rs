@@ -23,7 +23,7 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::from(2)
         }
-        Err(RunError::Driver(error)) => {
+        Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }

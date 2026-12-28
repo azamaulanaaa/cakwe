@@ -1,5 +1,8 @@
 //! Minimal kernel `.config` editor for the libkrunfw build.
 //!
+//! `Change` is a plain data record with public fields.
+//! The editor takes a list of `Change` values for one apply or verify call.
+//!
 //! Kbuild ships `scripts/config` as a bash script.
 //! The build needs only enable or disable of a few symbols.
 //! This module edits `.config` directly.
@@ -10,6 +13,7 @@ use std::path::Path;
 
 /// One error of the kernel config editor.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum KernelConfigError {
     /// A requested kernel config symbol did not survive configuration.
     #[error("the kernel config did not keep `CONFIG_{symbol}` enabled")]
@@ -67,6 +71,7 @@ impl SymbolState {
 
 /// One requested config change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Change<'a> {
     /// The state that this change requests.
     pub state: SymbolState,

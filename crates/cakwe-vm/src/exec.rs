@@ -1,5 +1,8 @@
 //! A process to start in the guest.
 //!
+//! `WindowSize` is a plain data record with public fields.
+//! The fields carry the guest terminal rows and columns.
+//!
 //! This crate owns the request type. The fields mirror the guest
 //! exec spec. The `to_spec` conversion produces the cakwe-protocol wire
 //! type for `Controller::exec_pipes`.
@@ -38,6 +41,7 @@ pub type OwnedOutputSink = Arc<dyn Fn(OutputStream, Vec<u8>) + Send + Sync>;
 
 /// The size of a guest pseudo-terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WindowSize {
     /// Terminal rows.
     pub rows: u16,

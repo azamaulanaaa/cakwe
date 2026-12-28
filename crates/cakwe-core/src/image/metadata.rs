@@ -1,5 +1,8 @@
 //! Platform-specific image metadata.
 //!
+//! The `LayerMetadata`, `ImageConfig`, and `ImageMetadata` structs are
+//! deliberate data records and expose public fields.
+//!
 //! This module contains the result of the first stage. The stage reads a
 //! reference and a [`Platform`]. It returns [`ImageMetadata`]. The metadata
 //! contains the manifest digest, the config, and the layers. The stage does not
@@ -17,6 +20,7 @@ use crate::image::resolve::ResolveError;
 
 /// A layer media type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MediaType {
     /// An uncompressed tar layer.
     OciTar,

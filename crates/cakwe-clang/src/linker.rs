@@ -90,6 +90,7 @@ impl RuntimeDir {
 
 /// One error of the linker.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LinkerError {
     /// The output name is not one plain file name.
     #[error(

@@ -64,7 +64,7 @@ pub use builder::Rebuild;
 pub use cakwe_clang::MAX_DOWNLOAD_BYTES as MAX_BUNDLE_INPUT_BYTES;
 pub use cakwe_clang::fsutil::{FsError, read_file_limited, sha256_hex};
 pub use cakwe_versions::{License, LicenseError, LicenseExpression, Licenses};
-pub use cli::Args;
+pub use cli::{Args, ArgsBuilder};
 pub use kernel_bundle::{
     BundleError, BundleFormat, BundleOutput, Bundler, BundlerBuilder, bundle, parse_format,
 };
@@ -82,6 +82,7 @@ pub use target::Target;
 /// A config failure is a config file problem.
 /// A driver failure is a build problem.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RunError {
     /// A command line parse failure.
     Parse(cli::CliError),

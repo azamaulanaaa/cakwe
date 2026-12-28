@@ -1,5 +1,8 @@
 //! Bundle a guest kernel image for libkrunfw.
 //!
+//! `BundleOutput` is a plain data result with public fields.
+//! The fields carry the image bytes, the load address, and the entry address.
+//!
 //! The bundler writes two outputs.
 //! The `blob.bin` output holds the contiguous kernel image.
 //! The `meta.h` output holds the load and entry addresses as C defines.
@@ -26,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 /// One error of the kernel bundler.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BundleError {
     /// The bundle format text is not elf or raw.
     #[error(
@@ -89,6 +93,7 @@ const MIN_PAGE_SIZE: u64 = 4096;
 
 /// The output of one bundle run.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BundleOutput {
     /// The contiguous kernel image bytes.
     pub blob: Vec<u8>,
