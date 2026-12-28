@@ -79,10 +79,10 @@ impl ExportError {
     }
 }
 
-impl From<crate::qcow2::Qcow2Error> for ExportError {
-    fn from(error: crate::qcow2::Qcow2Error) -> Self {
+impl From<crate::disk::qcow2::Qcow2Error> for ExportError {
+    fn from(error: crate::disk::qcow2::Qcow2Error) -> Self {
         match error {
-            crate::qcow2::Qcow2Error::Io(io) => Self::Io(io),
+            crate::disk::qcow2::Qcow2Error::Io(io) => Self::Io(io),
         }
     }
 }
@@ -216,7 +216,7 @@ pub fn write_tar(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Exp
 
 /// Extract one plain tar stream to a directory at `target`.
 ///
-/// The function applies the target policy of [`export_to_dir`]. The
+/// The function applies the same target policy as the directory export. The
 /// function extracts into a sibling temporary directory and renames
 /// the directory into place on success. A failure leaves a
 /// pre-existing target unchanged.
@@ -255,7 +255,7 @@ pub fn extract_tar_to_dir<R: Read>(reader: R, target: &Path) -> Result<Exported>
 fn write_tar_file(qcow2: &Path, target: &Path, progress: &Progress) -> Result<Exported> {
     let directory = tempfile::tempdir()?;
     let raw = directory.path().join("volume.ext4");
-    crate::qcow2::convert_to_raw_with_progress(qcow2, &raw, progress)?;
+    crate::disk::qcow2::convert_to_raw_with_progress(qcow2, &raw, progress)?;
 
     let mut reader = ImageReader::open(FileStorage::open(&raw)?)
         .map_err(|error| ExportError::Read(error.into_parts().1))?;
@@ -751,7 +751,7 @@ fn extract_tar_into<R: Read>(reader: R, root: &Path) -> Result<Exported> {
                 let mode = entry
                     .header()
                     .mode()
-                    .unwrap_or(crate::ext4::DEFAULT_FILE_MODE);
+                    .unwrap_or(crate::disk::ext4::DEFAULT_FILE_MODE);
                 let mtime = entry.header().mtime().unwrap_or(0);
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
@@ -934,9 +934,9 @@ mod tests {
     use super::{ExportError, Exported, export_to_dir, extract_tar_to_dir, write_tar};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    use crate::ext4::Ext4Disk;
-    use crate::qcow2::convert;
-    use crate::size::MIN_IMAGE_SIZE;
+    use crate::disk::ext4::Ext4Disk;
+    use crate::disk::qcow2::convert;
+    use crate::disk::size::MIN_IMAGE_SIZE;
     use cakwe_ext4::{FileStorage, GeometryBuilder, Meta, Writer};
     use cakwe_progress::Progress;
 
@@ -1679,7 +1679,7 @@ mod tests {
 #[cfg(test)]
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
-    // documented exception in the crate docs in lib.rs.
+    // documented exception in the module docs in mod.rs.
     use std::collections::BTreeSet;
     use std::io::{Cursor, Write as _};
     use std::path::PathBuf;
@@ -1687,8 +1687,8 @@ mod error_tests {
     use tar::{Builder, EntryType, Header};
 
     use super::{ExportError, export_parent_error, extract_tar_to_dir};
-    use crate::ext4::DEFAULT_FILE_MODE;
-    use crate::size::MIN_IMAGE_SIZE;
+    use crate::disk::ext4::DEFAULT_FILE_MODE;
+    use crate::disk::size::MIN_IMAGE_SIZE;
 
     fn all_errors() -> Vec<ExportError> {
         vec![
@@ -1816,7 +1816,7 @@ mod error_tests {
         writer.finish()?;
         drop(writer.into_storage());
         let qcow2 = directory.path().join("volume.qcow2");
-        crate::qcow2::convert(&raw, &qcow2)?;
+        crate::disk::qcow2::convert(&raw, &qcow2)?;
         let target = directory.path().join("out");
         let result = super::export_to_dir(&qcow2, &target, &cakwe_progress::Progress::noop());
         assert!(

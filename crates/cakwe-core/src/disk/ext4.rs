@@ -12,9 +12,9 @@ use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
 use uuid::Uuid;
 
-use crate::size::GROUP_ALIGN;
-use crate::size::SizeError;
-use crate::tar::decompressed;
+use crate::disk::size::GROUP_ALIGN;
+use crate::disk::size::SizeError;
+use crate::disk::tar::decompressed;
 
 /// The default mode for one tar entry with no mode field.
 pub(crate) const DEFAULT_FILE_MODE: u32 = 0o644;
@@ -88,11 +88,11 @@ impl Ext4Error {
     }
 }
 
-impl From<crate::tar::DecompressError> for Ext4Error {
-    fn from(error: crate::tar::DecompressError) -> Self {
+impl From<crate::disk::tar::DecompressError> for Ext4Error {
+    fn from(error: crate::disk::tar::DecompressError) -> Self {
         match error {
-            crate::tar::DecompressError::Io(error) => Self::Io(error),
-            crate::tar::DecompressError::Zstd(error) => Self::Zstd(error),
+            crate::disk::tar::DecompressError::Io(error) => Self::Io(error),
+            crate::disk::tar::DecompressError::Zstd(error) => Self::Zstd(error),
         }
     }
 }
@@ -126,9 +126,9 @@ impl Ext4Image {
 /// ```no_run
 /// use std::io::Cursor;
 ///
-/// use cakwe_disk::Ext4Disk;
+/// use cakwe_core::Ext4Disk;
 ///
-/// # fn example(bytes: Vec<u8>) -> Result<(), cakwe_disk::DiskError> {
+/// # fn example(bytes: Vec<u8>) -> Result<(), cakwe_core::DiskError> {
 /// let mut disk = Ext4Disk::create(
 ///     std::path::Path::new("/tmp/image.ext4"),
 ///     128 * 1024 * 1024,
@@ -535,11 +535,11 @@ mod tests {
 #[cfg(test)]
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
-    // documented exception in the crate docs in lib.rs.
+    // documented exception in the module docs in mod.rs.
     use std::collections::BTreeSet;
 
     use super::{Ext4Error, is_pax_sparse_key};
-    use crate::size::SizeError;
+    use crate::disk::size::SizeError;
 
     fn all_errors() -> Vec<Ext4Error> {
         vec![
@@ -639,7 +639,7 @@ mod error_tests {
         }
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("sparse.ext4");
-        let mut disk = super::Ext4Disk::create(&path, crate::size::MIN_IMAGE_SIZE, b"seed")?;
+        let mut disk = super::Ext4Disk::create(&path, crate::disk::size::MIN_IMAGE_SIZE, b"seed")?;
         let result = disk.add_tar(Cursor::new(bytes));
         assert!(
             matches!(result, Err(Ext4Error::UnsupportedSparseEntry(_))),

@@ -4,8 +4,7 @@
 //! cargo run -p cakwe-core --example build_base -- alpine:3.20
 //! ```
 
-use cakwe_core::{ImageBuilder, Store};
-use cakwe_disk::DiskBuilder;
+use cakwe_core::{DiskBuilder, ImageBuilder, Store};
 use object_store::local::LocalFileSystem;
 
 #[tokio::main(flavor = "multi_thread")]
@@ -14,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "alpine:3.20".to_owned());
 
-    let cache = std::env::temp_dir().join("cakwe-disk-example-store");
+    let cache = std::env::temp_dir().join("cakwe-core-example-store");
     std::fs::create_dir_all(&cache)?;
     let objects = LocalFileSystem::new_with_prefix(&cache)?;
     let store = Store::new(objects);

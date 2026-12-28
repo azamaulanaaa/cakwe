@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 
 use cakwe_store::Digest;
 
-use crate::ext4::Ext4Disk;
+use crate::disk::ext4::Ext4Disk;
 
-use crate::oci::OciError;
+use crate::disk::oci::OciError;
 
 /// A result with [`RootError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, RootError>;
@@ -69,7 +69,7 @@ pub enum RootError {
 
     /// The ext4 stage returned an error.
     #[error(transparent)]
-    Ext4(#[from] crate::ext4::Ext4Error),
+    Ext4(#[from] crate::disk::ext4::Ext4Error),
 }
 
 impl RootError {
@@ -87,10 +87,10 @@ impl RootError {
     }
 }
 
-impl From<crate::qcow2::Qcow2Error> for RootError {
-    fn from(error: crate::qcow2::Qcow2Error) -> Self {
+impl From<crate::disk::qcow2::Qcow2Error> for RootError {
+    fn from(error: crate::disk::qcow2::Qcow2Error) -> Self {
         match error {
-            crate::qcow2::Qcow2Error::Io(io) => Self::Io(io),
+            crate::disk::qcow2::Qcow2Error::Io(io) => Self::Io(io),
         }
     }
 }
@@ -206,11 +206,25 @@ impl Default for RootBuilder {
 /// The guest copies a lower file to this disk before the guest changes
 /// the file.
 #[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the disk tests read the blank upper disk handle; the manager keeps only the path"
+    )
+)]
 pub struct UpperDisk {
     path: PathBuf,
     size: u64,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the disk tests use the blank upper disk handle; the manager keeps only the path"
+    )
+)]
 impl UpperDisk {
     /// Return the blank disk path.
     #[must_use]
@@ -287,7 +301,7 @@ pub fn create_blank_upper(
     let mut disk = Ext4Disk::create(&raw, size, &seed)?;
     disk.add_tar(Cursor::new(agent_tar))?;
     let image = disk.finish()?;
-    let converted = crate::qcow2::convert(image.path(), path)?;
+    let converted = crate::disk::qcow2::convert(image.path(), path)?;
 
     match std::fs::remove_file(&raw) {
         Ok(()) => {}
@@ -335,8 +349,8 @@ mod tests {
     use std::path::Path;
 
     use super::{MAX_LOWERS, RootBuilder, check_disk_file, create_blank_upper};
-    use crate::Result;
-    use crate::size::GROUP_ALIGN;
+    use crate::disk::Result;
+    use crate::disk::size::GROUP_ALIGN;
 
     fn empty_file(directory: &Path, name: &str) -> Result<std::path::PathBuf> {
         let path = directory.join(name);
@@ -345,13 +359,13 @@ mod tests {
     }
 
     fn agent_layer() -> Result<(Vec<u8>, cakwe_store::Digest)> {
-        let (digest, bytes) = crate::oci::file_layer("/.cakwe/agent", 0o755, b"test agent")?;
+        let (digest, bytes) = crate::disk::oci::file_layer("/.cakwe/agent", 0o755, b"test agent")?;
         Ok((bytes, digest))
     }
 
     fn tar_entries(qcow2: &Path, directory: &Path) -> Result<Vec<String>> {
         let tar_path = directory.join("upper.tar");
-        crate::export::write_tar(qcow2, &tar_path, &crate::Progress::noop())?;
+        crate::disk::export::write_tar(qcow2, &tar_path, &crate::Progress::noop())?;
         let file = std::fs::File::open(&tar_path)?;
         let mut archive = tar::Archive::new(file);
         let mut names = Vec::new();
@@ -377,7 +391,7 @@ mod tests {
         );
         assert_eq!(upper.path(), path.as_path());
         assert_eq!(upper.size(), GROUP_ALIGN);
-        assert_eq!(crate::qcow2_size(&path)?, GROUP_ALIGN);
+        assert_eq!(crate::disk::qcow2_size(&path)?, GROUP_ALIGN);
         upper.remove()?;
         assert!(!path.exists(), "the remove call must delete the file");
         Ok(())
@@ -554,13 +568,13 @@ mod tests {
 #[cfg(test)]
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
-    // documented exception in the crate docs in lib.rs.
+    // documented exception in the module docs in mod.rs.
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use super::RootError;
-    use crate::ext4::Ext4Error;
-    use crate::oci::OciError;
+    use crate::disk::ext4::Ext4Error;
+    use crate::disk::oci::OciError;
 
     #[test]
     fn codes_are_unique() {

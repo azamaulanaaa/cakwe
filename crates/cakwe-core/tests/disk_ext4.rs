@@ -3,7 +3,7 @@
 use std::io::Cursor;
 
 use anyhow::Result;
-use cakwe_disk::{Ext4Disk, GROUP_ALIGN, MIN_IMAGE_SIZE, OciError, file_layer};
+use cakwe_core::{Ext4Disk, GROUP_ALIGN, MIN_IMAGE_SIZE, OciError, file_layer};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use tar::{Builder as TarBuilder, EntryType, Header};

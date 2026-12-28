@@ -10,8 +10,7 @@ use std::fs::File;
 use std::io::Read;
 
 use anyhow::Result;
-use cakwe_core::{ImageBuilder, Store};
-use cakwe_disk::DiskBuilder;
+use cakwe_core::{DiskBuilder, ImageBuilder, Store};
 use object_store::memory::InMemory;
 
 /// Check that the file starts with a qcow2 header.

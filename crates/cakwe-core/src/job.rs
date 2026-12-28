@@ -841,7 +841,7 @@ mod tests {
     fn job_mounts_a_volume_for_every_step() -> crate::error::Result<()> {
         let name: VolumeName = "job-cache".parse()?;
         let mut sized = VolumeMount::new(name.clone(), "/sized");
-        sized = sized.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
+        sized = sized.size(2 * crate::disk::MIN_IMAGE_SIZE);
         let mut job = Job::new("alpine:3.20");
         job = job.volume(VolumeMount::new(name.clone(), "/cache"));
         job = job.volume(sized);
@@ -850,7 +850,7 @@ mod tests {
         assert_eq!(job.volumes[0].volume, name);
         assert_eq!(job.volumes[0].path, "/cache");
         assert_eq!(job.volumes[0].size, None);
-        assert_eq!(job.volumes[1].size, Some(2 * cakwe_disk::MIN_IMAGE_SIZE));
+        assert_eq!(job.volumes[1].size, Some(2 * crate::disk::MIN_IMAGE_SIZE));
         Ok(())
     }
 

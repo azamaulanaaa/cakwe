@@ -28,7 +28,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cakwe_disk::DiskCache;
+use crate::disk::DiskCache;
 use cakwe_progress::Progress;
 use cakwe_store::Store;
 use cakwe_vm::DiskAttachment;
@@ -357,7 +357,7 @@ pub(crate) async fn ensure_local_copy(
     let marker = marker_path(stable);
     let mut cause: Option<String> = None;
     if stable.is_file() {
-        match cakwe_disk::check_volume_image(stable) {
+        match crate::disk::check_volume_image(stable) {
             Ok(size) => return Ok((size, false)),
             Err(error) => {
                 tracing::warn!(volume = %name, path = %stable.display(), error = %error, "the local volume copy is corrupt");
@@ -386,7 +386,7 @@ pub(crate) async fn ensure_local_copy(
     }
 
     match cache.materialize(stable).await {
-        Ok(disk) => match cakwe_disk::check_volume_image(stable) {
+        Ok(disk) => match crate::disk::check_volume_image(stable) {
             Ok(_) => {
                 remove_if_exists(&marker)?;
                 Ok((disk.size(), true))
@@ -399,7 +399,7 @@ pub(crate) async fn ensure_local_copy(
         Err(error) => {
             let corrupt_load = matches!(
                 &error,
-                cakwe_disk::DiskError::Io(source)
+                crate::disk::DiskError::Io(source)
                     if matches!(
                         source.kind(),
                         std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use cakwe_disk::{DiskCache, DiskError};
+use crate::disk::{DiskCache, DiskError};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 

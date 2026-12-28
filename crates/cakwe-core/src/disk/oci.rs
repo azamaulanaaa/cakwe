@@ -15,9 +15,9 @@ use sha2::Digest as _;
 use tar::Archive;
 use tokio::task::JoinSet;
 
-use crate::ext4::Ext4Disk;
-use crate::size::{BLOCK_SIZE, file_footprint, plan_size};
-use crate::tar::decompressed;
+use crate::disk::ext4::Ext4Disk;
+use crate::disk::size::{BLOCK_SIZE, file_footprint, plan_size};
+use crate::disk::tar::decompressed;
 
 /// A result with [`OciError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, OciError>;
@@ -76,11 +76,11 @@ impl OciError {
     }
 }
 
-impl From<crate::tar::DecompressError> for OciError {
-    fn from(error: crate::tar::DecompressError) -> Self {
+impl From<crate::disk::tar::DecompressError> for OciError {
+    fn from(error: crate::disk::tar::DecompressError) -> Self {
         match error {
-            crate::tar::DecompressError::Io(error) => Self::Io(error),
-            crate::tar::DecompressError::Zstd(error) => Self::Zstd(error),
+            crate::disk::tar::DecompressError::Io(error) => Self::Io(error),
+            crate::disk::tar::DecompressError::Zstd(error) => Self::Zstd(error),
         }
     }
 }
@@ -91,10 +91,9 @@ impl From<crate::tar::DecompressError> for OciError {
 /// [`prepare`](Self::prepare) materializes the layers and measures them.
 ///
 /// ```no_run
-/// use cakwe_disk::{Ext4Disk, OciLayers};
-/// use cakwe_store::{Digest, Store};
+/// use cakwe_core::{Digest, Ext4Disk, OciLayers, Store};
 ///
-/// # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_disk::DiskError> {
+/// # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_core::DiskError> {
 /// let mut layers = OciLayers::new(store);
 /// layers = layers.stored_layer(digest);
 /// let prepared = layers.prepare().await?;
@@ -176,7 +175,7 @@ impl PreparedLayers {
     /// Returns [`crate::Ext4Error::Io`] when a layer file cannot be opened or read.
     /// Returns [`crate::Ext4Error::Format`] when the formatter rejects a layer.
     /// Returns [`crate::Ext4Error::Zstd`] when a zstd layer is not valid.
-    pub fn inject(&self, disk: &mut Ext4Disk) -> crate::ext4::Result<()> {
+    pub fn inject(&self, disk: &mut Ext4Disk) -> crate::disk::ext4::Result<()> {
         let total = self.files.len();
         for (index, (path, digest)) in self.files.iter().zip(&self.digests).enumerate() {
             let digest_text = digest.to_string();
@@ -1954,7 +1953,7 @@ mod tests {
 #[cfg(test)]
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
-    // documented exception in the crate docs in lib.rs.
+    // documented exception in the module docs in mod.rs.
     use std::collections::BTreeSet;
 
     use cakwe_store::Digest;

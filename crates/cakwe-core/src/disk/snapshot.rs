@@ -52,9 +52,9 @@ use std::path::{Path, PathBuf};
 use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use tar::{Builder, EntryType, Header};
 
-use crate::ext4::{Ext4Disk, Ext4Error};
-use crate::oci::{TarMeasure, measure_and_digest_file};
-use crate::size::{GROUP_ALIGN, plan_size};
+use crate::disk::ext4::{Ext4Disk, Ext4Error};
+use crate::disk::oci::{TarMeasure, measure_and_digest_file};
+use crate::disk::size::{GROUP_ALIGN, plan_size};
 
 /// A result with [`SnapshotError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, SnapshotError>;
@@ -87,11 +87,11 @@ pub enum SnapshotError {
 
     /// The ext4 stage returned an error.
     #[error(transparent)]
-    Ext4(#[from] crate::ext4::Ext4Error),
+    Ext4(#[from] crate::disk::ext4::Ext4Error),
 
     /// The OCI layer stage returned an error.
     #[error(transparent)]
-    Oci(#[from] crate::oci::OciError),
+    Oci(#[from] crate::disk::oci::OciError),
 
     /// A digest operation returned an error.
     #[error("the object store returned an error: {0}")]
@@ -147,10 +147,10 @@ impl SnapshotError {
     }
 }
 
-impl From<crate::qcow2::Qcow2Error> for SnapshotError {
-    fn from(error: crate::qcow2::Qcow2Error) -> Self {
+impl From<crate::disk::qcow2::Qcow2Error> for SnapshotError {
+    fn from(error: crate::disk::qcow2::Qcow2Error) -> Self {
         match error {
-            crate::qcow2::Qcow2Error::Io(io) => Self::Io(io),
+            crate::disk::qcow2::Qcow2Error::Io(io) => Self::Io(io),
         }
     }
 }
@@ -319,11 +319,11 @@ pub fn build_snapshot_qcow2(
     seed.push(0);
     seed.extend_from_slice(qcow_path.to_string_lossy().as_bytes());
 
-    let directory =
-        tempfile::tempdir_in(crate::builder::parent_or_current(qcow_path)).map_err(|error| {
-            match crate::builder::write_error(
+    let directory = tempfile::tempdir_in(crate::disk::builder::parent_or_current(qcow_path))
+        .map_err(|error| {
+            match crate::disk::builder::write_error(
                 error,
-                crate::builder::parent_or_current(qcow_path),
+                crate::disk::builder::parent_or_current(qcow_path),
                 "creating the raw snapshot tempdir",
             ) {
                 crate::DiskError::OutOfSpace {
@@ -348,9 +348,9 @@ pub fn build_snapshot_qcow2(
         .finish()
         .map_err(|error| snapshot_overflow(error, &measured, guest_path, &raw))?;
 
-    let converted = crate::qcow2::convert_with_progress(image.path(), qcow_path, progress)
+    let converted = crate::disk::qcow2::convert_with_progress(image.path(), qcow_path, progress)
         .map_err(|error| match error {
-            crate::qcow2::Qcow2Error::Io(source)
+            crate::disk::qcow2::Qcow2Error::Io(source)
                 if source.kind() == std::io::ErrorKind::StorageFull =>
             {
                 SnapshotError::OutOfSpace {
@@ -913,7 +913,7 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
 /// Return a permissive mode on a host without Unix permission bits.
 #[cfg(not(unix))]
 fn mode_of(_metadata: &std::fs::Metadata) -> u32 {
-    crate::ext4::DEFAULT_FILE_MODE
+    crate::disk::ext4::DEFAULT_FILE_MODE
 }
 
 /// Return the modification time in seconds since the Unix epoch.
@@ -944,8 +944,8 @@ mod tests {
         plan_snapshot_size, snapshot_overflow, spool_dir, spool_dir_with_progress,
     };
     use super::{Result, SnapshotError};
-    use crate::export::export_to_dir;
-    use crate::oci::TarMeasure;
+    use crate::disk::export::export_to_dir;
+    use crate::disk::oci::TarMeasure;
     use cakwe_progress::{Progress, ProgressEvent};
 
     /// Create one source directory with the given relative files.
@@ -1637,7 +1637,7 @@ mod tests {
                 "the size has 1 GiB beyond the measured {measured}: {size}"
             );
             assert_eq!(
-                size % crate::size::GROUP_ALIGN,
+                size % crate::disk::size::GROUP_ALIGN,
                 0,
                 "the size is a multiple of one block group: {size}"
             );
@@ -1655,7 +1655,7 @@ mod tests {
 
         let size = plan_snapshot_size(&measure);
 
-        let groups = size / crate::size::GROUP_ALIGN;
+        let groups = size / crate::disk::size::GROUP_ALIGN;
         let inodes = groups * u64::from(cakwe_ext4::INODES_PER_GROUP);
         assert!(
             inodes >= measure.files + measure.directories,
@@ -1663,7 +1663,7 @@ mod tests {
         );
         assert_eq!(
             size,
-            9 * crate::size::GROUP_ALIGN,
+            9 * crate::disk::size::GROUP_ALIGN,
             "70013 inodes need nine groups of 8192 inodes"
         );
     }
@@ -1681,7 +1681,7 @@ mod tests {
 
         assert_eq!(
             size,
-            10 * crate::size::GROUP_ALIGN,
+            10 * crate::disk::size::GROUP_ALIGN,
             "73718 files plus 11 reserved inodes need ten groups"
         );
     }
@@ -1696,7 +1696,7 @@ mod tests {
         };
 
         let mapped = snapshot_overflow(
-            crate::ext4::Ext4Error::Format(cakwe_ext4::WriteError::OutOfInodes),
+            crate::disk::ext4::Ext4Error::Format(cakwe_ext4::WriteError::OutOfInodes),
             &measure,
             "/data",
             Path::new("/session/snapshot.qcow2"),
@@ -1720,9 +1720,9 @@ mod tests {
         );
 
         let host_full = snapshot_overflow(
-            crate::ext4::Ext4Error::Storage(cakwe_ext4::StorageError::Io(std::io::Error::from(
-                std::io::ErrorKind::StorageFull,
-            ))),
+            crate::disk::ext4::Ext4Error::Storage(cakwe_ext4::StorageError::Io(
+                std::io::Error::from(std::io::ErrorKind::StorageFull),
+            )),
             &measure,
             "/data",
             Path::new("/session/snapshot.ext4"),
@@ -1734,7 +1734,7 @@ mod tests {
         );
 
         let direct_full = snapshot_overflow(
-            crate::ext4::Ext4Error::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            crate::disk::ext4::Ext4Error::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
             &measure,
             "/data",
             Path::new("/session/snapshot.ext4"),
@@ -1742,7 +1742,7 @@ mod tests {
         assert_eq!(direct_full.code(), "disk.out_of_space");
 
         let writer_full = snapshot_overflow(
-            crate::ext4::Ext4Error::Format(cakwe_ext4::WriteError::Storage(
+            crate::disk::ext4::Ext4Error::Format(cakwe_ext4::WriteError::Storage(
                 cakwe_ext4::StorageError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
             )),
             &measure,
@@ -1821,10 +1821,10 @@ mod tests {
         );
         assert_eq!(
             size,
-            9 * crate::size::GROUP_ALIGN,
+            9 * crate::disk::size::GROUP_ALIGN,
             "a small snapshot keeps the legacy planned size"
         );
-        assert_eq!(crate::qcow2::size(&qcow2)?, size);
+        assert_eq!(crate::disk::qcow2::size(&qcow2)?, size);
 
         let extracted = out.path().join("extracted");
         export_to_dir(&qcow2, &extracted, &Progress::noop())?;
@@ -1858,7 +1858,7 @@ mod tests {
         let size = build_snapshot_qcow2(&tar_path, &qcow2, "/data", &Progress::noop())?;
 
         assert!(
-            size >= 10 * crate::size::GROUP_ALIGN,
+            size >= 10 * crate::disk::size::GROUP_ALIGN,
             "the size holds one inode per file: {size}"
         );
         let extracted = out.path().join("extracted");
@@ -1921,7 +1921,7 @@ mod tests {
 #[cfg(test)]
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
-    // documented exception in the crate docs in lib.rs.
+    // documented exception in the module docs in mod.rs.
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -1936,10 +1936,10 @@ mod error_tests {
             SnapshotError::SnapshotSpecialFile(PathBuf::from("pipe")),
             SnapshotError::InvalidPath(PathBuf::from("path")),
             SnapshotError::Io(std::io::Error::other("test failure")),
-            SnapshotError::Ext4(crate::ext4::Ext4Error::SymlinkWithoutTarget(
+            SnapshotError::Ext4(crate::disk::ext4::Ext4Error::SymlinkWithoutTarget(
                 "link".to_owned(),
             )),
-            SnapshotError::Oci(crate::oci::OciError::EmptyLayer),
+            SnapshotError::Oci(crate::disk::oci::OciError::EmptyLayer),
             SnapshotError::Digest(digest),
             SnapshotError::SnapshotTooLarge {
                 guest_path: "/data".to_owned(),

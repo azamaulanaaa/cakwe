@@ -14,16 +14,16 @@ pub(crate) enum Error {
     Config(#[from] crate::config::Error),
     /// The disk stage returned an error.
     #[error(transparent)]
-    Disk(#[from] cakwe_disk::DiskError),
+    Disk(#[from] cakwe_core::DiskError),
     /// The format stage returned an error.
     #[error(transparent)]
     Format(#[from] crate::config::FormatError),
     /// The disk export returned an error.
     #[error(transparent)]
-    Export(#[from] cakwe_disk::ExportError),
+    Export(#[from] cakwe_core::ExportError),
     /// The snapshot spool returned an error.
     #[error(transparent)]
-    Snapshot(#[from] cakwe_disk::SnapshotError),
+    Snapshot(#[from] cakwe_core::SnapshotError),
     /// The job orchestration returned an error.
     #[error(transparent)]
     Core(#[from] cakwe_core::Error),
@@ -274,7 +274,7 @@ mod tests {
         vec![
             Error::Io(std::io::Error::other("test failure")),
             Error::Config(crate::config::ConfigError::InvalidSize("large".to_owned()).into()),
-            Error::Disk(cakwe_disk::DiskError::Io(std::io::Error::other(
+            Error::Disk(cakwe_core::DiskError::Io(std::io::Error::other(
                 "test failure",
             ))),
             Error::Format(crate::config::FormatError::InvalidPrintWidth(0)),
@@ -284,10 +284,10 @@ mod tests {
                 expected: "0".repeat(64),
                 actual: "1".repeat(64),
             }),
-            Error::Snapshot(cakwe_disk::SnapshotError::InvalidSnapshotDir(
+            Error::Snapshot(cakwe_core::SnapshotError::InvalidSnapshotDir(
                 std::path::PathBuf::from("missing"),
             )),
-            Error::Export(cakwe_disk::ExportError::InvalidExportEntry(
+            Error::Export(cakwe_core::ExportError::InvalidExportEntry(
                 "../evil".to_owned(),
             )),
             Error::MissingImage,

@@ -1855,7 +1855,7 @@ fn request(command: &Command) -> ExecRequest {
 
 #[cfg(test)]
 mod tests {
-    use cakwe_disk::DiskCache;
+    use crate::disk::DiskCache;
     use cakwe_progress::Progress;
     use cakwe_store::Store;
     use object_store::memory::InMemory;
@@ -1883,7 +1883,7 @@ mod tests {
         let name: VolumeName = "link-sync".parse()?;
         let request = volume::VolumeRequest {
             name: name.clone(),
-            size: Some(cakwe_disk::MIN_IMAGE_SIZE),
+            size: Some(crate::disk::MIN_IMAGE_SIZE),
         };
         let attached = volume::attach(
             &store,
@@ -1974,8 +1974,8 @@ mod tests {
             .materialize(&restored)
             .await?;
         assert_eq!(
-            cakwe_disk::check_volume_image(&restored)?,
-            cakwe_disk::MIN_IMAGE_SIZE,
+            crate::disk::check_volume_image(&restored)?,
+            crate::disk::MIN_IMAGE_SIZE,
             "the stored volume must keep its virtual size"
         );
         Ok(())

@@ -499,7 +499,7 @@ fn resolve_snapshot_path(dir: &Path, base: &Path) -> Result<PathBuf> {
 /// the spool `path`. Each other failure keeps the io error.
 fn spool_write_error(source: std::io::Error, path: &Path) -> Error {
     if source.kind() == std::io::ErrorKind::StorageFull {
-        Error::Snapshot(cakwe_disk::SnapshotError::OutOfSpace {
+        Error::Snapshot(cakwe_core::SnapshotError::OutOfSpace {
             path: path.to_path_buf(),
             operation: "writing the snapshot spool file",
             source,
@@ -540,9 +540,9 @@ fn spool_snapshots(
             Some(spool) => spool.clone(),
             None => {
                 let spool = spools.path().join(format!("snapshot-{}.tar", by_dir.len()));
-                cakwe_disk::spool_dir_with_progress(&dir, &spool, &path, progress).map_err(
+                cakwe_core::spool_dir_with_progress(&dir, &spool, &path, progress).map_err(
                     |error| match error {
-                        cakwe_disk::SnapshotError::Io(source)
+                        cakwe_core::SnapshotError::Io(source)
                             if source.kind() == std::io::ErrorKind::StorageFull =>
                         {
                             spool_write_error(source, &spool)

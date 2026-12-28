@@ -169,9 +169,9 @@
 //!
 //! * [`Job`], [`Step`], [`StepResult`], and [`Outcome`] are plain owned data:
 //!   no borrows, callbacks, or handles. They are the types a protocol would
-//!   carry. The job module has no dependency on the image, disk, or VM
-//!   crates, so it can move to a shared protocol crate and be re-exported from
-//!   here without changing a caller's path.
+//!   carry. The job module has no dependency on the image or disk modules,
+//!   or on the VM crate, so it can move to a shared protocol crate and be
+//!   re-exported from here without changing a caller's path.
 //! * [`Cakwe`] is the server side. It owns the store, the cache, and the VM.
 //!   A remote client would send a [`Job`] to a server that holds the
 //!   [`Cakwe`]; it would not construct one.
@@ -215,6 +215,7 @@
 
 mod admission;
 mod cache_temp;
+mod disk;
 mod disk_space;
 mod error;
 mod host;
@@ -229,16 +230,20 @@ pub use cache_temp::{
     CACHE_TEMP_EXPORT_PREFIX, CACHE_TEMP_PREFIXES, CACHE_TEMP_SESSION_PREFIX,
     CACHE_TEMP_SNAPSHOT_PREFIX, CACHE_TEMP_VOLUME_PREFIX, is_cache_temp_name,
 };
-pub use cakwe_disk::{
-    DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE, SizeError, SnapshotError, spool_dir,
-    spool_dir_with_progress,
-};
 pub use cakwe_platform::{
     Architecture, Binfmt, Error as WorkloadError, Execution, Os, Platform, PlatformError,
 };
 pub use cakwe_progress::{Progress, ProgressEvent, ProgressSink};
 pub use cakwe_store::{Digest, DigestError, Reader, Store, StoreError, Writer};
 pub use cakwe_vm::{VmError, VmState, WorkerError, is_worker, worker_main};
+pub use disk::cakwe_ext4;
+pub use disk::{
+    CachedDisk, DiskBuilder, DiskCache, DiskError, ExportError, Exported, Ext4Disk, Ext4Error,
+    Ext4Image, GROUP_ALIGN, JobDisk, LayerPlan, MIN_IMAGE_SIZE, OciError, OciLayers,
+    PLAN_SLACK_MIN, PreparedLayers, Qcow2Error, QcowImage, RootError, SizeError, SnapshotError,
+    StoredDisk, convert, create_job, extract_tar_to_dir, file_layer, plan_size, qcow2_size,
+    spool_dir, spool_dir_with_progress,
+};
 pub use disk_space::available_space;
 pub use error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 pub use host::HostInfo;

@@ -7,7 +7,7 @@
 //! - a vsock control socket starts processes inside the guest
 //!
 //! The caller supplies the qcow2 path. Building the base disk and the job
-//! overlay is [`cakwe_disk`](https://docs.rs/cakwe-disk)'s job.
+//! overlay is [`cakwe-core`](https://docs.rs/cakwe-core)'s job.
 //!
 //! # Example
 //!

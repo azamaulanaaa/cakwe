@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use zstd::stream::read::Decoder as ZstdDecoder;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
-use crate::builder::{DiskError, Result};
-use crate::qcow2::QcowImage;
+use crate::disk::builder::{DiskError, Result};
+use crate::disk::qcow2::QcowImage;
 
 /// A qcow2 disk artifact that is in the object store.
 ///
@@ -430,7 +430,7 @@ pub(crate) fn decompress(source: &Path, target: &Path) -> Result<u64> {
 /// Decode `decoder` into a temporary file and rename it to `target`.
 #[cfg(test)]
 fn decode_archive(mut decoder: impl Read, target: &Path) -> Result<u64> {
-    let parent = crate::builder::parent_or_current(target);
+    let parent = crate::disk::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
         .prefix(".cakwe-decompress-")
         .tempfile_in(parent)?;
@@ -738,7 +738,7 @@ fn decode_channel_to_file(mut source: ChannelRead, mut output: File) -> Result<u
 
 /// Create a decode temporary file next to `target`.
 fn decode_temp(target: &Path) -> Result<(tempfile::NamedTempFile, File)> {
-    let parent = crate::builder::parent_or_current(target);
+    let parent = crate::disk::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
         .prefix(".cakwe-decompress-")
         .tempfile_in(parent)?;

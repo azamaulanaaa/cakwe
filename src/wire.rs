@@ -1113,10 +1113,10 @@ mod tests {
         let volume: VolumeName = "cargo:test".parse()?;
         let spool = std::path::PathBuf::from("/tmp/snapshot-0.tar");
         let mut sized = VolumeMount::new(volume.clone(), "/job-cache");
-        sized = sized.size(cakwe_disk::MIN_IMAGE_SIZE);
+        sized = sized.size(cakwe_core::MIN_IMAGE_SIZE);
         sized = sized.overlay(true);
         let mut inner = VolumeMount::new(volume, "/cache");
-        inner = inner.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
+        inner = inner.size(2 * cakwe_core::MIN_IMAGE_SIZE);
         inner = inner.fresh(true);
         let mut step = Step::sh("cargo test");
         step = step.env("RUSTFLAGS", "-D warnings");
@@ -1163,7 +1163,7 @@ mod tests {
         assert_eq!(back.snapshots[1].path, "/input");
         assert_eq!(back.volumes.len(), 1);
         assert_eq!(back.volumes[0].path, "/job-cache");
-        assert_eq!(back.volumes[0].size, Some(cakwe_disk::MIN_IMAGE_SIZE));
+        assert_eq!(back.volumes[0].size, Some(cakwe_core::MIN_IMAGE_SIZE));
         assert!(!back.volumes[0].fresh, "the job volume keeps its contents");
         assert!(
             back.volumes[0].overlay,
@@ -1184,7 +1184,7 @@ mod tests {
         assert_eq!(step.timeout, Some(std::time::Duration::from_secs(300)));
         assert_eq!(step.volumes.len(), 1);
         assert_eq!(step.volumes[0].volume.as_str(), "cargo:test");
-        assert_eq!(step.volumes[0].size, Some(2 * cakwe_disk::MIN_IMAGE_SIZE));
+        assert_eq!(step.volumes[0].size, Some(2 * cakwe_core::MIN_IMAGE_SIZE));
         assert!(step.volumes[0].fresh, "the step volume wipes at mount");
         assert!(
             !step.volumes[0].overlay,

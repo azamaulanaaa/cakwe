@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
-use cakwe_disk::{LayerFile, file_layer, files_layer};
+use crate::disk::{LayerFile, file_layer, files_layer};
 use cakwe_store::Digest;
 
 use super::emulator::Emulator;

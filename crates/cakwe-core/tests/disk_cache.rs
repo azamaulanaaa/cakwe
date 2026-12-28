@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use cakwe_disk::{DiskCache, DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE};
+use cakwe_core::{DiskCache, DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE};
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::Store;
 use flate2::Compression;
@@ -424,7 +424,7 @@ async fn save_compacts_freed_clusters_and_round_trips() -> Result<()> {
     );
     assert_qcow2(&source)?;
     assert_eq!(
-        cakwe_disk::qcow2_size(&source)?,
+        cakwe_core::qcow2_size(&source)?,
         MIN_IMAGE_SIZE,
         "the local compacted image must keep the virtual disk size"
     );

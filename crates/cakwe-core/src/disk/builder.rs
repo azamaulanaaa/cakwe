@@ -6,17 +6,17 @@ use std::path::{Path, PathBuf};
 use cakwe_progress::Progress;
 use cakwe_store::{Digest, Store};
 
-use crate::ext4::Ext4Disk;
-use crate::oci::OciLayers;
-use crate::qcow2::{Qcow2Error, QcowImage, convert_with_progress};
-use crate::store::StoredDisk;
+use crate::disk::ext4::Ext4Disk;
+use crate::disk::oci::OciLayers;
+use crate::disk::qcow2::{Qcow2Error, QcowImage, convert_with_progress};
+use crate::disk::store::StoredDisk;
 
-use crate::export::ExportError;
-use crate::ext4::Ext4Error;
-use crate::oci::OciError;
-use crate::root::RootError;
-use crate::size::SizeError;
-use crate::snapshot::SnapshotError;
+use crate::disk::export::ExportError;
+use crate::disk::ext4::Ext4Error;
+use crate::disk::oci::OciError;
+use crate::disk::root::RootError;
+use crate::disk::size::SizeError;
+use crate::disk::snapshot::SnapshotError;
 
 /// A result with [`DiskError`] as the error type.
 pub type Result<T> = std::result::Result<T, DiskError>;
@@ -185,11 +185,10 @@ enum PendingLayer {
 /// ```no_run
 /// use std::io::Cursor;
 ///
-/// use cakwe_disk::DiskBuilder;
-/// use cakwe_store::{Digest, Store};
+/// use cakwe_core::{Digest, DiskBuilder, Store};
 ///
 /// # async fn example(store: Store, bytes: Vec<u8>, digest: Digest)
-/// # -> Result<(), cakwe_disk::DiskError> {
+/// # -> Result<(), cakwe_core::DiskError> {
 /// let mut builder = DiskBuilder::new();
 /// builder = builder.layer(Cursor::new(bytes), digest);
 /// let disk = builder.build(store).await?;
@@ -402,19 +401,19 @@ const _: () = {
 #[cfg(test)]
 mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
-    // documented exception in the crate docs in lib.rs.
+    // documented exception in the module docs in mod.rs.
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use cakwe_store::Digest;
 
     use super::DiskError;
-    use crate::export::ExportError;
-    use crate::ext4::Ext4Error;
-    use crate::oci::OciError;
-    use crate::root::RootError;
-    use crate::size::SizeError;
-    use crate::snapshot::SnapshotError;
+    use crate::disk::export::ExportError;
+    use crate::disk::ext4::Ext4Error;
+    use crate::disk::oci::OciError;
+    use crate::disk::root::RootError;
+    use crate::disk::size::SizeError;
+    use crate::disk::snapshot::SnapshotError;
 
     fn all_errors() -> std::result::Result<Vec<DiskError>, Box<dyn std::error::Error>> {
         let store = Digest::parse("bad")
@@ -507,7 +506,7 @@ mod error_tests {
 
         use super::DiskBuilder;
 
-        let planned = crate::plan_size(0);
+        let planned = crate::disk::size::plan_size(0);
         let store = cakwe_store::Store::new(InMemory::new());
         let builder = DiskBuilder::new().size(1).size(planned);
         let disk = builder.build(store).await?;
@@ -554,7 +553,7 @@ mod error_tests {
 
         use super::DiskBuilder;
 
-        let planned = crate::plan_size(0);
+        let planned = crate::disk::size::plan_size(0);
         let store = cakwe_store::Store::new(InMemory::new());
         let disk = DiskBuilder::new().build(store).await?;
         assert_eq!(disk.size(), planned);
@@ -567,7 +566,7 @@ mod error_tests {
 
         use super::DiskBuilder;
 
-        let planned = crate::plan_size(0);
+        let planned = crate::disk::size::plan_size(0);
         let minimum = planned + crate::GROUP_ALIGN;
         let store = cakwe_store::Store::new(InMemory::new());
         let builder = DiskBuilder::new().min_size(planned).min_size(minimum);

@@ -805,7 +805,7 @@ async fn volume(client: &mut Client, command: &VolumeCommand, _cli: &Cli) -> Res
                         let tar_path = temporary.path().to_path_buf();
                         let extracted = (|| -> Result<_> {
                             let file = std::fs::File::open(&tar_path)?;
-                            Ok(cakwe_disk::extract_tar_to_dir(file, dir)?)
+                            Ok(cakwe_core::extract_tar_to_dir(file, dir)?)
                         })();
                         // Clear active bars before the result line or the error line.
                         logging::emit_progress_finish(None);

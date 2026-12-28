@@ -36,6 +36,7 @@ fn dependency_names_resolve_at_the_crate_root() {
     let _: Option<Reader> = None;
     let _: Option<Writer> = None;
     let _: Option<DiskError> = None;
+    let _: Option<cakwe_core::cakwe_ext4::FileStorage> = None;
     let _: Option<ImageError> = None;
     let _: Option<StoreError> = None;
     let _: Option<VmError> = None;

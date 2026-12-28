@@ -305,7 +305,7 @@ pub fn convert_with_progress(
 
     let mut source_file = OpenOptions::new().read(true).open(source)?;
 
-    let parent = crate::builder::parent_or_current(target);
+    let parent = crate::disk::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
         .prefix(".cakwe-convert-")
         .suffix(".qcow2")
@@ -844,7 +844,7 @@ fn compact_open_source(
     cancelled: Option<&AtomicBool>,
     reporter: &mut CompactProgress<'_>,
 ) -> std::result::Result<CompactOutcome, CompactError> {
-    let parent = crate::builder::parent_or_current(target);
+    let parent = crate::disk::builder::parent_or_current(target);
     let temporary = tempfile::Builder::new()
         .prefix(".cakwe-compact-")
         .suffix(".qcow2")
@@ -1111,7 +1111,7 @@ mod compact_tests {
         compact_with_cancel, convert, convert_to_raw_with_progress, convert_with_progress,
         is_standalone_header,
     };
-    use crate::size::MIN_IMAGE_SIZE;
+    use crate::disk::size::MIN_IMAGE_SIZE;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -2183,8 +2183,8 @@ mod check_tests {
     use std::path::Path;
 
     use super::{check_volume_image, convert};
-    use crate::ext4::Ext4Disk;
-    use crate::size::MIN_IMAGE_SIZE;
+    use crate::disk::ext4::Ext4Disk;
+    use crate::disk::size::MIN_IMAGE_SIZE;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

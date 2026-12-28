@@ -20,7 +20,7 @@
 //! reports volume compact events during eligible compaction before it reports
 //! volume save events for zstd. A skipped or unsupported preflight reports no
 //! compact events. A compaction that stops early reports compact finished
-//! with `completed` equal to `false`. The wrapper in [`crate::cache`] adds the
+//! with `completed` equal to `false`. The wrapper in [`crate::disk::cache`] adds the
 //! creation path.
 
 use std::io::{self, Write};
@@ -35,9 +35,9 @@ use cakwe_store::{Digest, Store, StoreError, StreamOperation};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::mpsc;
 
-use crate::builder::{DiskError, Result, parent_or_current, write_error};
-use crate::qcow2;
-use crate::store::compress_into;
+use crate::disk::builder::{DiskError, Result, parent_or_current, write_error};
+use crate::disk::qcow2;
+use crate::disk::store::compress_into;
 
 /// The compressed chunk size for streaming uploads, in bytes.
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
@@ -263,7 +263,7 @@ impl NamedArchive {
             return Ok(None);
         }
 
-        match crate::store::stream_decode_named(&self.store, &self.key, path).await {
+        match crate::disk::store::stream_decode_named(&self.store, &self.key, path).await {
             Ok(Some(_)) => Ok(Some(qcow2::size(path)?)),
             Ok(None) => Ok(None),
             Err(DiskError::Io(source)) => Err(write_error(
@@ -628,7 +628,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::{check_cancelled, remove_compacted_image, replace_working_image};
-    use crate::builder::{DiskError, Result};
+    use crate::disk::builder::{DiskError, Result};
 
     #[test]
     fn pre_replacement_cancel_check_reports_cancelled() -> Result<()> {

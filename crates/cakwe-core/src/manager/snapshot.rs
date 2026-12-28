@@ -75,7 +75,7 @@ pub(crate) async fn attach(
         first_index,
         progress,
         |spool, target, guest_path, build_progress| {
-            cakwe_disk::build_snapshot_qcow2(spool, target, guest_path, build_progress)
+            crate::disk::build_snapshot_qcow2(spool, target, guest_path, build_progress)
                 .map(|_| ())
                 .map_err(Error::from)
         },
@@ -561,10 +561,10 @@ mod tests {
         assert_eq!(attached.len(), 1);
         assert_eq!(attached[0].id, "vdb");
         assert!(attached[0].path.is_file(), "the slot disk exists");
-        assert!(cakwe_disk::qcow2_size(&attached[0].path)? > 0);
+        assert!(crate::disk::qcow2_size(&attached[0].path)? > 0);
 
         let extracted = directory.path().join("extracted");
-        cakwe_disk::export_to_dir(&attached[0].path, &extracted, &Progress::noop())?;
+        crate::disk::export_to_dir(&attached[0].path, &extracted, &Progress::noop())?;
         assert_eq!(
             std::fs::read_to_string(extracted.join("hello.txt"))?,
             "hello\n"
@@ -597,7 +597,7 @@ mod tests {
         .enumerate()
         {
             let extracted = directory.path().join(format!("extracted-{index}"));
-            cakwe_disk::export_to_dir(&snapshot.path, &extracted, &Progress::noop())?;
+            crate::disk::export_to_dir(&snapshot.path, &extracted, &Progress::noop())?;
             assert_eq!(
                 std::fs::read_to_string(extracted.join(name))?,
                 content,

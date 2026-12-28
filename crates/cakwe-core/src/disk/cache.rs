@@ -13,11 +13,11 @@ use std::sync::atomic::AtomicBool;
 use cakwe_progress::Progress;
 use cakwe_store::{Digest, Store};
 
-use crate::builder::Result;
-use crate::ext4::Ext4Disk;
-use crate::named::NamedArchive;
-use crate::qcow2::convert_with_progress;
-use crate::size::MIN_IMAGE_SIZE;
+use crate::disk::builder::Result;
+use crate::disk::ext4::Ext4Disk;
+use crate::disk::named::NamedArchive;
+use crate::disk::qcow2::convert_with_progress;
+use crate::disk::size::MIN_IMAGE_SIZE;
 
 /// The named-object prefix for cache disks.
 ///
@@ -70,10 +70,9 @@ impl CachedDisk {
 /// ```no_run
 /// use std::path::Path;
 ///
-/// use cakwe_disk::DiskCache;
-/// use cakwe_store::Store;
+/// use cakwe_core::{DiskCache, Store};
 ///
-/// # async fn example(store: Store, path: &Path) -> Result<(), cakwe_disk::DiskError> {
+/// # async fn example(store: Store, path: &Path) -> Result<(), cakwe_core::DiskError> {
 /// let mut cache = DiskCache::new(store, "target:my-project");
 /// cache = cache.size(20 * 1024 * 1024 * 1024);
 ///
@@ -316,7 +315,7 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::DiskCache;
-    use crate::builder::{DiskError, Result};
+    use crate::disk::builder::{DiskError, Result};
 
     #[expect(
         clippy::expect_used,
@@ -411,7 +410,7 @@ mod tests {
         }
         std::fs::write(&raw, &bytes)?;
         let source = directory.path().join("dense.qcow2");
-        crate::qcow2::convert(&raw, &source)?;
+        crate::disk::qcow2::convert(&raw, &source)?;
         let original = std::fs::read(&source)?;
         let expected_digest = Digest::hash_bytes(&original);
 
@@ -484,7 +483,7 @@ mod tests {
         }
         let raw = directory.path().join("volume.ext4");
         std::fs::write(&raw, &bytes)?;
-        crate::qcow2::convert(&raw, &source)?;
+        crate::disk::qcow2::convert(&raw, &source)?;
         let original_bytes = std::fs::read(&source)?;
 
         let cache = DiskCache::new(store.clone(), "fixture");

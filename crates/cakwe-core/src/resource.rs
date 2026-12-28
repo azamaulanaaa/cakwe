@@ -12,9 +12,9 @@ use crate::error::{Error, InputError, Result};
 
 /// The default virtual size of a new volume, in bytes.
 ///
-/// The value is 1 GiB and a multiple of `cakwe_disk::GROUP_ALIGN`.
+/// The value is 1 GiB and a multiple of `cakwe_core::GROUP_ALIGN`.
 /// The CLI and a job use the same value.
-pub const DEFAULT_VOLUME_SIZE: u64 = 8 * cakwe_disk::GROUP_ALIGN;
+pub const DEFAULT_VOLUME_SIZE: u64 = 8 * crate::disk::GROUP_ALIGN;
 
 /// The identity of an image: the hex digest of its manifest.
 ///

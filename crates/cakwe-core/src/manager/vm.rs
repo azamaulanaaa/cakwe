@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use cakwe_disk::RootDisks;
+use crate::disk::RootDisks;
 use cakwe_vm::{Console, ConsoleOutput, Control, DiskAttachment, Vm, VmBuilder};
 
 use crate::error::{Error, HostError};

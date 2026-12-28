@@ -1,6 +1,6 @@
 //! Build a bootable qcow2 rootfs from OCI layer data.
 //!
-//! The crate separates these concerns:
+//! The module separates these concerns:
 //!
 //! - `ext4` writes a raw ext4 image.
 //! - `qcow2` converts the raw image into a standalone qcow2 image.
@@ -11,7 +11,7 @@
 //!   upper disk over read-only lower disks.
 //! - [`DiskBuilder`] composes them and stores the artifact.
 //!
-//! The crate is pure Rust. It does not call `mke2fs`, `qemu-img`, or any other
+//! The module is pure Rust. It does not call `mke2fs`, `qemu-img`, or any other
 //! host tool. The ext4 writer is [`cakwe_ext4::Writer`]. The unpack layer
 //! in `ext4` applies OCI whiteouts. The qcow2 writer is [`imago`], the same library that libkrun uses
 //! to read qcow2.
@@ -30,11 +30,10 @@
 //! ```no_run
 //! use std::io::Cursor;
 //!
-//! use cakwe_disk::DiskBuilder;
-//! use cakwe_store::{Digest, Store};
+//! use cakwe_core::{Digest, DiskBuilder, Store};
 //!
 //! # async fn example(store: Store, bytes: Vec<u8>, digest: Digest)
-//! # -> Result<(), cakwe_disk::DiskError> {
+//! # -> Result<(), cakwe_core::DiskError> {
 //! let mut builder = DiskBuilder::new();
 //! builder = builder.layer(Cursor::new(bytes), digest);
 //! let disk = builder.build(store).await?;
@@ -46,10 +45,9 @@
 //! The stages are also available separately:
 //!
 //! ```no_run
-//! use cakwe_disk::{Ext4Disk, OciLayers};
-//! use cakwe_store::{Digest, Store};
+//! use cakwe_core::{Digest, Ext4Disk, OciLayers, Store};
 //!
-//! # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_disk::DiskError> {
+//! # async fn example(store: Store, digest: Digest) -> Result<(), cakwe_core::DiskError> {
 //! let mut layers = OciLayers::new(store);
 //! layers = layers.stored_layer(digest);
 //! let prepared = layers.prepare().await?;
@@ -97,10 +95,9 @@
 //! ```no_run
 //! use std::path::Path;
 //!
-//! use cakwe_disk::DiskCache;
-//! use cakwe_store::Store;
+//! use cakwe_core::{DiskCache, Store};
 //!
-//! # async fn example(store: Store, path: &Path) -> Result<(), cakwe_disk::DiskError> {
+//! # async fn example(store: Store, path: &Path) -> Result<(), cakwe_core::DiskError> {
 //! let mut cache = DiskCache::new(store, "target:my-project");
 //! cache = cache.size(20 * 1024 * 1024 * 1024);
 //! let disk = cache.materialize(path).await?;
@@ -133,7 +130,7 @@
 //! The composing error delegates the code of each wrapped variant to
 //! the inner error.
 //!
-//! Most error messages in this crate follow the two-sentence style
+//! Most error messages in this module follow the two-sentence style
 //! that states the problem and then the fix. The ext4 wrapper
 //! messages follow the concise lowercase style with no trailing
 //! period, matching the wrapped `cakwe-ext4` messages. That split
@@ -184,16 +181,15 @@ pub use cakwe_ext4;
 
 pub use builder::{DiskBuilder, DiskError, Result};
 pub use cache::{CACHE_PREFIX, CachedDisk, DiskCache};
-pub use cakwe_progress::{Progress, ProgressEvent};
 pub use export::{ExportError, Exported, export_to_dir, extract_tar_to_dir, write_tar};
 pub use ext4::{Ext4Disk, Ext4Error, Ext4Image};
 pub use job::{JobDisk, create_job};
 pub use oci::{LayerFile, LayerPlan, OciError, OciLayers, PreparedLayers, file_layer, files_layer};
 pub use qcow2::check_volume_image;
 pub use qcow2::size as qcow2_size;
-pub use qcow2::{Qcow2Error, QcowImage, convert, convert_with_progress};
-pub use root::{MAX_LOWERS, RootBuilder, RootDisks, RootError, UpperDisk, create_blank_upper};
-pub use size::{BLOCK_SIZE, GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, SizeError, plan_size};
+pub use qcow2::{Qcow2Error, QcowImage, convert};
+pub use root::{RootBuilder, RootDisks, RootError, create_blank_upper};
+pub use size::{GROUP_ALIGN, MIN_IMAGE_SIZE, PLAN_SLACK_MIN, SizeError, plan_size};
 pub use snapshot::{SnapshotError, build_snapshot_qcow2, spool_dir, spool_dir_with_progress};
 pub use store::StoredDisk;
 
@@ -202,9 +198,8 @@ pub use store::StoredDisk;
 /// # Errors
 ///
 /// Returns an I/O error when the gzip encoder fails.
-#[cfg(feature = "test-util")]
-#[doc(hidden)]
-pub fn gzip_archive_for_test(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+#[cfg(test)]
+pub(crate) fn gzip_archive_for_test(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Write as _;
 
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

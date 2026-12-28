@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use cakwe_disk::DiskBuilder;
+use crate::disk::DiskBuilder;
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 
@@ -22,10 +22,10 @@ const SUFFIX: &str = ".qcow2";
 pub(crate) async fn build_on_blocking_thread<F, Fut, T>(build: F) -> Result<T>
 where
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = cakwe_disk::Result<T>> + Send + 'static,
+    Fut: std::future::Future<Output = crate::disk::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    let built = tokio::task::spawn_blocking(move || -> cakwe_disk::Result<T> {
+    let built = tokio::task::spawn_blocking(move || -> crate::disk::Result<T> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -52,7 +52,7 @@ pub(crate) fn base_key(image: &ImageId, agent: &Digest) -> String {
     material.push(b':');
     material.extend_from_slice(agent.hex().as_bytes());
     material.push(b':');
-    material.extend_from_slice(&cakwe_disk::PLAN_SLACK_MIN.to_le_bytes());
+    material.extend_from_slice(&crate::disk::PLAN_SLACK_MIN.to_le_bytes());
     Digest::hash_bytes(material).hex().to_owned()
 }
 

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::Platform;
-use cakwe_disk::{
+use crate::disk::{
     CACHE_PREFIX, DiskCache, GROUP_ALIGN, RootBuilder, RootDisks, create_blank_upper,
 };
 use cakwe_platform::{Error as WorkloadError, Execution};
@@ -886,11 +886,11 @@ impl Cakwe {
         let target = target.to_path_buf();
         let exported = match cache::build_on_blocking_thread(move || async move {
             if to_dir {
-                cakwe_disk::export_to_dir(&stable, &target, &progress)
-                    .map_err(cakwe_disk::DiskError::from)
+                crate::disk::export_to_dir(&stable, &target, &progress)
+                    .map_err(crate::disk::DiskError::from)
             } else {
-                cakwe_disk::write_tar(&stable, &target, &progress)
-                    .map_err(cakwe_disk::DiskError::from)
+                crate::disk::write_tar(&stable, &target, &progress)
+                    .map_err(crate::disk::DiskError::from)
             }
         })
         .await
@@ -1763,7 +1763,7 @@ fn upper_size(base_size: u64, disk_mib: u32) -> u64 {
 /// filesystem has less free space than the upper disk needs.
 /// Returns [`crate::Error`] when the base disk header cannot be read.
 fn check_upper_disk_space(cache_dir: &Path, base: &Path, disk_mib: u32) -> Result<()> {
-    let base_size = cakwe_disk::qcow2_size(base)?;
+    let base_size = crate::disk::qcow2_size(base)?;
     let required_bytes = upper_size(base_size, disk_mib);
     match crate::disk_space::available_space(cache_dir) {
         Ok(available_bytes) if available_bytes < required_bytes => {
@@ -1795,7 +1795,7 @@ fn check_upper_disk_space(cache_dir: &Path, base: &Path, disk_mib: u32) -> Resul
 /// The lower disks are the rootfs base disk and the warm layers. The
 /// warm layers keep promotion order. The oldest layer is first.
 fn build_root(prepared: &Prepared, disk_mib: u32, upper: &Path) -> Result<RootDisks> {
-    let base_size = cakwe_disk::qcow2_size(&prepared.base)?;
+    let base_size = crate::disk::qcow2_size(&prepared.base)?;
     let size = upper_size(base_size, disk_mib);
     create_blank_upper(upper, size, prepared.agent.bytes(), prepared.agent.digest())?;
 
@@ -1923,7 +1923,7 @@ mod tests {
     fn test_prepared(root: &Path) -> Result<Prepared> {
         let agent = Arc::new(Agent::new(&test_agent(root)?)?);
         let base = root.join("base.qcow2");
-        cakwe_disk::create_blank_upper(&base, GROUP_ALIGN, agent.bytes(), agent.digest())?;
+        crate::disk::create_blank_upper(&base, GROUP_ALIGN, agent.bytes(), agent.digest())?;
         Ok(Prepared {
             info: Image {
                 id: ImageId::new("0".repeat(64)),
@@ -2657,7 +2657,7 @@ mod tests {
                 root.path().join("cache"),
             )?;
         let name: VolumeName = "test:cache".parse()?;
-        let size = cakwe_disk::MIN_IMAGE_SIZE;
+        let size = crate::disk::MIN_IMAGE_SIZE;
 
         let created = manager.create_volume(&name, size).await?;
         assert_eq!(created.name, name);
@@ -2693,7 +2693,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let request = volume::VolumeRequest {
             name: name.clone(),
-            size: Some(cakwe_disk::MIN_IMAGE_SIZE),
+            size: Some(crate::disk::MIN_IMAGE_SIZE),
         };
 
         let attached = volume::attach(
@@ -2715,7 +2715,7 @@ mod tests {
 
         let larger = volume::VolumeRequest {
             name: name.clone(),
-            size: Some(2 * cakwe_disk::MIN_IMAGE_SIZE),
+            size: Some(2 * crate::disk::MIN_IMAGE_SIZE),
         };
         assert!(matches!(
             volume::attach(
@@ -2762,7 +2762,7 @@ mod tests {
         drop(attached);
 
         let path = directory.path().join("probe.qcow2");
-        let disk = cakwe_disk::DiskCache::new(manager.store.clone(), name.as_str())
+        let disk = crate::disk::DiskCache::new(manager.store.clone(), name.as_str())
             .materialize(&path)
             .await?;
         assert_eq!(disk.size(), crate::DEFAULT_VOLUME_SIZE);
@@ -2788,7 +2788,7 @@ mod tests {
         assert!(!target.exists(), "no target stays after a failure");
 
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
         let exported = manager.export_volume(&name, &target).await?;
 
@@ -2813,7 +2813,7 @@ mod tests {
             )?;
         let name: VolumeName = "sync-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         // One attach creates the stable local copy.
@@ -2869,7 +2869,7 @@ mod tests {
             )?;
         let name: VolumeName = "dirty-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -2914,7 +2914,7 @@ mod tests {
             )?;
         let name: VolumeName = "cold-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -2982,7 +2982,7 @@ mod tests {
             )?;
         let name: VolumeName = "hot-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         // The attach stays alive and holds the volume lock.
@@ -3023,7 +3023,7 @@ mod tests {
             )?;
         let name: VolumeName = "hit-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3087,7 +3087,7 @@ mod tests {
             )?;
         let name: VolumeName = "corrupt-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3124,8 +3124,8 @@ mod tests {
         drop(attached);
 
         assert_eq!(
-            cakwe_disk::check_volume_image(&stable)?,
-            cakwe_disk::MIN_IMAGE_SIZE,
+            crate::disk::check_volume_image(&stable)?,
+            crate::disk::MIN_IMAGE_SIZE,
             "a corrupt local copy must fall back to the store copy"
         );
         Ok(())
@@ -3142,7 +3142,7 @@ mod tests {
             )?;
         let name: VolumeName = "torn-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3167,9 +3167,9 @@ mod tests {
         let stable = volume::stable_path(manager.cache_dir(), &name);
         let raw = root.path().join("zero.ext4");
         let file = std::fs::File::create(&raw)?;
-        file.set_len(cakwe_disk::MIN_IMAGE_SIZE)?;
+        file.set_len(crate::disk::MIN_IMAGE_SIZE)?;
         drop(file);
-        cakwe_disk::convert(&raw, &stable)?;
+        crate::disk::convert(&raw, &stable)?;
 
         let second_directory = tempfile::tempdir()?;
         let attached = volume::attach(
@@ -3185,8 +3185,8 @@ mod tests {
         drop(attached);
 
         assert_eq!(
-            cakwe_disk::check_volume_image(&stable)?,
-            cakwe_disk::MIN_IMAGE_SIZE,
+            crate::disk::check_volume_image(&stable)?,
+            crate::disk::MIN_IMAGE_SIZE,
             "a torn local copy must reconstruct from the store copy"
         );
         Ok(())
@@ -3203,7 +3203,7 @@ mod tests {
             )?;
         let name: VolumeName = "fresh-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3247,7 +3247,7 @@ mod tests {
         drop(attached);
 
         assert_eq!(
-            cakwe_disk::check_volume_image(&stable)?,
+            crate::disk::check_volume_image(&stable)?,
             crate::DEFAULT_VOLUME_SIZE,
             "two corrupt copies must create a fresh empty volume"
         );
@@ -3264,12 +3264,12 @@ mod tests {
         let fixture_directory = tempfile::tempdir()?;
         let fixture_path = fixture_directory.path().join("legacy.qcow2");
         let fixture = DiskCache::new(fixture_store, "fixture")
-            .size(cakwe_disk::MIN_IMAGE_SIZE)
+            .size(crate::disk::MIN_IMAGE_SIZE)
             .materialize(&fixture_path)
             .await?;
         assert!(!fixture.loaded(), "the fixture must create a new volume");
         let bytes = std::fs::read(fixture.path())?;
-        let archive = cakwe_disk::gzip_archive_for_test(&bytes)?;
+        let archive = crate::disk::gzip_archive_for_test(&bytes)?;
         assert!(
             archive.starts_with(&[0x1f, 0x8b]),
             "the legacy fixture must hold a gzip archive"
@@ -3307,7 +3307,7 @@ mod tests {
 
         let stable = volume::stable_path(manager.cache_dir(), &name);
         assert_eq!(
-            cakwe_disk::check_volume_image(&stable)?,
+            crate::disk::check_volume_image(&stable)?,
             crate::DEFAULT_VOLUME_SIZE,
             "a legacy gzip store copy must be replaced with a fresh volume"
         );
@@ -3359,7 +3359,7 @@ mod tests {
             )?;
         let name: VolumeName = "zstd-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3403,7 +3403,7 @@ mod tests {
         drop(attached);
 
         assert_eq!(
-            cakwe_disk::check_volume_image(&stable)?,
+            crate::disk::check_volume_image(&stable)?,
             crate::DEFAULT_VOLUME_SIZE,
             "a store copy with no qcow2 header must create a fresh empty volume"
         );
@@ -3421,7 +3421,7 @@ mod tests {
             )?;
         let name: VolumeName = "marker-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3459,8 +3459,8 @@ mod tests {
         drop(attached);
 
         assert_eq!(
-            cakwe_disk::check_volume_image(&stable)?,
-            cakwe_disk::MIN_IMAGE_SIZE,
+            crate::disk::check_volume_image(&stable)?,
+            crate::disk::MIN_IMAGE_SIZE,
             "a marker with no local copy must load the store copy"
         );
         assert!(
@@ -3481,7 +3481,7 @@ mod tests {
             )?;
         let name: VolumeName = "failed-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3555,7 +3555,7 @@ mod tests {
             )?;
         let name: VolumeName = "slow-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3642,7 +3642,7 @@ mod tests {
             )?;
         let name: VolumeName = "remove-cache".parse()?;
         manager
-            .create_volume(&name, cakwe_disk::MIN_IMAGE_SIZE)
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
             .await?;
 
         let directory = tempfile::tempdir()?;
@@ -3700,20 +3700,20 @@ mod tests {
         let mut one = Step::sh("one");
         one = one.volume(VolumeMount::new(cache.clone(), "/cache"));
         let mut sized = VolumeMount::new(cache.clone(), "/other");
-        sized = sized.size(cakwe_disk::MIN_IMAGE_SIZE);
+        sized = sized.size(crate::disk::MIN_IMAGE_SIZE);
         let mut two = Step::sh("two");
         two = two.volume(sized);
         let steps = vec![one, two];
 
         let requests = volume::requests(&[], &steps)?;
-        assert_eq!(requests[0].size, Some(cakwe_disk::MIN_IMAGE_SIZE));
+        assert_eq!(requests[0].size, Some(crate::disk::MIN_IMAGE_SIZE));
 
         let mut sized_one = VolumeMount::new(cache.clone(), "/cache");
-        sized_one = sized_one.size(cakwe_disk::MIN_IMAGE_SIZE);
+        sized_one = sized_one.size(crate::disk::MIN_IMAGE_SIZE);
         let mut one = Step::sh("one");
         one = one.volume(sized_one);
         let mut sized_two = VolumeMount::new(cache.clone(), "/other");
-        sized_two = sized_two.size(2 * cakwe_disk::MIN_IMAGE_SIZE);
+        sized_two = sized_two.size(2 * crate::disk::MIN_IMAGE_SIZE);
         let mut two = Step::sh("two");
         two = two.volume(sized_two);
         let steps = vec![one, two];

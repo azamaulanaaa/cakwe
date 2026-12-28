@@ -265,7 +265,7 @@ pub enum HostError {
     Image(#[from] crate::image::PullError),
     /// A disk could not be built.
     #[error("the disk stage returned an error: {0}")]
-    Disk(#[from] cakwe_disk::DiskError),
+    Disk(#[from] crate::disk::DiskError),
     /// The VM could not be controlled.
     #[error("the VM stage returned an error: {0}")]
     Vm(#[from] cakwe_vm::VmError),
@@ -371,7 +371,7 @@ pub enum GuestError {
         volume: VolumeName,
         /// The disk error.
         #[source]
-        source: cakwe_disk::DiskError,
+        source: crate::disk::DiskError,
     },
     /// A volume could not be exported to a directory.
     #[error("the manager could not export the volume `{volume}`: {source}")]
@@ -380,7 +380,7 @@ pub enum GuestError {
         volume: VolumeName,
         /// The disk error.
         #[source]
-        source: cakwe_disk::DiskError,
+        source: crate::disk::DiskError,
     },
     /// The snapshot spool file does not exist.
     #[error("the snapshot spool file `{0}` does not exist")]
@@ -559,38 +559,38 @@ impl From<cakwe_platform::Error> for Error {
     }
 }
 
-impl From<cakwe_disk::DiskError> for Error {
-    fn from(error: cakwe_disk::DiskError) -> Self {
+impl From<crate::disk::DiskError> for Error {
+    fn from(error: crate::disk::DiskError) -> Self {
         Self::Host(HostError::Disk(error))
     }
 }
 
-impl From<cakwe_disk::SnapshotError> for Error {
-    fn from(error: cakwe_disk::SnapshotError) -> Self {
-        Self::Host(HostError::Disk(cakwe_disk::DiskError::Snapshot(error)))
+impl From<crate::disk::SnapshotError> for Error {
+    fn from(error: crate::disk::SnapshotError) -> Self {
+        Self::Host(HostError::Disk(crate::disk::DiskError::Snapshot(error)))
     }
 }
 
-impl From<cakwe_disk::ExportError> for Error {
-    fn from(error: cakwe_disk::ExportError) -> Self {
-        Self::Host(HostError::Disk(cakwe_disk::DiskError::Export(error)))
+impl From<crate::disk::ExportError> for Error {
+    fn from(error: crate::disk::ExportError) -> Self {
+        Self::Host(HostError::Disk(crate::disk::DiskError::Export(error)))
     }
 }
 
-impl From<cakwe_disk::OciError> for Error {
-    fn from(error: cakwe_disk::OciError) -> Self {
-        Self::Host(HostError::Disk(cakwe_disk::DiskError::Oci(error)))
+impl From<crate::disk::OciError> for Error {
+    fn from(error: crate::disk::OciError) -> Self {
+        Self::Host(HostError::Disk(crate::disk::DiskError::Oci(error)))
     }
 }
 
-impl From<cakwe_disk::RootError> for Error {
-    fn from(error: cakwe_disk::RootError) -> Self {
-        Self::Host(HostError::Disk(cakwe_disk::DiskError::Root(error)))
+impl From<crate::disk::RootError> for Error {
+    fn from(error: crate::disk::RootError) -> Self {
+        Self::Host(HostError::Disk(crate::disk::DiskError::Root(error)))
     }
 }
 
-impl From<cakwe_disk::Qcow2Error> for Error {
-    fn from(error: cakwe_disk::Qcow2Error) -> Self {
+impl From<crate::disk::Qcow2Error> for Error {
+    fn from(error: crate::disk::Qcow2Error) -> Self {
         Self::Host(HostError::Disk(error.into()))
     }
 }
@@ -661,8 +661,8 @@ mod tests {
     }
 
     /// Build one disk error.
-    fn disk_error() -> std::result::Result<cakwe_disk::DiskError, Box<dyn std::error::Error>> {
-        match cakwe_disk::file_layer("relative", 0o644, b"") {
+    fn disk_error() -> std::result::Result<crate::disk::DiskError, Box<dyn std::error::Error>> {
+        match crate::disk::file_layer("relative", 0o644, b"") {
             Err(error) => Ok(error.into()),
             Ok(_) => Err("the layer path must fail".into()),
         }
@@ -774,14 +774,14 @@ mod tests {
             ResourceError::VolumeBusy(volume.clone()).into(),
             ResourceError::VolumeSizeConflict {
                 volume: volume.clone(),
-                first: cakwe_disk::MIN_IMAGE_SIZE,
-                second: 2 * cakwe_disk::MIN_IMAGE_SIZE,
+                first: crate::disk::MIN_IMAGE_SIZE,
+                second: 2 * crate::disk::MIN_IMAGE_SIZE,
             }
             .into(),
             ResourceError::VolumeSizeMismatch {
                 volume: volume.clone(),
-                wanted: cakwe_disk::MIN_IMAGE_SIZE,
-                actual: 2 * cakwe_disk::MIN_IMAGE_SIZE,
+                wanted: crate::disk::MIN_IMAGE_SIZE,
+                actual: 2 * crate::disk::MIN_IMAGE_SIZE,
             }
             .into(),
             ResourceError::BaseDiskNotFound("a".repeat(64)).into(),

@@ -40,7 +40,6 @@ members = ["crates/*"]
 [workspace.dependencies]
 cakwe-clang = { version = "0.2.0", path = "crates/cakwe-clang" }
 cakwe-core = { version = "0.2.0", path = "crates/cakwe-core" }
-cakwe-disk = { version = "0.2.0", path = "crates/cakwe-disk" }
 cakwe-ext4 = { version = "0.2.0", path = "crates/cakwe-ext4" }
 cakwe-libkrunfw = { version = "0.2.0", path = "crates/cakwe-libkrunfw" }
 cakwe-platform = { version = "0.2.0", path = "crates/cakwe-platform" }
@@ -89,7 +88,6 @@ clap = { version = "4", default-features = false, features = [
 ] }
 clap_complete = "4"
 cakwe-core.workspace = true
-cakwe-disk.workspace = true
 cakwe-progress.workspace = true
 cakwe-platform.workspace = true
 cakwe-versions = { workspace = true, features = ["bundle-prebuild"] }

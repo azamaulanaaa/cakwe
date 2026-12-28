@@ -8,7 +8,7 @@ use imago::FormatCreateBuilder;
 use imago::file::File as ImagoFile;
 use imago::qcow2::{Qcow2, Qcow2CreateBuilder};
 
-use crate::builder::{DiskError, Result};
+use crate::disk::builder::{DiskError, Result};
 
 /// A writable job disk.
 ///
@@ -63,7 +63,7 @@ impl JobDisk {
 /// Returns [`crate::DiskError::InvalidPath`] when the base path is not valid UTF-8.
 /// Returns [`crate::DiskError::Io`] when a file operation fails.
 pub fn create_job(base: &Path, job: &Path) -> Result<JobDisk> {
-    let size = crate::qcow2::size(base)?;
+    let size = crate::disk::qcow2::size(base)?;
     let canonical = std::fs::canonicalize(base)?;
     let backing = canonical
         .to_str()

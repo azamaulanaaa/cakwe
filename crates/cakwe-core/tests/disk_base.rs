@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 
 use anyhow::Result;
-use cakwe_disk::DiskBuilder;
+use cakwe_core::DiskBuilder;
 use cakwe_store::{Digest, Store};
 use object_store::memory::InMemory;
 use tar::{Builder as TarBuilder, EntryType, Header};
@@ -113,7 +113,7 @@ async fn rejects_layer_bytes_that_do_not_match_the_digest() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sets_the_disk_size() -> Result<()> {
-    use cakwe_disk::GROUP_ALIGN;
+    use cakwe_core::GROUP_ALIGN;
 
     let store = Store::new(InMemory::new());
     let layer = layer_tar("etc/hostname", b"alpine")?;
@@ -141,7 +141,7 @@ async fn sets_the_disk_size() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_a_size_that_is_not_a_block_group() -> Result<()> {
-    use cakwe_disk::GROUP_ALIGN;
+    use cakwe_core::GROUP_ALIGN;
 
     let store = Store::new(InMemory::new());
     let layer = layer_tar("etc/hostname", b"alpine")?;

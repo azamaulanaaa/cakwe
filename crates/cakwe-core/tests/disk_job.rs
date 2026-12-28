@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 
 use anyhow::Result;
-use cakwe_disk::{DiskBuilder, create_job};
+use cakwe_core::{DiskBuilder, create_job};
 use cakwe_store::{Digest, Store};
 use object_store::memory::InMemory;
 use tar::{Builder as TarBuilder, EntryType, Header};
