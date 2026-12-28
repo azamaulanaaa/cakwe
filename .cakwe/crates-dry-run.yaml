@@ -86,7 +86,7 @@ steps:
       set -eu
       for crate in \
         cakwe-clang cakwe-versions cakwe-libkrunfw \
-        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
+        cakwe-platform cakwe-progress cakwe-ext4 cakwe-protocol \
         cakwe-agent \
         cakwe-vm \
         cakwe-core \
@@ -112,7 +112,6 @@ steps:
       cakwe-libkrunfw = { path = "/work/crates/cakwe-libkrunfw" }
       cakwe-platform = { path = "/work/crates/cakwe-platform" }
       cakwe-progress = { path = "/work/crates/cakwe-progress" }
-      cakwe-store = { path = "/work/crates/cakwe-store" }
       cakwe-ext4 = { path = "/work/crates/cakwe-ext4" }
       cakwe-protocol = { path = "/work/crates/cakwe-protocol" }
       cakwe-agent = { path = "/work/crates/cakwe-agent" }
@@ -121,7 +120,7 @@ steps:
       EOF
       for crate in \
         cakwe-clang cakwe-versions cakwe-libkrunfw \
-        cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
+        cakwe-platform cakwe-progress cakwe-ext4 cakwe-protocol \
         cakwe-agent \
         cakwe-vm \
         cakwe-core \
