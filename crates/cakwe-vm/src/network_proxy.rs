@@ -9,7 +9,6 @@
 //! the null device. Nobody reads a pipe. A full log pipe would stall a
 //! long-lived proxy network thread.
 
-use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 #[cfg(windows)]
@@ -99,6 +98,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The gap between two readiness checks for the proxy socket.
 const READY_POLL: Duration = Duration::from_millis(5);
 
+/// The SSH port value that disables the `gvproxy` SSH port forward.
+const DISABLED_SSH_PORT: &str = "-1";
+
 /// One running network proxy process and its socket directory.
 pub(crate) struct NetworkProxy {
     child: Child,
@@ -123,14 +125,12 @@ impl NetworkProxy {
     /// Returns [`crate::NetworkProxyError::InvalidNetworkSocketPath`] when the socket
     /// path exceeds the host socket address limit.
     /// Returns [`crate::NetworkProxyError::Io`] when the temporary directory cannot be
-    /// created. Returns [`crate::NetworkProxyError::Io`] when no loopback port can be bound.
-    /// Returns [`crate::NetworkProxyError::Io`] when the proxy status cannot be read.
+    /// created. Returns [`crate::NetworkProxyError::Io`] when the proxy status cannot be read.
     pub(crate) fn spawn(binary: Option<&Path>) -> Result<Self> {
         let binary = resolve_binary(binary)?;
         let directory = tempfile::tempdir()?;
         let socket_path = directory.path().join("net.sock");
         let socket_text = validate_socket_path(&socket_path)?;
-        let port = free_port()?;
         let mut command = Command::new(&binary);
         #[cfg(windows)]
         command
@@ -149,7 +149,7 @@ impl NetworkProxy {
         command.creation_flags(0x0000_0200);
         let mut child = command
             .arg("-ssh-port")
-            .arg(port.to_string())
+            .arg(DISABLED_SSH_PORT)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -282,17 +282,6 @@ fn resolve_binary(binary: Option<&Path>) -> Result<PathBuf> {
         }
     }
     Err(NetworkProxyError::MissingNetworkProxy)
-}
-
-/// Return one free TCP port on the loopback address.
-///
-/// The listener closes before the caller passes the port to the proxy.
-/// Another process can take the port in between. The proxy then exits at
-/// once and the caller reports the exit instead of a silent hang.
-fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let address = listener.local_addr()?;
-    Ok(address.port())
 }
 
 /// Wait until the proxy socket exists or the proxy exits.
@@ -435,12 +424,6 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()?;
         Ok(child.wait()?)
-    }
-
-    #[test]
-    fn a_free_port_is_not_zero() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        assert_ne!(free_port()?, 0, "the port must name a real listener slot");
-        Ok(())
     }
 
     #[test]
