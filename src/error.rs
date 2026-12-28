@@ -2,6 +2,12 @@
 //!
 //! A validation message states one problem and one fix. A wrapped error
 //! keeps the text of the wrapped error. A message contains no semicolon.
+//!
+//! Shared validation text stays identical across layers.
+//! A dependency direction can forbid one layer from reusing another.
+//! Each layer then keeps the identical text.
+//! Each layer pins the text with an exact-string test.
+//! Change the shared text in all layers at the same time.
 
 /// An error from the `cakwe` command line interface.
 #[derive(Debug, thiserror::Error)]
@@ -383,6 +389,10 @@ mod tests {
             "the resource `vcpus` has the value 256. Use a value from 1 to 255."
         );
         assert_eq!(
+            Error::InvalidWorkingDirectory("relative".to_owned()).to_string(),
+            "`relative` is not a valid working directory. Use an absolute path."
+        );
+        assert_eq!(
             Error::ZeroVcpusNoBudget.to_string(),
             "the `vcpus` value is zero and this host has no vCPU budget. \
              Set `vcpus` to an explicit value."
@@ -439,6 +449,10 @@ mod tests {
         assert_eq!(
             Error::DuplicateMountPath("/data".to_owned()).to_string(),
             crate::config::ConfigError::DuplicateMountPath("/data".to_owned()).to_string()
+        );
+        assert_eq!(
+            Error::InvalidWorkingDirectory("relative".to_owned()).to_string(),
+            crate::config::ConfigError::InvalidWorkingDirectory("relative".to_owned()).to_string()
         );
         assert_eq!(
             Error::UnknownSnapshotId("snapshot-9".to_owned()).to_string(),

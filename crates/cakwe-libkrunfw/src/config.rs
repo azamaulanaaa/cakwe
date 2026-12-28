@@ -28,6 +28,7 @@ use crate::target::Target;
 use cakwe_clang::fsutil::{FsError, read_file_limited};
 use cakwe_versions::{License, LicenseError, Licenses, Versions, VersionsError};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// The largest config file that the driver reads, in bytes.
@@ -62,16 +63,13 @@ pub enum ConfigError {
         detail: String,
     },
     /// One line in the shared pin file is outside the subset.
-    #[error(
-        "`versions.toml` line `{line}` is not a valid assignment. \
-         Write the line as a section header or a quoted `key = \"value\"` assignment."
-    )]
+    #[error(fmt = fmt_invalid_version_line)]
     InvalidVersionLine {
         /// The line number in the pin file.
         line: usize,
     },
     /// The shared pin file has no value for one required key.
-    #[error("`versions.toml` has no `{name}` value. Add the `{name}` value to the file.")]
+    #[error(fmt = fmt_missing_version_value)]
     MissingVersionValue {
         /// The dotted name of the missing value.
         name: String,
@@ -88,6 +86,16 @@ const _: () = {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<ConfigError>();
 };
+
+/// Write the invalid version line message through the shared formatter.
+fn fmt_invalid_version_line(line: &usize, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    cakwe_versions::write_invalid_line_message(formatter, *line)
+}
+
+/// Write the missing version value message through the shared formatter.
+fn fmt_missing_version_value(name: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    cakwe_versions::write_missing_value_message(formatter, name)
+}
 
 /// The build state of one target.
 ///

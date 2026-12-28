@@ -1309,6 +1309,11 @@ mod tests {
             "`relative` is not a valid working directory. Use an absolute path."
         );
         assert_eq!(
+            ConfigError::InvalidVolumeName("bad/name".to_owned()).to_string(),
+            "`bad/name` is not a valid volume name. \
+             Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`."
+        );
+        assert_eq!(
             ConfigError::InvalidSnapshotDir(String::new()).to_string(),
             "`` is not a valid snapshot directory. Set `dir` to a non-empty directory path with no NUL byte."
         );

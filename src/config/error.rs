@@ -7,6 +7,12 @@
 //! the parser message verbatim. That split is deliberate. The domain
 //! messages are pinned by tests in their owning modules. A wrapper
 //! must not add a second sentence after the parser text.
+//!
+//! Shared validation text stays identical across layers.
+//! A dependency direction can forbid one layer from reusing another.
+//! Each layer then keeps the identical text.
+//! Each layer pins the text with an exact-string test.
+//! Change the shared text in all layers at the same time.
 
 use super::cakwe::ConfigError;
 use super::format::FormatError;

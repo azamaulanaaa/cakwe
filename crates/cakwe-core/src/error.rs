@@ -13,6 +13,12 @@
 //! This is the orchestrator's error and stays in the process that runs the
 //! VM. It is not a wire type. A remote client maps the server's failure to
 //! its own error rather than transmitting these variants.
+//!
+//! Shared validation text stays identical across layers.
+//! A dependency direction can forbid one layer from reusing another.
+//! Each layer then keeps the identical text.
+//! Each layer pins the text with an exact-string test.
+//! Change the shared text in all layers at the same time.
 
 use std::path::PathBuf;
 
@@ -962,6 +968,19 @@ mod tests {
             InputError::InvalidMountPath("relative".to_owned()).to_string(),
             "`relative` is not a valid mount path. \
              Use an absolute path of letters, digits, `/`, `.`, `-`, `_`, or `:`."
+        );
+        assert_eq!(
+            InputError::InvalidVolumeName("bad name".to_owned()).to_string(),
+            "`bad name` is not a valid volume name. \
+             Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`."
+        );
+        assert_eq!(
+            InputError::InvalidEnvironmentVariableValue {
+                name: "FOO".to_owned(),
+            }
+            .to_string(),
+            "the environment variable `FOO` has a value with a NUL byte. \
+             Remove the NUL byte from the value."
         );
         assert_eq!(
             InputError::InvalidEnvironmentVariableName("1FOO".to_owned()).to_string(),
