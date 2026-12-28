@@ -66,7 +66,7 @@ dbg_macro = "deny"
 cakwe-agent = { version = "0.2.0", path = "crates/cakwe-agent" }
 cakwe-libkrunfw.workspace = true
 cakwe-versions.workspace = true
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 libz-sys = { version = "1", features = ["stock-zlib"] }
 lzma-rs = "0.3"
 protoc-bin-vendored = "3"
