@@ -1,11 +1,11 @@
 //! OCI image resolution and pulling for `cakwe`.
 //!
-//! The crate has two stages:
+//! The module has two stages:
 //!
 //! 1. [`Resolver::resolve`] reads the manifest and the image config. It returns
 //!    [`ResolvedImage`]: the platform metadata and the raw bytes.
 //! 2. [`ImageBuilder::pull`] stores the manifest, the config, and every layer in
-//!    the [`Store`]. A layer that is already in the store is not downloaded
+//!    the [`crate::Store`]. A layer that is already in the store is not downloaded
 //!    again. The returned [`PulledImage`] owns the store it was pulled into.
 //!
 //! [`ImageMetadata`] contains these items:
@@ -16,8 +16,8 @@
 //! - the layer list in application order
 //!
 //! Each layer contains the compressed digest, the uncompressed `diff_id`, the
-//! media type, and the size. The crate does not build a rootfs. The crate does
-//! not boot a virtual machine.
+//! media type, and the size. The module does not build a rootfs. The module
+//! does not boot a virtual machine.
 //!
 //! # Terms
 //!
@@ -32,9 +32,9 @@
 //! # Example
 //!
 //! ```no_run
-//! use cakwe_image::{ImageBuilder, Store};
+//! use cakwe_core::{ImageBuilder, Store};
 //!
-//! # async fn example(store: Store) -> Result<(), cakwe_image::PullError> {
+//! # async fn example(store: Store) -> Result<(), cakwe_core::ImageError> {
 //! let image = ImageBuilder::new().pull("alpine:3.20", store).await?;
 //! println!("{} layers", image.metadata().layers.len());
 //! # Ok(())
@@ -50,12 +50,8 @@ pub use builder::{
     DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT, DEFAULT_PARTS_PER_LAYER, ImageBuilder, LayerDedup,
     PullError, PulledImage,
 };
-pub use cakwe_progress::{Progress, ProgressEvent};
-pub use cakwe_store::{Digest, DigestError, Store, StoreError};
 pub use metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
-pub use oci_client::errors::OciDistributionError;
-pub use platform::{Architecture, Binfmt, Execution, Os, Platform, PlatformError, WorkloadError};
-pub use resolve::{ResolveError, ResolvedImage, Resolver};
-
 pub use oci_client::Reference;
+pub use oci_client::errors::OciDistributionError;
 pub use oci_client::secrets::RegistryAuth;
+pub use resolve::{ResolveError, ResolvedImage, Resolver};

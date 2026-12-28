@@ -301,9 +301,9 @@ impl CakweBuilder {
             pull_layer_bound,
             pull_downloads: Arc::new(tokio::sync::Semaphore::new(pull_layer_bound)),
             pull_parts: Arc::new(tokio::sync::Semaphore::new(
-                pull_layer_bound * cakwe_image::DEFAULT_PARTS_PER_LAYER,
+                pull_layer_bound * crate::image::DEFAULT_PARTS_PER_LAYER,
             )),
-            layer_dedup: Arc::new(cakwe_image::LayerDedup::new()),
+            layer_dedup: Arc::new(crate::image::LayerDedup::new()),
         })
     }
 }

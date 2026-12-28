@@ -262,7 +262,7 @@ pub enum ResourceError {
 pub enum HostError {
     /// The image could not be resolved or pulled.
     #[error("the image stage returned an error: {0}")]
-    Image(#[from] cakwe_image::PullError),
+    Image(#[from] crate::image::PullError),
     /// A disk could not be built.
     #[error("the disk stage returned an error: {0}")]
     Disk(#[from] cakwe_disk::DiskError),
@@ -547,8 +547,8 @@ impl GuestError {
     }
 }
 
-impl From<cakwe_image::PullError> for Error {
-    fn from(error: cakwe_image::PullError) -> Self {
+impl From<crate::image::PullError> for Error {
+    fn from(error: crate::image::PullError) -> Self {
         Self::Host(HostError::Image(error))
     }
 }
@@ -684,8 +684,8 @@ mod tests {
     }
 
     /// Build one image error.
-    fn image_error() -> std::result::Result<cakwe_image::PullError, Box<dyn std::error::Error>> {
-        let error = cakwe_image::ImageSource::parse(" ", cakwe_image::Platform::guest())
+    fn image_error() -> std::result::Result<crate::image::PullError, Box<dyn std::error::Error>> {
+        let error = crate::image::ImageSource::parse(" ", crate::Platform::guest())
             .err()
             .ok_or_else(|| -> Box<dyn std::error::Error> {
                 "the reference parse must fail".into()

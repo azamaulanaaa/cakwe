@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use cakwe_image::{ImageBuilder, LayerDedup, Platform, PulledImage};
+use crate::Platform;
+use crate::image::{ImageBuilder, LayerDedup, PulledImage};
 use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_store::{Digest, Store};
 use serde::{Deserialize, Serialize};
@@ -66,7 +67,7 @@ pub(crate) async fn resolve(
         .layer_bound(layer_bound)
         .download_budget(budget.downloads.clone())
         .part_budget(budget.parts.clone())
-        .parts_per_layer(cakwe_image::DEFAULT_PARTS_PER_LAYER)
+        .parts_per_layer(crate::image::DEFAULT_PARTS_PER_LAYER)
         .layer_dedup(budget.dedup.clone())
         .pull(reference, store.clone())
         .await;
@@ -278,7 +279,7 @@ pub(crate) fn image_env(entries: &[String]) -> Vec<(String, String)> {
 
 /// Serialize a platform as its OCI text form.
 mod platform_text {
-    use cakwe_image::Platform;
+    use crate::Platform;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(platform: &Platform, serializer: S) -> Result<S::Ok, S::Error> {

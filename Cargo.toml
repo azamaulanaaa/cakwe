@@ -42,7 +42,6 @@ cakwe-clang = { version = "0.2.0", path = "crates/cakwe-clang" }
 cakwe-core = { version = "0.2.0", path = "crates/cakwe-core" }
 cakwe-disk = { version = "0.2.0", path = "crates/cakwe-disk" }
 cakwe-ext4 = { version = "0.2.0", path = "crates/cakwe-ext4" }
-cakwe-image = { version = "0.2.0", path = "crates/cakwe-image" }
 cakwe-libkrunfw = { version = "0.2.0", path = "crates/cakwe-libkrunfw" }
 cakwe-platform = { version = "0.2.0", path = "crates/cakwe-platform" }
 cakwe-progress = { version = "0.2.0", path = "crates/cakwe-progress" }

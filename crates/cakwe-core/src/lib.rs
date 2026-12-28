@@ -218,6 +218,7 @@ mod cache_temp;
 mod disk_space;
 mod error;
 mod host;
+mod image;
 mod job;
 mod manager;
 mod monitoring;
@@ -232,7 +233,6 @@ pub use cakwe_disk::{
     DiskError, GROUP_ALIGN, MIN_IMAGE_SIZE, SizeError, SnapshotError, spool_dir,
     spool_dir_with_progress,
 };
-pub use cakwe_image::PullError as ImageError;
 pub use cakwe_platform::{
     Architecture, Binfmt, Error as WorkloadError, Execution, Os, Platform, PlatformError,
 };
@@ -242,6 +242,12 @@ pub use cakwe_vm::{VmError, VmState, WorkerError, is_worker, worker_main};
 pub use disk_space::available_space;
 pub use error::{Error, GuestError, HostError, InputError, ResourceError, Result};
 pub use host::HostInfo;
+pub use image::PullError as ImageError;
+pub use image::{
+    DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT, DEFAULT_PARTS_PER_LAYER, ImageBuilder, ImageConfig,
+    ImageMetadata, ImageSource, LayerDedup, LayerMetadata, MediaType, OciDistributionError,
+    PulledImage, Reference, RegistryAuth, ResolveError, ResolvedImage, Resolver,
+};
 pub use job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, StepResult, VolumeMount,

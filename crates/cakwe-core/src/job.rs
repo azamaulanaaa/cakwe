@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use cakwe_image::Platform;
+use crate::Platform;
 
 use crate::monitoring::{JobReport, StepReport};
 use crate::resource::{ImageId, VolumeName};

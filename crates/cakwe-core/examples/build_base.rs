@@ -1,11 +1,11 @@
 //! Pull an image, build the base qcow2, and store the artifact.
 //!
 //! ```text
-//! cargo run -p cakwe-disk --example build_base -- alpine:3.20
+//! cargo run -p cakwe-core --example build_base -- alpine:3.20
 //! ```
 
+use cakwe_core::{ImageBuilder, Store};
 use cakwe_disk::DiskBuilder;
-use cakwe_image::{ImageBuilder, Store};
 use object_store::local::LocalFileSystem;
 
 #[tokio::main(flavor = "multi_thread")]

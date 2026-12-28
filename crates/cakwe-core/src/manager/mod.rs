@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::Platform;
 use cakwe_disk::{
     CACHE_PREFIX, DiskCache, GROUP_ALIGN, RootBuilder, RootDisks, create_blank_upper,
 };
-use cakwe_image::Platform;
 use cakwe_platform::{Error as WorkloadError, Execution};
 use cakwe_progress::Progress;
 use cakwe_store::Store;
@@ -126,7 +126,7 @@ pub struct Cakwe {
     pull_layer_bound: usize,
     pull_downloads: Arc<tokio::sync::Semaphore>,
     pull_parts: Arc<tokio::sync::Semaphore>,
-    layer_dedup: Arc<cakwe_image::LayerDedup>,
+    layer_dedup: Arc<crate::image::LayerDedup>,
 }
 
 impl std::fmt::Debug for Cakwe {
@@ -1636,7 +1636,7 @@ fn pull_layer_bound(budget_vcpus: Option<u32>) -> usize {
         Some(budget) => usize::try_from(budget)
             .unwrap_or(usize::MAX)
             .clamp(1, MAX_PULL_LAYERS),
-        None => cakwe_image::DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT,
+        None => crate::image::DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT,
     }
 }
 
@@ -1959,7 +1959,7 @@ mod tests {
     fn pull_layer_bound_follows_the_host_budget() {
         assert_eq!(
             pull_layer_bound(None),
-            cakwe_image::DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT,
+            crate::image::DEFAULT_LAYER_DOWNLOADS_IN_FLIGHT,
             "a missing budget gives the builder default"
         );
         assert_eq!(pull_layer_bound(Some(0)), 1, "a zero budget clamps to one");

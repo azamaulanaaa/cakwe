@@ -16,9 +16,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use cakwe_store::StoreError;
 
-use crate::metadata::{ImageMetadata, ImageSource, LayerMetadata};
-use crate::platform::Platform;
-use crate::resolve::{RegistryClient, ResolveError, Resolver, pull_blob_with, resolve_with};
+use crate::image::metadata::{ImageMetadata, ImageSource, LayerMetadata};
+use crate::image::platform::Platform;
+use crate::image::resolve::{RegistryClient, ResolveError, Resolver, pull_blob_with, resolve_with};
 
 /// The default number of layer downloads in flight for one pull.
 ///
@@ -784,8 +784,8 @@ mod tests {
         PullError, run_layer_futures_bounded,
     };
     use crate::Digest;
-    use crate::platform::Platform;
-    use crate::resolve::{FakeRegistryClient, ResolveError, seeded_fake_image};
+    use crate::image::platform::Platform;
+    use crate::image::resolve::{FakeRegistryClient, ResolveError, seeded_fake_image};
     use cakwe_store::{Store, StoreError};
     use object_store::memory::InMemory;
     use oci_client::secrets::RegistryAuth;
@@ -850,7 +850,7 @@ mod tests {
                 started.fetch_add(1, Ordering::SeqCst);
                 if index == 0 {
                     Err(PullError::Resolve(
-                        crate::resolve::ResolveError::InvalidLayerSize {
+                        crate::image::resolve::ResolveError::InvalidLayerSize {
                             digest: "sha256:layer".to_owned(),
                             size: "-1".to_owned(),
                         },
@@ -867,7 +867,7 @@ mod tests {
             matches!(
                 result,
                 Err(PullError::Resolve(
-                    crate::resolve::ResolveError::InvalidLayerSize { .. }
+                    crate::image::resolve::ResolveError::InvalidLayerSize { .. }
                 ))
             ),
             "the runner must return the first error"

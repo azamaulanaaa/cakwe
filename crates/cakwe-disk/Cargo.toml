@@ -37,5 +37,4 @@ rustix = { version = "1", features = ["fs"] }
 [dev-dependencies]
 anyhow = "1"
 object_store = "0.14"
-cakwe-image.workspace = true
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }

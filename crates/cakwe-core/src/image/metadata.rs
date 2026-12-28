@@ -12,8 +12,8 @@ use oci_client::Reference;
 use oci_client::config::ConfigFile;
 
 use crate::Digest;
-use crate::platform::{Architecture, Os, Platform};
-use crate::resolve::ResolveError;
+use crate::image::platform::{Architecture, Os, Platform};
+use crate::image::resolve::ResolveError;
 
 /// A layer media type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -216,7 +216,7 @@ mod tests {
 
     use super::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
     use crate::Digest;
-    use crate::platform::{Architecture, Os, Platform};
+    use crate::image::platform::{Architecture, Os, Platform};
 
     const MANIFEST: &str =
         "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -225,7 +225,9 @@ mod tests {
     const A: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    fn metadata(diff_ids: &[&str]) -> std::result::Result<ImageMetadata, crate::ResolveError> {
+    fn metadata(
+        diff_ids: &[&str],
+    ) -> std::result::Result<ImageMetadata, crate::image::ResolveError> {
         let source = ImageSource::parse("alpine:3.20", Platform::linux_amd64())?;
         let mut layers = Vec::with_capacity(diff_ids.len());
         for diff_id in diff_ids {
@@ -258,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_the_reference() -> std::result::Result<(), crate::ResolveError> {
+    fn normalizes_the_reference() -> std::result::Result<(), crate::image::ResolveError> {
         let source = ImageSource::parse("alpine", Platform::linux_amd64())?;
         assert_eq!(
             source.reference().to_string(),
@@ -268,7 +270,8 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_total_saturates_on_overflow() -> std::result::Result<(), crate::ResolveError> {
+    fn the_layer_total_saturates_on_overflow() -> std::result::Result<(), crate::image::ResolveError>
+    {
         let mut image = metadata(&[A, B])?;
         image.layers[0].size = u64::MAX;
         image.layers[1].size = 1;
@@ -277,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn sums_compressed_layer_sizes() -> std::result::Result<(), crate::ResolveError> {
+    fn sums_compressed_layer_sizes() -> std::result::Result<(), crate::image::ResolveError> {
         let image = metadata(&[A, B])?;
         assert_eq!(image.total_layer_bytes(), 20);
         Ok(())

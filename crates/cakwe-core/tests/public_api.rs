@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use cakwe_core::{
     Architecture, Binfmt, CACHE_TEMP_PREFIXES, Digest, DiskError, Error, Execution, GuestError,
     HostError, ImageError, InputError, JoinError, JsonError, MIN_IMAGE_SIZE, Os, Platform,
-    PlatformError, Progress, ProgressEvent, ProgressSink, Reader, ResourceError, SizeError,
-    SnapshotError, Store, StoreError, VmError, VmState, WorkerError, WorkloadError, Writer,
-    available_space, is_cache_temp_name, is_worker, spool_dir, spool_dir_with_progress,
+    PlatformError, Progress, ProgressEvent, ProgressSink, Reader, ResolveError, ResourceError,
+    SizeError, SnapshotError, Store, StoreError, VmError, VmState, WorkerError, WorkloadError,
+    Writer, available_space, is_cache_temp_name, is_worker, spool_dir, spool_dir_with_progress,
     worker_main,
 };
 
@@ -135,7 +135,7 @@ fn error_groups_and_stage_errors_resolve_at_the_crate_root()
     }
     assert_eq!(disk.code(), "core.disk", "the disk code differs");
 
-    let image: Error = ImageError::Resolve(cakwe_image::ResolveError::LayerCount {
+    let image: Error = ImageError::Resolve(ResolveError::LayerCount {
         manifest: 1,
         config: 2,
     })

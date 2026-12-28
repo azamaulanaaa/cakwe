@@ -1,6 +1,6 @@
 //! Options for one image pull and one job run.
 
-use cakwe_image::Platform;
+use crate::Platform;
 use cakwe_progress::Progress;
 
 use crate::admission::{CancelToken, QueuedNotice};

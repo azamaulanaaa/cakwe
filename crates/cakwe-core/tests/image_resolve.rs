@@ -3,10 +3,10 @@
 //! These need network access, so they are ignored by default:
 //!
 //! ```text
-//! cargo test -p cakwe-image --test resolve -- --ignored
+//! cargo test -p cakwe-core --test image_resolve -- --ignored
 //! ```
 
-use cakwe_image::{Architecture, Digest, ImageSource, Os, Platform, RegistryAuth, Resolver};
+use cakwe_core::{Architecture, Digest, ImageSource, Os, Platform, RegistryAuth, Resolver};
 
 #[tokio::test]
 #[ignore = "requires network access to a registry"]

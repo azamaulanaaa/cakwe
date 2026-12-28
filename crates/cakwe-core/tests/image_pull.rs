@@ -3,10 +3,10 @@
 //! These are ignored by default:
 //!
 //! ```text
-//! cargo test -p cakwe-image --test pull -- --ignored
+//! cargo test -p cakwe-core --test image_pull -- --ignored
 //! ```
 
-use cakwe_image::{ImageBuilder, Store};
+use cakwe_core::{ImageBuilder, Store};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 

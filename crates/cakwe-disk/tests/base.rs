@@ -1,10 +1,4 @@
 //! Base disk tests that do not need a network.
-//!
-//! The network test is ignored by default:
-//!
-//! ```text
-//! cargo test -p cakwe-disk --test base -- --ignored
-//! ```
 
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -178,39 +172,5 @@ async fn rejects_a_size_that_is_too_small() -> Result<()> {
     let result = builder.build(store).await;
 
     assert!(result.is_err(), "the builder accepted a zero size");
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs network access"]
-async fn builds_and_stores_an_alpine_base() -> Result<()> {
-    use cakwe_image::ImageBuilder;
-
-    let store = Store::new(InMemory::new());
-    let image = ImageBuilder::new()
-        .pull("alpine:3.20", store.clone())
-        .await?;
-
-    let mut builder = DiskBuilder::new();
-
-    builder = builder.stored_layers(
-        image
-            .metadata()
-            .layers
-            .iter()
-            .map(|layer| layer.digest.clone()),
-    );
-    let base = builder.build(store.clone()).await?;
-
-    assert!(store.has(base.digest()).await?);
-    assert!(base.stored_size() > 0);
-    assert!(base.stored_size() < base.size());
-
-    let workdir = tempfile::tempdir()?;
-    let restored = workdir.path().join("restored.qcow2");
-    let size = base.write(&restored).await?;
-    assert_eq!(size, std::fs::metadata(&restored)?.len());
-    assert_qcow2(&restored)?;
-
     Ok(())
 }

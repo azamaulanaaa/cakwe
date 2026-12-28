@@ -11,8 +11,8 @@ use oci_client::{Client, Reference};
 use tokio::io::AsyncWrite;
 
 use crate::Digest;
-use crate::metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
-use crate::platform::{Architecture, Os, Platform};
+use crate::image::metadata::{ImageConfig, ImageMetadata, ImageSource, LayerMetadata, MediaType};
+use crate::image::platform::{Architecture, Os, Platform};
 
 /// The manifest media types that the resolver accepts.
 const ACCEPTED_MANIFEST_TYPES: &[&str] = &[
@@ -25,7 +25,7 @@ const ACCEPTED_MANIFEST_TYPES: &[&str] = &[
 /// An error from resolving an image reference.
 ///
 /// This is the resolve situation only. Pull failures use
-/// [`crate::PullError`], which wraps this type transparently.
+/// [`crate::ImageError`], which wraps this type transparently.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResolveError {
@@ -778,8 +778,8 @@ impl RegistryClient for FakeRegistryClient {
 mod tests {
     use super::{ResolveError, layer_metadata, resolve_with, seeded_fake_image, select_entry};
     use crate::Digest;
-    use crate::metadata::ImageSource;
-    use crate::platform::{Architecture, Os, Platform};
+    use crate::image::metadata::ImageSource;
+    use crate::image::platform::{Architecture, Os, Platform};
     use oci_client::manifest::{OciDescriptor, OciImageIndex};
     use oci_client::secrets::RegistryAuth;
 

@@ -118,9 +118,9 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::remove_unreachable;
+    use crate::Platform;
     use crate::error::{Error, HostError, Result};
     use crate::manager::image::ImageRecord;
-    use cakwe_image::Platform;
 
     /// Build one image record for `manifest` with `layers`.
     fn record(manifest: Digest, layers: Vec<Digest>) -> ImageRecord {

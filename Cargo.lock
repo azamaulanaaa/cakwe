@@ -282,15 +282,18 @@ name = "cakwe-core"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bytes",
  "cakwe-disk",
- "cakwe-image",
  "cakwe-platform",
  "cakwe-progress",
  "cakwe-protocol",
  "cakwe-store",
  "cakwe-vm",
+ "futures-util",
  "libc",
  "object_store",
+ "oci-client",
  "serde",
  "serde_json",
  "tar",
@@ -307,7 +310,6 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "cakwe-ext4",
- "cakwe-image",
  "cakwe-progress",
  "cakwe-store",
  "flate2",
@@ -330,24 +332,6 @@ version = "0.2.0"
 dependencies = [
  "tempfile",
  "thiserror",
-]
-
-[[package]]
-name = "cakwe-image"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "bytes",
- "cakwe-platform",
- "cakwe-progress",
- "cakwe-store",
- "futures-util",
- "object_store",
- "oci-client",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
