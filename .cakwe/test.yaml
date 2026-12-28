@@ -20,8 +20,9 @@
 # the default mise location and is shared by every job in this
 # directory. The all-features clippy and test steps mount the payload
 # volume, which holds the cached libkrunfw, qemu, and gvproxy payloads
-# between runs, and the libkrunfw output volume. The cargo cache volume
-# holds cargo build artifacts between runs.
+# between runs, and the libkrunfw output volume. The shared cargo cache
+# volume holds cargo build artifacts between runs. The driver-test step uses
+# its own driver cache volume.
 version: "1"
 image: debian:13-slim
 cwd: /work
@@ -108,9 +109,9 @@ steps:
       - name: cakwe-payload
         path: /payload
         size: 16GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
       # The libkrunfw output of libkrunfw.yaml. The volume mirrors
       # target/libkrunfw from build.rs and holds the library for each
       # target under its triple release directory.
@@ -132,9 +133,9 @@ steps:
       - name: cakwe-payload
         path: /payload
         size: 16GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
       - name: cakwe-out-libkrunfw
         path: /work/target/libkrunfw
         size: 1GiB
@@ -147,9 +148,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
   - name: protocol-feature-matrix
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -165,9 +166,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
   - name: protocol-default-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -177,9 +178,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
   - name: protocol-client-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -189,9 +190,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
   - name: protocol-server-test
     env:
       CARGO_TARGET_DIR: "/cargo-cache"
@@ -201,9 +202,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
   - name: protocol-source-check
     run: '! grep -rn "krun-init-common\|bincode" Cargo.toml Cargo.lock crates'
   - name: driver-test
@@ -215,7 +216,7 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-driver-cache
         path: /cargo-cache
         size: 20GiB
   - name: deny

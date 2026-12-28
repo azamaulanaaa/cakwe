@@ -107,9 +107,9 @@ steps:
       - name: cakwe-payload
         path: /payload
         size: 16GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
       - name: cakwe-out-libkrunfw
         path: /work/target/libkrunfw
         size: 1GiB

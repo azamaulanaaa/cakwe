@@ -129,9 +129,9 @@ steps:
       - name: cakwe-payload
         path: /payload
         size: 16GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
         fresh: true
       - name: cakwe-out
         path: /out
@@ -158,9 +158,9 @@ steps:
       - name: mise-cache
         path: /root/.local/share/mise
         size: 12GiB
-      - name: cakwe-cargo-cache
+      - name: cakwe-cargo-cache-v2
         path: /cargo-cache
-        size: 20GiB
+        size: 40GiB
       - name: cakwe-out
         path: /out
         size: 2GiB
