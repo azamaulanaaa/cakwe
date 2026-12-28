@@ -88,3 +88,131 @@ pub enum ParseError {
 
 /// A result with [`ParseError`] as the error type.
 pub(crate) type Result<T> = std::result::Result<T, ParseError>;
+
+#[cfg(test)]
+mod error_tests {
+    use super::ParseError;
+    use crate::extent::ExtentField;
+
+    fn all_errors() -> Vec<ParseError> {
+        vec![
+            ParseError::InvalidLength {
+                expected: 1024,
+                actual: 512,
+            },
+            ParseError::InvalidSuperblockMagic(4660),
+            ParseError::InvalidExtentMagic(4660),
+            ParseError::InvalidInodeSize(100),
+            ParseError::InvalidDirectoryEntry(128),
+            ParseError::BlockNumberTooLarge(281_474_976_710_656),
+            ParseError::BlocksCountTooLarge(281_474_976_710_656),
+            ParseError::InvalidExtentField {
+                field: ExtentField::Entries,
+                value: 6,
+            },
+            ParseError::InvalidNameLength(256),
+            ParseError::ExtraFieldNotPresent,
+            ParseError::TimestampOutOfRange(-1),
+            ParseError::InvalidNanos(1_000_000_000),
+            ParseError::UnsupportedHashVersion { version: 2 },
+            ParseError::UnsupportedIndirectLevels { levels: 3 },
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<ParseError>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 14);
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() {
+        let cases = [
+            (
+                ParseError::InvalidLength {
+                    expected: 1024,
+                    actual: 512,
+                },
+                "the buffer length `512` in bytes is not the expected length `1024` in bytes",
+            ),
+            (
+                ParseError::InvalidSuperblockMagic(4660),
+                "the superblock magic `4660` is not the ext4 magic",
+            ),
+            (
+                ParseError::InvalidExtentMagic(4660),
+                "the extent magic `4660` is not the ext4 extent magic",
+            ),
+            (
+                ParseError::InvalidInodeSize(100),
+                "the inode size `100` in bytes is not a supported inode size",
+            ),
+            (
+                ParseError::InvalidDirectoryEntry(128),
+                "the directory entry at byte offset `128` is not valid",
+            ),
+            (
+                ParseError::BlockNumberTooLarge(281_474_976_710_656),
+                "the block number `281474976710656` does not fit in 48 bits",
+            ),
+            (
+                ParseError::BlocksCountTooLarge(281_474_976_710_656),
+                "the block count `281474976710656` does not fit in 48 bits",
+            ),
+            (
+                ParseError::InvalidExtentField {
+                    field: ExtentField::Entries,
+                    value: 6,
+                },
+                "the extent field `extent_entries` with value `6` is not supported",
+            ),
+            (
+                ParseError::InvalidNameLength(256),
+                "the directory entry name length `256` is not valid",
+            ),
+            (
+                ParseError::ExtraFieldNotPresent,
+                "the extra inode field is not present",
+            ),
+            (
+                ParseError::TimestampOutOfRange(-1),
+                "the timestamp seconds `-1` are outside the representable range",
+            ),
+            (
+                ParseError::InvalidNanos(1_000_000_000),
+                "the timestamp nanoseconds `1000000000` are outside the representable range",
+            ),
+            (
+                ParseError::UnsupportedHashVersion { version: 2 },
+                "the directory hash version `2` is not supported",
+            ),
+            (
+                ParseError::UnsupportedIndirectLevels { levels: 3 },
+                "the directory indirect levels `3` are not supported",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}

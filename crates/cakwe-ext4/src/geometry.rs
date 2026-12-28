@@ -1155,3 +1155,138 @@ mod tests {
         assert!(matches!(result, Err(GeometryError::InvalidInodeSize(_))));
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::GeometryError;
+    use crate::spec::InodeSize;
+    use crate::superblock::SuperblockField;
+
+    fn all_errors() -> Result<Vec<GeometryError>, Box<dyn std::error::Error>> {
+        let invalid_inode_size = InodeSize::try_from(100_u16)
+            .err()
+            .ok_or("the inode size 100 must fail")?;
+        Ok(vec![
+            GeometryError::UnsupportedBlockSize(1000),
+            GeometryError::InodeSizeTooLarge {
+                inode_size: 2048,
+                block_size: 1024,
+            },
+            GeometryError::SizeTooSmall(1024),
+            GeometryError::InvalidSize(1),
+            GeometryError::SizeTooLarge(4_294_967_296),
+            GeometryError::MetadataTooLarge {
+                metadata_blocks: 32768,
+                blocks_per_group: 32768,
+            },
+            GeometryError::UnsupportedSuperblock {
+                field: SuperblockField::RevLevel,
+                value: 2,
+            },
+            GeometryError::InvalidInodeSize(invalid_inode_size),
+            GeometryError::UnsupportedGroupCount(262_145),
+            GeometryError::UnsupportedLogGroupsPerFlex(9),
+            GeometryError::InvalidGroup {
+                group: 2,
+                groups: 1,
+            },
+        ])
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<GeometryError>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 11);
+        Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() -> Result<(), Box<dyn std::error::Error>> {
+        let invalid_inode_size = InodeSize::try_from(100_u16)
+            .err()
+            .ok_or("the inode size 100 must fail")?;
+        let cases = [
+            (
+                GeometryError::UnsupportedBlockSize(1000),
+                "the block size `1000` in bytes is not supported",
+            ),
+            (
+                GeometryError::InodeSizeTooLarge {
+                    inode_size: 2048,
+                    block_size: 1024,
+                },
+                "the inode size `2048` in bytes is larger than the block size `1024` in bytes",
+            ),
+            (
+                GeometryError::SizeTooSmall(1024),
+                "the size `1024` in bytes is smaller than one block group",
+            ),
+            (
+                GeometryError::InvalidSize(1),
+                "the size `1` in bytes is not a multiple of one block group",
+            ),
+            (
+                GeometryError::SizeTooLarge(4_294_967_296),
+                "the size `4294967296` in bytes is larger than the 32-bit block limit",
+            ),
+            (
+                GeometryError::MetadataTooLarge {
+                    metadata_blocks: 32768,
+                    blocks_per_group: 32768,
+                },
+                "the metadata block count `32768` is not less than the block count `32768` of one group",
+            ),
+            (
+                GeometryError::UnsupportedSuperblock {
+                    field: SuperblockField::RevLevel,
+                    value: 2,
+                },
+                "the superblock field `rev_level` with value `2` is not supported",
+            ),
+            (
+                GeometryError::InvalidInodeSize(invalid_inode_size),
+                "the inode size `100` in bytes is not a supported inode size",
+            ),
+            (
+                GeometryError::UnsupportedGroupCount(262_145),
+                "the group count `262145` is not supported",
+            ),
+            (
+                GeometryError::UnsupportedLogGroupsPerFlex(9),
+                "the log groups per flex `9` is not supported",
+            ),
+            (
+                GeometryError::InvalidGroup {
+                    group: 2,
+                    groups: 1,
+                },
+                "the block group `2` is not less than the group count `1`",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+        Ok(())
+    }
+}

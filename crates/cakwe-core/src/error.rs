@@ -1016,6 +1016,113 @@ mod tests {
     }
 
     #[test]
+    fn remaining_messages_state_the_fix() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let volume: VolumeName = "cache".parse()?;
+        let vm = VmId::next();
+        let cases = [
+            (
+                ResourceError::ResourcesExceedHost {
+                    vcpus: 12,
+                    memory_mib: 8192,
+                    budget_vcpus: 4,
+                    budget_memory_mib: 6144,
+                }
+                .to_string(),
+                "the job requests 12 vcpus and 8192 MiB. The host budget is 4 vcpus and 6144 MiB. Reduce the job resources.".to_owned(),
+            ),
+            (
+                ResourceError::TooManyRunningJobs {
+                    max_concurrent_jobs: 1,
+                }
+                .to_string(),
+                "the host runs 1 jobs. The concurrent job limit is 1. Wait for a running job to finish.".to_owned(),
+            ),
+            (
+                ResourceError::ImageNotFound(ImageId::new("a1b2")).to_string(),
+                "the image `a1b2` is not in the local index. Pull the image first.".to_owned(),
+            ),
+            (
+                InputError::VolumeNotAttached {
+                    volume: volume.clone(),
+                    vm,
+                }
+                .to_string(),
+                format!(
+                    "the volume `cache` is not attached to VM `{vm}`. Attach the volume to the VM before the job mounts it."
+                ),
+            ),
+            (
+                ResourceError::BaseDiskInUse {
+                    key: "abc".to_owned(),
+                    reference: "docker.io/library/alpine:3.22".to_owned(),
+                }
+                .to_string(),
+                "the base disk `abc` belongs to the image `docker.io/library/alpine:3.22`. Remove the image first.".to_owned(),
+            ),
+            (
+                ResourceError::VolumeSizeConflict {
+                    volume: volume.clone(),
+                    first: crate::disk::MIN_IMAGE_SIZE,
+                    second: 2 * crate::disk::MIN_IMAGE_SIZE,
+                }
+                .to_string(),
+                "the volume `cache` is requested with size 134217728 bytes and size 268435456 bytes. Use one size for each volume.".to_owned(),
+            ),
+            (
+                ResourceError::VolumeSizeMismatch {
+                    volume,
+                    wanted: crate::disk::MIN_IMAGE_SIZE,
+                    actual: 2 * crate::disk::MIN_IMAGE_SIZE,
+                }
+                .to_string(),
+                "the volume `cache` has size 268435456 bytes, but the job requests 134217728 bytes. Remove the volume, or set the job size to 268435456 bytes.".to_owned(),
+            ),
+            (
+                InputError::InvalidVolumeName("bad name".to_owned()).to_string(),
+                "`bad name` is not a valid volume name. Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`.".to_owned(),
+            ),
+            (
+                InputError::InvalidEnvironmentVariableValue {
+                    name: "FOO".to_owned(),
+                }
+                .to_string(),
+                "the environment variable `FOO` has a value with a NUL byte. Remove the NUL byte from the value.".to_owned(),
+            ),
+            (
+                InputError::InvalidBaseDiskKey("bad".to_owned()).to_string(),
+                "`bad` is not a base disk key. Use the 64 hex characters from `cakwe cache ls`.".to_owned(),
+            ),
+            (
+                InputError::MissingEmulator {
+                    platform: "linux/arm64".to_owned(),
+                    target: "aarch64".to_owned(),
+                }
+                .to_string(),
+                "the platform `linux/arm64` needs a static qemu-user binary for `aarch64`. Set `CAKWE_QEMU_<TARGET>_BIN` or `CAKWE_QEMU_BIN`, or install `qemu-aarch64-static`.".to_owned(),
+            ),
+            (
+                InputError::InvalidAdmissionPolicy(
+                    "Set `max_vcpus` to a value greater than zero.".to_owned(),
+                )
+                .to_string(),
+                "the admission policy is not valid. Set `max_vcpus` to a value greater than zero.".to_owned(),
+            ),
+            (
+                InputError::InvalidEmulator {
+                    path: "/usr/bin/qemu-aarch64-static".to_owned(),
+                    reason: "the file is not an ELF binary".to_owned(),
+                }
+                .to_string(),
+                "the qemu-user binary `/usr/bin/qemu-aarch64-static` is not valid: the file is not an ELF binary. Install a valid qemu-user binary.".to_owned(),
+            ),
+        ];
+        for (actual, expected) in cases {
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_group_keeps_the_message() {
         let error = Error::from(InputError::MissingImage);
 

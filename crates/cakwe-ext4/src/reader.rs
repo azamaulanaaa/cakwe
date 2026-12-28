@@ -1774,3 +1774,116 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::ReadError;
+    use crate::extent::ExtentField;
+    use crate::geometry::GeometryError;
+    use crate::parse::ParseError;
+    use crate::storage::StorageError;
+
+    fn all_errors() -> Vec<ReadError> {
+        vec![
+            ReadError::Storage(StorageError::SizeTooLarge(1_099_511_627_776)),
+            ReadError::Geometry(GeometryError::UnsupportedBlockSize(1000)),
+            ReadError::Parse(ParseError::InvalidSuperblockMagic(0)),
+            ReadError::UnsupportedExtent {
+                field: ExtentField::Entries,
+                value: 6,
+            },
+            ReadError::UnsupportedDirectory(2),
+            ReadError::BlockCountMismatch {
+                superblock: 32768,
+                storage: 32767,
+            },
+            ReadError::InvalidInodeNumber(99),
+            ReadError::InvalidBlockNumber(99),
+            ReadError::NotDirectory(2),
+            ReadError::NotRegularFile(3),
+            ReadError::NotSymbolicLink(4),
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<ReadError>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 11);
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() {
+        let cases = [
+            (
+                ReadError::Storage(StorageError::SizeTooLarge(1_099_511_627_776)),
+                "the size `1099511627776` in bytes is larger than the 32-bit block limit",
+            ),
+            (
+                ReadError::Geometry(GeometryError::UnsupportedBlockSize(1000)),
+                "the block size `1000` in bytes is not supported",
+            ),
+            (
+                ReadError::Parse(ParseError::InvalidSuperblockMagic(0)),
+                "the superblock magic `0` is not the ext4 magic",
+            ),
+            (
+                ReadError::UnsupportedExtent {
+                    field: ExtentField::Entries,
+                    value: 6,
+                },
+                "the extent field `extent_entries` with value `6` is not supported",
+            ),
+            (
+                ReadError::UnsupportedDirectory(2),
+                "directory inode `2` is not supported",
+            ),
+            (
+                ReadError::BlockCountMismatch {
+                    superblock: 32768,
+                    storage: 32767,
+                },
+                "the superblock block count `32768` does not match the storage block count `32767`",
+            ),
+            (
+                ReadError::InvalidInodeNumber(99),
+                "the inode number `99` is not valid",
+            ),
+            (
+                ReadError::InvalidBlockNumber(99),
+                "the block number `99` is not valid",
+            ),
+            (ReadError::NotDirectory(2), "inode `2` is not a directory"),
+            (
+                ReadError::NotRegularFile(3),
+                "inode `3` is not a regular file",
+            ),
+            (
+                ReadError::NotSymbolicLink(4),
+                "inode `4` is not a symbolic link",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}

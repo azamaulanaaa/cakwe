@@ -803,3 +803,57 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::LinkerError;
+    use crate::clang::ClangError;
+    use crate::exec::ExecError;
+
+    fn all_errors() -> Vec<LinkerError> {
+        vec![
+            LinkerError::InvalidOutputName {
+                name: "sub/libfoo.so".to_owned(),
+            },
+            LinkerError::Clang(ClangError::MacosBuildNeedsMacosHost),
+            LinkerError::Exec(ExecError::CommandFailed {
+                program: "clang".to_owned(),
+                status: "exit status: 1".to_owned(),
+            }),
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<LinkerError>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 3);
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_output_name_states_the_fix() {
+        let error = LinkerError::InvalidOutputName {
+            name: "sub/libfoo.so".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the output name `sub/libfoo.so` is not one plain file name. \
+             Pass one plain file name as the output name."
+        );
+    }
+}

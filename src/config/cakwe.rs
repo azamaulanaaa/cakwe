@@ -1354,6 +1354,69 @@ mod tests {
     }
 
     #[test]
+    fn remaining_messages_state_the_fix() {
+        let cases = [
+            (
+                ConfigError::MissingStepName { step: 1 },
+                "step 1 has no name. Set `name` for step 1.",
+            ),
+            (
+                ConfigError::MissingStepCommand {
+                    step: "test".to_owned(),
+                },
+                "step `test` has no command. Set `cmd` or set `run`.",
+            ),
+            (
+                ConfigError::EmptyStepCmd {
+                    step: "test".to_owned(),
+                },
+                "step `test` has an empty `cmd` list. Set `cmd` to a list with a program as the first value.",
+            ),
+            (
+                ConfigError::EmptyStepRun {
+                    step: "test".to_owned(),
+                },
+                "step `test` has an empty `run` script. Set `run` to a script with at least one character.",
+            ),
+            (
+                ConfigError::ZeroTimeout {
+                    context: "every step".to_owned(),
+                },
+                "the timeout for every step is zero. Set a timeout greater than zero.",
+            ),
+            (
+                ConfigError::ZeroTimeout {
+                    context: "step `test`".to_owned(),
+                },
+                "the timeout for step `test` is zero. Set a timeout greater than zero.",
+            ),
+            (
+                ConfigError::DuplicateEnvironmentVariable("FOO".to_owned()),
+                "the environment variable `FOO` is a duplicate in one layer. List each name once.",
+            ),
+            (
+                ConfigError::InvalidVolumeName("bad/name".to_owned()),
+                "`bad/name` is not a valid volume name. Use 1 to 180 letters, digits, `-`, `_`, `.`, or `:`.",
+            ),
+            (
+                ConfigError::InvalidVolumeSize("3MiB".to_owned()),
+                "`3MiB` is not a valid volume size. Use a multiple of 128 MiB, such as `1GiB`.",
+            ),
+            (
+                ConfigError::InvalidSize("nope".to_owned()),
+                "`nope` is not a valid size. Use a number with `Ki`, `KiB`, `Mi`, `MiB`, `Gi`, `GiB`, `Ti`, or `TiB`, or a plain byte count.",
+            ),
+            (
+                ConfigError::InvalidTimeout("nope".to_owned()),
+                "`nope` is not a valid timeout. Use a value such as `300s`, `5m`, or `1h`.",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
     fn parse_size_accepts_human_suffixes() -> Result<(), Box<dyn std::error::Error>> {
         for (text, bytes) in [
             ("1024", 1024),

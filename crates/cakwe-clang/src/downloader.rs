@@ -535,4 +535,15 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn download_too_large_message_states_the_limit() {
+        let error = DownloaderError::DownloadTooLarge {
+            url: "https://example.invalid/payload.tar.gz".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the download from `https://example.invalid/payload.tar.gz` exceeds the size limit of 512 MiB"
+        );
+    }
 }

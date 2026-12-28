@@ -833,4 +833,15 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bundle_input_too_large_message_states_the_limit() {
+        let error = BundleError::BundleInputTooLarge {
+            path: PathBuf::from("/tmp/kernel"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the file `/tmp/kernel` exceeds the size limit of 512 MiB"
+        );
+    }
 }

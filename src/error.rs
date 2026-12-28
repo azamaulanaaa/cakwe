@@ -433,6 +433,87 @@ mod tests {
     }
 
     #[test]
+    fn remaining_messages_state_the_fix() {
+        let cases = [
+            (
+                Error::MissingRunCommand,
+                "the run command has no command. Add a command after the image name.",
+            ),
+            (
+                Error::ConflictingRunMode,
+                "the run command has both a configuration file and ad-hoc options. Use one mode.",
+            ),
+            (
+                Error::UnsupportedConfigVersion,
+                "the configuration version is not supported. Use version `1` in the configuration.",
+            ),
+            (
+                Error::InvalidEnvironmentAssignment("FOO".to_owned()),
+                "`FOO` is not a valid environment assignment. Set the value as `NAME=value`.",
+            ),
+            (
+                Error::InvalidEnvironmentLine {
+                    file: "test.env".to_owned(),
+                    line: 1,
+                    text: "FOO".to_owned(),
+                },
+                "`FOO` is not a valid environment line at test.env:1. Set the line as `NAME=value`.",
+            ),
+            (
+                Error::InvalidVolumeSpec("cache".to_owned()),
+                "`cache` is not a valid volume value. Use `NAME:/path` as the value. Start the path with `/`.",
+            ),
+            (
+                Error::InvalidDataDirSpec("data".to_owned()),
+                "`data` is not a valid data directory value. Use `HOSTDIR:/path` as the value.",
+            ),
+            (
+                Error::SnapshotDirNotFound(std::path::PathBuf::from("missing")),
+                "the snapshot directory `missing` does not exist. Create the directory or correct the `dir` value.",
+            ),
+            (
+                Error::SnapshotDirNotDirectory(std::path::PathBuf::from("file")),
+                "the snapshot path `file` is not a directory. Set `dir` to a directory.",
+            ),
+            (
+                Error::SnapshotDirUnreadable(std::path::PathBuf::from("locked")),
+                "the snapshot directory `locked` is not readable. Check the directory permissions.",
+            ),
+            (
+                Error::SizeNotMultiple("1KiB".to_owned()),
+                "`1KiB` is not a multiple of 128 MiB. Set `--size` to a multiple of 128 MiB.",
+            ),
+            (
+                Error::JobTaskPanicked,
+                "the job task panicked. The server stopped the job. Check the server log for the job image name.",
+            ),
+            (
+                Error::ConflictingServeOptions,
+                "the serve command conflicts with the `--server` option. Remove `--server` to start a server.",
+            ),
+            (
+                Error::ConflictingTokens,
+                "the server token is set in two places with different values. Use `--token` in one place. Remove the other token.",
+            ),
+            (
+                Error::StatsNeedsServer,
+                "stats needs a server. Start a server and pass `--server`, or set `CAKWE_ADDR`.",
+            ),
+            (
+                Error::InsecureServerBind("0.0.0.0:50051".to_owned()),
+                "the listen address `0.0.0.0:50051` is not a loopback address. Set `--token` for a remote address.",
+            ),
+            (
+                Error::ConflictingConfigFiles,
+                "`-` is mixed with file paths. Use `-` as the only operand. Or remove the other operands.",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
     fn shared_validation_messages_match_the_other_layers() {
         // The CLI, config, and core layers keep separate error types.
         // The shared texts stay identical. The core crate pins the same

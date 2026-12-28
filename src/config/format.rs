@@ -864,6 +864,23 @@ mod error_tests {
             FormatError::MultipleDocuments.to_string(),
             "the YAML text has more than one document. Keep one document only."
         );
+        let cases = [
+            (
+                FormatError::InvalidIndentWidth(0),
+                "the indent width 0 is not valid. Use an indent width from 1 to 8.",
+            ),
+            (
+                FormatError::InvalidIndentWidth(9),
+                "the indent width 9 is not valid. Use an indent width from 1 to 8.",
+            ),
+            (
+                FormatError::InvalidPrintWidth(0),
+                "the print width 0 is not valid. Use a print width greater than zero.",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]

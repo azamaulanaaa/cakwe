@@ -588,3 +588,77 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::FormatError;
+    use crate::geometry::GeometryError;
+    use crate::parse::ParseError;
+    use crate::storage::StorageError;
+
+    fn all_errors() -> Vec<FormatError> {
+        vec![
+            FormatError::Storage(StorageError::SizeTooLarge(1_099_511_627_776)),
+            FormatError::Geometry(GeometryError::UnsupportedBlockSize(1000)),
+            FormatError::Parse(ParseError::InvalidSuperblockMagic(0)),
+            FormatError::InvalidLength {
+                expected: 134_217_728,
+                actual: 4096,
+            },
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<FormatError>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 4);
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() {
+        let cases = [
+            (
+                FormatError::Storage(StorageError::SizeTooLarge(1_099_511_627_776)),
+                "the size `1099511627776` in bytes is larger than the 32-bit block limit",
+            ),
+            (
+                FormatError::Geometry(GeometryError::UnsupportedBlockSize(1000)),
+                "the block size `1000` in bytes is not supported",
+            ),
+            (
+                FormatError::Parse(ParseError::InvalidSuperblockMagic(0)),
+                "the superblock magic `0` is not the ext4 magic",
+            ),
+            (
+                FormatError::InvalidLength {
+                    expected: 134_217_728,
+                    actual: 4096,
+                },
+                "the buffer length `4096` in bytes is not the expected length `134217728` in bytes",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}

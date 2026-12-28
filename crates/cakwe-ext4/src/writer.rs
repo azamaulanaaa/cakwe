@@ -2770,3 +2770,104 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::WriteError;
+    use crate::format::FormatError;
+    use crate::geometry::GeometryError;
+    use crate::parse::ParseError;
+    use crate::storage::StorageError;
+
+    fn all_errors() -> Vec<WriteError> {
+        vec![
+            WriteError::Storage(StorageError::SizeTooLarge(1_099_511_627_776)),
+            WriteError::Geometry(GeometryError::UnsupportedBlockSize(1000)),
+            WriteError::Parse(ParseError::InvalidSuperblockMagic(0)),
+            WriteError::Format(FormatError::InvalidLength {
+                expected: 1,
+                actual: 2,
+            }),
+            WriteError::InvalidPath("relative".to_owned()),
+            WriteError::NotFound("/missing".to_owned()),
+            WriteError::AlreadyExists("/file".to_owned()),
+            WriteError::NotDirectory(2),
+            WriteError::OutOfSpace,
+            WriteError::OutOfInodes,
+            WriteError::UnsupportedXattr("user.bad".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<WriteError>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 11);
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() {
+        let cases = [
+            (
+                WriteError::Storage(StorageError::SizeTooLarge(1_099_511_627_776)),
+                "the size `1099511627776` in bytes is larger than the 32-bit block limit",
+            ),
+            (
+                WriteError::Geometry(GeometryError::UnsupportedBlockSize(1000)),
+                "the block size `1000` in bytes is not supported",
+            ),
+            (
+                WriteError::Parse(ParseError::InvalidSuperblockMagic(0)),
+                "the superblock magic `0` is not the ext4 magic",
+            ),
+            (
+                WriteError::Format(FormatError::InvalidLength {
+                    expected: 1,
+                    actual: 2,
+                }),
+                "the buffer length `2` in bytes is not the expected length `1` in bytes",
+            ),
+            (
+                WriteError::InvalidPath("relative".to_owned()),
+                "the path `relative` is not valid",
+            ),
+            (
+                WriteError::NotFound("/missing".to_owned()),
+                "the path `/missing` does not exist",
+            ),
+            (
+                WriteError::AlreadyExists("/file".to_owned()),
+                "the path `/file` already exists",
+            ),
+            (WriteError::NotDirectory(2), "inode `2` is not a directory"),
+            (WriteError::OutOfSpace, "the image has no free blocks"),
+            (WriteError::OutOfInodes, "the image has no free inodes"),
+            (
+                WriteError::UnsupportedXattr("user.bad".to_owned()),
+                "the extended attribute `user.bad` is not supported",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}

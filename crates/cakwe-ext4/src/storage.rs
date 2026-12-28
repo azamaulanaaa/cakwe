@@ -324,3 +324,54 @@ mod tests {
         assert_bounds::<StorageError>();
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::StorageError;
+
+    fn all_errors() -> Vec<StorageError> {
+        vec![
+            StorageError::Io(std::io::Error::other("test failure")),
+            StorageError::SizeTooLarge(1_099_511_627_776),
+        ]
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<StorageError>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 2);
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() {
+        let cases = [
+            (
+                StorageError::Io(std::io::Error::other("test failure")),
+                "the block storage operation failed: test failure",
+            ),
+            (
+                StorageError::SizeTooLarge(1_099_511_627_776),
+                "the size `1099511627776` in bytes is larger than the 32-bit block limit",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}

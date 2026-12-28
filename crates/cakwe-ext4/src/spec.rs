@@ -410,3 +410,109 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod invalid_block_size_error_tests {
+    use super::{BlockSize, InvalidBlockSize};
+
+    fn all_errors() -> Result<Vec<InvalidBlockSize>, Box<dyn std::error::Error>> {
+        Ok(vec![
+            BlockSize::try_from(1000)
+                .err()
+                .ok_or("the block size must fail")?,
+        ])
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<InvalidBlockSize>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() -> Result<(), Box<dyn std::error::Error>> {
+        let error = BlockSize::try_from(1000)
+            .err()
+            .ok_or("the block size must fail")?;
+        assert_eq!(
+            error.to_string(),
+            "the block size `1000` in bytes is not supported"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod invalid_inode_size_error_tests {
+    use super::{InodeSize, InvalidInodeSize};
+
+    fn all_errors() -> Result<Vec<InvalidInodeSize>, Box<dyn std::error::Error>> {
+        Ok(vec![
+            InodeSize::try_from(100_u16)
+                .err()
+                .ok_or("the inode size must fail")?,
+        ])
+    }
+
+    #[test]
+    fn error_is_send_and_sync() {
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<InvalidInodeSize>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(all_errors()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() -> Result<(), Box<dyn std::error::Error>> {
+        for error in all_errors()? {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+            assert!(
+                !message.ends_with('.'),
+                "the message must contain no trailing period: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messages_keep_the_exact_text() -> Result<(), Box<dyn std::error::Error>> {
+        let error = InodeSize::try_from(100_u16)
+            .err()
+            .ok_or("the inode size must fail")?;
+        assert_eq!(
+            error.to_string(),
+            "the inode size `100` in bytes is not a supported inode size"
+        );
+        Ok(())
+    }
+}

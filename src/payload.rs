@@ -1527,6 +1527,18 @@ mod tests {
     }
 
     #[test]
+    fn io_message_states_the_cache_and_permission_fix() {
+        let error = Error::Io {
+            cache: "cakwe-qemu",
+            source: std::io::Error::other("permission denied"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the cakwe-qemu payload cache could not be used: permission denied. Check the cache directory permissions."
+        );
+    }
+
+    #[test]
     fn decompress_message_states_the_cache_and_reinstall_fix() {
         let error = Error::Decompress {
             cache: "cakwe-qemu",

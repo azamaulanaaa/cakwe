@@ -42,10 +42,45 @@ mod tests {
     use super::super::format::FormatError;
     use super::Error;
 
+    fn all_errors() -> Vec<Error> {
+        vec![
+            Error::Format(FormatError::MultipleDocuments),
+            Error::Config(ConfigError::MissingImage),
+        ]
+    }
+
     #[test]
     fn error_is_send_and_sync() {
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<Error>();
+    }
+
+    #[test]
+    fn all_errors_covers_each_variant() {
+        assert_eq!(all_errors().len(), 2);
+    }
+
+    #[test]
+    fn messages_have_no_semicolon() {
+        for error in all_errors() {
+            let message = error.to_string();
+            assert!(
+                !message.contains(';'),
+                "the message must contain no semicolon: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn composing_errors_keep_the_exact_child_text() {
+        assert_eq!(
+            Error::from(FormatError::MultipleDocuments).to_string(),
+            "the YAML text has more than one document. Keep one document only."
+        );
+        assert_eq!(
+            Error::from(ConfigError::MissingImage).to_string(),
+            "the configuration has no image. Set `image` to an image reference."
+        );
     }
 
     #[test]
