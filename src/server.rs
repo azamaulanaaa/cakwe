@@ -415,7 +415,7 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 /// Convert a CLI error to a gRPC status.
 ///
 /// A missing resource maps to `NotFound`.
-/// A busy resource maps to `FailedPrecondition`.
+/// A busy resource or a volume lock timeout maps to `FailedPrecondition`.
 /// A full job queue maps to `ResourceExhausted`.
 /// Every other error maps to `Unknown`.
 fn fail(error: Error) -> Status {
@@ -426,7 +426,9 @@ fn fail(error: Error) -> Status {
             | ResourceError::BaseDiskNotFound(_),
         )) => Code::NotFound,
         Error::Core(cakwe_core::Error::Resource(
-            ResourceError::VolumeBusy(_) | ResourceError::BaseDiskInUse { .. },
+            ResourceError::VolumeBusy(_)
+            | ResourceError::VolumeLockTimeout { .. }
+            | ResourceError::BaseDiskInUse { .. },
         )) => Code::FailedPrecondition,
         Error::Core(cakwe_core::Error::Resource(ResourceError::JobQueueFull { .. })) => {
             Code::ResourceExhausted
@@ -2266,6 +2268,15 @@ mod tests {
             (
                 Error::Core(cakwe_core::Error::Resource(
                     cakwe_core::ResourceError::VolumeBusy(volume.clone()),
+                )),
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                Error::Core(cakwe_core::Error::Resource(
+                    cakwe_core::ResourceError::VolumeLockTimeout {
+                        volume: volume.clone(),
+                        wait_seconds: 600,
+                    },
                 )),
                 tonic::Code::FailedPrecondition,
             ),

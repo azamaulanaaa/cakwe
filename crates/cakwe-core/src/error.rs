@@ -176,6 +176,16 @@ pub enum ResourceError {
         "a session holds a lock on the volume `{0}`. Stop the session, or wait for the session to finish."
     )]
     VolumeBusy(VolumeName),
+    /// The volume lock stayed held for the full wait bound.
+    #[error(
+        "the volume `{volume}` stayed locked for {wait_seconds} seconds. Check for a stuck session or task."
+    )]
+    VolumeLockTimeout {
+        /// The volume name.
+        volume: VolumeName,
+        /// The wait bound in seconds.
+        wait_seconds: u64,
+    },
     /// Two mounts request different sizes for one volume.
     #[error(
         "the volume `{volume}` is requested with size {first} bytes and size {second} bytes. Use one size for each volume."
@@ -662,6 +672,11 @@ mod tests {
             ResourceError::VolumeNotFound(volume.clone()).into(),
             ResourceError::VolumeExists(volume.clone()).into(),
             ResourceError::VolumeBusy(volume.clone()).into(),
+            ResourceError::VolumeLockTimeout {
+                volume: volume.clone(),
+                wait_seconds: 600,
+            }
+            .into(),
             ResourceError::VolumeSizeConflict {
                 volume: volume.clone(),
                 first: crate::disk::MIN_IMAGE_SIZE,
@@ -813,10 +828,10 @@ mod tests {
             .filter(|error| matches!(error, Error::Guest(_)))
             .count();
         assert_eq!(inputs, 17);
-        assert_eq!(resources, 12);
+        assert_eq!(resources, 13);
         assert_eq!(hosts, 14);
         assert_eq!(guests, 12);
-        assert_eq!(errors.len(), 57);
+        assert_eq!(errors.len(), 58);
         Ok(())
     }
 
@@ -865,6 +880,14 @@ mod tests {
         assert_eq!(
             ResourceError::VolumeBusy(volume.clone()).to_string(),
             "a session holds a lock on the volume `cache`. Stop the session, or wait for the session to finish."
+        );
+        assert_eq!(
+            ResourceError::VolumeLockTimeout {
+                volume: volume.clone(),
+                wait_seconds: 600,
+            }
+            .to_string(),
+            "the volume `cache` stayed locked for 600 seconds. Check for a stuck session or task."
         );
         assert_eq!(
             ResourceError::BaseDiskNotFound("a".repeat(64)).to_string(),

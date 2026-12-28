@@ -28,7 +28,7 @@ use cakwe_vm::DiskAttachment;
 
 use crate::admission::{
     AdmissionMode, AdmissionPermit, AdmissionPolicy, AdmissionRequest, AdmissionScheduler,
-    CancelToken, QueuedNotice, QueuedSink,
+    CancelToken, QueuedNotice, QueuedReason, QueuedSink, report_wait,
 };
 use crate::cache_temp::{CACHE_TEMP_SESSION_PREFIX, CACHE_TEMP_VOLUME_PREFIX};
 use crate::error::{Error, GuestError, HostError, InputError, ResourceError, Result};
@@ -155,6 +155,29 @@ impl std::fmt::Debug for Cakwe {
 /// total. The shutdown then cancels each save that still runs. The
 /// shutdown then continues.
 const SHUTDOWN_SYNC_GRACE: Duration = Duration::from_secs(5);
+
+/// The maximum time Wait mode waits for a held volume lock.
+///
+/// A background sync, an export, or another process can hold the lock.
+/// The value is 10 minutes. Changing the value changes how long a job
+/// waits before it returns [`ResourceError::VolumeLockTimeout`].
+const VOLUME_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The pause between two volume lock retries.
+const VOLUME_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+
+/// The minimum time between repeated notices for one held volume lock.
+const VOLUME_LOCK_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The wait settings for volume lock retries.
+struct VolumeLockWait<'a> {
+    /// The queued notice sink for the client.
+    on_queued: Option<QueuedSink>,
+    /// The cancellation token for the job.
+    cancel: Option<&'a CancelToken>,
+    /// The maximum time Wait mode waits for a held lock.
+    timeout: Duration,
+}
 
 impl Cakwe {
     /// Return the store.
@@ -1046,6 +1069,8 @@ impl Cakwe {
     /// Returns [`crate::Error`] when the cache filesystem has less free
     /// space than the upper disk needs.
     /// Returns [`crate::Error`] when a volume lock is held.
+    /// Returns [`crate::Error`] with [`ResourceError::VolumeLockTimeout`]
+    /// when a volume lock stays held past the wait bound.
     /// Returns [`crate::Error`] when a spool file is missing.
     /// Returns [`crate::Error`] when a snapshot mount path is not valid.
     /// Returns [`crate::Error`] when a disk operation fails.
@@ -1083,8 +1108,11 @@ impl Cakwe {
                 &requests,
                 Resources::default(),
                 first_index,
-                None,
-                None,
+                VolumeLockWait {
+                    on_queued: None,
+                    cancel: None,
+                    timeout: VOLUME_LOCK_WAIT_TIMEOUT,
+                },
             )
             .await?;
         let attached_snapshots = snapshot::attach(
@@ -1144,37 +1172,76 @@ impl Cakwe {
     /// The scheduler cannot see a holder in another process.
     /// The file lock stays the truth across processes.
     /// Wait mode releases the permit on an external lock conflict.
+    /// Wait mode reports the busy volume through `on_queued`, or logs
+    /// a warning when no queued sink exists.
     /// Wait mode sleeps and runs the admission cycle again.
-    /// The retry has no timeout in Wait mode.
+    /// Wait mode returns [`ResourceError::VolumeLockTimeout`] when
+    /// `wait.timeout` expires.
     /// # Errors
     ///
     /// Returns [`crate::Error`] when admission rejects the job.
-    /// Returns [`crate::Error`] when a volume lock is held.
+    /// Returns [`crate::Error`] when a volume lock stays held.
     /// Returns [`crate::Error`] when a disk operation fails.
+    /// Returns [`crate::Error`] when the job is cancelled.
     async fn prepare_volumes_with_admission(
         &self,
         mut permit: AdmissionPermit,
         requests: &[volume::VolumeRequest],
         resources: Resources,
         first_index: usize,
-        on_queued: Option<QueuedSink>,
-        cancel: Option<&CancelToken>,
+        wait: VolumeLockWait<'_>,
     ) -> Result<(
         AdmissionPermit,
         tempfile::TempDir,
         Vec<volume::AttachedVolume>,
     )> {
+        let VolumeLockWait {
+            on_queued,
+            cancel,
+            timeout,
+        } = wait;
+        let started = tokio::time::Instant::now();
+        let mut last_reported: Option<(VolumeName, tokio::time::Instant)> = None;
         loop {
             if cancel.is_some_and(|token| token.is_cancelled()) {
                 return Err(Error::Cancelled);
             }
             match self.prepare_volumes(requests, first_index).await {
                 Ok((directory, attached)) => return Ok((permit, directory, attached)),
-                Err(Error::Resource(ResourceError::VolumeBusy(_)))
+                Err(Error::Resource(ResourceError::VolumeBusy(volume)))
                     if self.admission.policy().mode == AdmissionMode::Wait =>
                 {
+                    let waited = started.elapsed();
+                    if waited >= timeout {
+                        return Err(Error::Resource(ResourceError::VolumeLockTimeout {
+                            volume,
+                            wait_seconds: timeout.as_secs(),
+                        }));
+                    }
+                    let report_due = match &last_reported {
+                        Some((last_volume, reported_at)) => {
+                            *last_volume != volume
+                                || reported_at.elapsed() >= VOLUME_LOCK_REPORT_INTERVAL
+                        }
+                        None => true,
+                    };
+                    if report_due {
+                        let notice =
+                            QueuedNotice::new(QueuedReason::Volume(volume.clone()), 1, waited);
+                        if on_queued.is_some() {
+                            report_wait(&on_queued, notice);
+                        } else {
+                            tracing::warn!(
+                                volume = %volume,
+                                waited_ms =
+                                    u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                                "the volume lock is busy: wait for the holder to release it"
+                            );
+                        }
+                        last_reported = Some((volume, tokio::time::Instant::now()));
+                    }
                     drop(permit);
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    wait_for_volume_lock_retry(cancel).await?;
                     let names = requests
                         .iter()
                         .map(|request| request.name.clone())
@@ -1329,6 +1396,8 @@ impl Cakwe {
     /// or step variable value contains a NUL byte.
     /// Returns [`crate::Error`] when the image stage fails.
     /// Returns [`crate::Error`] when admission rejects the job.
+    /// Returns [`crate::Error`] with [`ResourceError::VolumeLockTimeout`]
+    /// when a volume lock stays held past the wait bound.
     /// Returns [`crate::Error`] when the cache filesystem has less free
     /// space than the job upper disk needs.
     /// Returns [`crate::Error`] when a disk operation fails.
@@ -1464,8 +1533,11 @@ impl Cakwe {
                 &requests,
                 resources,
                 first_index,
-                on_queued,
-                cancel.as_ref(),
+                VolumeLockWait {
+                    on_queued,
+                    cancel: cancel.as_ref(),
+                    timeout: VOLUME_LOCK_WAIT_TIMEOUT,
+                },
             )
             .await?;
         check_cancelled(cancel.as_ref())?;
@@ -1660,6 +1732,26 @@ fn check_cancelled(cancel: Option<&CancelToken>) -> Result<()> {
     match cancel {
         Some(token) if token.is_cancelled() => Err(Error::Cancelled),
         _ => Ok(()),
+    }
+}
+
+/// Wait for one volume lock retry interval, or stop on cancel.
+///
+/// # Errors
+///
+/// Returns [`Error::Cancelled`] when `cancel` is set while the call waits.
+async fn wait_for_volume_lock_retry(cancel: Option<&CancelToken>) -> Result<()> {
+    match cancel {
+        Some(token) => {
+            tokio::select! {
+                () = tokio::time::sleep(VOLUME_LOCK_RETRY_INTERVAL) => Ok(()),
+                () = token.wait_cancelled() => Err(Error::Cancelled),
+            }
+        }
+        None => {
+            tokio::time::sleep(VOLUME_LOCK_RETRY_INTERVAL).await;
+            Ok(())
+        }
     }
 }
 
@@ -2962,6 +3054,227 @@ mod tests {
             "the export must reject a hot volume: {result:?}"
         );
         drop(attached);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_volumes_retries_a_busy_lock_and_reports_the_wait() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "retry-cache".parse()?;
+        manager
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
+            .await?;
+        let lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
+        let notices = Arc::new(Mutex::new(Vec::<QueuedNotice>::new()));
+        let captured = notices.clone();
+        let sink: QueuedSink = Arc::new(Mutex::new(Some(Box::new(move |notice: QueuedNotice| {
+            if let Ok(mut notices) = captured.lock() {
+                notices.push(notice);
+            }
+        }))));
+        let requests = vec![volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        }];
+        let permit = manager
+            .admission
+            .acquire(
+                admission_request(Resources::default(), vec![name.clone()]),
+                None,
+            )
+            .await?;
+        let runner = manager.clone();
+        let task = tokio::spawn(async move {
+            runner
+                .prepare_volumes_with_admission(
+                    permit,
+                    &requests,
+                    Resources::default(),
+                    0,
+                    VolumeLockWait {
+                        on_queued: Some(sink),
+                        cancel: None,
+                        timeout: VOLUME_LOCK_WAIT_TIMEOUT,
+                    },
+                )
+                .await
+        });
+
+        let mut saw_notice = false;
+        for _ in 0..200 {
+            let matched = match notices.lock() {
+                Ok(notices) => notices.iter().any(|notice| {
+                    notice.reason == QueuedReason::Volume(name.clone()) && notice.position == 1
+                }),
+                Err(_) => false,
+            };
+            if matched {
+                saw_notice = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_notice,
+            "the busy volume lock must emit one queued notice"
+        );
+
+        drop(lock);
+        let joined = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .map_err(|_| std::io::Error::other("the volume retry did not finish"))??;
+        let (_permit, _directory, attached) = joined?;
+        assert_eq!(
+            attached.first().map(|volume| &volume.name),
+            Some(&name),
+            "the retry must attach the volume after the lock release"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepare_volumes_times_out_when_a_lock_stays_held() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "stuck-cache".parse()?;
+        let _lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
+        let requests = vec![volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        }];
+        let permit = manager
+            .admission
+            .acquire(
+                admission_request(Resources::default(), vec![name.clone()]),
+                None,
+            )
+            .await?;
+        let wait_timeout = Duration::from_secs(1);
+
+        let result = manager
+            .prepare_volumes_with_admission(
+                permit,
+                &requests,
+                Resources::default(),
+                0,
+                VolumeLockWait {
+                    on_queued: None,
+                    cancel: None,
+                    timeout: wait_timeout,
+                },
+            )
+            .await;
+
+        match result {
+            Err(Error::Resource(ResourceError::VolumeLockTimeout {
+                volume,
+                wait_seconds,
+            })) => {
+                assert_eq!(volume, name, "the timeout must name the held volume");
+                assert_eq!(
+                    wait_seconds,
+                    wait_timeout.as_secs(),
+                    "the timeout must report the wait bound"
+                );
+            }
+            Err(other) => {
+                return Err(std::io::Error::other(format!(
+                    "the held volume lock must time out: {other}"
+                ))
+                .into());
+            }
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "the held volume lock must not attach the volume",
+                )
+                .into());
+            }
+        }
+        assert_eq!(
+            manager.running_jobs(),
+            0,
+            "a timed out wait must release the admission permit"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepare_volumes_cancels_during_a_lock_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "cancelled-cache".parse()?;
+        let _lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
+        let cancel = CancelToken::new();
+        let cancel_in_sink = cancel.clone();
+        let sink: QueuedSink =
+            Arc::new(Mutex::new(Some(Box::new(move |_notice: QueuedNotice| {
+                cancel_in_sink.cancel();
+            }))));
+        let requests = vec![volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        }];
+        let permit = manager
+            .admission
+            .acquire(
+                admission_request(Resources::default(), vec![name.clone()]),
+                None,
+            )
+            .await?;
+
+        let started = tokio::time::Instant::now();
+        let result = manager
+            .prepare_volumes_with_admission(
+                permit,
+                &requests,
+                Resources::default(),
+                0,
+                VolumeLockWait {
+                    on_queued: Some(sink),
+                    cancel: Some(&cancel),
+                    timeout: VOLUME_LOCK_WAIT_TIMEOUT,
+                },
+            )
+            .await;
+
+        match &result {
+            Err(Error::Cancelled) => {}
+            Err(other) => {
+                return Err(std::io::Error::other(format!(
+                    "a cancel during the lock retry must stop the wait: {other}"
+                ))
+                .into());
+            }
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "a cancel during the lock retry must not attach the volume",
+                )
+                .into());
+            }
+        }
+        assert!(
+            started.elapsed() < VOLUME_LOCK_RETRY_INTERVAL,
+            "a cancel during the lock retry must stop before the retry sleep ends: waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            manager.running_jobs(),
+            0,
+            "a cancelled retry must release the admission permit"
+        );
         Ok(())
     }
 

@@ -313,6 +313,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 - A job over budget fails at once, except in unlimited mode, which skips admission entirely.
 - A job that fits later waits with no timeout.
 - A job also waits while another job holds a named volume.
+- Wait mode retries an external volume lock, shows a queued notice, and fails with an error after 600 seconds.
 - Before a job attaches volumes or starts its VM, cakwe checks the cache filesystem free space against the upper disk size. A job fails with an insufficient-disk-space error when the cache filesystem has too little space. A failed free-space check logs a warning and skips the check.
 - Operator limits: --max-vcpus, --max-memory-mib, --max-jobs, --max-queued-jobs.
 - --admission-mode fail-fast returns an error instead of a wait.

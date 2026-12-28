@@ -110,7 +110,7 @@ impl CancelToken {
     }
 
     /// Wait until a holder sets the flag.
-    async fn wait_cancelled(&self) {
+    pub(crate) async fn wait_cancelled(&self) {
         if self.is_cancelled() {
             return;
         }
@@ -908,7 +908,7 @@ fn queue_position(state: &AdmissionState, id: u64) -> u32 {
     clippy::expect_used,
     reason = "lock poisoning is fatal; losing a queued notice silently hides queue state"
 )]
-fn report_wait(on_wait: &Option<QueuedSink>, notice: QueuedNotice) {
+pub(crate) fn report_wait(on_wait: &Option<QueuedSink>, notice: QueuedNotice) {
     let Some(sink) = on_wait else {
         return;
     };
