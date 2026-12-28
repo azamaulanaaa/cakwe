@@ -1,42 +1,57 @@
 #!/bin/sh
 # Link and compile for aarch64-unknown-linux-gnu with clang and LLD.
-# Debian clang finds the aarch64 headers and libraries without an explicit
-# --sysroot. An explicit --sysroot=/usr/aarch64-linux-gnu breaks the libc
-# linker script, which names absolute paths under that directory.
-# Clang still needs the GCC runtime objects. The -B argument names the
-# directory that holds crtbeginS.o and libgcc.
-# No gcc driver runs. Clang names the object path first. The known
-# install locations give the directory when clang names no path.
-crtbegin=$(clang --target=aarch64-linux-gnu -print-file-name=crtbeginS.o 2>/dev/null || true)
-case "$crtbegin" in
-  */crtbeginS.o) ;;
-  *)
-    crtbegin=""
-    mise_data=${MISE_DATA_DIR:-$HOME/.local/share/mise}
-    for candidate in \
-      /usr/lib/gcc-cross/aarch64-linux-gnu/*/crtbeginS.o \
-      /usr/lib/gcc/aarch64-linux-gnu/*/crtbeginS.o \
-      "$mise_data"/installs/conda-gcc-linux-aarch64/*/lib/gcc/aarch64-conda-linux-gnu/*/crtbeginS.o
-    do
-      if [ -f "$candidate" ]; then
-        crtbegin="$candidate"
-        break
-      fi
-    done
-    ;;
-esac
-case "$crtbegin" in
-  */crtbeginS.o) ;;
-  *)
-    echo "No crtbeginS.o found for aarch64-linux-gnu. Install gcc-aarch64-linux-gnu or run mise install and run the build again." >&2
-    exit 1
-    ;;
-esac
-libdir=$(dirname "$crtbegin")
-prefix=$(dirname "$(dirname "$(dirname "$(dirname "$libdir")")")")
-sysroot="$prefix/aarch64-conda-linux-gnu/sysroot"
-if [ -d "$sysroot" ]; then
-  exec clang --target=aarch64-linux-gnu --sysroot="$sysroot" -fuse-ld=lld -B"$libdir" -L"$libdir" "$@"
-else
-  exec clang --target=aarch64-linux-gnu -fuse-ld=lld -B"$libdir" -L"$libdir" "$@"
+# The target uses compiler-rt for the builtins and startup objects and the
+# glibc sysroot for headers and libraries. No gcc driver runs.
+#
+# A Debian cross install lets clang find the aarch64 headers and libraries
+# without an explicit --sysroot. A conda sysroot install supplies --sysroot.
+# The clang resource directory must hold the aarch64 compiler-rt files.
+mise_data=${MISE_DATA_DIR:-$HOME/.local/share/mise}
+resource=""
+
+clang_resource=$(clang -print-resource-dir 2>/dev/null || true)
+if [ -n "$clang_resource" ] \
+  && [ -f "$clang_resource/lib/linux/libclang_rt.builtins-aarch64.a" ] \
+  && [ -f "$clang_resource/lib/linux/clang_rt.crtbegin-aarch64.o" ] \
+  && [ -f "$clang_resource/lib/linux/clang_rt.crtend-aarch64.o" ]; then
+  resource="$clang_resource"
 fi
+
+if [ -z "$resource" ]; then
+  for candidate in "$mise_data"/installs/conda-compiler-rt-linux-aarch64/*/lib/clang/*; do
+    if [ -f "$candidate/lib/linux/libclang_rt.builtins-aarch64.a" ] \
+      && [ -f "$candidate/lib/linux/clang_rt.crtbegin-aarch64.o" ] \
+      && [ -f "$candidate/lib/linux/clang_rt.crtend-aarch64.o" ]; then
+      resource="$candidate"
+    fi
+  done
+fi
+
+if [ -z "$resource" ]; then
+  echo "the build cannot find the aarch64 compiler-rt resource directory. Install \`libclang-rt-dev\` or \`conda:compiler-rt_linux-aarch64\`." >&2
+  exit 1
+fi
+
+sysroot=""
+for candidate in "$mise_data"/installs/conda-sysroot-linux-aarch64/*/aarch64-conda-linux-gnu/sysroot; do
+  if [ -f "$candidate/usr/include/stdio.h" ] && [ -e "$candidate/lib64/libc.a" ]; then
+    sysroot="$candidate"
+  fi
+done
+
+sysroot_arg=""
+if [ -n "$sysroot" ]; then
+  sysroot_arg="--sysroot=$sysroot"
+fi
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+workspace_root=$(dirname "$(dirname "$script_dir")")
+target_root=${CARGO_TARGET_DIR:-$workspace_root/target}
+case "$target_root" in
+  /*) ;;
+  *) target_root="$PWD/$target_root" ;;
+esac
+work="$target_root/unwind/aarch64-unknown-linux-gnu"
+compatibility_dir="$work/compatibility"
+sh "$script_dir/prepare-unwind.sh" "$work" "$resource" "$sysroot"
+exec clang --target=aarch64-linux-gnu $sysroot_arg -resource-dir="$resource" --rtlib=compiler-rt -fuse-ld=lld -L"$compatibility_dir" "$@"

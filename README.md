@@ -461,8 +461,9 @@ The apt package names below are Debian 13 names.
 
 ### Prerequisites: mise first
 
-- A default build bundles no payloads. It needs no payload toolchain and no network access.
-- A build with `bundle-libkrunfw` and no `CAKWE_LIBKRUNFW_BIN` compiles libkrunfw and the guest kernel from source. A build with `bundle-kernel` compiles the guest kernel from source. A `bundle-agent` build without `CAKWE_AGENT_BIN` compiles the guest agent from source and needs clang, `ld.lld`, `llvm-ar`, and the guest target's Rust stdlib. Install the toolchain below before such a build, or the build stops because a required tool is missing.
+- On x86_64 Linux, a default build for the host target bundles no payloads. It needs no payload toolchain and no network access.
+- An aarch64 GNU target build always prepares a static libunwind compatibility directory. The first build downloads the pinned libunwind source tarball and caches it under the Cargo target directory. That build needs network access when the cache is empty.
+- A build with `bundle-libkrunfw` and no `CAKWE_LIBKRUNFW_BIN` compiles libkrunfw and the guest kernel from source. A build with `bundle-kernel` compiles the guest kernel from source. A `bundle-agent` build without `CAKWE_AGENT_BIN` compiles the guest agent from source and needs clang, `ld.lld`, `llvm-ar`, `llvm-ranlib`, and the guest target's Rust stdlib. An aarch64 GNU build also needs the aarch64 compiler-rt resource directory and a glibc sysroot. Install the toolchain below before such a build, or the build stops because a required tool is missing.
 - Install the bootstrap items first: `curl`, `git`, `ca-certificates`, `e2fsprogs`, and `mise`. Inside debian:13-slim (running as root), the bootstrap install is:
 
 ```sh
@@ -479,12 +480,13 @@ mise install
 rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
 ```
 
-- `mise.toml` pins Rust 1.100 and cargo-deny. It also pins the full kernel and build toolchain from the conda backends: clang, LLD, and LLVM tools at 19.1.7, plus binutils, make, bc, bison, flex, perl, pkg-config, tar, xz, zstd, git, elfutils, openssl, ca-certificates, zlib, and the aarch64 cross gcc package (`conda:gcc_linux-aarch64`).
+- `mise.toml` pins Rust 1.100 and cargo-deny. It also pins the full kernel and build toolchain from the conda backends: clang, LLD, and LLVM tools at 19.1.7, plus binutils, make, bc, bison, flex, perl, pkg-config, tar, xz, zstd, git, elfutils, openssl, ca-certificates, zlib, the aarch64 compiler-rt runtime (`conda:compiler-rt_linux-aarch64`), and the aarch64 sysroot (`conda:sysroot_linux-aarch64`).
 - `conda:llvm-tools` puts `llvm-ar` and the other `llvm-*` tools on PATH. `conda:llvmdev` does not.
 - The 19.1.7 pin matches the clang version that builds the guest kernel.
 - Newer majors are not tested with kernel 7.3.8 yet.
 - Clang and LLD drive the kernel build, the guest agent build, and both cross links. The `[env]` section in `mise.toml` sets `CC` to clang and `CXX` to `clang++-19`. It also sets the x86_64 native linker to clang. Shell activation or `mise exec` applies those values. Plain cargo sets no native linker in `.cargo/config.toml`.
-- The aarch64 library link needs no gcc driver invocation. The build locates `crtbeginS.o` and the libgcc archives from the conda cross gcc package in `mise.toml`. A clang query runs first. The known install locations give the directory when the query names no path.
+- The aarch64 library link uses clang with compiler-rt and the aarch64 sysroot. The build locates `libclang_rt.builtins-aarch64.a` and the `clang_rt.crt*` startup objects from the clang resource directory or the conda compiler-rt package in `mise.toml`. A conda sysroot package supplies `--sysroot`; on Debian the cross libc package lets clang find the target headers and libraries without it.
+- An aarch64 guest agent build also builds a static MIT-licensed libunwind from a pinned source tarball. Static glibc and Rust `std` link against the `_Unwind_*` entry points, and compiler-rt provides the builtins but no unwinder. The build caches the compatibility directory and passes it to the link through a native link search path.
 - The Windows x86_64 library link also keeps three apt packages. `mingw-w64-x86-64-dev` provides the MinGW sysroot headers and libraries. `binutils-mingw-w64-x86-64` provides `dlltool`. `gcc-mingw-w64-x86-64` provides the libgcc archives. No conda package provides that sysroot.
 
 - The root `cakwe` build script builds the guest agent for the GNU target of the target arch as a static binary on a Linux host when `bundle-agent` is enabled.
@@ -665,6 +667,7 @@ The Windows libkrunfw artifacts are not published.
 - Exercised from the x86_64-unknown-linux-gnu reference host.
 - A `bundle-agent` build also triggers a nested build of the static aarch64-unknown-linux-gnu guest agent, spawned by the root `cakwe` build script.
 - The build script generates the clang wrappers for that nested build itself.
+- The aarch64 GNU link uses clang compiler-rt and the aarch64 sysroot. It also builds a static libunwind compatibility directory from the pinned MIT source tarball, cached under the Cargo target directory.
 - No manual wrapper step is needed.
 - The outer build uses the checked-in wrapper through `.cargo/config.toml`:
 
@@ -684,7 +687,7 @@ CC_aarch64_unknown_linux_gnu=$PWD/tools/clang-linkers/aarch64-linux-gnu \
   - A release that ships it must include the qemu source and license for the exact version.
 - gvproxy is Apache-2.0:
   - The CLI bundles one pinned gvproxy binary for the build target when `bundle-gvproxy` is enabled.
-- The CLI bundles the guest agent built from the `cakwe-agent` source when `bundle-agent` is enabled. `cakwe-agent` is MIT OR Apache-2.0.
+- The CLI bundles the guest agent built from the `cakwe-agent` source when `bundle-agent` is enabled. `cakwe-agent` is MIT OR Apache-2.0. An aarch64 Linux agent statically links libunwind 1.8.3, licensed under MIT.
 - `cakwe-protocol`, including the guest control protocol, the host client, and the guest server, is MIT OR Apache-2.0. The guest control protocol uses a protobuf schema and a cakwe-owned guest server.
 - The cakwe-vm and cakwe-core libraries do not bundle libkrunfw, the guest kernel, qemu, gvproxy, or the guest agent.
 - See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

@@ -417,7 +417,10 @@ impl Process {
             .lock()
             .expect("the guest control session lock is poisoned");
         let session = locked.take().ok_or(ControlError::AlreadyWaited)?;
-        session.run(signals)
+        let result = session.run(signals);
+        // The waited session must not leave the abort clone open.
+        self.abort.abort();
+        result
     }
 
     /// Send `SIGKILL` and wait for the process status within `timeout`.

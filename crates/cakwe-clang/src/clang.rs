@@ -19,13 +19,13 @@ use std::path::{Path, PathBuf};
 pub enum ClangError {
     /// A required tool is not available.
     #[error(
-        "the build cannot find the required tool `{tool}`. \
-         Install the `{package}` apt package and run the build again."
+        "the build cannot find `{tool}`. \
+         Install `{package}` and run the build again."
     )]
     MissingTool {
         /// The tool name that the build needs.
         tool: String,
-        /// The apt package that provides the tool.
+        /// The package or install source that provides the tool.
         package: String,
     },
     /// A macOS library build runs on a non-macOS host.
@@ -631,7 +631,9 @@ mod tests {
             assert!(matches!(error, ClangError::MissingTool { .. }));
             assert!(error.to_string().contains("`ld.lld`"), "message: {error}");
             assert!(
-                error.to_string().contains("`lld` apt package"),
+                error
+                    .to_string()
+                    .contains("Install `lld` and run the build again."),
                 "message: {error}"
             );
         }
@@ -677,8 +679,8 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "the build cannot find the required tool `ld.lld`. \
-             Install the `lld` apt package and run the build again."
+            "the build cannot find `ld.lld`. \
+             Install `lld` and run the build again."
         );
     }
 

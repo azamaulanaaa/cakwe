@@ -25,6 +25,7 @@
 //! - `target` holds the architecture, operating system, and target pair.
 //! - `clang` holds the clang builder and LLVM tool resolution.
 //! - `linker` holds the small C link builder.
+//! - `unwind` holds the aarch64 static unwinder builder.
 //! - `downloader` holds the verified download builder.
 //! - `exec` holds the process helpers.
 //! - `fsutil` holds the file system and stamp helpers.
@@ -35,6 +36,7 @@ pub mod exec;
 pub mod fsutil;
 pub mod linker;
 pub mod target;
+pub mod unwind;
 
 pub use clang::{Clang, ClangBuilder, ClangError, LlvmTools, check_tool, normalized_tool_version};
 pub use downloader::{Downloader, DownloaderBuilder, DownloaderError, MAX_DOWNLOAD_BYTES};
@@ -48,5 +50,8 @@ pub use fsutil::{
     stamp_first_line_matches, stamp_inputs, stamp_matches, stamp_second_line_matches,
     target_stamp_inputs, write_atomic, write_stamp_atomic,
 };
-pub use linker::{LinkKind, Linker, LinkerBuilder, LinkerError, RuntimeDir, runtime_dir};
+pub use linker::{
+    LinkKind, Linker, LinkerBuilder, LinkerError, RuntimeDir, aarch64_runtime_dir, runtime_dir,
+};
 pub use target::{Arch, Os, Target};
+pub use unwind::{UnwindError, prepare_unwind};

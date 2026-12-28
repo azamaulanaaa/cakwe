@@ -64,6 +64,7 @@ dbg_macro = "deny"
 
 [build-dependencies]
 cakwe-agent = { version = "0.2.0", path = "crates/cakwe-agent" }
+cakwe-clang.workspace = true
 cakwe-libkrunfw.workspace = true
 cakwe-versions.workspace = true
 git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }

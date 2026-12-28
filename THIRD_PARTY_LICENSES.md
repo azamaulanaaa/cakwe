@@ -87,6 +87,18 @@ licensed under **MIT OR Apache-2.0**. The `cakwe-vm` and `cakwe-core`
 libraries do not build or bundle the guest agent. The application supplies
 the agent file through `agent_bin`.
 
+An aarch64 Linux agent build statically links libunwind 1.8.3 for its
+unwinding entry points. libunwind is licensed under **MIT**. The build
+downloads the upstream release tarball and verifies its pinned SHA-256:
+
+```text
+https://github.com/libunwind/libunwind/releases/download/v1.8.3/libunwind-1.8.3.tar.gz
+be30d910e67f58d82e753231f1357f326a1a088acf126b21ff77e60aab19b90b
+```
+
+A release that ships the aarch64 guest agent must include the libunwind
+MIT license notice.
+
 ## Guest control protocol
 
 `cakwe-agent` and `cakwe-vm` share the `cakwe-protocol` crate. The crate

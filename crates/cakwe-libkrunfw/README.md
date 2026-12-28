@@ -30,9 +30,12 @@ Clang links the ABI wrapper.
 A versioned name such as `clang-19` or `ld.lld-19` works when the
 unprefixed name is absent.
 On Debian, the apt packages `clang`, `lld`, and `llvm` provide the tools.
-The aarch64 library link also needs the GCC runtime objects, from
-`gcc-aarch64-linux-gnu` on Debian or `conda:gcc_linux-aarch64` in `mise.toml`.
-They provide the objects that clang passes to LLD with `-B`.
+The aarch64 library link uses clang compiler-rt and a glibc sysroot.
+On Debian, `clang`, `lld`, `llvm`, `libclang-rt-dev`, and
+`libc6-dev-arm64-cross` provide the toolchain.
+In `mise.toml`, `conda:compiler-rt_linux-aarch64` provides the aarch64
+builtins and startup objects, and `conda:sysroot_linux-aarch64` provides
+the glibc headers and libraries.
 
 ## Files
 
@@ -312,12 +315,13 @@ The `meta.h` header holds the load and entry defines.
 The link commands per target are:
 
 - `linux_amd64`: `clang -O2 -fvisibility=hidden -shared` with `-Wl,-soname,libkrunfw.so.6`. The native target takes no `--target` argument.
-- `linux_arm64`: `clang --target=aarch64-linux-gnu -O2 -fvisibility=hidden -fuse-ld=lld -B<runtime-lib-dir> -L<runtime-lib-dir> -shared` with the same soname.
-  The runtime lib dir holds `crtbeginS.o` and the libgcc archives.
-  The probe asks clang for `crtbeginS.o` first.
+- `linux_arm64`: `clang --target=aarch64-linux-gnu -O2 -fvisibility=hidden -fuse-ld=lld -resource-dir=<resource-dir> --rtlib=compiler-rt -shared` with the same soname.
+  The resource dir holds `libclang_rt.builtins-aarch64.a` and the
+  `clang_rt.crtbegin-aarch64.o` and `clang_rt.crtend-aarch64.o` startup objects.
+  The probe asks clang for its resource directory first.
   The probe then searches the known install locations.
   No gcc driver runs at any step.
-  A conda cross install also gives a `--sysroot` argument from its sysroot tree.
+  A conda sysroot install gives a `--sysroot` argument from its sysroot tree.
   An explicit `--sysroot=/usr/aarch64-linux-gnu` breaks the link on Debian.
   The libc linker script under that sysroot names absolute paths.
   Debian clang finds the aarch64 headers and libraries without the sysroot.
@@ -404,7 +408,7 @@ The stamp is written to a temporary file, synced, then renamed.
 The driver prints one line for each known error:
 
 ```text
-MissingTool: the build cannot find the required tool `ld.lld`. Install the `lld` apt package and run the build again.
+MissingTool: the build cannot find `ld.lld`. Install `lld` and run the build again.
 ```
 
 The line has two fields: the error name and the message.

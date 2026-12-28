@@ -287,8 +287,8 @@ mod tests {
         });
         assert_eq!(
             error.to_string(),
-            "the build cannot find the required tool `ld.lld`. \
-             Install the `lld` apt package and run the build again."
+            "the build cannot find `ld.lld`. \
+             Install `lld` and run the build again."
         );
     }
 

@@ -53,31 +53,32 @@ impl LinkKind {
     }
 }
 
-/// The runtime directory for one aarch64 Linux link.
+/// The compiler-rt runtime directory for one aarch64 Linux link.
 ///
-/// The library directory holds `crtbeginS.o` and the `libgcc` archives.
-/// The sysroot value holds the cross sysroot path for a conda cross install.
-/// Other installs set no sysroot value.
+/// The resource directory holds the clang headers and the aarch64
+/// compiler-rt builtins and startup objects.
+/// The sysroot value holds the cross sysroot path for a conda sysroot
+/// install. Other installs set no sysroot value.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct RuntimeDir {
-    lib_dir: String,
+    resource_dir: String,
     sysroot: Option<String>,
 }
 
 impl RuntimeDir {
     /// Create a runtime directory from its parts.
     #[must_use]
-    pub fn new(lib_dir: impl Into<String>, sysroot: Option<String>) -> Self {
+    pub fn new(resource_dir: impl Into<String>, sysroot: Option<String>) -> Self {
         Self {
-            lib_dir: lib_dir.into(),
+            resource_dir: resource_dir.into(),
             sysroot,
         }
     }
 
-    /// Return the runtime library directory.
+    /// Return the clang resource directory.
     #[must_use]
-    pub fn lib_dir(&self) -> &str {
-        &self.lib_dir
+    pub fn resource_dir(&self) -> &str {
+        &self.resource_dir
     }
 
     /// Return the cross sysroot path, when the install sets one.
@@ -260,7 +261,8 @@ impl LinkerBuilder {
     ///
     /// The function returns `MissingOutputName` with no output name.
     /// The function returns `InvalidOutputName` for a bad output name.
-    /// The function returns `MissingTool` for a missing runtime object.
+    /// The function returns `MissingTool` for a missing compiler-rt
+    /// runtime or a missing cross sysroot.
     /// The function returns the clang error of a default clang build.
     pub fn build(self) -> Result<Linker, LinkerError> {
         let clang = match self.clang {
@@ -377,17 +379,18 @@ impl Linker {
             args.push(format!("--target={}", self.target.clang_triple()));
         }
         args.extend(self.compile_args.iter().cloned());
-        // Per-target flag rules. An aarch64 Linux link needs the cross
-        // runtime directory. Windows links use LLD. macOS links use one
-        // dynamic library flag. Other links keep the clang defaults.
+        // Per-target flag rules. An aarch64 Linux link uses compiler-rt
+        // from the resource directory and the cross sysroot when set.
+        // Windows links use LLD. macOS links use one dynamic library flag.
+        // Other links keep the clang defaults.
         if self.target == Target::new(Arch::Aarch64, Os::Linux) {
             args.push("-fuse-ld=lld".to_owned());
             if let Some(runtime) = &self.runtime_dir {
                 if let Some(sysroot) = runtime.sysroot() {
                     args.push(format!("--sysroot={sysroot}"));
                 }
-                args.push(format!("-B{}", runtime.lib_dir()));
-                args.push(format!("-L{}", runtime.lib_dir()));
+                args.push(format!("-resource-dir={}", runtime.resource_dir()));
+                args.push("--rtlib=compiler-rt".to_owned());
             }
         } else if self.target.os() == Os::Windows {
             if let Some(sysroot) = mingw_sysroot_for(self.target) {
@@ -423,92 +426,143 @@ impl Linker {
     }
 }
 
-/// Return the runtime directory for `target`, if one is needed.
+/// Return the compiler-rt runtime directory for `target`, if one is needed.
 ///
 /// Only an aarch64 Linux target needs the directory.
-/// The directory holds `crtbeginS.o` and the `libgcc` archives.
-/// The function asks clang for the object path first.
+/// The directory holds `libclang_rt.builtins-aarch64.a` and the
+/// compiler-rt aarch64 startup objects.
+/// The function asks clang for its resource directory first.
 /// The function then searches the known install locations.
-/// No gcc driver runs at any step.
+/// A conda sysroot package gives the `--sysroot` value when present.
 ///
 /// # Errors
 ///
-/// The function returns `MissingTool` when no install location holds the object.
+/// The function returns `MissingTool` when no install holds the
+/// aarch64 compiler-rt runtime or a cross sysroot.
 pub fn runtime_dir(clang: &Clang, target: &Target) -> Result<Option<RuntimeDir>, ClangError> {
     if *target != Target::new(Arch::Aarch64, Os::Linux) {
         return Ok(None);
     }
-    let program = clang.program().display().to_string();
-    let target_arg = format!("--target={}", target.clang_triple());
-    if let Ok(text) = exec::run_capture(&[&program, &target_arg, "-print-file-name=crtbeginS.o"])
-        && let Some(dir) = lib_dir_from_crtbegin(&text)
-    {
-        return Ok(Some(runtime_dir_from_lib_dir(PathBuf::from(dir))));
+    aarch64_runtime_dir(clang).map(Some)
+}
+
+/// Return the required compiler-rt runtime directory for an aarch64 Linux target.
+///
+/// The function asks clang for its resource directory first.
+/// The function then searches the known install locations.
+/// A conda sysroot package gives the `--sysroot` value when present.
+///
+/// # Errors
+///
+/// The function returns `MissingTool` when no install holds the
+/// aarch64 compiler-rt runtime or a cross sysroot.
+pub fn aarch64_runtime_dir(clang: &Clang) -> Result<RuntimeDir, ClangError> {
+    let resource_dir = find_resource_dir(clang).ok_or_else(missing_runtime_dir)?;
+    let sysroot = find_sysroot();
+    if sysroot.is_none() && !host_is_aarch64() && !debian_aarch64_sysroot_exists() {
+        return Err(missing_sysroot());
     }
-    find_runtime_dir(&runtime_search_roots(clang))
-        .map(Some)
-        .ok_or_else(missing_runtime_dir)
+    Ok(RuntimeDir::new(
+        resource_dir.display().to_string(),
+        sysroot.map(|path| path.display().to_string()),
+    ))
 }
 
-/// Build a runtime directory value from one library directory.
-///
-/// The function reads the sysroot value from the install layout.
-/// A conda cross install holds the sysroot next to the library tree.
-/// Other installs set no sysroot value.
-fn runtime_dir_from_lib_dir(lib_dir: PathBuf) -> RuntimeDir {
-    let sysroot = sysroot_for_lib_dir(&lib_dir);
-    RuntimeDir::new(lib_dir.display().to_string(), sysroot)
+/// Return true when the build host is an aarch64 Linux host.
+fn host_is_aarch64() -> bool {
+    Target::host().is_some_and(|host| host.arch() == Arch::Aarch64 && host.os() == Os::Linux)
 }
 
-/// Return the cross sysroot path for one library directory, when one exists.
-///
-/// The function walks the ancestors of the library directory.
-/// An ancestor that holds `aarch64-conda-linux-gnu/sysroot` gives the path.
-fn sysroot_for_lib_dir(lib_dir: &Path) -> Option<String> {
-    for ancestor in lib_dir.ancestors() {
-        let candidate = ancestor.join("aarch64-conda-linux-gnu/sysroot");
-        if candidate.is_dir() {
-            return Some(candidate.display().to_string());
+/// Return true when the Debian aarch64 cross sysroot is installed.
+fn debian_aarch64_sysroot_exists() -> bool {
+    Path::new("/usr/aarch64-linux-gnu/include/stdio.h").is_file()
+        || Path::new("/usr/aarch64-linux-gnu/lib/libc.so").exists()
+}
+
+/// Return the clang resource directory that holds the aarch64 runtime.
+fn find_resource_dir(clang: &Clang) -> Option<PathBuf> {
+    let program = clang.program().display().to_string();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(text) = exec::run_capture(&[&program, "-print-resource-dir"]) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
         }
     }
-    None
-}
-
-/// Return the search roots for one runtime directory probe.
-///
-/// The roots cover the Debian cross installs.
-/// The roots cover the clang install tree.
-/// The roots cover the mise conda cross installs.
-fn runtime_search_roots(clang: &Clang) -> Vec<PathBuf> {
-    let mut roots = vec![
-        PathBuf::from("/usr/lib/gcc-cross/aarch64-linux-gnu"),
-        PathBuf::from("/usr/lib/gcc/aarch64-linux-gnu"),
-    ];
     if let Some(prefix) = clang.program().parent().and_then(Path::parent) {
-        roots.push(prefix.join("lib/gcc/aarch64-conda-linux-gnu"));
-        roots.push(prefix.join("lib/gcc/aarch64-linux-gnu"));
-        roots.push(prefix.join("lib/gcc-cross/aarch64-linux-gnu"));
+        candidates.extend(resource_dirs_under(&prefix.join("lib/clang")));
     }
     if let Some(data_dir) = mise_data_dir() {
-        roots.extend(mise_runtime_roots(&data_dir));
+        for install in ["conda-compiler-rt-linux-aarch64", "conda-clang"] {
+            let root = data_dir.join("installs").join(install);
+            let Ok(entries) = std::fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                candidates.extend(resource_dirs_under(&entry.path().join("lib/clang")));
+            }
+        }
     }
-    roots
+    if let Ok(entries) = std::fs::read_dir("/usr/lib") {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("llvm-") {
+                candidates.extend(resource_dirs_under(&entry.path().join("lib/clang")));
+            }
+        }
+    }
+    let mut matching: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|dir| has_aarch64_compiler_rt(dir))
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    matching.sort();
+    let major = clang.version().split('.').next().unwrap_or("");
+    if let Some(dir) = matching
+        .iter()
+        .rev()
+        .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some(major))
+    {
+        return Some(dir.clone());
+    }
+    matching.pop()
 }
 
-/// Return the runtime roots of the mise conda cross install.
-///
-/// Each root holds one version directory per installed tool version.
-/// Each version directory holds the gcc library tree below it.
-fn mise_runtime_roots(data_dir: &Path) -> Vec<PathBuf> {
-    let installs = data_dir.join("installs/conda-gcc-linux-aarch64");
-    let Ok(entries) = std::fs::read_dir(&installs) else {
+/// Return the immediate subdirectories of one clang resource root.
+fn resource_dirs_under(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut roots = Vec::new();
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// Return true when `dir` holds the aarch64 compiler-rt runtime files.
+fn has_aarch64_compiler_rt(dir: &Path) -> bool {
+    let linux = dir.join("lib/linux");
+    linux.join("libclang_rt.builtins-aarch64.a").is_file()
+        && linux.join("clang_rt.crtbegin-aarch64.o").is_file()
+        && linux.join("clang_rt.crtend-aarch64.o").is_file()
+}
+
+/// Return the conda aarch64 sysroot path, when installed.
+fn find_sysroot() -> Option<PathBuf> {
+    let data_dir = mise_data_dir()?;
+    let root = data_dir.join("installs/conda-sysroot-linux-aarch64");
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
-        roots.push(entry.path().join("lib/gcc/aarch64-conda-linux-gnu"));
+        let sysroot = entry.path().join("aarch64-conda-linux-gnu/sysroot");
+        if sysroot.join("usr/include/stdio.h").is_file() && sysroot.join("lib64/libc.a").exists() {
+            candidates.push(sysroot);
+        }
     }
-    roots
+    candidates.sort();
+    candidates.pop()
 }
 
 /// Return the mise data directory, when the process can tell it.
@@ -525,60 +579,27 @@ fn mise_data_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".local/share/mise"))
 }
 
-/// Search the roots for one directory that holds `crtbeginS.o`.
-///
-/// Each root holds one version directory per install.
-/// The function returns the newest matching version directory first.
-/// Version directory names sort in reverse order for this search.
-fn find_runtime_dir(roots: &[PathBuf]) -> Option<RuntimeDir> {
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs.iter().rev() {
-            if dir.join("crtbeginS.o").is_file() {
-                return Some(runtime_dir_from_lib_dir(dir.clone()));
-            }
-        }
-    }
-    None
-}
-
-/// Return the missing-tool error for the aarch64 runtime object.
+/// Return the missing-tool error for the aarch64 compiler-rt runtime.
 fn missing_runtime_dir() -> ClangError {
     ClangError::MissingTool {
-        tool: "crtbeginS.o".to_owned(),
-        package: "gcc-aarch64-linux-gnu or conda:gcc_linux-aarch64".to_owned(),
+        tool: "libclang_rt.builtins-aarch64.a".to_owned(),
+        package: "conda:compiler-rt_linux-aarch64 or libclang-rt-dev".to_owned(),
     }
 }
 
-/// Return the parent directory of one `crtbeginS.o` path.
-///
-/// The function returns `None` for a bare file name.
-/// The function returns `None` for a path to another file.
-fn lib_dir_from_crtbegin(text: &str) -> Option<String> {
-    let path = Path::new(text.trim());
-    if path.file_name().is_none_or(|name| name != "crtbeginS.o") {
-        return None;
+/// Return the missing-tool error for the aarch64 cross sysroot.
+fn missing_sysroot() -> ClangError {
+    ClangError::MissingTool {
+        tool: "aarch64-linux-gnu sysroot".to_owned(),
+        package: "conda:sysroot_linux-aarch64 or libc6-dev-arm64-cross".to_owned(),
     }
-    let parent = path.parent()?;
-    if parent.as_os_str().is_empty() {
-        return None;
-    }
-    Some(parent.display().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        LinkKind, LinkerBuilder, RuntimeDir, find_runtime_dir, lib_dir_from_crtbegin, runtime_dir,
-        sysroot_for_lib_dir,
+        LinkKind, LinkerBuilder, RuntimeDir, has_aarch64_compiler_rt, missing_runtime_dir,
+        missing_sysroot, resource_dirs_under, runtime_dir,
     };
     use crate::clang::Clang;
     use crate::target::{Arch, Os, Target};
@@ -594,8 +615,8 @@ mod tests {
             .sources(vec![PathBuf::from("/tmp/out/foo.c")]);
         if target == Target::new(Arch::Aarch64, Os::Linux) {
             builder = builder.runtime_dir(RuntimeDir::new(
-                "/usr/lib/gcc-cross/aarch64-linux-gnu/14",
-                None,
+                "/opt/clang/19",
+                Some("/opt/sysroot".to_owned()),
             ));
         }
         if output_name.ends_with(".so.6.0.0") {
@@ -689,8 +710,9 @@ mod tests {
                 "clang",
                 "--target=aarch64-linux-gnu",
                 "-fuse-ld=lld",
-                "-B/usr/lib/gcc-cross/aarch64-linux-gnu/14",
-                "-L/usr/lib/gcc-cross/aarch64-linux-gnu/14",
+                "--sysroot=/opt/sysroot",
+                "-resource-dir=/opt/clang/19",
+                "--rtlib=compiler-rt",
                 "-shared",
                 "-Wl,-soname,libfoo.so.6",
                 "-o",
@@ -762,48 +784,54 @@ mod tests {
     }
 
     #[test]
-    fn lib_dir_from_crtbegin_reads_the_parent_directory() {
-        assert_eq!(
-            lib_dir_from_crtbegin("/usr/lib/gcc-cross/aarch64-linux-gnu/14/crtbeginS.o"),
-            Some("/usr/lib/gcc-cross/aarch64-linux-gnu/14".to_owned())
+    fn has_aarch64_compiler_rt_requires_the_three_runtime_files() -> TestResult<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cakwe-clang-linker-compiler-rt-{}",
+            std::process::id()
+        ));
+        let linux = root.join("lib/linux");
+        std::fs::create_dir_all(&linux)?;
+        std::fs::write(linux.join("libclang_rt.builtins-aarch64.a"), b"")?;
+        std::fs::write(linux.join("clang_rt.crtbegin-aarch64.o"), b"")?;
+        assert!(
+            !has_aarch64_compiler_rt(&root),
+            "the runtime must need all three files"
         );
-        assert_eq!(lib_dir_from_crtbegin("crtbeginS.o"), None);
-        assert_eq!(lib_dir_from_crtbegin("/usr/lib/libgcc.a"), None);
+        std::fs::write(linux.join("clang_rt.crtend-aarch64.o"), b"")?;
+        assert!(
+            has_aarch64_compiler_rt(&root),
+            "the runtime must accept the three files"
+        );
+        Ok(())
     }
 
     #[test]
-    fn find_runtime_dir_reads_the_version_directories() -> TestResult<()> {
-        let root =
-            std::env::temp_dir().join(format!("cakwe-clang-linker-runtime-{}", std::process::id()));
-        let version = root.join("14");
+    fn resource_dirs_under_reads_the_version_directories() -> TestResult<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cakwe-clang-linker-resource-root-{}",
+            std::process::id()
+        ));
+        let version = root.join("19");
         std::fs::create_dir_all(&version)?;
-        std::fs::write(version.join("crtbeginS.o"), b"")?;
-        let found = find_runtime_dir(std::slice::from_ref(&root));
-        assert_eq!(
-            found.map(|dir| dir.lib_dir().to_owned()),
-            Some(version.display().to_string()),
-            "the search must read the version directory"
-        );
+        std::fs::write(root.join("not-a-directory"), b"")?;
+        let found = resource_dirs_under(&root);
+        assert_eq!(found, vec![version], "the search must find the version dir");
         Ok(())
     }
 
     #[test]
-    fn sysroot_for_lib_dir_reads_the_conda_sysroot() -> TestResult<()> {
-        let prefix =
-            std::env::temp_dir().join(format!("cakwe-clang-linker-sysroot-{}", std::process::id()));
-        let sysroot = prefix.join("aarch64-conda-linux-gnu/sysroot");
-        std::fs::create_dir_all(&sysroot)?;
-        let lib_dir = prefix.join("lib/gcc/aarch64-conda-linux-gnu/16");
+    fn missing_runtime_messages_name_the_install_source() {
         assert_eq!(
-            sysroot_for_lib_dir(&lib_dir),
-            Some(sysroot.display().to_string()),
-            "the sysroot must sit next to the conda library tree"
+            missing_runtime_dir().to_string(),
+            "the build cannot find `libclang_rt.builtins-aarch64.a`. \
+             Install `conda:compiler-rt_linux-aarch64 or libclang-rt-dev` and run the build again.",
+            "the runtime message must name the tool and install source"
         );
         assert_eq!(
-            sysroot_for_lib_dir(PathBuf::from("/usr/lib/gcc-cross/aarch64-linux-gnu/14").as_path()),
-            None,
-            "a Debian library directory sets no sysroot value"
+            missing_sysroot().to_string(),
+            "the build cannot find `aarch64-linux-gnu sysroot`. \
+             Install `conda:sysroot_linux-aarch64 or libc6-dev-arm64-cross` and run the build again.",
+            "the sysroot message must name the requirement and install source"
         );
-        Ok(())
     }
 }

@@ -51,6 +51,8 @@
 //!
 //! A non-Linux build without `CAKWE_AGENT_BIN` fails.
 //! Docs.rs builds bundle no agent payload.
+//! An aarch64 Linux target also prepares a static libunwind compatibility
+//! directory for the final link and shares it with the nested agent build.
 //!
 //! The pinned versions and the licenses live in `versions.toml` at
 //! the workspace root. The build reads the pins only when a pinned payload
@@ -92,6 +94,7 @@
 //! The `main` function prints each error once and then exits.
 //! No caller reads a stable error code from this type.
 //! The hand-written `Display` impl gives each message one problem and one fix.
+//! A wrapped error keeps the message of the wrapped error.
 //! The Cargo-owned environment errors state the problem only.
 //! The reader cannot set the Cargo-owned variables.
 
@@ -320,6 +323,7 @@ fn try_main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_BIN");
     println!("cargo:rerun-if-env-changed=CAKWE_GVPROXY_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=CAKWE_AGENT_BIN");
+    println!("cargo:rerun-if-env-changed=CAKWE_UNWIND_CACHE");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     #[cfg(any(
         feature = "bundle-libkrunfw",
@@ -333,6 +337,9 @@ fn try_main() -> Result<(), BuildError> {
 
     let docs_build =
         env::var_os("DOCS_RS").is_some() && env::var_os("CAKWE_LIBKRUNFW_BIN").is_none();
+    if !docs_build {
+        prepare_target_unwind(&manifest, &out_dir)?;
+    }
     #[cfg_attr(
         not(any(
             feature = "bundle-libkrunfw",
@@ -457,6 +464,50 @@ fn try_main() -> Result<(), BuildError> {
     }
 
     write_payload_data(&out_dir, &payloads, &version_infos)
+}
+
+/// Build the aarch64 unwinder compatibility directory for the target link.
+///
+/// The build runs for an aarch64 GNU target link. Other targets return at once.
+/// The function adds the compatibility directory to the native link search
+/// path so the final link finds the unwinder archives.
+///
+/// # Errors
+///
+/// The function returns `Clang` when clang resolution or runtime probing fails.
+/// The function returns `Unwind` when the unwinder build fails.
+fn prepare_target_unwind(manifest: &Path, out_dir: &Path) -> Result<(), BuildError> {
+    let Some(target_text) = env::var_os("TARGET") else {
+        return Ok(());
+    };
+    if target_text.to_str() != Some("aarch64-unknown-linux-gnu") {
+        return Ok(());
+    }
+    let target = cakwe_clang::Target::new(cakwe_clang::Arch::Aarch64, cakwe_clang::Os::Linux);
+    let clang = cakwe_clang::ClangBuilder::new().target(target).build()?;
+    let work_dir = unwind_cache_dir(manifest, out_dir);
+    let compatibility_dir = cakwe_clang::prepare_unwind(&clang, &target, &work_dir)?;
+    println!(
+        "cargo:rustc-link-search=native={}",
+        compatibility_dir.display()
+    );
+    Ok(())
+}
+
+/// Return the cache directory for the aarch64 unwinder build artifacts.
+fn unwind_cache_dir(manifest: &Path, out_dir: &Path) -> PathBuf {
+    if let Some(dir) = env::var_os("CAKWE_UNWIND_CACHE").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir).join("unwind/aarch64-unknown-linux-gnu");
+    }
+    let root = if manifest.join("crates/cakwe-clang/Cargo.toml").is_file() {
+        manifest.join("target")
+    } else {
+        out_dir.to_path_buf()
+    };
+    root.join("unwind/aarch64-unknown-linux-gnu")
 }
 
 /// Generate the Rust gRPC types for `proto/cakwe.proto`.
@@ -1091,6 +1142,9 @@ fn build_agent_from_source(guest_target: &str, out_dir: &Path) -> Result<Vec<u8>
     let target_dir = out_dir.join("agent-target");
     let wrapper = write_clang_wrapper(out_dir, arch, &clang, &ld)?;
     let manifest = nested_agent_manifest(&source, out_dir)?;
+    let root_manifest =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(BuildError::MissingManifest)?);
+    let unwind_cache = unwind_cache_dir(&root_manifest, out_dir);
 
     let linker_env = format!(
         "CARGO_TARGET_{}_LINKER",
@@ -1121,6 +1175,7 @@ fn build_agent_from_source(guest_target: &str, out_dir: &Path) -> Result<Vec<u8>
         .env(&cc_env, &wrapper)
         .env(&cxx_env, &wrapper)
         .env(&ar_env, &ar)
+        .env("CAKWE_UNWIND_CACHE", &unwind_cache)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env("RUSTFLAGS", rustflags)
         // A small static guest agent is injected into every base image.
@@ -1308,18 +1363,14 @@ fn resolve_tool(name: &str) -> Result<String, BuildError> {
 /// The wrapper invokes the resolved `clang` name.
 /// The wrapper passes the resolved LLD name with `--ld-path`.
 /// A native guest arch needs no `--target` argument.
-/// A cross guest arch uses `--target=<arch>-linux-gnu`.
-/// The cross form takes a `-B` directory from the runtime probe.
-/// The probe asks clang for the object path first.
-/// The probe then searches the known install locations.
+/// A cross aarch64 guest arch uses compiler-rt from the clang resource
+/// directory and the cross sysroot when the runtime provides one.
 /// No gcc driver runs at any step.
-/// The directory holds `crtbeginS.o` and the `libgcc` archives.
-/// A conda cross install also gives a `--sysroot` argument.
 ///
 /// # Errors
 ///
 /// The function returns `UnsupportedAgentTarget` for an arch outside the set.
-/// The function returns `MissingTool` when a cross build lacks the runtime object.
+/// The function returns `Clang` when clang resolution or runtime probing fails.
 /// The function returns `WriteWrapper` for a write failure.
 #[cfg(feature = "bundle-agent")]
 fn write_clang_wrapper(
@@ -1339,19 +1390,34 @@ fn write_clang_wrapper(
             }
         });
     let script = if arch == host_arch {
-        format!("#!/bin/sh\nexec {clang} --ld-path={ld} \"$@\"\n")
-    } else if arch == "aarch64" || arch == "x86_64" {
-        let Some((dir, sysroot)) = find_runtime_dir(clang, arch) else {
-            return Err(BuildError::MissingTool {
-                tool: "crtbeginS.o".to_owned(),
-                package: "gcc-aarch64-linux-gnu or conda:gcc_linux-aarch64".to_owned(),
-            });
-        };
-        let sysroot_arg = sysroot
-            .map(|value| format!("--sysroot=\"{value}\" "))
+        format!(
+            "#!/bin/sh\nexec {} --ld-path={} \"$@\"\n",
+            shell_quote(clang),
+            shell_quote(ld)
+        )
+    } else if arch == "aarch64" {
+        let target = cakwe_clang::Target::new(cakwe_clang::Arch::Aarch64, cakwe_clang::Os::Linux);
+        let clang_value = cakwe_clang::ClangBuilder::new()
+            .target(target)
+            .program(clang.to_owned())
+            .build()?;
+        let runtime = cakwe_clang::aarch64_runtime_dir(&clang_value)?;
+        let sysroot_arg = runtime
+            .sysroot()
+            .map(|value| format!("--sysroot={} ", shell_quote(value)))
             .unwrap_or_default();
         format!(
-            "#!/bin/sh\nexec {clang} --target={arch}-linux-gnu {sysroot_arg}--ld-path={ld} -B\"{dir}\" -L\"{dir}\" \"$@\"\n"
+            "#!/bin/sh\nexec {} --target=aarch64-linux-gnu {} -resource-dir={} --rtlib=compiler-rt -fuse-ld=lld --ld-path={} \"$@\"\n",
+            shell_quote(clang),
+            sysroot_arg,
+            shell_quote(runtime.resource_dir()),
+            shell_quote(ld),
+        )
+    } else if arch == "x86_64" {
+        format!(
+            "#!/bin/sh\nexec {} --target=x86_64-linux-gnu -fuse-ld=lld --ld-path={} \"$@\"\n",
+            shell_quote(clang),
+            shell_quote(ld),
         )
     } else {
         return Err(BuildError::UnsupportedAgentTarget(arch.to_owned()));
@@ -1381,118 +1447,10 @@ fn write_clang_wrapper(
     Ok(wrapper)
 }
 
-/// Find the cross runtime directory and its sysroot value, when one exists.
-///
-/// The function asks clang for the object path first.
-/// The function then searches the known install locations.
-/// No gcc driver runs at any step.
-/// The sysroot value comes from a conda cross install layout.
+/// Return one shell-quoted string.
 #[cfg(feature = "bundle-agent")]
-fn find_runtime_dir(clang: &str, arch: &str) -> Option<(String, Option<String>)> {
-    let target_arg = format!("--target={arch}-linux-gnu");
-    if let Ok(output) = Command::new(clang)
-        .args([&target_arg, "-print-file-name=crtbeginS.o"])
-        .output()
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if let Some(dir) = lib_dir_from_crtbegin(&text) {
-            let path = PathBuf::from(&dir);
-            return Some((dir, sysroot_for_lib_dir(&path)));
-        }
-    }
-    for root in runtime_search_roots(clang) {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs.iter().rev() {
-            if dir.join("crtbeginS.o").is_file() {
-                let text = dir.display().to_string();
-                return Some((text.clone(), sysroot_for_lib_dir(dir)));
-            }
-        }
-    }
-    None
-}
-
-/// Return the search roots for one runtime directory probe.
-///
-/// The roots cover the Debian cross installs.
-/// The roots cover the clang install tree.
-/// The roots cover the mise conda cross installs.
-#[cfg(feature = "bundle-agent")]
-fn runtime_search_roots(clang: &str) -> Vec<PathBuf> {
-    let mut roots = vec![
-        PathBuf::from("/usr/lib/gcc-cross/aarch64-linux-gnu"),
-        PathBuf::from("/usr/lib/gcc/aarch64-linux-gnu"),
-    ];
-    if let Some(prefix) = Path::new(clang).parent().and_then(|path| path.parent()) {
-        roots.push(prefix.join("lib/gcc/aarch64-conda-linux-gnu"));
-        roots.push(prefix.join("lib/gcc/aarch64-linux-gnu"));
-        roots.push(prefix.join("lib/gcc-cross/aarch64-linux-gnu"));
-    }
-    if let Some(data_dir) = mise_data_dir() {
-        let installs = data_dir.join("installs/conda-gcc-linux-aarch64");
-        if let Ok(entries) = std::fs::read_dir(&installs) {
-            for entry in entries.flatten() {
-                roots.push(entry.path().join("lib/gcc/aarch64-conda-linux-gnu"));
-            }
-        }
-    }
-    roots
-}
-
-/// Return the mise data directory, when the process can tell it.
-#[cfg(feature = "bundle-agent")]
-fn mise_data_dir() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os("MISE_DATA_DIR")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
-    }
-    let home = env::var_os("HOME")?;
-    if home.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(home).join(".local/share/mise"))
-}
-
-/// Return the cross sysroot path for one library directory, when one exists.
-///
-/// The function walks the ancestors of the library directory.
-/// An ancestor that holds `aarch64-conda-linux-gnu/sysroot` gives the path.
-#[cfg(feature = "bundle-agent")]
-fn sysroot_for_lib_dir(lib_dir: &Path) -> Option<String> {
-    for ancestor in lib_dir.ancestors() {
-        let candidate = ancestor.join("aarch64-conda-linux-gnu/sysroot");
-        if candidate.is_dir() {
-            return Some(candidate.display().to_string());
-        }
-    }
-    None
-}
-
-/// Return the parent directory of one `crtbeginS.o` path.
-///
-/// The function returns `None` for a bare file name.
-/// The function returns `None` for a path to another file.
-#[cfg(feature = "bundle-agent")]
-fn lib_dir_from_crtbegin(text: &str) -> Option<String> {
-    let path = Path::new(text.trim());
-    if path.file_name().is_none_or(|name| name != "crtbeginS.o") {
-        return None;
-    }
-    let parent = path.parent()?;
-    if parent.as_os_str().is_empty() {
-        return None;
-    }
-    Some(parent.display().to_string())
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Return the default build cache root.
@@ -2157,6 +2115,10 @@ fn validate_artifact(data: &[u8], path: &Path, target: &BuildTarget) -> Result<(
 enum BuildError {
     /// Cargo did not set `OUT_DIR`.
     MissingOutputDirectory,
+    /// A clang toolchain helper error.
+    Clang(cakwe_clang::ClangError),
+    /// A cross unwinder build error.
+    Unwind(cakwe_clang::UnwindError),
     /// Cargo did not set `TARGET`.
     #[cfg(any(
         feature = "bundle-libkrunfw",
@@ -2187,7 +2149,7 @@ enum BuildError {
     MissingTool {
         /// The tool name that the build needs.
         tool: String,
-        /// The apt package that provides the tool.
+        /// The package or install source that provides the tool.
         package: String,
     },
     /// The clang wrapper script cannot be written.
@@ -2320,6 +2282,18 @@ impl From<payload::build::BuildError> for BuildError {
     }
 }
 
+impl From<cakwe_clang::ClangError> for BuildError {
+    fn from(error: cakwe_clang::ClangError) -> Self {
+        Self::Clang(error)
+    }
+}
+
+impl From<cakwe_clang::UnwindError> for BuildError {
+    fn from(error: cakwe_clang::UnwindError) -> Self {
+        Self::Unwind(error)
+    }
+}
+
 impl From<LicenseError> for BuildError {
     fn from(error: LicenseError) -> Self {
         Self::InvalidLicense(error)
@@ -2347,6 +2321,8 @@ impl fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingOutputDirectory => formatter.write_str("cargo did not set `OUT_DIR`."),
+            Self::Clang(error) => write!(formatter, "{error}"),
+            Self::Unwind(error) => write!(formatter, "{error}"),
             #[cfg(any(
                 feature = "bundle-libkrunfw",
                 feature = "bundle-qemu",
@@ -2379,8 +2355,8 @@ impl fmt::Display for BuildError {
             #[cfg(feature = "bundle-agent")]
             Self::MissingTool { tool, package } => write!(
                 formatter,
-                "the guest agent build cannot find the required tool `{tool}`. \
-                 Install the `{package}` apt package or set CAKWE_AGENT_BIN to a static agent binary."
+                "the guest agent build cannot find `{tool}`. \
+                 Install `{package}` or set CAKWE_AGENT_BIN to a static agent binary."
             ),
             #[cfg(feature = "bundle-agent")]
             Self::WriteWrapper { path, source } => write!(
@@ -2563,6 +2539,8 @@ impl std::error::Error for BuildError {
             | Self::WriteGenerated(source)
             | Self::ProtobufCodegen(source) => Some(source),
             Self::MissingProtoc(error) => Some(error),
+            Self::Clang(error) => Some(error),
+            Self::Unwind(error) => Some(error),
             #[cfg(feature = "bundle-agent")]
             Self::WriteWrapper { source, .. }
             | Self::RunAgentBuild { source }

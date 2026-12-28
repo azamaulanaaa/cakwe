@@ -6,6 +6,9 @@ The crate resolves one clang program for one target.
 It finds the LLVM tools that the kernel build and link steps need.
 It runs commands, fetches verified downloads, and hashes files and inputs.
 It also links small C wrappers through clang and LLD.
+For aarch64 Linux links it finds clang compiler-rt and the cross sysroot.
+For static aarch64 Linux executables it can build a static libunwind
+compatibility directory from a pinned source tarball.
 
 This crate is not a generic C or C++ build system.
 It is not a Make or CMake replacement.
@@ -46,6 +49,7 @@ The last call to one setter wins.
 | `src/target.rs` | Architecture, operating system, target pair, and clang triples. |
 | `src/clang.rs` | Clang builder, version capture, and LLVM tool resolution. |
 | `src/linker.rs` | Small C link builder. Computes the per-target link flags. |
+| `src/unwind.rs` | Builds the aarch64 static libunwind compatibility directory. |
 | `src/downloader.rs` | Downloader builder. Verified file downloads. |
 | `src/exec.rs` | Process and output helpers. |
 | `src/fsutil.rs` | File system and stamp helpers. |
