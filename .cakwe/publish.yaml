@@ -133,7 +133,7 @@ steps:
         cakwe-clang cakwe-versions cakwe-libkrunfw \
         cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
         cakwe-agent \
-        cakwe-disk cakwe-vm \
+        cakwe-vm \
         cakwe-core \
         cakwe
       do
@@ -227,7 +227,7 @@ steps:
         cakwe-clang cakwe-versions cakwe-libkrunfw \
         cakwe-platform cakwe-progress cakwe-store cakwe-ext4 cakwe-protocol \
         cakwe-agent \
-        cakwe-disk cakwe-vm \
+        cakwe-vm \
         cakwe-core \
         cakwe
       do
