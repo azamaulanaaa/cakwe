@@ -50,6 +50,9 @@ const WAIT_STATUS_BYTES: usize = size_of::<c_int>();
 /// The byte count of the child exec error report `[step, errno]`.
 const ERROR_REPORT_BYTES: usize = 1 + size_of::<c_int>();
 
+// SAFETY: `__errno_location` is the libc accessor for the thread-local
+// `errno` value. The declaration matches the C signature
+// `int *__errno_location(void)` and has no caller precondition.
 unsafe extern "C" {
     /// Return the address of the thread-local `errno` value on Linux.
     #[link_name = "__errno_location"]

@@ -7,14 +7,15 @@
 //! crate lint set copies the workspace lint set and sets
 //! `unsafe_code` to `deny` here. The inner attribute below turns
 //! that deny off for this file only. Audit scope: two extern
-//! functions, their two call sites in this file, and the two
-//! caller sites in `network_proxy.rs` that pass the child handle.
-//! The handle comes from a child process the caller spawned. The
-//! caller owns the child for the whole call. The handle is never
-//! closed here. The handle is never sent to another process.
+//! functions and their two call sites in this file. Each function
+//! takes the child process that the caller owns. The child keeps its
+//! handle open for the whole call. The handle is never closed here.
+//! The handle is never sent to another process.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::os::windows::io::{AsHandle, AsRawHandle};
+use std::process::Child;
 
 use crate::network_proxy::{NetworkProxyError, Result};
 
@@ -28,31 +29,29 @@ unsafe extern "system" {
     fn NtResumeProcess(process_handle: *mut c_void) -> i32;
 }
 
-/// Freeze the process for `handle`.
+/// Freeze the process for `child`.
 ///
 /// # Errors
 ///
 /// Returns [`crate::NetworkProxyError::Io`] when the suspend call fails.
-pub(crate) fn suspend_process(handle: *mut c_void) -> Result<()> {
-    // SAFETY: the caller passes the open handle of its own spawned child.
-    // The child guard owns the process and keeps the handle open for
-    // the whole call. The handle comes from `Child::as_handle` in
-    // `network_proxy.rs`.
-    let status = unsafe { NtSuspendProcess(handle) };
+pub(crate) fn suspend_process(child: &Child) -> Result<()> {
+    // SAFETY: `child` owns an open process handle for its lifetime.
+    // `Child::as_handle` borrows that handle, so the raw handle stays
+    // valid and non-null for the whole call.
+    let status = unsafe { NtSuspendProcess(child.as_handle().as_raw_handle()) };
     error_for_status(status, "suspend")
 }
 
-/// Resume the process for `handle`.
+/// Resume the process for `child`.
 ///
 /// # Errors
 ///
 /// Returns [`crate::NetworkProxyError::Io`] when the resume call fails.
-pub(crate) fn resume_process(handle: *mut c_void) -> Result<()> {
-    // SAFETY: the caller passes the open handle of its own spawned child.
-    // The child guard owns the process and keeps the handle open for
-    // the whole call. The handle comes from `Child::as_handle` in
-    // `network_proxy.rs`.
-    let status = unsafe { NtResumeProcess(handle) };
+pub(crate) fn resume_process(child: &Child) -> Result<()> {
+    // SAFETY: `child` owns an open process handle for its lifetime.
+    // `Child::as_handle` borrows that handle, so the raw handle stays
+    // valid and non-null for the whole call.
+    let status = unsafe { NtResumeProcess(child.as_handle().as_raw_handle()) };
     error_for_status(status, "resume")
 }
 

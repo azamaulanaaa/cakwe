@@ -172,9 +172,7 @@ impl NetworkProxy {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::{AsHandle, AsRawHandle};
-
-            crate::suspend::suspend_process(self.child.as_handle().as_raw_handle())
+            crate::suspend::suspend_process(&self.child)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -201,9 +199,7 @@ impl NetworkProxy {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::{AsHandle, AsRawHandle};
-
-            crate::suspend::resume_process(self.child.as_handle().as_raw_handle())
+            crate::suspend::resume_process(&self.child)
         }
         #[cfg(not(any(unix, windows)))]
         {
