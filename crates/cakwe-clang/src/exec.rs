@@ -63,6 +63,14 @@ pub const COMMAND_TIMEOUT_SECS: u64 = 900;
 /// blocks on a full pipe.
 pub const CAPTURE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
+/// The pipe read buffer size in bytes.
+///
+/// The value sets the per-read stack buffer and chunk size. A larger value
+/// increases stack use per reader and reduces read and write calls. Each pipe
+/// reader fills this stack buffer before it stores or discards the chunk. The
+/// capture and log helpers share this size.
+const PIPE_BUFFER_BYTES: usize = 8192;
+
 /// The interval between timeout polls of a running child.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -113,7 +121,7 @@ fn drain_capped(pipe: Option<impl Read>, cap: usize) -> Vec<u8> {
     let Some(mut pipe) = pipe else {
         return kept;
     };
-    let mut buffer = [0u8; 8192];
+    let mut buffer = [0u8; PIPE_BUFFER_BYTES];
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => break,
@@ -495,7 +503,7 @@ fn pump(
 ) -> Option<std::io::Error> {
     let mut pipe = pipe?;
     let mut first_error: Option<std::io::Error> = None;
-    let mut buffer = [0u8; 8192];
+    let mut buffer = [0u8; PIPE_BUFFER_BYTES];
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => break,

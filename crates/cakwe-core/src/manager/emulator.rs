@@ -13,6 +13,45 @@ const PREFIX: &str = "emulators.";
 /// The guest directory that holds the injected binaries.
 pub(crate) const DIRECTORY: &str = "/.cakwe";
 
+/// The four bytes that start every ELF file, at offset 0.
+const ELF_MAGIC: &[u8] = b"\x7fELF";
+/// The ELF64 file header size in bytes.
+/// The validator requires at least this length for both ELF32 and ELF64 files.
+const ELF64_HEADER_SIZE: usize = 64;
+/// The offset of the EI_CLASS byte in the ELF identification.
+const ELF_CLASS_OFFSET: usize = 4;
+/// The offset of the EI_DATA byte in the ELF identification.
+const ELF_DATA_OFFSET: usize = 5;
+/// The ELF class value for 32-bit objects.
+const ELF_CLASS_32: u8 = 1;
+/// The ELF class value for 64-bit objects.
+const ELF_CLASS_64: u8 = 2;
+/// The ELF data value for little-endian objects.
+const ELF_DATA_LITTLE_ENDIAN: u8 = 1;
+/// The ELF data value for big-endian objects.
+const ELF_DATA_BIG_ENDIAN: u8 = 2;
+/// The offset of the e_machine field in both ELF header layouts.
+const ELF_MACHINE_OFFSET: usize = 18;
+/// The offset of the e_phoff field in the ELF32 header.
+const ELF32_PHOFF_OFFSET: usize = 28;
+/// The offset of the e_phentsize field in the ELF32 header.
+const ELF32_PHENTSIZE_OFFSET: usize = 42;
+/// The offset of the e_phnum field in the ELF32 header.
+const ELF32_PHNUM_OFFSET: usize = 44;
+/// The offset of the e_phoff field in the ELF64 header.
+const ELF64_PHOFF_OFFSET: usize = 32;
+/// The offset of the e_phentsize field in the ELF64 header.
+const ELF64_PHENTSIZE_OFFSET: usize = 54;
+/// The offset of the e_phnum field in the ELF64 header.
+const ELF64_PHNUM_OFFSET: usize = 56;
+/// The minimum program header entry size in bytes.
+/// The validator accepts this size for both ELF32 and ELF64 files.
+const MIN_PROGRAM_HEADER_SIZE: u64 = 32;
+/// The byte size of the program header p_type field.
+const PROGRAM_HEADER_TYPE_SIZE: usize = 4;
+/// The program header type value for an interpreter segment.
+const PT_INTERP: u32 = 3;
+
 /// The data that a session needs to register an emulator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BinfmtRegistration {
@@ -192,27 +231,35 @@ fn validate(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Return why the bytes are not a static ELF of the guest architecture.
 fn validate_elf(bytes: &[u8]) -> std::result::Result<(), String> {
-    if bytes.len() < 64 {
+    if bytes.len() < ELF64_HEADER_SIZE {
         return Err("the file is too short to be an ELF binary".to_owned());
     }
-    if &bytes[0..4] != b"\x7fELF" {
+    if !bytes.starts_with(ELF_MAGIC) {
         return Err("the file is not an ELF binary".to_owned());
     }
-    let class = bytes[4];
-    let data = bytes[5];
-    if data != 1 && data != 2 {
+    let class = bytes[ELF_CLASS_OFFSET];
+    let data = bytes[ELF_DATA_OFFSET];
+    if data != ELF_DATA_LITTLE_ENDIAN && data != ELF_DATA_BIG_ENDIAN {
         return Err("the ELF byte order is not valid".to_owned());
     }
-    let little = data == 1;
+    let little = data == ELF_DATA_LITTLE_ENDIAN;
 
     let (phoff_offset, phentsize_offset, phnum_offset) = match class {
-        1 => (28, 42, 44),
-        2 => (32, 54, 56),
+        ELF_CLASS_32 => (
+            ELF32_PHOFF_OFFSET,
+            ELF32_PHENTSIZE_OFFSET,
+            ELF32_PHNUM_OFFSET,
+        ),
+        ELF_CLASS_64 => (
+            ELF64_PHOFF_OFFSET,
+            ELF64_PHENTSIZE_OFFSET,
+            ELF64_PHNUM_OFFSET,
+        ),
         _ => return Err("the ELF class is not 32-bit or 64-bit".to_owned()),
     };
     // The ELF machine field is at the same offset in the 32-bit and 64-bit
     // headers.
-    let machine = u64::from(read_u16(bytes, 18, little));
+    let machine = u64::from(read_u16(bytes, ELF_MACHINE_OFFSET, little));
 
     let expected = expected_machine();
     if let Some(expected) = expected
@@ -223,7 +270,7 @@ fn validate_elf(bytes: &[u8]) -> std::result::Result<(), String> {
         ));
     }
 
-    let program_offset = if class == 1 {
+    let program_offset = if class == ELF_CLASS_32 {
         u64::from(read_u32(bytes, phoff_offset, little))
     } else {
         read_u64(bytes, phoff_offset, little)
@@ -231,7 +278,7 @@ fn validate_elf(bytes: &[u8]) -> std::result::Result<(), String> {
     let entry_size = u64::from(read_u16(bytes, phentsize_offset, little));
     let entries = u64::from(read_u16(bytes, phnum_offset, little));
 
-    if entry_size < 32 {
+    if entry_size < MIN_PROGRAM_HEADER_SIZE {
         return Err("the ELF program header size is not valid".to_owned());
     }
     for index in 0..entries {
@@ -241,13 +288,13 @@ fn validate_elf(bytes: &[u8]) -> std::result::Result<(), String> {
         let offset = usize::try_from(offset)
             .map_err(|_| "the ELF program header offset is too large".to_owned())?;
         let end = offset
-            .checked_add(4)
+            .checked_add(PROGRAM_HEADER_TYPE_SIZE)
             .ok_or_else(|| "the ELF program header offset overflows".to_owned())?;
         if end > bytes.len() {
             return Err("the ELF program header table is truncated".to_owned());
         }
         let kind = read_u32(bytes, offset, little);
-        if kind == 3 {
+        if kind == PT_INTERP {
             return Err(
                 "the binary has a dynamic loader. Use a statically linked qemu-user binary"
                     .to_owned(),

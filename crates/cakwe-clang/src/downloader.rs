@@ -29,6 +29,20 @@ const DEFAULT_MAX_TIME_SECS: u64 = 600;
 /// The largest file that one download writes, in bytes.
 pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The maximum redirect count that the download HTTP agent follows.
+///
+/// The value matches the ureq default of 5. A smaller value rejects
+/// longer redirect chains sooner.
+const MAX_REDIRECTS: u32 = 5;
+
+/// The download stream buffer size in bytes.
+///
+/// The value sets the per-read stack buffer and chunk size. A larger value
+/// increases stack use per reader and reduces read and write calls. Each
+/// response read fills this stack buffer before the copy loop writes the
+/// chunk to the temporary file.
+const DOWNLOAD_BUFFER_BYTES: usize = 64 * 1024;
+
 /// One error of the downloader.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -256,7 +270,7 @@ impl Downloader {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(std::time::Duration::from_secs(self.connect_timeout_secs))
             .timeout(std::time::Duration::from_secs(self.max_time_secs))
-            .redirects(5)
+            .redirects(MAX_REDIRECTS)
             .build();
         let mut attempt: u64 = 0;
         let mut temp = loop {
@@ -335,7 +349,7 @@ fn fetch_to_temp(
     let mut reader = response.into_reader();
     let limit = MAX_DOWNLOAD_BYTES;
     let mut total: u64 = 0;
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = [0u8; DOWNLOAD_BUFFER_BYTES];
     loop {
         let read = reader
             .read(&mut buffer)

@@ -91,6 +91,41 @@ const RAW_LOAD_ADDRESS: u64 = 0x8000_0000;
 /// The minimum bundle page size in bytes.
 const MIN_PAGE_SIZE: u64 = 4096;
 
+/// The four bytes that start every ELF file, at offset 0.
+const ELF_MAGIC: &[u8] = b"\x7fELF";
+/// The ELF64 file header size in bytes.
+const ELF64_HEADER_SIZE: usize = 64;
+/// The offset of the EI_CLASS byte in the ELF identification.
+const ELF_CLASS_OFFSET: usize = 4;
+/// The offset of the EI_DATA byte in the ELF identification.
+const ELF_DATA_OFFSET: usize = 5;
+/// The ELF class value for 64-bit objects.
+const ELF_CLASS_64: u8 = 2;
+/// The ELF data value for little-endian objects.
+const ELF_DATA_LITTLE_ENDIAN: u8 = 1;
+/// The offset of the e_machine field in the ELF64 header.
+const ELF64_MACHINE_OFFSET: usize = 18;
+/// The ELF machine value for x86-64.
+const EM_X86_64: u16 = 62;
+/// The offset of the e_entry field in the ELF64 header.
+const ELF64_ENTRY_OFFSET: usize = 24;
+/// The offset of the e_phoff field in the ELF64 header.
+const ELF64_PHOFF_OFFSET: usize = 32;
+/// The offset of the e_phentsize field in the ELF64 header.
+const ELF64_PHENTSIZE_OFFSET: usize = 54;
+/// The offset of the e_phnum field in the ELF64 header.
+const ELF64_PHNUM_OFFSET: usize = 56;
+/// The ELF64 program header size in bytes.
+const ELF64_PROGRAM_HEADER_SIZE: usize = 56;
+/// The program header type value for a loadable segment.
+const PT_LOAD: u32 = 1;
+/// The offset of the p_offset field in an ELF64 program header.
+const PROGRAM_HEADER_OFFSET_OFFSET: usize = 8;
+/// The offset of the p_paddr field in an ELF64 program header.
+const PROGRAM_HEADER_PADDR_OFFSET: usize = 24;
+/// The offset of the p_filesz field in an ELF64 program header.
+const PROGRAM_HEADER_FILESZ_OFFSET: usize = 32;
+
 /// The output of one bundle run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -423,21 +458,25 @@ fn bundle_raw(data: &[u8], page: u64) -> Result<BundleOutput, BundleError> {
 ///
 /// The function flattens the PT_LOAD segments into one image.
 fn bundle_elf(data: &[u8], page: u64) -> Result<BundleOutput, BundleError> {
-    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+    if data.len() < ELF64_HEADER_SIZE
+        || !data.starts_with(ELF_MAGIC)
+        || data[ELF_CLASS_OFFSET] != ELF_CLASS_64
+        || data[ELF_DATA_OFFSET] != ELF_DATA_LITTLE_ENDIAN
+    {
         return Err(BundleError::BundleNotElf64LittleEndian);
     }
-    let machine = read_u16(data, 18)?;
-    if machine != 62 {
+    let machine = read_u16(data, ELF64_MACHINE_OFFSET)?;
+    if machine != EM_X86_64 {
         return Err(BundleError::BundleNotX86_64 { machine });
     }
 
-    let entry_addr = read_u64(data, 24)?;
-    let phoff = read_u64(data, 32)?;
-    let phentsize = u64::from(read_u16(data, 54)?);
-    let phnum = u64::from(read_u16(data, 56)?);
+    let entry_addr = read_u64(data, ELF64_ENTRY_OFFSET)?;
+    let phoff = read_u64(data, ELF64_PHOFF_OFFSET)?;
+    let phentsize = u64::from(read_u16(data, ELF64_PHENTSIZE_OFFSET)?);
+    let phnum = u64::from(read_u16(data, ELF64_PHNUM_OFFSET)?);
     let data_len = data.len() as u64;
 
-    if phentsize < 56 || phoff > data_len {
+    if phentsize < ELF64_PROGRAM_HEADER_SIZE as u64 || phoff > data_len {
         return Err(BundleError::BundleBadProgramHeader);
     }
     if phnum > (data_len - phoff) / phentsize {
@@ -530,9 +569,9 @@ fn load_segment(
 ) -> Option<Result<LoadSegment, BundleError>> {
     let base = phoff.checked_add(index.checked_mul(phentsize)?);
     let base = usize::try_from(base?).ok()?;
-    let header = data.get(base..base.checked_add(56)?)?;
+    let header = data.get(base..base.checked_add(ELF64_PROGRAM_HEADER_SIZE)?)?;
     let p_type = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    if p_type != 1 {
+    if p_type != PT_LOAD {
         return None;
     }
     let read = |at: usize| -> Result<u64, BundleError> {
@@ -543,9 +582,9 @@ fn load_segment(
     };
     Some((|| {
         Ok(LoadSegment {
-            offset: read(8)?,
-            paddr: read(24)?,
-            filesz: read(32)?,
+            offset: read(PROGRAM_HEADER_OFFSET_OFFSET)?,
+            paddr: read(PROGRAM_HEADER_PADDR_OFFSET)?,
+            filesz: read(PROGRAM_HEADER_FILESZ_OFFSET)?,
         })
     })())
 }
