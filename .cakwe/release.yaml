@@ -23,8 +23,8 @@
 # the default mise location and is shared by every job in this
 # directory. The payload volume holds the cached libkrunfw, qemu, and
 # gvproxy payloads and is reused between runs. The cargo cache volume
-# mounts fresh, so each release rebuilds cargo artifacts from clean
-# state. The output volume mounts fresh at the build step and
+# persists cargo artifacts between runs. The output volume mounts fresh
+# at the build step and
 # holds the binary for the target after a pass. Export it under the Cargo
 # target layout, target/<triple>/release/cakwe:
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe volume export cakwe-out ./target/<triple>/release
@@ -132,7 +132,6 @@ steps:
       - name: cakwe-cargo-cache-v2
         path: /cargo-cache
         size: 40GiB
-        fresh: true
       - name: cakwe-out
         path: /out
         size: 2GiB
