@@ -600,7 +600,6 @@ mod tests {
         }
     }
 
-    /// Build one digest error.
     /// Build one object store error.
     fn object_store_error() -> std::result::Result<object_store::Error, Box<dyn std::error::Error>>
     {

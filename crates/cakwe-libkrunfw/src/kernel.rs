@@ -513,7 +513,7 @@ mod tests {
         let mut config = load_config(
             &driver,
             &driver.join("tests/data/versions.toml"),
-            Target::X86_64_Linux,
+            Target::X86_64Linux,
         )?;
         config.expected.kernel_image_sha256 = Some("expected123".to_owned());
         let paths = Paths {
@@ -530,7 +530,7 @@ mod tests {
             Err(_) => return Ok(()),
         };
         let clang = match ClangBuilder::new()
-            .target(Target::X86_64_Linux.clang_target())
+            .target(Target::X86_64Linux.clang_target())
             .resolve()
         {
             Ok(clang) => clang,

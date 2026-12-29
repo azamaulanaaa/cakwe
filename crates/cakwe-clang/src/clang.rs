@@ -316,7 +316,7 @@ fn is_executable(path: &Path) -> bool {
 /// # Errors
 ///
 /// The function returns `MissingTool` when the tool is unavailable.
-/// The error names the tool as its own apt package.
+/// The error names the tool as its own package.
 pub fn check_tool(tool: &str) -> Result<(), ClangError> {
     if tool_available(tool) {
         return Ok(());

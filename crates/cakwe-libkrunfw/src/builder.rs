@@ -183,7 +183,7 @@ impl Driver {
         // The aarch64 Linux link needs the cross runtime directory.
         // Probe it here, before any fetch.
         // A missing runtime object fails at once.
-        let aarch64_runtime_dir = if self.target == Target::Aarch64_Linux {
+        let aarch64_runtime_dir = if self.target == Target::Aarch64Linux {
             runtime_dir(&clang, &self.target.clang_target())?
         } else {
             None
@@ -421,7 +421,7 @@ mod tests {
         Ok(load_config(
             &driver,
             &driver.join("tests/data/versions.toml"),
-            Target::X86_64_Linux,
+            Target::X86_64Linux,
         )?)
     }
 
@@ -429,7 +429,7 @@ mod tests {
         Ok(kernel_cache::stamp_parts(
             "config-hash",
             &test_pins(),
-            Target::X86_64_Linux,
+            Target::X86_64Linux,
             &config.kernel,
             "19.1.7",
             "19.1.7",
@@ -442,7 +442,7 @@ mod tests {
             .page_size(config.bundle.page_size)
             .input(config.bundle.input.clone())
             .build()?;
-        bundle_stamp_parts("artifact-sha", Target::X86_64_Linux, &bundler)
+        bundle_stamp_parts("artifact-sha", Target::X86_64Linux, &bundler)
     }
 
     fn lib_parts(config: &Config) -> Result<Vec<String>, DriverError> {
@@ -597,7 +597,7 @@ mod tests {
     fn driver_builder_rejects_a_zero_job_count() -> TestResult<()> {
         let builder = DriverBuilder::new().jobs(0);
         let error = builder
-            .build(Target::X86_64_Linux, test_paths(), linux_config()?)
+            .build(Target::X86_64Linux, test_paths(), linux_config()?)
             .err()
             .ok_or("a zero job count must fail")?;
         assert!(matches!(

@@ -1,10 +1,8 @@
 //! Free space checks for one host filesystem.
 //!
 //! This module contains the one place in this crate with unsafe code.
-//! The crate lint set denies unsafe code. The inner attribute below
-//! permits the platform calls in this module only.
-
-#![allow(unsafe_code)]
+//! The crate lint set denies unsafe code. Each platform function that
+//! makes a platform call carries an `unsafe_code` expectation.
 
 use std::io;
 use std::path::Path;
@@ -56,6 +54,7 @@ fn parent_candidate(candidate: &Path) -> Option<&Path> {
 
 /// Read the bytes available on the filesystem at one existing path.
 #[cfg(unix)]
+#[expect(unsafe_code, reason = "the function calls the Unix statvfs API")]
 fn available_space_exact(path: &Path) -> io::Result<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
@@ -78,6 +77,10 @@ fn available_space_exact(path: &Path) -> io::Result<u64> {
 
 /// Read the bytes available on the filesystem at one existing path.
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "the function calls the Windows GetDiskFreeSpaceExW API"
+)]
 fn available_space_exact(path: &Path) -> io::Result<u64> {
     use std::os::windows::ffi::OsStrExt as _;
 

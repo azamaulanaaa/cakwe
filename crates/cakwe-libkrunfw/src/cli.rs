@@ -470,14 +470,14 @@ mod tests {
     #[test]
     fn args_reads_a_target_name() -> TestResult<()> {
         let opts = Args::try_parse_from(["driver", "--target", "linux-aarch64"])?;
-        assert_eq!(opts.target, Target::Aarch64_Linux);
+        assert_eq!(opts.target, Target::Aarch64Linux);
         Ok(())
     }
 
     #[test]
     fn args_reads_a_rust_triple() -> TestResult<()> {
         let opts = Args::try_parse_from(["driver", "--target", "x86_64-unknown-linux-gnu"])?;
-        assert_eq!(opts.target, Target::X86_64_Linux);
+        assert_eq!(opts.target, Target::X86_64Linux);
         Ok(())
     }
 
@@ -521,8 +521,8 @@ mod tests {
 
     #[test]
     fn args_builder_new_builds_with_defaults() {
-        let args = ArgsBuilder::new().build(Target::Aarch64_Linux);
-        assert_eq!(args.target, Target::Aarch64_Linux);
+        let args = ArgsBuilder::new().build(Target::Aarch64Linux);
+        assert_eq!(args.target, Target::Aarch64Linux);
         assert_eq!(args.out_dir, None);
         assert_eq!(args.driver_dir, None);
         assert_eq!(args.libkrunfw_bin, None);
@@ -557,8 +557,8 @@ mod tests {
             .versions(second.clone())
             .cache(first)
             .cache(second.clone())
-            .build(Target::X86_64_Linux);
-        assert_eq!(args.target, Target::X86_64_Linux);
+            .build(Target::X86_64Linux);
+        assert_eq!(args.target, Target::X86_64Linux);
         assert_eq!(args.out_dir, Some(second.clone()));
         assert_eq!(args.driver_dir, Some(second.clone()));
         assert_eq!(args.libkrunfw_bin, Some(second.clone()));
@@ -676,7 +676,7 @@ mod tests {
 
     #[test]
     fn spec_text_matches_the_clang_output_for_linux_arm64() -> TestResult<()> {
-        let target = Target::Aarch64_Linux;
+        let target = Target::Aarch64Linux;
         let config = config_of(target)?;
         let text = spec_text(target, &config);
         assert_eq!(
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn spec_text_shows_the_arch_for_linux_amd64() -> TestResult<()> {
-        let target = Target::X86_64_Linux;
+        let target = Target::X86_64Linux;
         let config = config_of(target)?;
         let text = spec_text(target, &config);
         assert!(text.contains("kernel arch: x86_64\n"), "text: {text}");

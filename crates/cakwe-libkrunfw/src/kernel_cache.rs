@@ -209,11 +209,11 @@ mod tests {
     #[test]
     fn cache_dir_names_the_target() {
         assert_eq!(
-            dir(Path::new("/cache"), Target::X86_64_Linux),
+            dir(Path::new("/cache"), Target::X86_64Linux),
             PathBuf::from("/cache/kernel/linux_amd64")
         );
         assert_eq!(
-            dir(Path::new("/cache"), Target::Aarch64_Linux),
+            dir(Path::new("/cache"), Target::Aarch64Linux),
             PathBuf::from("/cache/kernel/linux_arm64")
         );
     }

@@ -716,7 +716,7 @@ mod tests {
 
     #[test]
     fn linux_x86_64_config_matches_the_matrix() -> TestResult<()> {
-        let config = load(Target::X86_64_Linux)?;
+        let config = load(Target::X86_64Linux)?;
         assert_eq!(config.driver.out, "x86_64-unknown-linux-gnu/release");
         assert_eq!(config.driver.status, Status::Tested);
         assert_eq!(config.kernel.seed_config, "kernel-x86_64.config");
@@ -736,7 +736,7 @@ mod tests {
 
     #[test]
     fn linux_arm64_config_matches_the_matrix() -> TestResult<()> {
-        let config = load(Target::Aarch64_Linux)?;
+        let config = load(Target::Aarch64Linux)?;
         assert_eq!(config.driver.out, "aarch64-unknown-linux-gnu/release");
         assert_eq!(config.driver.status, Status::Tested);
         assert_eq!(config.kernel.seed_config, "kernel-aarch64.config");
@@ -759,7 +759,7 @@ mod tests {
 
     #[test]
     fn windows_and_macos_configs_match_the_matrix() -> TestResult<()> {
-        let windows_amd64 = load(Target::X86_64_Windows)?;
+        let windows_amd64 = load(Target::X86_64Windows)?;
         assert_eq!(windows_amd64.driver.out, "x86_64-pc-windows-gnu/release");
         assert_eq!(windows_amd64.driver.status, Status::Tested);
         assert_eq!(windows_amd64.driver.blocked_reason, None);
@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(windows_amd64.link.soname, None);
         assert!(windows_amd64.link.args.is_empty());
 
-        let windows_arm64 = load(Target::Aarch64_Windows)?;
+        let windows_arm64 = load(Target::Aarch64Windows)?;
         assert_eq!(windows_arm64.driver.out, "aarch64-pc-windows-gnu/release");
         assert_eq!(windows_arm64.driver.status, Status::Blocked);
         assert_eq!(
@@ -793,7 +793,7 @@ mod tests {
             ["HEADERS_INSTALL", "COMPAT_VDSO", "KVM", "MODULES"]
         );
 
-        let macos = load(Target::Aarch64_Macos)?;
+        let macos = load(Target::Aarch64Macos)?;
         assert_eq!(macos.driver.out, "aarch64-apple-darwin/release");
         assert_eq!(macos.driver.status, Status::Experimental);
         assert_eq!(macos.kernel.seed_config, "kernel-aarch64.config");
@@ -812,11 +812,11 @@ mod tests {
     #[test]
     fn every_target_config_file_parses() -> TestResult<()> {
         for target in [
-            Target::X86_64_Linux,
-            Target::Aarch64_Linux,
-            Target::X86_64_Windows,
-            Target::Aarch64_Windows,
-            Target::Aarch64_Macos,
+            Target::X86_64Linux,
+            Target::Aarch64Linux,
+            Target::X86_64Windows,
+            Target::Aarch64Windows,
+            Target::Aarch64Macos,
         ] {
             let config = load(target)?;
             assert!(!config.driver.out.is_empty(), "target {target:?}");
@@ -901,7 +901,7 @@ mod tests {
 
     #[test]
     fn kernel_changes_list_disables_before_enables() -> TestResult<()> {
-        let config = load(Target::Aarch64_Windows)?;
+        let config = load(Target::Aarch64Windows)?;
         let changes = config.kernel.changes();
         let symbols: Vec<&str> = changes.iter().map(|change| change.symbol).collect();
         let expected: Vec<&str> = config
@@ -1009,7 +1009,7 @@ mod tests {
 
     #[test]
     fn canonical_bytes_are_stable_and_section_scoped() -> TestResult<()> {
-        let mut config = load(Target::X86_64_Linux)?;
+        let mut config = load(Target::X86_64Linux)?;
         let kernel_first = config.kernel.canonical_bytes()?;
         let kernel_second = config.kernel.canonical_bytes()?;
         assert_eq!(kernel_first, kernel_second);
@@ -1055,7 +1055,7 @@ mod tests {
 
     #[test]
     fn expected_section_is_excluded_from_canonical_bytes() -> TestResult<()> {
-        let mut config = load(Target::X86_64_Linux)?;
+        let mut config = load(Target::X86_64Linux)?;
         let before = config.canonical_bytes()?;
         config.expected.kernel_image_sha256 = Some("abc123".to_owned());
         config.expected.clang_version = Some("19.1.7".to_owned());
@@ -1173,7 +1173,7 @@ mod tests {
 
     #[test]
     fn merged_config_carries_the_workspace_pins() -> TestResult<()> {
-        let config = load(Target::X86_64_Linux)?;
+        let config = load(Target::X86_64Linux)?;
         assert_eq!(config.pins.kernel_version, "7.3.8");
         assert_eq!(config.pins.kernel_sha256.len(), 64);
         assert_eq!(config.pins.kernel_license.raw(), "GPL-2.0-only");

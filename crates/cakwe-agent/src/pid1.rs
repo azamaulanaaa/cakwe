@@ -6,8 +6,9 @@
 //! sets `init=/init.cakwe` at boot.
 //!
 //! This module contains unsafe code.
-//! The crate lint set denies unsafe code. The inner attribute
-//! below turns that deny off for this file only. Audit scope:
+//! The crate lint set denies unsafe code. Each item that uses
+//! unsafe code carries an `unsafe_code` expectation.
+//! Audit scope:
 //! the stdio constructor, the environment application, the
 //! controlling-terminal ioctl, the interface ioctls, the
 //! device-bound socket option, the netlink socket and messages,
@@ -34,7 +35,6 @@
 //! still installed. The child does not rediscover. A network
 //! helper that does not finish in 30 seconds gets `SIGKILL`. The
 //! boot continues and releases the workload.
-#![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char};
 use std::io::{self, Read as _};
@@ -53,6 +53,10 @@ use cakwe_protocol::server::Server;
 /// constructor opens `/dev/null` when the console open fails. The
 /// constructor duplicates the open descriptor onto each closed
 /// standard descriptor.
+#[expect(
+    unsafe_code,
+    reason = "the constructor opens and duplicates standard descriptors through libc"
+)]
 extern "C" fn ensure_stdio() {
     let mut missing: Vec<i32> = Vec::new();
     for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
@@ -104,6 +108,10 @@ extern "C" fn ensure_stdio() {
 }
 
 /// The stdio constructor entry for the linker init array.
+#[expect(
+    unsafe_code,
+    reason = "the static places the stdio constructor in the linker init array"
+)]
 #[used]
 #[unsafe(link_section = ".init_array")]
 static ENSURE_STDIO: extern "C" fn() = ensure_stdio;
@@ -115,6 +123,10 @@ static ENSURE_STDIO: extern "C" fn() = ensure_stdio;
 /// before the fork exits the process with code 1. A failed reboot
 /// leaves an exiting PID 1. An exiting PID 1 panics the guest
 /// kernel.
+#[expect(
+    unsafe_code,
+    reason = "the function syncs and reboots the guest through libc"
+)]
 pub(crate) fn run() -> ! {
     let code = match boot_and_serve() {
         Ok(code) => code,
@@ -153,6 +165,10 @@ pub(crate) fn run() -> ! {
 /// Returns an error when a boot mount or the pivot fails. A
 /// refused control bind is not an error. The function logs the
 /// refusal and continues without a control server.
+#[expect(
+    unsafe_code,
+    reason = "the function claims the controlling terminal through libc"
+)]
 fn boot_and_serve() -> io::Result<i32> {
     crate::step("mount the boot filesystems", mounts::mount_filesystems())?;
 
@@ -213,6 +229,10 @@ fn boot_and_serve() -> io::Result<i32> {
 /// The caller reads the current environment with `std::env::var`.
 /// A name with a non-Unicode value counts as unset. Entries with a
 /// NUL byte in the name or value do not set.
+#[expect(
+    unsafe_code,
+    reason = "the function sets the process environment before threads start"
+)]
 fn apply_env(entries: &[String]) {
     for (name, value) in
         crate::guest_config::env_to_set(entries, |name| std::env::var(name).is_ok())
@@ -251,6 +271,10 @@ fn workload_args(config_args: &[String], command_line_args: &[String]) -> Vec<St
 }
 
 /// Create one close-on-exec pipe.
+#[expect(
+    unsafe_code,
+    reason = "the function creates and owns pipe descriptors through libc"
+)]
 fn allocate_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0_i32; 2];
     // SAFETY: `fds` is a valid two-element writable array.
@@ -277,6 +301,10 @@ fn allocate_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// failure and falls back to inline setup. A helper that does not
 /// finish within [`NETWORK_SETUP_TIMEOUT`] gets `SIGKILL`. The boot
 /// continues and releases the workload.
+#[expect(
+    unsafe_code,
+    reason = "the function forks the network helper and exits the child through libc"
+)]
 fn begin_network_setup(config: &crate::guest_config::GuestConfig) -> NetworkSetup {
     if !config.dhcp {
         setup_network(config, None);
@@ -349,6 +377,7 @@ enum CompletionResult {
 /// # Errors
 ///
 /// Returns an error when the poll or the read fails.
+#[expect(unsafe_code, reason = "the function polls one descriptor through libc")]
 fn wait_for_signal(fd: i32, timeout: Duration) -> io::Result<CompletionResult> {
     wait_for_signal_with(fd, timeout, |poll_fd, timeout_ms| {
         // SAFETY: `poll_fd` points to one initialized descriptor and
@@ -370,6 +399,10 @@ fn wait_for_signal(fd: i32, timeout: Duration) -> io::Result<CompletionResult> {
 /// # Errors
 ///
 /// Returns an error when the poll or the read fails.
+#[expect(
+    unsafe_code,
+    reason = "the function reads the completion pipe through libc"
+)]
 fn wait_for_signal_with(
     fd: i32,
     timeout: Duration,
@@ -578,6 +611,7 @@ impl Drop for Workload {
 }
 
 /// Write one readiness byte to the gate descriptor.
+#[expect(unsafe_code, reason = "the function writes one gate byte through libc")]
 fn write_gate(fd: i32, byte: &[u8; 1]) -> io::Result<()> {
     loop {
         // SAFETY: `byte` is a valid one-byte readable buffer and `fd`
@@ -594,6 +628,7 @@ fn write_gate(fd: i32, byte: &[u8; 1]) -> io::Result<()> {
 }
 
 /// Wait for the parent workload gate before executing the workload.
+#[expect(unsafe_code, reason = "the function reads one gate byte through libc")]
 fn wait_for_gate(fd: i32) {
     let mut byte = [0_u8; 1];
     loop {
@@ -703,6 +738,10 @@ fn transaction_id() -> io::Result<u32> {
 /// # Errors
 ///
 /// Returns an error when the bind or the device binding fails.
+#[expect(
+    unsafe_code,
+    reason = "the function binds the DHCP socket to the device through libc"
+)]
 fn dhcp_socket(interface: &str) -> io::Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:68")?;
     socket.set_broadcast(true)?;
@@ -774,6 +813,10 @@ fn lease_is_finite(lease: &crate::dhcp::LeaseConfig) -> bool {
 ///
 /// Returns the renewer process id in the helper parent. Returns
 /// `None` when the fork fails.
+#[expect(
+    unsafe_code,
+    reason = "the function forks the renewer child and exits it through libc"
+)]
 fn spawn_renewer(
     socket: std::net::UdpSocket,
     mac: [u8; 6],
@@ -948,6 +991,10 @@ fn apply_renewal(old: &crate::dhcp::LeaseConfig, new: &crate::dhcp::LeaseConfig)
 }
 
 /// Return `true` when `interface` exists.
+#[expect(
+    unsafe_code,
+    reason = "the function reads the interface flags through libc"
+)]
 fn interface_exists(interface: &str) -> bool {
     let Ok(socket) = interface_socket() else {
         return false;
@@ -965,6 +1012,10 @@ fn interface_exists(interface: &str) -> bool {
 ///
 /// A failed socket or ioctl is silent. The guest still boots
 /// without the interface.
+#[expect(
+    unsafe_code,
+    reason = "the function sets the interface flags through libc"
+)]
 fn set_interface_up(interface: &str) {
     let Ok(socket) = interface_socket() else {
         return;
@@ -986,6 +1037,10 @@ fn set_interface_up(interface: &str) {
 /// # Errors
 ///
 /// Returns an error when the ioctl fails.
+#[expect(
+    unsafe_code,
+    reason = "the function reads the interface hardware address through libc"
+)]
 fn interface_mac(interface: &str) -> io::Result<[u8; 6]> {
     let socket = interface_socket()?;
     let mut request = ifreq_for(interface)?;
@@ -1013,6 +1068,10 @@ fn interface_mac(interface: &str) -> io::Result<[u8; 6]> {
 /// # Errors
 ///
 /// Returns an error when the socket creation fails.
+#[expect(
+    unsafe_code,
+    reason = "the function creates an interface socket through libc"
+)]
 fn interface_socket() -> io::Result<OwnedFd> {
     // SAFETY: the call creates a new descriptor, or returns an
     // error without creating one.
@@ -1030,6 +1089,10 @@ fn interface_socket() -> io::Result<OwnedFd> {
 /// # Errors
 ///
 /// Returns an error when `interface` contains a NUL byte.
+#[expect(
+    unsafe_code,
+    reason = "the function zeroes and fills an interface request for libc"
+)]
 fn ifreq_for(interface: &str) -> io::Result<libc::ifreq> {
     // SAFETY: `ifreq` is plain data. The zeroed value is valid
     // before the name copy below.
@@ -1058,6 +1121,10 @@ fn ifreq_for(interface: &str) -> io::Result<libc::ifreq> {
 /// Returns an error when `interface` contains a NUL byte, when
 /// the interface has no index, or when the index does not fit an
 /// `i32`.
+#[expect(
+    unsafe_code,
+    reason = "the function reads the interface index through libc"
+)]
 fn interface_index(interface: &str) -> io::Result<i32> {
     let name = crate::cstring(interface)?;
     // SAFETY: `name` is NUL terminated and stays alive for the
@@ -1082,6 +1149,10 @@ fn interface_index(interface: &str) -> io::Result<i32> {
 /// # Errors
 ///
 /// Returns an error when the socket creation or the bind fails.
+#[expect(
+    unsafe_code,
+    reason = "the function creates and binds a netlink socket through libc"
+)]
 fn open_netlink() -> io::Result<OwnedFd> {
     // SAFETY: the call creates a new descriptor, or returns an
     // error without creating one.
@@ -1304,6 +1375,10 @@ fn netlink_request(socket: i32, buf: &[u8]) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns an error when the send fails.
+#[expect(
+    unsafe_code,
+    reason = "the function sends one netlink message through libc"
+)]
 fn send_netlink(socket: i32, buf: &[u8]) -> io::Result<()> {
     // SAFETY: the address, message, and iovec values stay alive
     // until `sendmsg` returns. `sendmsg` reads `buf` synchronously
@@ -1337,6 +1412,10 @@ fn send_netlink(socket: i32, buf: &[u8]) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns an error when the receive fails.
+#[expect(
+    unsafe_code,
+    reason = "the function receives one netlink reply through libc"
+)]
 fn recv_netlink(socket: i32, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: the address, message, and iovec values stay alive
     // until `recvmsg` returns. `recvmsg` writes the address and
@@ -1422,6 +1501,10 @@ fn check_netlink_ack(buf: &[u8], len: usize) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns an error when the fork fails.
+#[expect(
+    unsafe_code,
+    reason = "the function forks the workload child through libc"
+)]
 fn fork_workload(args: &[String]) -> io::Result<Workload> {
     let (gate_read, gate_write) = allocate_pipe()?;
     // SAFETY: no thread runs at this point. The control listener
@@ -1456,6 +1539,10 @@ fn fork_workload(args: &[String]) -> io::Result<Workload> {
 /// message with `write` and ignores a write failure. The helper exits
 /// with `libc::_exit`, so it does not run inherited `atexit`
 /// handlers or flush inherited stdio buffers.
+#[expect(
+    unsafe_code,
+    reason = "the function exits the forked child through libc"
+)]
 fn exit_child(code: i32, message: std::fmt::Arguments<'_>) -> ! {
     let line = format!("cakwe-agent: {message}\n");
     write_stderr(line.as_bytes());
@@ -1466,6 +1553,10 @@ fn exit_child(code: i32, message: std::fmt::Arguments<'_>) -> ! {
 /// Write bytes to standard error in one forked child.
 ///
 /// The function ignores a write error.
+#[expect(
+    unsafe_code,
+    reason = "the function writes to standard error through libc"
+)]
 fn write_stderr(mut bytes: &[u8]) {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is a readable slice and `STDERR_FILENO`
@@ -1487,6 +1578,10 @@ fn write_stderr(mut bytes: &[u8]) {
 /// The function never returns. An empty `args` list exits the child
 /// with code 125. A NUL byte in an argument exits the child with
 /// code 126. A failed exec exits the child with code 126 or 127.
+#[expect(
+    unsafe_code,
+    reason = "the function replaces the child process through libc"
+)]
 fn exec_workload(args: &[String]) -> ! {
     let Some(program) = args.first() else {
         exit_child(
@@ -1592,6 +1687,10 @@ fn setup_redirects() {
 /// # Errors
 ///
 /// Returns an error when `dup2` fails.
+#[expect(
+    unsafe_code,
+    reason = "the function duplicates one descriptor through libc"
+)]
 fn duplicate_fd(source: i32, target: i32) -> io::Result<()> {
     // SAFETY: `dup2` takes integer descriptor values and only changes
     // the descriptor table in this process. Both values stay valid
@@ -1683,6 +1782,10 @@ mod tests {
     }
 
     /// Run one child action and return its exit code and stderr text.
+    #[expect(
+        unsafe_code,
+        reason = "the test forks and redirects the child through libc"
+    )]
     fn capture_child(action: fn() -> !) -> (i32, String) {
         use std::io::Read as _;
         use std::os::fd::AsRawFd;
@@ -1900,6 +2003,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test forks, pauses, and signals the helper through libc"
+    )]
     fn the_network_setup_timeout_kills_and_reaps_the_helper() {
         use std::time::Duration;
 
@@ -1940,6 +2047,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test forks, pauses, writes, and signals the helper through libc"
+    )]
     fn the_renewer_closes_the_completion_pipe_before_the_helper_is_killed() {
         use std::io::Read as _;
         use std::net::{Ipv4Addr, UdpSocket};
@@ -1950,6 +2061,7 @@ mod tests {
         struct ChildKiller(i32);
 
         impl Drop for ChildKiller {
+            #[expect(unsafe_code, reason = "the cleanup kills the child through libc")]
             fn drop(&mut self) {
                 // SAFETY: `self.0` is a child pid in this test.
                 let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
@@ -2036,6 +2148,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test forks, exits, and signals the child through libc"
+    )]
     fn reap_child_reaps_an_exited_child_and_returns_on_a_missing_child() {
         use std::time::Duration;
 
@@ -2066,6 +2182,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test forks and exits the child through libc"
+    )]
     fn wait_for_workload_returns_the_exit_code() {
         let _lock = lock_children();
         // SAFETY: the test holds the child lock. The child exits
@@ -2080,6 +2200,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test forks, pauses, and signals the child through libc"
+    )]
     fn wait_for_workload_returns_the_signal_code() {
         let _lock = lock_children();
         // SAFETY: the test holds the child lock. The child pauses until

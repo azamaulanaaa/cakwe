@@ -5,13 +5,12 @@
 //!
 //! This file is the one place in this crate with unsafe code. The
 //! crate lint set copies the workspace lint set and sets
-//! `unsafe_code` to `deny` here. The inner attribute below turns
-//! that deny off for this file only. Audit scope: two extern
+//! `unsafe_code` to `deny` here. Each item that needs unsafe code
+//! carries an `unsafe_code` expectation. Audit scope: two extern
 //! functions and their two call sites in this file. Each function
 //! takes the child process that the caller owns. The child keeps its
 //! handle open for the whole call. The handle is never closed here.
 //! The handle is never sent to another process.
-#![allow(unsafe_code)]
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsHandle, AsRawHandle};
@@ -22,6 +21,10 @@ use crate::network_proxy::{NetworkProxyError, Result};
 // SAFETY: each function takes one open process handle. The caller
 // keeps the owning child alive for the whole call.
 #[link(name = "ntdll")]
+#[expect(
+    unsafe_code,
+    reason = "the block declares the Windows suspend functions"
+)]
 unsafe extern "system" {
     /// Freeze every thread of one process.
     fn NtSuspendProcess(process_handle: *mut c_void) -> i32;
@@ -34,6 +37,10 @@ unsafe extern "system" {
 /// # Errors
 ///
 /// Returns [`crate::NetworkProxyError::Io`] when the suspend call fails.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the Windows suspend function"
+)]
 pub(crate) fn suspend_process(child: &Child) -> Result<()> {
     // SAFETY: `child` owns an open process handle for its lifetime.
     // `Child::as_handle` borrows that handle, so the raw handle stays
@@ -47,6 +54,7 @@ pub(crate) fn suspend_process(child: &Child) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`crate::NetworkProxyError::Io`] when the resume call fails.
+#[expect(unsafe_code, reason = "the function calls the Windows resume function")]
 pub(crate) fn resume_process(child: &Child) -> Result<()> {
     // SAFETY: `child` owns an open process handle for its lifetime.
     // `Child::as_handle` borrows that handle, so the raw handle stays
