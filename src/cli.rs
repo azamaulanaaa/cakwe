@@ -576,12 +576,17 @@ fn default_qemu_dir() -> Option<PathBuf> {
 /// zero duration. The value must contain one number and one suffix. The
 /// suffix `s` means seconds. The suffix `m` means minutes. The suffix `h`
 /// means hours.
-pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
-    let duration = crate::config::parse_timeout(text).map_err(|error| error.to_string())?;
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Config`] when the text is not a timeout.
+/// Returns [`crate::error::Error::ZeroTimeout`] when the timeout is zero.
+pub(crate) fn parse_timeout(text: &str) -> crate::error::Result<Duration> {
+    let duration = crate::config::parse_timeout(text)
+        .map_err(crate::config::Error::from)
+        .map_err(crate::error::Error::from)?;
     if duration.is_zero() {
-        return Err(format!(
-            "`{text}` is not a valid timeout. Use a timeout greater than zero."
-        ));
+        return Err(crate::error::Error::ZeroTimeout(text.to_owned()));
     }
     Ok(duration)
 }
@@ -1164,14 +1169,51 @@ mod tests {
 
     #[test]
     fn timeout_values_use_seconds_minutes_and_hours() {
-        assert_eq!(parse_timeout("45s"), Ok(Duration::from_secs(45)));
-        assert_eq!(parse_timeout("5m"), Ok(Duration::from_secs(300)));
-        assert_eq!(parse_timeout("1h"), Ok(Duration::from_secs(3600)));
+        for (text, seconds) in [("45s", 45), ("5m", 300), ("1h", 3600)] {
+            let parsed = parse_timeout(text);
+            assert!(
+                matches!(parsed, Ok(duration) if duration == Duration::from_secs(seconds)),
+                "the timeout must parse: {text}"
+            );
+        }
         for text in ["300", "5x", "0s", "-5s", "1.5h"] {
             assert!(
                 parse_timeout(text).is_err(),
                 "the timeout must fail: {text}"
             );
         }
+    }
+
+    #[test]
+    fn timeout_errors_use_typed_messages() -> Result<(), Box<dyn std::error::Error>> {
+        let invalid = parse_timeout("later")
+            .err()
+            .ok_or("the invalid timeout must fail")?;
+        assert!(
+            matches!(
+                &invalid,
+                crate::error::Error::Config(crate::config::Error::Config(
+                    crate::config::ConfigError::InvalidTimeout(_)
+                ))
+            ),
+            "the error must be a typed config timeout error: {invalid}"
+        );
+        assert_eq!(
+            invalid.to_string(),
+            "`later` is not a valid timeout. Use a value such as `300s`, `5m`, or `1h`."
+        );
+
+        let zero = parse_timeout("0s")
+            .err()
+            .ok_or("the zero timeout must fail")?;
+        assert!(
+            matches!(&zero, crate::error::Error::ZeroTimeout(_)),
+            "the error must be a typed zero timeout error: {zero}"
+        );
+        assert_eq!(
+            zero.to_string(),
+            "`0s` is not a valid timeout. Use a timeout greater than zero."
+        );
+        Ok(())
     }
 }

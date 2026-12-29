@@ -115,6 +115,9 @@ mod tests {
             DriverError::Cli(CliError::DriverDirNotFound {
                 root: PathBuf::from("/tmp"),
             }),
+            DriverError::Cli(CliError::UnknownTarget {
+                target: "plan9".to_owned(),
+            }),
             DriverError::Downloader(DownloaderError::ChecksumMismatch {
                 actual: "aaaa".to_owned(),
                 expected: "bbbb".to_owned(),
@@ -194,11 +197,11 @@ mod tests {
 
     #[test]
     fn all_errors_cover_every_leaf_variant() {
-        // Clang 3 + Kernel 2 + Cli 3 + Downloader 4 + Exec 2 + Fs 5 +
-        // Config 4 + KernelConfig 3 + Linker 1 + Bundle 10 = 37 leaf
+        // Clang 3 + Kernel 2 + Cli 4 + Downloader 4 + Exec 2 + Fs 5 +
+        // Config 4 + KernelConfig 3 + Linker 1 + Bundle 10 = 38 leaf
         // variants. The wrapper variants of Clang, Downloader, Config,
         // KernelConfig, and Linker delegate to these leaves and add none.
-        assert_eq!(all_errors().len(), 37);
+        assert_eq!(all_errors().len(), 38);
     }
 
     #[test]

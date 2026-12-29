@@ -66,6 +66,15 @@ pub enum CliError {
         /// The directory under which the driver looked.
         root: PathBuf,
     },
+    /// The target name or triple is not known to the driver.
+    #[error(
+        "the driver does not know the target `{target}`. \
+         Pass a known target name or a rust triple with --target."
+    )]
+    UnknownTarget {
+        /// The target text that the driver cannot read.
+        target: String,
+    },
 }
 
 const _: () = {
@@ -301,13 +310,10 @@ impl ArgsBuilder {
 ///
 /// # Errors
 ///
-/// The function returns a problem and fix text for an unknown target name.
-fn parse_target(text: &str) -> Result<Target, String> {
-    Target::from_name_or_triple(text).ok_or_else(|| {
-        format!(
-            "the driver does not know the target `{text}`. \
-             Pass a known target name or a rust triple with --target."
-        )
+/// Returns [`CliError::UnknownTarget`] for an unknown target name.
+fn parse_target(text: &str) -> Result<Target, CliError> {
+    Target::from_name_or_triple(text).ok_or_else(|| CliError::UnknownTarget {
+        target: text.to_owned(),
     })
 }
 
@@ -700,13 +706,26 @@ mod tests {
     fn parse_target_message_matches_the_exact_text() {
         let result = parse_target("plan9");
         assert!(result.is_err(), "an unknown target must fail");
-        if let Err(text) = result {
+        if let Err(error) = result {
+            assert!(matches!(&error, CliError::UnknownTarget { .. }));
             assert_eq!(
-                text,
+                error.to_string(),
                 "the driver does not know the target `plan9`. \
                  Pass a known target name or a rust triple with --target."
             );
         }
+    }
+
+    #[test]
+    fn unknown_target_message_matches_the_exact_text() {
+        let error = CliError::UnknownTarget {
+            target: "plan9".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the driver does not know the target `plan9`. \
+             Pass a known target name or a rust triple with --target."
+        );
     }
 
     #[test]
@@ -733,6 +752,9 @@ mod tests {
             },
             CliError::DriverDirNotFound {
                 root: PathBuf::from("/tmp"),
+            },
+            CliError::UnknownTarget {
+                target: "plan9".to_owned(),
             },
         ]
     }

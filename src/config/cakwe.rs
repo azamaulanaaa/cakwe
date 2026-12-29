@@ -859,14 +859,19 @@ where
         Some(serde_norway::Value::String(text)) => parse_size(&text)
             .map(Some)
             .map_err(|error| serde::de::Error::custom(error.to_string())),
-        Some(serde_norway::Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
-            serde::de::Error::custom(format!(
-                "`{number}` is not a valid volume size. Use a whole number of bytes."
-            ))
-        }),
-        Some(_) => Err(serde::de::Error::custom(
-            "the volume size is not valid. Use a size such as `1GiB`.",
-        )),
+        Some(value) => parse_volume_size_value(value)
+            .map(Some)
+            .map_err(|error| serde::de::Error::custom(error.to_string())),
+    }
+}
+
+/// Read one non-string volume size value as a number of bytes.
+fn parse_volume_size_value(value: serde_norway::Value) -> Result<u64> {
+    match value {
+        serde_norway::Value::Number(number) => number
+            .as_u64()
+            .ok_or_else(|| ConfigError::InvalidVolumeSize(number.to_string())),
+        other => Err(ConfigError::InvalidVolumeSize(resource_value_text(&other))),
     }
 }
 
@@ -1186,7 +1191,7 @@ const _: () = {
 mod tests {
     use super::{
         CakweConfig, CakweConfigStep, ConfigError, GIB, KIB, MIB, TIB, parse_size, parse_timeout,
-        validate_mount_path,
+        parse_volume_size_value, validate_mount_path,
     };
 
     fn all_config_errors() -> Vec<ConfigError> {
@@ -1473,6 +1478,28 @@ mod tests {
             .err()
             .ok_or("the uppercase timeout must fail")?;
         assert!(matches!(error, ConfigError::InvalidTimeout(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn volume_size_value_errors_match_the_exact_text() -> Result<(), Box<dyn std::error::Error>> {
+        let negative = parse_volume_size_value(serde_norway::Value::Number((-1_i64).into()))
+            .err()
+            .ok_or("the negative volume size must fail")?;
+        assert!(matches!(&negative, ConfigError::InvalidVolumeSize(value) if value == "-1"));
+        assert_eq!(
+            negative.to_string(),
+            "`-1` is not a valid volume size. Use a multiple of 128 MiB, such as `1GiB`."
+        );
+
+        let boolean = parse_volume_size_value(serde_norway::Value::Bool(true))
+            .err()
+            .ok_or("the boolean volume size must fail")?;
+        assert!(matches!(&boolean, ConfigError::InvalidVolumeSize(value) if value == "true"));
+        assert_eq!(
+            boolean.to_string(),
+            "`true` is not a valid volume size. Use a multiple of 128 MiB, such as `1GiB`."
+        );
         Ok(())
     }
 

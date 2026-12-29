@@ -69,6 +69,9 @@ pub(crate) enum Error {
     /// The environment assignment has no `=` separator.
     #[error("`{0}` is not a valid environment assignment. Set the value as `NAME=value`.")]
     InvalidEnvironmentAssignment(String),
+    /// The ad-hoc timeout value is zero.
+    #[error("`{0}` is not a valid timeout. Use a timeout greater than zero.")]
+    ZeroTimeout(String),
     /// One environment file line is not valid.
     #[error(
         "`{text}` is not a valid environment line at {file}:{line}. Set the line as `NAME=value`."
@@ -257,6 +260,7 @@ mod tests {
             },
             Error::ZeroVcpusNoBudget,
             Error::InvalidEnvironmentAssignment("FOO".to_owned()),
+            Error::ZeroTimeout("0s".to_owned()),
             Error::InvalidEnvironmentLine {
                 file: "test.env".to_owned(),
                 line: 1,
@@ -310,9 +314,9 @@ mod tests {
     #[test]
     fn all_errors_covers_each_variant() {
         let errors = all_errors();
-        // 42 enum variants. `Platform` is sampled twice, once for each
+        // 43 enum variants. `Platform` is sampled twice, once for each
         // platform error shape. The wrap variants carry one sample each.
-        assert_eq!(errors.len(), 43);
+        assert_eq!(errors.len(), 44);
     }
 
     /// Build one transport error from a bad endpoint.
@@ -450,6 +454,10 @@ mod tests {
             (
                 Error::InvalidEnvironmentAssignment("FOO".to_owned()),
                 "`FOO` is not a valid environment assignment. Set the value as `NAME=value`.",
+            ),
+            (
+                Error::ZeroTimeout("0s".to_owned()),
+                "`0s` is not a valid timeout. Use a timeout greater than zero.",
             ),
             (
                 Error::InvalidEnvironmentLine {
