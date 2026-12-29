@@ -342,7 +342,8 @@ impl Vm {
     /// Returns [`crate::NetworkProxyError::NetworkProxyStartupTimeout`] when the network proxy socket does not appear in time.
     /// Returns [`crate::WorkerError::Control`] when the control channel cannot open.
     pub fn start(config: &VmConfig) -> Result<Self> {
-        config.validate()?;
+        config.validate_structure()?;
+        config.check_files()?;
 
         // An enabled network spawns the guest network proxy first.
         // The worker then attaches virtio-net backed by the proxy
@@ -458,7 +459,7 @@ impl Vm {
     /// Returns [`crate::ConfigError::InvalidTimeout`] when the timeout is too large.
     /// Returns [`crate::WorkerError::Control`] when the control channel cannot open.
     pub fn open_additional_controller(&self) -> Result<crate::Controller> {
-        self.check_live("running or paused")?;
+        self.validate_live("running or paused")?;
         let path = path_str(&self.control_socket)?;
         let timeout_ms = u32::try_from(self.control_timeout.as_millis())
             .map_err(|_| ConfigError::InvalidTimeout(self.control_timeout))?;
@@ -535,7 +536,7 @@ impl Vm {
         stdout: BorrowedFd<'_>,
         stderr: BorrowedFd<'_>,
     ) -> Result<GuestProcess> {
-        self.ensure(VmState::Running, "running")?;
+        self.validate_state(VmState::Running, "running")?;
 
         let stdin: Option<Box<dyn Read + Send>> = match stdin {
             Some(fd) => Some(Box::new(std::fs::File::from(
@@ -588,7 +589,7 @@ impl Vm {
         stdout: Box<dyn Write + Send>,
         stderr: Box<dyn Write + Send>,
     ) -> Result<GuestProcess> {
-        self.ensure(VmState::Running, "running")?;
+        self.validate_state(VmState::Running, "running")?;
 
         let (signal_tx, signal_rx) = std::sync::mpsc::channel::<u8>();
         let spec = request.to_spec();
@@ -625,7 +626,7 @@ impl Vm {
         request: &ExecRequest,
         options: CaptureOptions<'_>,
     ) -> Result<ExecCapture> {
-        self.ensure(VmState::Running, "running")?;
+        self.validate_state(VmState::Running, "running")?;
         exec_capture_with_output(&self.controller, request, options)
     }
 
@@ -638,7 +639,7 @@ impl Vm {
     /// Returns [`crate::WorkerError::InvalidState`] when the VM has stopped.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     pub fn signal_entrypoint(&self, signal: i32) -> Result<()> {
-        self.check_live("running or paused")?;
+        self.validate_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(signal)?)
     }
 
@@ -653,7 +654,7 @@ impl Vm {
     /// Returns [`crate::WorkerError::InvalidState`] when the VM has stopped.
     /// Returns [`crate::WorkerError::Control`] when the guest control channel fails.
     pub fn probe(&self) -> Result<()> {
-        self.check_live("running or paused")?;
+        self.validate_live("running or paused")?;
         Ok(self.controller.signal_entrypoint(0)?)
     }
 
@@ -669,7 +670,7 @@ impl Vm {
     /// Returns [`crate::WorkerError::InvalidState`] when the VM is not running.
     /// Returns [`crate::VmError::Io`] when the worker command write fails.
     pub fn pause(&mut self) -> Result<()> {
-        self.ensure(VmState::Running, "running")?;
+        self.validate_state(VmState::Running, "running")?;
         self.write_command("pause")?;
         self.state = VmState::Paused;
         Ok(())
@@ -684,7 +685,7 @@ impl Vm {
     /// Returns [`crate::WorkerError::InvalidState`] when the VM is not paused.
     /// Returns [`crate::VmError::Io`] when the worker command write fails.
     pub fn resume(&mut self) -> Result<()> {
-        self.ensure(VmState::Paused, "paused")?;
+        self.validate_state(VmState::Paused, "paused")?;
         self.write_command("resume")?;
         self.state = VmState::Running;
         Ok(())
@@ -716,21 +717,21 @@ impl Vm {
     /// Returns [`crate::VmError::Io`] when the worker wait fails.
     /// Returns [`crate::WorkerError::WorkerExit`] when the worker exits with an error.
     pub fn wait(mut self) -> Result<()> {
-        self.check_live("running or paused")?;
+        self.validate_live("running or paused")?;
         let result = self.wait_for_worker();
         self.state = VmState::Stopped;
         result
     }
 
-    /// Ensure the VM is in `expected`.
-    fn ensure(&self, expected: VmState, name: &'static str) -> Result<()> {
-        ensure_state(self.state, expected, name)?;
+    /// Validate that the VM state is `expected`.
+    fn validate_state(&self, expected: VmState, name: &'static str) -> Result<()> {
+        validate_state(self.state, expected, name)?;
         Ok(())
     }
 
-    /// Check that the VM has not stopped.
-    fn check_live(&self, name: &'static str) -> Result<()> {
-        ensure_live(self.state, name)?;
+    /// Validate that the VM has not stopped.
+    fn validate_live(&self, name: &'static str) -> Result<()> {
+        validate_live(self.state, name)?;
         Ok(())
     }
 
@@ -774,7 +775,7 @@ impl Vm {
 ///
 /// The error names the state through `name` in the same text the
 /// lifecycle methods have always produced.
-fn ensure_state(
+fn validate_state(
     state: VmState,
     expected: VmState,
     name: &'static str,
@@ -790,7 +791,7 @@ fn ensure_state(
 }
 
 /// Return an error when `state` is [`VmState::Stopped`].
-fn ensure_live(state: VmState, name: &'static str) -> std::result::Result<(), WorkerError> {
+fn validate_live(state: VmState, name: &'static str) -> std::result::Result<(), WorkerError> {
     if state == VmState::Stopped {
         Err(WorkerError::InvalidState {
             expected: name,
@@ -814,7 +815,7 @@ trait StopOps {
 /// resumed first. Resume and terminate failures are best-effort.
 /// The shutdown result is the stop result.
 fn stop_with(ops: &mut impl StopOps, state: VmState) -> Result<()> {
-    ensure_live(state, "running or paused")?;
+    validate_live(state, "running or paused")?;
 
     if state == VmState::Paused {
         let _ = ops.resume();
@@ -3045,7 +3046,7 @@ mod error_tests {
     use std::process::{Command, ExitStatus, Stdio};
     use std::time::Duration;
 
-    use super::{KrunError, VmError, WorkerError, ensure_live, ensure_state};
+    use super::{KrunError, VmError, WorkerError, validate_live, validate_state};
     use crate::config::ConfigError;
     use crate::network_proxy::NetworkProxyError;
     use crate::state::VmState;
@@ -3274,7 +3275,7 @@ mod error_tests {
 
     #[test]
     fn pause_from_stopped_errors() -> Result<(), Box<dyn std::error::Error>> {
-        let error = ensure_state(VmState::Stopped, VmState::Running, "running")
+        let error = validate_state(VmState::Stopped, VmState::Running, "running")
             .err()
             .ok_or("pause from stopped must fail")?;
         assert!(matches!(error, WorkerError::InvalidState { .. }));
@@ -3283,7 +3284,7 @@ mod error_tests {
 
     #[test]
     fn resume_from_running_errors() -> Result<(), Box<dyn std::error::Error>> {
-        let error = ensure_state(VmState::Running, VmState::Paused, "paused")
+        let error = validate_state(VmState::Running, VmState::Paused, "paused")
             .err()
             .ok_or("resume from running must fail")?;
         assert!(matches!(error, WorkerError::InvalidState { .. }));
@@ -3292,20 +3293,20 @@ mod error_tests {
 
     #[test]
     fn stop_twice_errors_and_stop_on_paused_is_live() {
-        assert!(ensure_live(VmState::Stopped, "running or paused").is_err());
-        assert!(ensure_live(VmState::Paused, "running or paused").is_ok());
-        assert!(ensure_live(VmState::Running, "running or paused").is_ok());
+        assert!(validate_live(VmState::Stopped, "running or paused").is_err());
+        assert!(validate_live(VmState::Paused, "running or paused").is_ok());
+        assert!(validate_live(VmState::Running, "running or paused").is_ok());
     }
 
     #[test]
     fn open_additional_controller_requires_a_live_vm() -> Result<(), Box<dyn std::error::Error>> {
         for state in [VmState::Running, VmState::Paused] {
             assert!(
-                ensure_live(state, "running or paused").is_ok(),
+                validate_live(state, "running or paused").is_ok(),
                 "the state {state:?} must accept a new controller"
             );
         }
-        let error = ensure_live(VmState::Stopped, "running or paused")
+        let error = validate_live(VmState::Stopped, "running or paused")
             .err()
             .ok_or("the stopped state must reject a new controller")?;
         assert!(matches!(

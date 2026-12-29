@@ -158,7 +158,8 @@ fn install_panic_capture() {
 
 /// Build and run the VMM on the current thread.
 fn run(config: VmConfig) -> Result<()> {
-    config.validate()?;
+    config.validate_structure()?;
+    config.check_files()?;
     let agent = read_agent(&config.agent_bin)?;
 
     // Windows worker logging. Libkrun writes log records to stderr.

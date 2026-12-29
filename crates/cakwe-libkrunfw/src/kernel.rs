@@ -51,7 +51,7 @@ const _: () = {
 /// The stage holds the merged config and the resolved build inputs.
 /// The kernel stage reads the kernel section from the config.
 /// The kernel copy step reads the bundle input path from the config.
-/// The expected-hash check reads the expected section from the config.
+/// The expected-hash validation reads the expected section from the config.
 pub struct KernelStage<'a> {
     config: &'a Config,
     clang: &'a Clang,
@@ -84,16 +84,16 @@ impl<'a> KernelStage<'a> {
         }
     }
 
-    /// Check one kernel image hash against the expected hash.
+    /// Validate one kernel image hash against the expected hash.
     ///
     /// The function passes for a match and with no expected hash.
     ///
     /// # Errors
     ///
     /// The function returns `ChecksumMismatch` for a
-    /// mismatch. The fail-closed check stops the build instead of
+    /// mismatch. The fail-closed validation stops the build instead of
     /// bundling a kernel that escaped the expected pin.
-    pub fn check_expected_kernel_image(&self, actual: &str) -> Result<(), DriverError> {
+    pub fn validate_expected_kernel_image(&self, actual: &str) -> Result<(), DriverError> {
         let warning = expected_kernel_image_warning(
             actual,
             self.config.expected.kernel_image_sha256.as_deref(),
@@ -211,7 +211,7 @@ impl<'a> KernelStage<'a> {
             source,
         })?;
         let artifact_sha = sha256_file_hex(&kernel_artifact)?;
-        self.check_expected_kernel_image(&artifact_sha)?;
+        self.validate_expected_kernel_image(&artifact_sha)?;
         let kernel_stamp_path = kernel_cache_dir.join(kernel_cache::KERNEL_STAMP_FILE);
         kernel_cache::write_stamp(&kernel_stamp_path, kernel_stamp, &artifact_sha)?;
         Ok(artifact_sha)
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn check_expected_kernel_image_fails_closed_on_a_mismatch() -> TestResult<()> {
+    fn validate_expected_kernel_image_fails_closed_on_a_mismatch() -> TestResult<()> {
         use crate::builder::Paths;
         use crate::config::load_config;
         use crate::error::DriverError;
@@ -522,7 +522,7 @@ mod tests {
             driver: PathBuf::from("/tmp/driver"),
             out: PathBuf::from("/tmp/out"),
         };
-        // The hash check needs no tools. The version strings pass
+        // The hash validation needs no tools. The version strings pass
         // literally below. Skip the check on a host without the
         // LLVM tools instead of failing an unrelated unit run.
         let tools = match LlvmTools::resolve() {
@@ -540,8 +540,8 @@ mod tests {
         let stage =
             super::KernelStage::new(&config, &clang, "20.1.0", &paths, &tools, 2, &downloader);
 
-        assert!(stage.check_expected_kernel_image("expected123").is_ok());
-        let result = stage.check_expected_kernel_image("actual999");
+        assert!(stage.validate_expected_kernel_image("expected123").is_ok());
+        let result = stage.validate_expected_kernel_image("actual999");
         match result {
             Err(DriverError::Downloader(DownloaderError::ChecksumMismatch {
                 actual,

@@ -152,10 +152,10 @@ impl VmConfig {
         &self.disks
     }
 
-    /// Check the configuration structure.
+    /// Validate the configuration structure.
     ///
-    /// The check does not touch the filesystem. File checks stay in
-    /// [`validate`](Self::validate).
+    /// The function does not touch the filesystem. File checks stay in
+    /// [`check_files`](Self::check_files).
     pub(crate) fn validate_structure(&self) -> Result<()> {
         if self.vcpus == 0 {
             return Err(ConfigError::InvalidVcpus);
@@ -201,9 +201,8 @@ impl VmConfig {
         Ok(())
     }
 
-    /// Check the full configuration before starting a worker.
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.validate_structure()?;
+    /// Check that each configured disk is a regular file.
+    pub(crate) fn check_files(&self) -> Result<()> {
         if !self.root_disk.is_file() {
             return Err(ConfigError::MissingRootDisk(self.root_disk.clone()));
         }
@@ -678,7 +677,8 @@ mod tests {
                 "/missing/cakwe-agent",
             )?;
 
-        config.validate()?;
+        config.validate_structure()?;
+        config.check_files()?;
         Ok(())
     }
 
@@ -707,7 +707,7 @@ mod tests {
             "/missing/cakwe-agent",
         )?;
         assert!(matches!(
-            config.validate(),
+            config.check_files(),
             Err(ConfigError::MissingRootDisk(_))
         ));
         Ok(())

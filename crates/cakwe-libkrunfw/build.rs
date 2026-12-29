@@ -217,7 +217,7 @@ fn run() -> Result<(), BuildError> {
                     "The build reuses the cached kernel image: {}",
                     kernel_artifact.display()
                 );
-                check_expected_kernel_image(&config, clang.version(), tools.ld_version(), &sha)?;
+                validate_expected_kernel_image(&config, clang.version(), tools.ld_version(), &sha)?;
                 if kernel_cache::read_version(&kernel_version_cache).is_none() {
                     kernel_cache::write_version(
                         &kernel_version_cache,
@@ -331,7 +331,7 @@ fn run() -> Result<(), BuildError> {
                     }
                 })?;
                 let sha = sha256_file_hex(&kernel_artifact)?;
-                check_expected_kernel_image(&config, clang.version(), tools.ld_version(), &sha)?;
+                validate_expected_kernel_image(&config, clang.version(), tools.ld_version(), &sha)?;
                 kernel_cache::write_version(&kernel_version_cache, &kernel_version)?;
                 kernel_cache::write_stamp(&kernel_stamp_path, &kernel_stamp, &sha)?;
                 sha
@@ -369,14 +369,14 @@ fn run() -> Result<(), BuildError> {
     Ok(())
 }
 
-/// Check one kernel image hash against the expected hash.
+/// Validate one kernel image hash against the expected hash.
 ///
 /// The function passes for a match and with no expected hash.
 ///
 /// # Errors
 ///
 /// The function returns `KernelImageMismatch` for a mismatch.
-fn check_expected_kernel_image(
+fn validate_expected_kernel_image(
     config: &config::Config,
     clang_version: &str,
     lld_version: &str,

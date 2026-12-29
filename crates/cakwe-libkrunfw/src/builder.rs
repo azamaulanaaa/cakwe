@@ -240,7 +240,7 @@ impl Driver {
         let artifact_sha = match kernel_cached {
             Some(sha) => {
                 print_cached_kernel(&kernel_artifact);
-                kernel_stage.check_expected_kernel_image(&sha)?;
+                kernel_stage.validate_expected_kernel_image(&sha)?;
                 kernel_stage.ensure_kernel_version(&kernel_version_path, &kernel_version_cache)?;
                 sha
             }
