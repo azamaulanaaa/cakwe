@@ -35,7 +35,7 @@ pub enum RootError {
     /// A root disk file does not exist.
     #[error(
         "the root disk `{0}` does not exist. \
-         Build the disk first. Then add the disk to the root."
+         Create the disk before root assembly."
     )]
     RootDiskMissing(PathBuf),
 
@@ -532,7 +532,7 @@ mod tests {
             error.to_string(),
             format!(
                 "the root disk `{}` does not exist. \
-                 Build the disk first. Then add the disk to the root.",
+                 Create the disk before root assembly.",
                 missing.display()
             )
         );

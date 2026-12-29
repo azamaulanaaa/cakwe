@@ -18,6 +18,15 @@
 /// The build script includes this file with `#[path = "src/payload.rs"]` and
 /// does not set `cakwe_runtime`. The CLI sets `cakwe_runtime` and uses the
 /// runtime types below.
+///
+/// The `BuildError` type is private to the build script.
+/// Cargo does not run tests for a build script, so this type has no unit tests.
+/// A message states one problem.
+/// A message can state one imperative fix.
+/// A fix sentence ends with a period.
+/// A problem-only message carries no trailing period.
+/// A wrapped error keeps the message of the wrapped error.
+/// This is the documented build-script exception to the layer message form.
 #[cfg(not(cakwe_runtime))]
 #[allow(dead_code, clippy::large_enum_variant, clippy::result_large_err)]
 pub(crate) mod build {
@@ -319,22 +328,22 @@ pub(crate) mod build {
             match self {
                 Self::MissingCacheRoot { cache } => write!(
                     formatter,
-                    "The {cache} payload needs a build cache directory for its download."
+                    "the {cache} payload needs a build cache directory for its download"
                 ),
                 Self::EmptyPayload { cache } => {
-                    write!(formatter, "The {cache} payload source gave no bytes.")
+                    write!(formatter, "the {cache} payload source gave no bytes")
                 }
                 Self::ReadFile { path, source } => write!(
                     formatter,
-                    "The build cannot read `{}`: {source}",
+                    "the build cannot read `{}`: {source}",
                     path.display()
                 ),
                 Self::Download { url, source } => {
-                    write!(formatter, "The build cannot download `{url}`: {source}")
+                    write!(formatter, "the build cannot download `{url}`: {source}")
                 }
                 Self::DownloadRead { url, source } => write!(
                     formatter,
-                    "The build cannot read the download from `{url}`: {source}"
+                    "the build cannot read the download from `{url}`: {source}"
                 ),
                 Self::ChecksumMismatch {
                     url,
@@ -342,34 +351,34 @@ pub(crate) mod build {
                     actual,
                 } => write!(
                     formatter,
-                    "The download from `{url}` has SHA-256 {actual}, not {expected}."
+                    "the download from `{url}` has SHA-256 `{actual}`, not `{expected}`"
                 ),
                 Self::CacheDir { path, source } => write!(
                     formatter,
-                    "The build cannot use the payload cache `{}`: {source}",
+                    "the build cannot use the payload cache `{}`: {source}",
                     path.display()
                 ),
                 Self::WriteCache { path, source } => write!(
                     formatter,
-                    "The build cannot write the payload cache file `{}`: {source}",
+                    "the build cannot write the payload cache file `{}`: {source}",
                     path.display()
                 ),
                 Self::Compress { cache, source } => write!(
                     formatter,
-                    "The build cannot compress the {cache} payload: {source}"
+                    "the build cannot compress the {cache} payload: {source}"
                 ),
                 Self::Decompress { reason } => write!(
                     formatter,
-                    "The Debian package cannot be decompressed: {reason}"
+                    "the Debian package cannot be decompressed: {reason}"
                 ),
                 Self::ReadDeb { source } => {
-                    write!(formatter, "The Debian package cannot be read: {source}")
+                    write!(formatter, "the Debian package cannot be read: {source}")
                 }
                 Self::MissingDebMember { name } => {
-                    write!(formatter, "The Debian package has no `{name}` member.")
+                    write!(formatter, "the Debian package has no `{name}` member")
                 }
                 Self::MissingDebFile { name } => {
-                    write!(formatter, "The Debian package has no `{name}` binary.")
+                    write!(formatter, "the Debian package has no `{name}` binary")
                 }
             }
         }

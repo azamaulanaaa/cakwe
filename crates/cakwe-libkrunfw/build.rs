@@ -4,6 +4,18 @@
 //! With the feature on, the script builds the pinned kernel with explicit flags.
 //! The script writes the payload and its manifest under `OUT_DIR`.
 //! The script skips the build on `DOCS_RS` and writes an unavailable manifest.
+//!
+//! The `BuildError` type is private to this build script.
+//! Cargo does not run tests for a build script, so this type has no unit tests.
+//! The `main` function prints each error message once and then exits.
+//! A message states one problem.
+//! A message can state one imperative fix.
+//! A fix sentence ends with a period.
+//! A problem-only message carries no trailing period.
+//! A wrapped error keeps the message of the wrapped error.
+//! The Cargo-owned environment errors state the problem only.
+//! The reader cannot set the Cargo-owned variables.
+//! This is the documented build-script exception to the layer message form.
 
 #[path = "src/bundle_format.rs"]
 #[allow(dead_code)]
@@ -53,13 +65,13 @@ const PACKAGED_VERSIONS_FILE: &str = "versions.toml";
 #[derive(Debug, thiserror::Error)]
 enum BuildError {
     /// Cargo did not set `OUT_DIR`.
-    #[error("cargo did not set OUT_DIR")]
+    #[error("cargo did not set `OUT_DIR`")]
     MissingOutDir,
     /// Cargo did not set `CARGO_MANIFEST_DIR`.
-    #[error("cargo did not set CARGO_MANIFEST_DIR")]
+    #[error("cargo did not set `CARGO_MANIFEST_DIR`")]
     MissingManifestDir,
     /// Cargo did not set `TARGET`.
-    #[error("cargo did not set TARGET")]
+    #[error("cargo did not set `TARGET`")]
     MissingTarget,
     /// The Cargo target is outside the libkrunfw target matrix.
     #[error(
@@ -70,12 +82,15 @@ enum BuildError {
         target: String,
     },
     /// The `CAKWE_LIBKRUNFW_VERSIONS` value is empty.
-    #[error("CAKWE_LIBKRUNFW_VERSIONS is empty. Set it to a pin file path or unset it.")]
+    #[error(
+        "the `CAKWE_LIBKRUNFW_VERSIONS` value is empty. \
+         Set it to a pin file path or unset it."
+    )]
     EmptyVersionsEnvironment,
     /// The pin file named by the environment does not exist.
     #[error(
-        "the pin file `{path}` named by CAKWE_LIBKRUNFW_VERSIONS does not exist. \
-         Set CAKWE_LIBKRUNFW_VERSIONS to a readable pin file."
+        "the pin file `{path}` named by `CAKWE_LIBKRUNFW_VERSIONS` does not exist. \
+         Set `CAKWE_LIBKRUNFW_VERSIONS` to a readable pin file."
     )]
     MissingEnvironmentVersions {
         /// The pin file path.
@@ -84,7 +99,7 @@ enum BuildError {
     /// The packaged pin file does not exist.
     #[error(
         "the packaged pin file `{path}` does not exist. \
-         Restore the packaged versions.toml or set CAKWE_LIBKRUNFW_VERSIONS."
+         Restore the packaged `versions.toml` or set `CAKWE_LIBKRUNFW_VERSIONS`."
     )]
     MissingPackagedVersions {
         /// The pin file path.

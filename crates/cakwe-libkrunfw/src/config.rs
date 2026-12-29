@@ -25,6 +25,11 @@
 //! The root build script, the root binary tests, and this module
 //! use that crate. The defect texts live there only.
 //! This module requires only the `[kernel]` pins it uses.
+//!
+//! Most error messages state one problem and one imperative fix, and end
+//! with a period. The `InvalidConfig` message keeps the detail text before
+//! its fix. The `InvalidLicense` wrapper keeps the license error
+//! text. The `Fs` wrapper is problem-only and carries no trailing period.
 
 use crate::bundle_format::BundleFormat;
 use crate::kernel_config::{Change, SymbolState};
@@ -49,8 +54,9 @@ const SUPPORTED_SCHEMA: u32 = 1;
 /// One error of the merged driver configuration.
 ///
 /// A message states one problem.
-/// A message states one fix.
-/// A message ends with a period.
+/// A message can state one fix.
+/// A fix message ends with a period.
+/// A problem-only message carries no trailing period.
 /// A message holds no semicolon.
 /// A value that failed stands in backticks.
 #[derive(Debug, thiserror::Error)]

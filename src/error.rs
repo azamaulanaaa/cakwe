@@ -3,6 +3,13 @@
 //! A validation message states one problem and one fix. A wrapped error
 //! keeps the text of the wrapped error. A message contains no semicolon.
 //!
+//! Most messages state one problem and one imperative fix, and end with a
+//! period. The exception is a problem-only message: it states the problem
+//! only and adds no trailing period. The `Io`, `Transport`, and
+//! `SnapshotSpoolWrite` messages are problem-only, and each keeps its detail
+//! text. The transparent wrappers keep the wrapped message. The `Remote`
+//! message keeps the server text verbatim.
+//!
 //! Shared validation text stays identical across layers.
 //! A dependency direction can forbid one layer from reusing another.
 //! Each layer then keeps the identical text.
@@ -90,9 +97,7 @@ pub(crate) enum Error {
     )]
     InvalidEnvironmentVariableName(String),
     /// The volume value is not valid.
-    #[error(
-        "`{0}` is not a valid volume value. Use `NAME:/path` as the value. Start the path with `/`."
-    )]
+    #[error("`{0}` is not a valid volume value. Use `NAME:/path` with an absolute path.")]
     InvalidVolumeSpec(String),
     /// The data directory value is not valid.
     #[error("`{0}` is not a valid data directory value. Use `HOSTDIR:/path` as the value.")]
@@ -170,7 +175,7 @@ pub(crate) enum Error {
     },
     /// The job task panicked on the server.
     #[error(
-        "the job task panicked. The server stopped the job. Check the server log for the job image name."
+        "the job task panicked and the server stopped the job. Check the server log for the job image name."
     )]
     JobTaskPanicked,
     /// The serve command conflicts with the client `--server` option.
@@ -180,7 +185,7 @@ pub(crate) enum Error {
     ConflictingServeOptions,
     /// The server token is set in two places with two different values.
     #[error(
-        "the server token is set in two places with different values. Use `--token` in one place. Remove the other token."
+        "the server token is set in two places with different values. Remove one of the two token settings."
     )]
     ConflictingTokens,
     /// The stats command has no server.
@@ -192,9 +197,7 @@ pub(crate) enum Error {
     )]
     InsecureServerBind(String),
     /// The `config fmt` command mixes `-` with file paths.
-    #[error(
-        "`-` is mixed with file paths. Use `-` as the only operand. Or remove the other operands."
-    )]
+    #[error("`-` is mixed with file paths. Pass `-` or file paths, not both.")]
     ConflictingConfigFiles,
     /// No bundled or external guest agent payload is available.
     #[error(
@@ -469,7 +472,7 @@ mod tests {
             ),
             (
                 Error::InvalidVolumeSpec("cache".to_owned()),
-                "`cache` is not a valid volume value. Use `NAME:/path` as the value. Start the path with `/`.",
+                "`cache` is not a valid volume value. Use `NAME:/path` with an absolute path.",
             ),
             (
                 Error::InvalidDataDirSpec("data".to_owned()),
@@ -493,7 +496,7 @@ mod tests {
             ),
             (
                 Error::JobTaskPanicked,
-                "the job task panicked. The server stopped the job. Check the server log for the job image name.",
+                "the job task panicked and the server stopped the job. Check the server log for the job image name.",
             ),
             (
                 Error::ConflictingServeOptions,
@@ -501,7 +504,7 @@ mod tests {
             ),
             (
                 Error::ConflictingTokens,
-                "the server token is set in two places with different values. Use `--token` in one place. Remove the other token.",
+                "the server token is set in two places with different values. Remove one of the two token settings.",
             ),
             (
                 Error::StatsNeedsServer,
@@ -513,7 +516,7 @@ mod tests {
             ),
             (
                 Error::ConflictingConfigFiles,
-                "`-` is mixed with file paths. Use `-` as the only operand. Or remove the other operands.",
+                "`-` is mixed with file paths. Pass `-` or file paths, not both.",
             ),
         ];
         for (error, expected) in cases {

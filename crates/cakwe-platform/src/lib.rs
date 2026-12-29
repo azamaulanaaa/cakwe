@@ -3,6 +3,11 @@
 //! One parser and one architecture table serve the configuration, CLI, image,
 //! and core crates. A workload platform is Linux with a qemu-user target. The
 //! guest platform is `linux/<host architecture>` and runs natively.
+//!
+//! Most error messages state the problem only and carry no trailing period.
+//! [`Error::UnsupportedPlatform`] is the exception: it states one fix and
+//! ends with a period. [`Error::InvalidPlatform`] adds a problem-only
+//! [`PlatformError`] reason after its problem clause.
 
 use std::fmt;
 use std::str::FromStr;

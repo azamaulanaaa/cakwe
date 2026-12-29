@@ -17,6 +17,14 @@
 //! The guest agent is not built or bundled here. The application supplies
 //! the static agent file to `cakwe_vm::VmBuilder::build` or
 //! `cakwe_vm::VmBuilder::start`.
+//!
+//! The `BuildError` type is private to this build script.
+//! Cargo does not run tests for a build script, so this type has no unit tests.
+//! The `main` function prints each error message once and then exits.
+//! A problem-only message carries no trailing period.
+//! The Cargo-owned environment error states the problem only.
+//! The reader cannot set the Cargo-owned variable.
+//! This is the documented build-script exception to the layer message form.
 
 use std::env;
 
@@ -121,7 +129,7 @@ enum BuildError {
 impl std::fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingTarget => formatter.write_str("the `TARGET` variable is not set"),
+            Self::MissingTarget => formatter.write_str("cargo did not set `TARGET`"),
         }
     }
 }

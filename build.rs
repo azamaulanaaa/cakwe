@@ -91,11 +91,16 @@
 //! `PROTOC` names another compiler.
 //!
 //! The `BuildError` type is private to this build script.
+//! Cargo does not run tests for a build script, so this type has no unit tests.
 //! The `main` function prints each error message once and then exits.
-//! The hand-written `Display` impl gives each message one problem and one fix.
+//! The hand-written `Display` impl gives each message one problem.
+//! A message can state one imperative fix.
+//! A fix sentence ends with a period.
+//! A problem-only message carries no trailing period.
 //! A wrapped error keeps the message of the wrapped error.
 //! The Cargo-owned environment errors state the problem only.
 //! The reader cannot set the Cargo-owned variables.
+//! This is the documented build-script exception to the layer message form.
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -2314,7 +2319,7 @@ impl From<cakwe_versions::VersionsError> for BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingOutputDirectory => formatter.write_str("cargo did not set `OUT_DIR`."),
+            Self::MissingOutputDirectory => formatter.write_str("cargo did not set `OUT_DIR`"),
             Self::Clang(error) => write!(formatter, "{error}"),
             Self::Unwind(error) => write!(formatter, "{error}"),
             #[cfg(any(
@@ -2323,34 +2328,34 @@ impl fmt::Display for BuildError {
                 feature = "bundle-gvproxy",
                 feature = "bundle-agent"
             ))]
-            Self::MissingTarget => formatter.write_str("cargo did not set `TARGET`."),
-            Self::MissingManifest => formatter.write_str("cargo did not set `CARGO_MANIFEST_DIR`."),
+            Self::MissingTarget => formatter.write_str("cargo did not set `TARGET`"),
+            Self::MissingManifest => formatter.write_str("cargo did not set `CARGO_MANIFEST_DIR`"),
             #[cfg(feature = "bundle-agent")]
-            Self::MissingCargo => formatter.write_str("cargo did not set `CARGO`."),
+            Self::MissingCargo => formatter.write_str("cargo did not set `CARGO`"),
             #[cfg(feature = "bundle-agent")]
             Self::AgentNeedsLinuxHost => formatter.write_str(
                 "the guest agent needs a Linux build host. \
-                 Run the build on a Linux host or set CAKWE_AGENT_BIN to a static agent binary.",
+                 Run the build on a Linux host or set `CAKWE_AGENT_BIN` to a static agent binary.",
             ),
             #[cfg(feature = "bundle-agent")]
             Self::UnsupportedAgentTarget(target) => write!(
                 formatter,
                 "the guest agent build does not support `{target}`. \
                  Build for x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu, \
-                 or set CAKWE_AGENT_BIN to a static agent binary."
+                 or set `CAKWE_AGENT_BIN` to a static agent binary."
             ),
             #[cfg(feature = "bundle-agent")]
             Self::AgentBuildFailed { target } => write!(
                 formatter,
                 "the guest agent did not build for `{target}`. \
                  Install the target with `rustup target add {target}`, \
-                 or set CAKWE_AGENT_BIN to a static agent binary."
+                 or set `CAKWE_AGENT_BIN` to a static agent binary."
             ),
             #[cfg(feature = "bundle-agent")]
             Self::MissingTool { tool, package } => write!(
                 formatter,
                 "the guest agent build cannot find `{tool}`. \
-                 Install `{package}` or set CAKWE_AGENT_BIN to a static agent binary."
+                 Install `{package}` or set `CAKWE_AGENT_BIN` to a static agent binary."
             ),
             #[cfg(feature = "bundle-agent")]
             Self::WriteWrapper { path, source } => write!(
@@ -2362,7 +2367,7 @@ impl fmt::Display for BuildError {
             #[cfg(feature = "bundle-agent")]
             Self::RunAgentBuild { source } => write!(
                 formatter,
-                "the build cannot run the guest agent build command: {source}."
+                "the build cannot run the guest agent build command: {source}"
             ),
             #[cfg(feature = "bundle-agent")]
             Self::AgentSourceIo { path, source } => write!(
@@ -2375,20 +2380,20 @@ impl fmt::Display for BuildError {
             Self::UnsupportedTarget(target) => write!(
                 formatter,
                 "the build cannot compile libkrunfw from source for `{target}`. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library for this target."
+                 Set `CAKWE_LIBKRUNFW_BIN` to a libkrunfw library for this target."
             ),
             #[cfg(feature = "bundle-libkrunfw")]
             Self::ArtifactMismatch { path, target } => write!(
                 formatter,
                 "`{}` is not a libkrunfw library for `{target}`. \
-                 Set CAKWE_LIBKRUNFW_BIN to a library that matches the target.",
+                 Set `CAKWE_LIBKRUNFW_BIN` to a library that matches the target.",
                 path.display()
             ),
             #[cfg(feature = "bundle-qemu")]
             Self::QemuArtifactMismatch { path, target } => write!(
                 formatter,
                 "`{}` is not a qemu-user binary for `{target}`. \
-                 Set CAKWE_QEMU_<TARGET>_BIN to a binary that matches the build target.",
+                 Set `CAKWE_QEMU_<TARGET>_BIN` to a binary that matches the build target.",
                 path.display()
             ),
             #[cfg(feature = "bundle-qemu")]
@@ -2409,13 +2414,13 @@ impl fmt::Display for BuildError {
             Self::GvproxyArtifactMismatch { path, target } => write!(
                 formatter,
                 "`{}` is not a gvproxy binary for `{target}`. \
-                 Set CAKWE_GVPROXY_BIN to a binary that matches the build target.",
+                 Set `CAKWE_GVPROXY_BIN` to a binary that matches the build target.",
                 path.display()
             ),
             #[cfg(feature = "bundle-gvproxy")]
             Self::EmptyGvproxy(path) => write!(
                 formatter,
-                "`{}` gave no bytes. Point CAKWE_GVPROXY_BIN at a gvproxy binary.",
+                "`{}` gave no bytes. Point `CAKWE_GVPROXY_BIN` at a gvproxy binary.",
                 path.display()
             ),
             Self::ReadArtifact { path, source } => {
@@ -2430,20 +2435,20 @@ impl fmt::Display for BuildError {
             Self::EmptyArtifact(origin) => write!(
                 formatter,
                 "the libkrunfw source {origin} gave no bytes. \
-                 Point CAKWE_LIBKRUNFW_BIN at an ABI 6 libkrunfw shared library for this target."
+                 Point `CAKWE_LIBKRUNFW_BIN` at an ABI 6 libkrunfw shared library for this target."
             ),
             #[cfg(feature = "bundle-libkrunfw")]
             Self::DriverRunFailed { target, message } => write!(
                 formatter,
                 "the libkrunfw driver for `{target}` failed: {}. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
+                 Set `CAKWE_LIBKRUNFW_BIN` to a libkrunfw library instead.",
                 message.trim_end_matches('.')
             ),
             #[cfg(feature = "bundle-libkrunfw")]
             Self::MissingBuiltArtifact(path) => write!(
                 formatter,
                 "the libkrunfw source build did not install a library in `{}`. \
-                 Set CAKWE_LIBKRUNFW_BIN to a libkrunfw library instead.",
+                 Set `CAKWE_LIBKRUNFW_BIN` to a libkrunfw library instead.",
                 path.display()
             ),
             #[cfg(feature = "bundle-libkrunfw")]
@@ -2484,7 +2489,7 @@ impl fmt::Display for BuildError {
             Self::MissingProtoc(error) => write!(
                 formatter,
                 "the vendored protoc has no binary for this host: {error}. \
-                 Install protoc and set PROTOC."
+                 Install `protoc` and set `PROTOC`."
             ),
             Self::ProtobufCodegen(source) => write!(
                 formatter,
@@ -2514,7 +2519,7 @@ impl fmt::Display for BuildError {
             #[cfg(feature = "bundle-kernel")]
             Self::BundledKernelDecompress(source) => write!(
                 formatter,
-                "the bundled kernel payload cannot be decompressed: {source}."
+                "the bundled kernel payload cannot be decompressed: {source}"
             ),
             #[cfg(feature = "bundle-kernel")]
             Self::BundledKernelUnavailable => formatter.write_str(

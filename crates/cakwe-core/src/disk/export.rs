@@ -29,18 +29,18 @@ pub(crate) type Result<T> = std::result::Result<T, ExportError>;
 #[non_exhaustive]
 pub enum ExportError {
     /// The export target does not satisfy the target policy.
-    #[error("`{path}` is not a valid export target. {detail}")]
+    #[error("`{path}` is not a valid export target: {detail}")]
     InvalidExportTarget {
         /// The export target path.
         path: PathBuf,
-        /// One STE sentence that states the problem and the fix.
+        /// The lowercase problem clause and the fix.
         detail: String,
     },
 
     /// One tar entry name is not a safe relative path.
     #[error(
         "the export entry `{0}` is not a safe relative path. \
-         The entry must contain no absolute prefix and no `..` component."
+         Use a relative path with no absolute prefix and no `..` component."
     )]
     InvalidExportEntry(String),
 
@@ -80,7 +80,7 @@ fn export_parent_error(error: io::Error, target: &Path) -> ExportError {
     if error.kind() == io::ErrorKind::NotFound {
         ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
-            detail: "The parent directory does not exist. Create the parent directory first."
+            detail: "the parent directory does not exist. Create the parent directory first."
                 .to_owned(),
         }
     } else {
@@ -597,7 +597,7 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
     if target.file_name().is_none() {
         return Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
-            detail: "The target path has no final directory name. Set the target to a \
+            detail: "the target path has no final directory name. Set the target to a \
                      directory name in an existing parent directory."
                 .to_owned(),
         });
@@ -612,7 +612,7 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
     if !parent_metadata.is_dir() {
         return Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
-            detail: "The parent path is not a directory. Set the target inside a directory."
+            detail: "the parent path is not a directory. Set the target inside a directory."
                 .to_owned(),
         });
     }
@@ -623,14 +623,14 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(ExportError::InvalidExportTarget {
                 path: target.to_path_buf(),
-                detail: "The target is a symbolic link. Remove the link or choose a \
+                detail: "the target is a symbolic link. Remove the link or choose a \
                          different directory."
                     .to_owned(),
             })
         }
         Ok(metadata) if metadata.is_file() => Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
-            detail: "The target is an existing file. Remove the file or choose a \
+            detail: "the target is an existing file. Remove the file or choose a \
                      different directory."
                 .to_owned(),
         }),
@@ -639,7 +639,7 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
             if entries.next().is_some() {
                 return Err(ExportError::InvalidExportTarget {
                     path: target.to_path_buf(),
-                    detail: "The target directory is not empty. Remove the files in the \
+                    detail: "the target directory is not empty. Remove the files in the \
                              directory or choose a different directory."
                         .to_owned(),
                 });
@@ -648,7 +648,7 @@ fn check_export_target(target: &Path) -> Result<PathBuf> {
         }
         Ok(_) => Err(ExportError::InvalidExportTarget {
             path: target.to_path_buf(),
-            detail: "The target is not a directory. Remove the target or choose a \
+            detail: "the target is not a directory. Remove the target or choose a \
                      different directory."
                 .to_owned(),
         }),
@@ -666,8 +666,8 @@ fn finish_export(temporary: &Path, target: &Path) -> Result<()> {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Err(ExportError::InvalidExportTarget {
                 path: target.to_path_buf(),
-                detail: "The target changed during the export. Remove the target and \
-                         start the export again."
+                detail: "the target changed during the export. Remove the target before \
+                         you retry the export."
                     .to_owned(),
             });
         }
@@ -676,7 +676,7 @@ fn finish_export(temporary: &Path, target: &Path) -> Result<()> {
             if entries.next().is_some() {
                 return Err(ExportError::InvalidExportTarget {
                     path: target.to_path_buf(),
-                    detail: "The target directory is not empty. Remove the files in the \
+                    detail: "the target directory is not empty. Remove the files in the \
                              directory or choose a different directory."
                         .to_owned(),
                 });
@@ -1666,11 +1666,13 @@ mod error_tests {
     // The two-sentence domain messages keep their trailing periods. See the
     // documented exception in the module docs in mod.rs.
     use std::io::{Cursor, Write as _};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use tar::{Builder, EntryType, Header};
 
-    use super::{ExportError, export_parent_error, extract_tar_to_dir};
+    use super::{
+        ExportError, check_export_target, export_parent_error, extract_tar_to_dir, finish_export,
+    };
     use crate::disk::ext4::DEFAULT_FILE_MODE;
     use crate::disk::size::MIN_IMAGE_SIZE;
 
@@ -1678,7 +1680,9 @@ mod error_tests {
         vec![
             ExportError::InvalidExportTarget {
                 path: PathBuf::from("out"),
-                detail: "The target directory is not empty.".to_owned(),
+                detail: "the target directory is not empty. \
+                         Remove the files in the directory or choose a different directory."
+                    .to_owned(),
             },
             ExportError::InvalidExportEntry("../evil".to_owned()),
             ExportError::InvalidExportName {
@@ -1712,12 +1716,15 @@ mod error_tests {
     fn invalid_export_target_states_the_problem_and_the_fix() {
         let error = ExportError::InvalidExportTarget {
             path: PathBuf::from("out"),
-            detail: "The target directory is not empty.".to_owned(),
+            detail: "the target directory is not empty. \
+                     Remove the files in the directory or choose a different directory."
+                .to_owned(),
         };
 
         assert_eq!(
             error.to_string(),
-            "`out` is not a valid export target. The target directory is not empty."
+            "`out` is not a valid export target: the target directory is not empty. \
+             Remove the files in the directory or choose a different directory."
         );
     }
 
@@ -1726,7 +1733,7 @@ mod error_tests {
         assert_eq!(
             ExportError::InvalidExportEntry("../evil".to_owned()).to_string(),
             "the export entry `../evil` is not a safe relative path. \
-             The entry must contain no absolute prefix and no `..` component."
+             Use a relative path with no absolute prefix and no `..` component."
         );
         assert_eq!(
             ExportError::InvalidExportName {
@@ -1735,6 +1742,134 @@ mod error_tests {
             .to_string(),
             "the entry name `bad` is not valid UTF-8. Rename the entry to a UTF-8 name."
         );
+    }
+
+    #[test]
+    fn invalid_export_target_messages_name_each_problem_in_lowercase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+
+        let error = export_parent_error(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+            Path::new("out"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "`out` is not a valid export target: the parent directory does not exist. \
+             Create the parent directory first."
+        );
+
+        let error = check_export_target(Path::new("/"))
+            .err()
+            .ok_or("a path with no file name must fail")?;
+        assert_eq!(
+            error.to_string(),
+            "`/` is not a valid export target: the target path has no final directory name. \
+             Set the target to a directory name in an existing parent directory."
+        );
+
+        let parent_file = directory.path().join("parent-file");
+        std::fs::write(&parent_file, b"file")?;
+        let target = parent_file.join("out");
+        let error = check_export_target(&target)
+            .err()
+            .ok_or("a file parent must fail")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{}` is not a valid export target: the parent path is not a directory. \
+                 Set the target inside a directory.",
+                target.display()
+            )
+        );
+
+        let target_file = directory.path().join("target-file");
+        std::fs::write(&target_file, b"file")?;
+        let error = check_export_target(&target_file)
+            .err()
+            .ok_or("a file target must fail")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{}` is not a valid export target: the target is an existing file. \
+                 Remove the file or choose a different directory.",
+                target_file.display()
+            )
+        );
+
+        let target_dir = directory.path().join("target-dir");
+        std::fs::create_dir(&target_dir)?;
+        std::fs::write(target_dir.join("keep.txt"), b"keep")?;
+        let error = check_export_target(&target_dir)
+            .err()
+            .ok_or("a non-empty target directory must fail")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{}` is not a valid export target: the target directory is not empty. \
+                 Remove the files in the directory or choose a different directory.",
+                target_dir.display()
+            )
+        );
+
+        let temporary = directory.path().join("temporary");
+        std::fs::create_dir(&temporary)?;
+        let error = finish_export(&temporary, &target_file)
+            .err()
+            .ok_or("a target that changed during the export must fail")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{}` is not a valid export target: the target changed during the export. \
+                 Remove the target before you retry the export.",
+                target_file.display()
+            )
+        );
+
+        let error = finish_export(&temporary, &target_dir)
+            .err()
+            .ok_or("a non-empty target directory must fail at finish")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{}` is not a valid export target: the target directory is not empty. \
+                 Remove the files in the directory or choose a different directory.",
+                target_dir.display()
+            )
+        );
+
+        #[cfg(unix)]
+        {
+            let target_link = directory.path().join("target-link");
+            std::os::unix::fs::symlink(&target_dir, &target_link)?;
+            let error = check_export_target(&target_link)
+                .err()
+                .ok_or("a symlink target must fail")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`{}` is not a valid export target: the target is a symbolic link. \
+                     Remove the link or choose a different directory.",
+                    target_link.display()
+                )
+            );
+
+            let target_socket = directory.path().join("target-socket");
+            let _listener = std::os::unix::net::UnixListener::bind(&target_socket)?;
+            let error = check_export_target(&target_socket)
+                .err()
+                .ok_or("a socket target must fail")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`{}` is not a valid export target: the target is not a directory. \
+                     Remove the target or choose a different directory.",
+                    target_socket.display()
+                )
+            );
+        }
+
+        Ok(())
     }
 
     #[test]
