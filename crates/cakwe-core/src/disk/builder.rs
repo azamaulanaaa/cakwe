@@ -531,7 +531,22 @@ mod error_tests {
 
         let planned = crate::disk::size::plan_size(0);
         let store = crate::store::Store::new(InMemory::new());
-        let disk = DiskBuilder::new().build(store).await?;
+        let builder = DiskBuilder::new();
+        assert!(
+            builder.layers.is_empty(),
+            "the default builder holds no layers"
+        );
+        assert_eq!(
+            builder.workdir, None,
+            "the default workdir uses a temporary directory"
+        );
+        assert_eq!(builder.size, None, "the default size is unset");
+        assert_eq!(builder.min_size, None, "the default sets no minimum size");
+        assert!(
+            builder.progress.is_noop(),
+            "the default progress sink drops each event"
+        );
+        let disk = builder.build(store).await?;
         assert_eq!(disk.size(), planned);
         Ok(())
     }

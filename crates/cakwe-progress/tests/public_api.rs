@@ -262,3 +262,25 @@ fn noop_drops_every_event() {
         manifest_digest: "sha256:abc".to_owned(),
     });
 }
+
+#[test]
+fn is_noop_identifies_only_the_noop_sink() {
+    let noop = Progress::noop();
+    assert!(noop.is_noop(), "the noop handle must report the noop sink");
+    assert!(
+        noop.clone().is_noop(),
+        "a clone of the noop handle must keep the noop identity"
+    );
+    let closure = Progress::from_closure(|_event| {});
+    assert!(
+        !closure.is_noop(),
+        "a closure handle must not report the noop sink"
+    );
+    let custom = Progress::new(CollectSink {
+        events: Arc::new(Mutex::new(Vec::new())),
+    });
+    assert!(
+        !custom.is_noop(),
+        "a custom sink handle must not report the noop sink"
+    );
+}

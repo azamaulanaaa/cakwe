@@ -71,6 +71,7 @@ pub trait ProgressSink: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct Progress {
     sink: Arc<dyn ProgressSink>,
+    noop: bool,
 }
 
 impl std::fmt::Debug for Progress {
@@ -88,6 +89,7 @@ impl Progress {
     {
         Self {
             sink: Arc::new(sink),
+            noop: false,
         }
     }
 
@@ -105,7 +107,19 @@ impl Progress {
     /// Create a handle that drops every event.
     #[must_use]
     pub fn noop() -> Self {
-        Self::new(NoopSink)
+        Self {
+            sink: Arc::new(NoopSink),
+            noop: true,
+        }
+    }
+
+    /// Return `true` when the handle uses the no-op sink.
+    ///
+    /// A handle from [`Progress::noop`] returns `true`.
+    /// A handle from [`Progress::new`] or [`Progress::from_closure`] returns `false`.
+    #[must_use]
+    pub fn is_noop(&self) -> bool {
+        self.noop
     }
 
     /// Send `event` to the sink.
