@@ -3,7 +3,7 @@
 # Run from the repository root:
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/test.yaml
 #
-# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# The flow mirrors the build flow in docs/development.md. Bootstrap installs curl, git,
 # ca-certificates, and e2fsprogs with apt, then installs mise. mise install
 # provides the toolchain. Each check runs in its own step with the
 # mise shims on PATH. The clippy and test steps run the workspace with

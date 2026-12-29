@@ -3,7 +3,7 @@
 # Run from the repository root:
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/crates-dry-run.yaml
 #
-# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# The flow mirrors the build flow in docs/development.md. Bootstrap installs curl, git,
 # and ca-certificates with apt, then installs mise. mise install
 # provides the toolchain. The package-lists step checks each crate
 # package. The publish-dry-run step runs `cargo publish --locked --dry-run` in

@@ -7,7 +7,7 @@
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/release.yaml --env TARGET_PLATFORM=aarch64-unknown-linux-gnu
 #   CAKWE_ADDR=http://<server>:50051 CAKWE_TOKEN=<token> cakwe run --file .cakwe/release.yaml --env TARGET_PLATFORM=x86_64-pc-windows-gnu
 #
-# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# The flow mirrors the build flow in docs/development.md. Bootstrap installs curl, git,
 # and ca-certificates with apt, then installs mise. A Windows target also
 # installs the MinGW packages for the Windows sysroot. mise install
 # provides the toolchain. The build step compiles TARGET_PLATFORM through

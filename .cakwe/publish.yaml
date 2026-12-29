@@ -8,7 +8,7 @@
 #   CARGO_REGISTRY_TOKEN=<token>
 # Do not put the token in this file or commit the env file.
 #
-# The flow mirrors the README build flow. Bootstrap installs curl, git,
+# The flow mirrors the build flow in docs/development.md. Bootstrap installs curl, git,
 # and ca-certificates with apt, then installs mise. mise install
 # provides the toolchain. The release-check step requires a clean work
 # tree and a git tag on HEAD whose name matches the root Cargo.toml
