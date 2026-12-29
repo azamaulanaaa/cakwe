@@ -323,6 +323,8 @@ pub struct Step {
     pub volumes: Vec<VolumeMount>,
     /// The guest network state for this step only.
     ///
+    /// Pass `true` to enable guest network access for this step.
+    /// Pass `false` to disable guest network access for this step.
     /// The value overrides the job network state for this step. The
     /// next step receives the job value again. `None` keeps the job
     /// value for this step.
@@ -477,11 +479,16 @@ pub struct VolumeMount {
     pub size: Option<u64>,
     /// Wipe the volume contents at mount time.
     ///
-    /// A plain mount starts from an empty directory. The default is false.
+    /// Pass `true` to wipe the volume contents at mount time.
+    /// Pass `false` to keep the volume contents.
+    /// The default is `false`.
     pub fresh: bool,
     /// Mount the volume as an overlay instead of a plain directory.
     ///
-    /// Guest writes persist in the volume. The default is false.
+    /// Pass `true` to mount the volume as an overlay.
+    /// Pass `false` to mount the volume as a plain directory.
+    /// The default is `false`.
+    /// Guest writes persist in the volume.
     /// A fresh overlay mount wipes the volume before the overlay mount.
     pub overlay: bool,
 }
@@ -510,8 +517,10 @@ impl VolumeMount {
 
     /// Request a wipe of the volume contents at mount time.
     ///
-    /// A plain mount starts from an empty directory.
-    /// Without a call, the mount keeps the contents. The last call wins.
+    /// Pass `true` to wipe the volume contents at mount time.
+    /// Pass `false` to keep the volume contents.
+    /// The default is `false`.
+    /// The last call wins.
     pub fn fresh(mut self, fresh: bool) -> Self {
         self.fresh = fresh;
         self
@@ -519,8 +528,11 @@ impl VolumeMount {
 
     /// Request an overlay mount for the volume.
     ///
+    /// Pass `true` to mount the volume as an overlay.
+    /// Pass `false` to mount the volume as a plain directory.
+    /// The default is `false`.
     /// Guest writes persist in the volume.
-    /// Without a call, the mount uses the volume directory itself. The last call wins.
+    /// The last call wins.
     pub fn overlay(mut self, overlay: bool) -> Self {
         self.overlay = overlay;
         self

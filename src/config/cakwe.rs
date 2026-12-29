@@ -523,7 +523,9 @@ pub struct Resources {
     pub memory_mib: u32,
     /// Set to `true` to enable guest network access.
     ///
-    /// The default is `true`. A caller transfers this value to the job
+    /// Set to `false` to disable guest network access.
+    /// The default is `true`.
+    /// A caller transfers this value to the job
     /// network setting in `cakwe-core`. A VM gets network access only if
     /// the job setting and the manager setting are both `true`.
     pub network: bool,
@@ -706,12 +708,17 @@ pub struct VolumeMount {
     pub size: Option<u64>,
     /// Wipe the volume contents at mount time.
     ///
-    /// A plain mount starts from an empty directory. The default is false.
+    /// Set to `true` to wipe the volume contents at mount time.
+    /// Set to `false` to keep the volume contents.
+    /// The default is `false`.
     #[serde(default)]
     pub fresh: bool,
     /// Mount the volume as an overlay instead of a plain directory.
     ///
-    /// Guest writes persist in the volume. The default is false.
+    /// Set to `true` to mount the volume as an overlay.
+    /// Set to `false` to mount the volume as a plain directory.
+    /// The default is `false`.
+    /// Guest writes persist in the volume.
     /// A fresh overlay mount wipes the volume before the overlay mount.
     #[serde(default)]
     pub overlay: bool,
@@ -770,6 +777,8 @@ pub struct CakweConfigStep {
     pub volumes: Vec<VolumeMount>,
     /// The guest network state for this step only.
     ///
+    /// Set to `true` to enable guest network access for this step.
+    /// Set to `false` to disable guest network access for this step.
     /// The value overrides the job network state for this step. The
     /// next step receives the job value again. A missing value keeps
     /// the job value for this step.
