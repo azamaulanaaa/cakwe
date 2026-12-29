@@ -330,6 +330,10 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 **Display and logging:**
 
 - Queued jobs show the wait reason, elapsed wait, and queue position. Local runs show the same.
+- A job prints `[cakwe] boot: starting` before boot work. The job prints one boot report line before the first step line or before an error line.
+- The boot report shows the total boot time and the completed phase times. A failed or cancelled line names the failed or cancelled phase. A phase that boot did not reach stays out of the line.
+- Local and remote clients print the same boot lines. A direct boot session prints no boot lines.
+- `JobReport.time_taken` keeps its meaning. The `root`, `monitor`, `mounts`, and `network` boot phases also count in the job time. The `disk`, `vm`, and `guest` boot phases do not count in the job time.
 - The server logs to standard error, one line per event. --verbose and RUST_LOG control the detail; CAKWE_LOG_FORMAT=json gives machine-readable lines.
 
 ## Command reference
@@ -415,7 +419,8 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
+- RunOptions methods: image_id (run an indexed image), on_step_start, on_step, on_boot, on_sample, on_output, on_queued, progress, cancel_token. A new option is one method.
+- on_boot receives BootEvent::Started before boot work and the final BootReport on success, failure, and cancel. The final report carries the boot outcome, total time, and completed phase times.
 - The standalone builders are consuming: setters take ownership and return it. Each terminal method takes ownership too. The terminal methods include `build`, `prepare`, `resolve`, `start`, and `pull`. A builder cannot run its terminal method twice. Construct a new builder to retry. Chain the calls, or reassign a named binding. The resulting manager is reusable: its pull and run methods take &self.
 - Errors are split per module under composing root errors per crate (VmError in cakwe-vm, DiskError, ImageError, ResolveError, DigestError, and StoreError in cakwe-core, and Error in the root CLI config module). Each type's rustdoc lists its error variants and messages.
 - `CakweBuilder::prepare`, `VmBuilder::build`, and `VmBuilder::start` take the static guest agent file as a required parameter. The manager reads the file to build the agent layer at `/.cakwe/agent`, and the VM worker reads the same file at VM start for `/init.cakwe`. A missing, unreadable, or empty agent file fails with an error that names the path. The `cakwe` CLI extracts a bundled agent payload when `bundle-agent` is enabled, or uses `CAKWE_AGENT_BIN` or an executable-adjacent `cakwe-agent` file otherwise, and passes the path to `CakweBuilder::prepare`; the manager forwards the same path to `VmBuilder::start` for each VM.
@@ -423,6 +428,8 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
 - For a custom progress sink, implement the report method. Progress::noop() drops every event; Progress::from_closure wraps a function.
 - with_progress returns a manager with another progress sink.
 - Outcome.steps holds one FinishedStep per step, with its result and optional measured report.
+- Outcome.boot_report holds the measured pre-step boot report for a completed run. Its value is Some(BootReport) and matches the final report from the on_boot callback.
+- The `root`, `monitor`, `mounts`, and `network` boot phases also count in `JobReport.time_taken`. The `disk`, `vm`, and `guest` boot phases do not count in `JobReport.time_taken`. Do not add `BootReport.time_taken` to `JobReport.time_taken`.
 - boot is async and returns a VmSession for manual control whose methods block — run them on a blocking thread. into_async wraps it in an AsyncVmSession whose exec, stop, and delete methods each run on a blocking thread; call runs any other session method.
 
 Run cargo doc --open for the full API.

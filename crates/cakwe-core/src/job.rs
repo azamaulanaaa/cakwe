@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use crate::Platform;
 
-use crate::monitoring::{JobReport, StepReport};
+use crate::monitoring::{BootReport, JobReport, StepReport};
 use crate::resource::{ImageId, VolumeName};
 
 /// The default guest network state.
@@ -712,6 +712,11 @@ pub struct Outcome {
     pub steps: Vec<FinishedStep>,
     /// The measured report of the whole job.
     pub job_report: Option<JobReport>,
+    /// The measured pre-step boot report.
+    ///
+    /// The value carries the boot phases from root disk assembly to the
+    /// ready session. A completed run has this value.
+    pub boot_report: Option<BootReport>,
 }
 
 impl Outcome {
@@ -879,6 +884,7 @@ mod tests {
                 image_id: id(),
                 steps: vec![finished(0), finished(0)],
                 job_report: None,
+                boot_report: None,
             }
             .success()
         );
@@ -887,6 +893,7 @@ mod tests {
                 image_id: id(),
                 steps: vec![finished(0), finished(3)],
                 job_report: None,
+                boot_report: None,
             }
             .success()
         );
@@ -895,6 +902,7 @@ mod tests {
                 image_id: id(),
                 steps: Vec::new(),
                 job_report: None,
+                boot_report: None,
             }
             .success()
         );
@@ -906,6 +914,7 @@ mod tests {
             image_id: id(),
             steps: vec![finished(0), finished(2), finished(3)],
             job_report: None,
+            boot_report: None,
         };
 
         assert_eq!(outcome.failed().map(|step| step.code), Some(2));
@@ -921,6 +930,7 @@ mod tests {
                 image_id: id(),
                 steps: vec![FinishedStep::new(step, None)],
                 job_report: None,
+                boot_report: None,
             }
             .success()
         );

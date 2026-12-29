@@ -2,9 +2,9 @@
 //!
 //! The `GuestSnapshot`, `CpuSnapshot`, `NetInterfaceSnapshot`, `DiskSnapshot`,
 //! `MountSnapshot`, `CgroupSnapshot`, `VmAllocation`, `VmMonitorSample`,
-//! `MountUsage`, `StepReport`, `MountStepReport`, `JobReport`, and
-//! `HostDiskUsage` structs are deliberate data records and expose public
-//! fields.
+//! `MountUsage`, `StepReport`, `MountStepReport`, `JobReport`,
+//! `HostDiskUsage`, `BootPhaseReport`, and `BootReport` structs are
+//! deliberate data records and expose public fields.
 //!
 //! The accumulator stores data only.
 //! The accumulator prints nothing.
@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -393,10 +394,16 @@ pub struct MountStepReport {
 /// The measured report for the whole job.
 ///
 /// The time taken runs from VM session creation to the job_report call.
+/// The `root`, `monitor`, `mounts`, and `network` boot phases also count
+/// in this time. The `disk`, `vm`, and `guest` boot phases do not count
+/// in this time. Do not add the boot report total to this value.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct JobReport {
     /// The time from session creation to the job_report call.
+    ///
+    /// The `root`, `monitor`, `mounts`, and `network` boot phases overlap
+    /// this value. The `disk`, `vm`, and `guest` phases do not.
     pub time_taken: Duration,
     /// The reports of the completed steps, in order.
     pub steps: Vec<StepReport>,
@@ -453,6 +460,292 @@ pub struct HostDiskUsage {
     pub size_bytes: Option<u64>,
     /// The size change since session start in bytes.
     pub delta_bytes: Option<i64>,
+}
+
+/// An unknown boot phase or outcome name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootNameError {
+    /// The unknown name text.
+    value: String,
+}
+
+impl BootNameError {
+    /// Create one error for `value`.
+    fn new(value: &str) -> Self {
+        Self {
+            value: value.to_owned(),
+        }
+    }
+
+    /// Return the unknown name text.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+}
+
+impl std::fmt::Display for BootNameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unknown boot name `{}`", self.value)
+    }
+}
+
+impl std::error::Error for BootNameError {}
+
+/// One measured boot phase.
+///
+/// The phases have a fixed order from [`BootPhase::Disk`] to
+/// [`BootPhase::Network`].
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BootPhase {
+    /// Root disk assembly and lower disk lists.
+    #[default]
+    Disk,
+    /// Worker launch.
+    Vm,
+    /// Entrypoint probe wait.
+    Guest,
+    /// Root compose and emulation registration.
+    Root,
+    /// Peak reset.
+    Monitor,
+    /// Snapshot mounts and job volume mounts.
+    Mounts,
+    /// Network proxy freeze.
+    Network,
+}
+
+impl BootPhase {
+    /// Every boot phase in the fixed report order.
+    pub const ALL: [Self; 7] = [
+        Self::Disk,
+        Self::Vm,
+        Self::Guest,
+        Self::Root,
+        Self::Monitor,
+        Self::Mounts,
+        Self::Network,
+    ];
+
+    /// Return the lower-case wire and display name of the phase.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disk => "disk",
+            Self::Vm => "vm",
+            Self::Guest => "guest",
+            Self::Root => "root",
+            Self::Monitor => "monitor",
+            Self::Mounts => "mounts",
+            Self::Network => "network",
+        }
+    }
+
+    /// Return the phase for a lower-case name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        name.parse().ok()
+    }
+}
+
+impl FromStr for BootPhase {
+    type Err = BootNameError;
+
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        match name {
+            "disk" => Ok(Self::Disk),
+            "vm" => Ok(Self::Vm),
+            "guest" => Ok(Self::Guest),
+            "root" => Ok(Self::Root),
+            "monitor" => Ok(Self::Monitor),
+            "mounts" => Ok(Self::Mounts),
+            "network" => Ok(Self::Network),
+            _ => Err(BootNameError::new(name)),
+        }
+    }
+}
+
+impl std::fmt::Display for BootPhase {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The outcome of one boot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BootOutcome {
+    /// The VM session is ready.
+    #[default]
+    Ok,
+    /// A boot phase failed.
+    Failed,
+    /// The caller cancelled the boot.
+    Cancelled,
+}
+
+impl BootOutcome {
+    /// Return the lower-case wire and display name of the outcome.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Return the outcome for a lower-case name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        name.parse().ok()
+    }
+}
+
+impl FromStr for BootOutcome {
+    type Err = BootNameError;
+
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        match name {
+            "ok" => Ok(Self::Ok),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(BootNameError::new(name)),
+        }
+    }
+}
+
+/// One boot event for the run callback.
+///
+/// The callback receives [`BootEvent::Started`] before boot work starts.
+/// The callback receives [`BootEvent::Report`] with the final report on
+/// success, failure, and cancel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum BootEvent {
+    /// Boot work is about to start.
+    Started,
+    /// Boot ended with the final report.
+    Report(BootReport),
+}
+
+/// The measured time of one completed boot phase.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BootPhaseReport {
+    /// The completed phase.
+    pub phase: BootPhase,
+    /// The time spent in the completed phase.
+    pub time_taken: Duration,
+}
+
+/// The measured report for one boot.
+///
+/// Boot starts at root disk assembly and ends when the VM session is ready.
+/// The `root`, `monitor`, `mounts`, and `network` phases overlap
+/// [`JobReport::time_taken`]. The `disk`, `vm`, and `guest` phases do
+/// not overlap the job time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BootReport {
+    /// The boot outcome.
+    pub outcome: BootOutcome,
+    /// The failed or cancelled phase. The value is `None` on success.
+    pub phase: Option<BootPhase>,
+    /// The whole boot time.
+    pub time_taken: Duration,
+    /// The completed phases, in the fixed phase order.
+    ///
+    /// A phase that boot did not complete is absent.
+    pub phases: Vec<BootPhaseReport>,
+}
+
+impl BootReport {
+    /// Return the duration of one completed phase.
+    #[must_use]
+    pub fn phase_time(&self, phase: BootPhase) -> Option<Duration> {
+        self.phases
+            .iter()
+            .find(|report| report.phase == phase)
+            .map(|report| report.time_taken)
+    }
+}
+
+/// The accumulator that measures the boot phases.
+///
+/// The timer stores data only. Each phase is entered before its work and
+/// completed after its work. A failed or cancelled phase stays incomplete.
+#[derive(Debug)]
+pub(crate) struct BootTimer {
+    started_at: Instant,
+    phases: Vec<BootPhaseReport>,
+    current: Option<BootPhase>,
+    phase_started_at: Option<Instant>,
+}
+
+impl BootTimer {
+    /// Create a timer that starts at `started_at`.
+    pub(crate) fn new(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            phases: Vec::with_capacity(BootPhase::ALL.len()),
+            current: None,
+            phase_started_at: None,
+        }
+    }
+
+    /// Enter `phase` at `started_at`.
+    ///
+    /// The caller must complete the phase before it enters the next phase.
+    pub(crate) fn enter(&mut self, phase: BootPhase, started_at: Instant) {
+        debug_assert!(
+            self.current.is_none(),
+            "boot phase {} started before the previous phase completed",
+            phase
+        );
+        self.current = Some(phase);
+        self.phase_started_at = Some(started_at);
+    }
+
+    /// Complete the current phase at `finished_at`.
+    ///
+    /// The call does nothing when no phase is active.
+    pub(crate) fn complete(&mut self, finished_at: Instant) {
+        let Some(phase) = self.current.take() else {
+            return;
+        };
+        let Some(started_at) = self.phase_started_at.take() else {
+            return;
+        };
+        self.phases.push(BootPhaseReport {
+            phase,
+            time_taken: finished_at.saturating_duration_since(started_at),
+        });
+    }
+
+    /// Finish the boot with `outcome` at `now`.
+    ///
+    /// A successful boot completes the current phase. A failed or cancelled
+    /// boot keeps the current phase incomplete and records its name.
+    pub(crate) fn finish(mut self, outcome: BootOutcome, now: Instant) -> BootReport {
+        let phase = if outcome == BootOutcome::Ok {
+            self.complete(now);
+            None
+        } else {
+            self.current.take()
+        };
+        BootReport {
+            outcome,
+            phase,
+            time_taken: now.saturating_duration_since(self.started_at),
+            phases: self.phases,
+        }
+    }
 }
 
 /// The bytes in one guest disk sector for diskstats counters.
@@ -1198,9 +1491,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskStart,
-        MonitorAccumulator, MountSnapshot, NetInterfaceSnapshot, VmAllocation, VmMonitorSample,
-        sample_line_key,
+        BootOutcome, BootPhase, BootTimer, CgroupSnapshot, CpuSnapshot, DiskSnapshot,
+        GuestSnapshot, HostDiskStart, MonitorAccumulator, MountSnapshot, NetInterfaceSnapshot,
+        VmAllocation, VmMonitorSample, sample_line_key,
     };
 
     fn base_time() -> Instant {
@@ -1649,6 +1942,94 @@ mod tests {
         assert_eq!(report.net_total_bytes, 0);
         assert!(report.steps.is_empty());
         assert!(report.mounts.is_empty());
+    }
+
+    #[test]
+    fn boot_names_parse_from_text() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!("guest".parse::<BootPhase>()?, BootPhase::Guest);
+        assert_eq!("failed".parse::<BootOutcome>()?, BootOutcome::Failed);
+        let error = "future"
+            .parse::<BootOutcome>()
+            .err()
+            .ok_or("an unknown boot outcome must fail")?;
+        assert_eq!(error.value(), "future");
+        assert_eq!(error.to_string(), "unknown boot name `future`");
+        Ok(())
+    }
+
+    #[test]
+    fn boot_timer_records_the_fixed_phase_order() {
+        let start = base_time();
+        let mut timer = BootTimer::new(start);
+        for (index, phase) in BootPhase::ALL.into_iter().enumerate() {
+            let phase_start = start + Duration::from_secs(index as u64 * 2);
+            timer.enter(phase, phase_start);
+            timer.complete(phase_start + Duration::from_millis((index as u64 + 1) * 100));
+        }
+        let now = start + Duration::from_millis(3200);
+
+        let report = timer.finish(BootOutcome::Ok, now);
+
+        assert_eq!(report.outcome, BootOutcome::Ok);
+        assert_eq!(report.phase, None);
+        assert_eq!(report.time_taken, Duration::from_millis(3200));
+        let phases: Vec<BootPhase> = report.phases.iter().map(|entry| entry.phase).collect();
+        assert_eq!(phases, BootPhase::ALL);
+        for (index, entry) in report.phases.iter().enumerate() {
+            let expected = Duration::from_millis((index as u64 + 1) * 100);
+            assert_eq!(
+                entry.time_taken, expected,
+                "phase {} must keep its duration",
+                entry.phase
+            );
+            assert_eq!(report.phase_time(entry.phase), Some(expected));
+        }
+    }
+
+    #[test]
+    fn boot_timer_marks_the_incomplete_failed_phase() {
+        let start = base_time();
+        let mut timer = BootTimer::new(start);
+        timer.enter(BootPhase::Disk, start);
+        timer.complete(start + Duration::from_secs(1));
+        timer.enter(BootPhase::Vm, start + Duration::from_secs(1));
+        timer.complete(start + Duration::from_secs(3));
+        timer.enter(BootPhase::Guest, start + Duration::from_secs(3));
+
+        let report = timer.finish(BootOutcome::Failed, start + Duration::from_secs(5));
+
+        assert_eq!(report.outcome, BootOutcome::Failed);
+        assert_eq!(report.phase, Some(BootPhase::Guest));
+        assert_eq!(report.time_taken, Duration::from_secs(5));
+        let phases: Vec<BootPhase> = report.phases.iter().map(|entry| entry.phase).collect();
+        assert_eq!(phases, [BootPhase::Disk, BootPhase::Vm]);
+        assert_eq!(
+            report.phase_time(BootPhase::Disk),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            report.phase_time(BootPhase::Vm),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(report.phase_time(BootPhase::Guest), None);
+    }
+
+    #[test]
+    fn boot_timer_marks_the_incomplete_cancelled_phase() {
+        let start = base_time();
+        let mut timer = BootTimer::new(start);
+        timer.enter(BootPhase::Disk, start);
+        timer.complete(start + Duration::from_secs(1));
+        timer.enter(BootPhase::Vm, start + Duration::from_secs(1));
+
+        let report = timer.finish(BootOutcome::Cancelled, start + Duration::from_secs(2));
+
+        assert_eq!(report.outcome, BootOutcome::Cancelled);
+        assert_eq!(report.phase, Some(BootPhase::Vm));
+        assert_eq!(report.time_taken, Duration::from_secs(2));
+        assert_eq!(report.phases.len(), 1);
+        assert_eq!(report.phases[0].phase, BootPhase::Disk);
+        assert_eq!(report.phases[0].time_taken, Duration::from_secs(1));
     }
 
     #[test]

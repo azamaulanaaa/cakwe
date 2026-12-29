@@ -5,7 +5,7 @@ use cakwe_progress::Progress;
 
 use crate::admission::{CancelToken, QueuedNotice};
 use crate::job::{FinishedStep, StartedStep, StepOutputChunk};
-use crate::monitoring::VmMonitorSample;
+use crate::monitoring::{BootEvent, VmMonitorSample};
 use crate::resource::ImageId;
 
 /// Options for one image pull.
@@ -53,6 +53,7 @@ pub struct RunOptions {
     pub(crate) image_id: Option<ImageId>,
     pub(crate) on_step: Option<StepSink>,
     pub(crate) on_step_start: Option<StartSink>,
+    pub(crate) on_boot: Option<BootSink>,
     pub(crate) on_sample: Option<Box<dyn FnMut(VmMonitorSample) + Send>>,
     pub(crate) on_output: Option<Box<dyn FnMut(StepOutputChunk) + Send>>,
     pub(crate) on_queued: Option<Box<dyn FnMut(QueuedNotice) + Send>>,
@@ -89,6 +90,18 @@ impl RunOptions {
     /// for long and must not panic. The last callback wins.
     pub fn on_step_start(mut self, callback: impl FnMut(StartedStep) + Send + 'static) -> Self {
         self.on_step_start = Some(Box::new(callback));
+        self
+    }
+
+    /// Call `callback` for the boot start and the final boot report.
+    ///
+    /// The callback reports [`BootEvent::Started`] before boot work and
+    /// [`BootEvent::Report`] with the final report on success, failure,
+    /// and cancel. The callback runs on the session thread like the step
+    /// callbacks. It must not block for long and must not panic. The last
+    /// callback wins. The default has no callback.
+    pub fn on_boot(mut self, callback: impl FnMut(BootEvent) + Send + 'static) -> Self {
+        self.on_boot = Some(Box::new(callback));
         self
     }
 
@@ -156,6 +169,7 @@ impl std::fmt::Debug for RunOptions {
             .field("image_id", &self.image_id)
             .field("on_step", &self.on_step.is_some())
             .field("on_step_start", &self.on_step_start.is_some())
+            .field("on_boot", &self.on_boot.is_some())
             .field("on_sample", &self.on_sample.is_some())
             .field("on_output", &self.on_output.is_some())
             .field("on_queued", &self.on_queued.is_some())
@@ -170,3 +184,6 @@ pub(crate) type StartSink = Box<dyn FnMut(StartedStep) + Send>;
 
 /// The callback that receives each finished step as the step finishes.
 pub(crate) type StepSink = Box<dyn FnMut(FinishedStep) + Send>;
+
+/// The callback that receives each boot event.
+pub(crate) type BootSink = Box<dyn FnMut(BootEvent) + Send>;

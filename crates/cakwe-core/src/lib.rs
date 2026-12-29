@@ -183,6 +183,13 @@
 //! captured [`StepResult`] stays unchanged.
 //! The step callback receives one [`FinishedStep`] value per step.
 //! The value carries the measured [`StepReport`] for that step.
+//! The boot callback receives [`BootEvent::Started`] before boot work and
+//! [`BootEvent::Report`] with the final [`BootReport`] on success, failure,
+//! and cancel.
+//! A completed run carries the boot report in [`Outcome::boot_report`].
+//! The [`JobReport::time_taken`] value keeps its meaning: the `root`,
+//! `monitor`, `mounts`, and `network` boot phases also count in job time,
+//! and the `disk`, `vm`, and `guest` phases do not.
 //! Cancellation can still arrive as a new method later.
 //!
 //! # Example
@@ -262,9 +269,9 @@ pub use manager::{
     InterruptSignal, InterruptStage, PullOptions, RunOptions, StoreSource, VmSession,
 };
 pub use monitoring::{
-    CgroupSnapshot, CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport,
-    MountSnapshot, MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation,
-    VmMonitorSample,
+    BootEvent, BootNameError, BootOutcome, BootPhase, BootPhaseReport, BootReport, CgroupSnapshot,
+    CpuSnapshot, DiskSnapshot, GuestSnapshot, HostDiskUsage, JobReport, MountSnapshot,
+    MountStepReport, MountUsage, NetInterfaceSnapshot, StepReport, VmAllocation, VmMonitorSample,
 };
 pub use object_store::Error as ObjectStoreError;
 pub use resource::{

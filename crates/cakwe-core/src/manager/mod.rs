@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Platform;
 use crate::disk::{
@@ -36,7 +36,7 @@ use crate::job::{
     FinishedStep, Job, Outcome, OutputStream, Resources, SnapshotMount, StartedStep, Step,
     StepOutputChunk, VolumeMount,
 };
-use crate::monitoring::StepReport;
+use crate::monitoring::{BootEvent, BootOutcome, BootPhase, BootReport, BootTimer, StepReport};
 use crate::resource::{
     BaseDisk, ExportedVolume, Image, ImageId, ObjectSweep, RemovedImages, Stats, VmId, Volume,
     VolumeName,
@@ -64,8 +64,8 @@ pub use builder::{CakweBuilder, StoreSource};
 use emulator::BinfmtRegistration;
 use image::ImageRecord;
 pub use interrupt::{INTERRUPT_CONFIRM_WINDOW, InterruptAction, InterruptSignal, InterruptStage};
+use options::{BootSink, StartSink, StepSink};
 pub use options::{PullOptions, RunOptions};
-use options::{StartSink, StepSink};
 pub use session::VmSession;
 use session::{SessionDisks, SessionEnv};
 use volume_sync::{SyncOutcome, VolumeRegistry};
@@ -1127,19 +1127,23 @@ impl Cakwe {
         let manager = self.clone();
 
         tokio::task::spawn_blocking(move || {
-            manager.start_session(SessionStart {
-                prepared: &prepared,
-                directory,
-                volumes: attached,
-                job_volumes: Vec::new(),
-                snapshots: attached_snapshots,
-                network,
-                network_default,
-                resources: Resources::default(),
-                env: SessionEnv::default(),
-                admission: permit,
-                cancel: None,
-            })
+            let (session, _report) = manager.start_session(
+                SessionStart {
+                    prepared: &prepared,
+                    directory,
+                    volumes: attached,
+                    job_volumes: Vec::new(),
+                    snapshots: attached_snapshots,
+                    network,
+                    network_default,
+                    resources: Resources::default(),
+                    env: SessionEnv::default(),
+                    admission: permit,
+                    cancel: None,
+                },
+                None,
+            )?;
+            Ok(session)
         })
         .await
         .map_err(Error::from)?
@@ -1261,7 +1265,22 @@ impl Cakwe {
     }
 
     /// Start a VM on the current thread.
-    fn start_session(&self, start: SessionStart<'_>) -> Result<VmSession> {
+    ///
+    /// The function reports the boot start and final boot report to
+    /// `on_boot` on this thread. It returns the ready session and the
+    /// final report on success. The final report also reaches the callback
+    /// on failure and cancel.
+    fn start_session(
+        &self,
+        start: SessionStart<'_>,
+        on_boot: Option<&mut BootSink>,
+    ) -> Result<(VmSession, BootReport)> {
+        let (result, report) = run_boot(on_boot, |timer| self.boot_session(start, timer));
+        result.map(|session| (session, report))
+    }
+
+    /// Run the boot phases and return the ready session.
+    fn boot_session(&self, start: SessionStart<'_>, timer: &mut BootTimer) -> Result<VmSession> {
         let SessionStart {
             prepared,
             directory,
@@ -1275,15 +1294,19 @@ impl Cakwe {
             admission,
             cancel,
         } = start;
+        timer.enter(BootPhase::Disk, Instant::now());
         let upper = directory.path().join("upper.qcow2");
         let root = build_root(prepared, resources.disk_mib, &upper)?;
         let lower_devices = lower_devices(&root)?;
         let mut disks = lower_disks(&root)?;
         disks.extend(volume::disks(&volumes));
         disks.extend(snapshot::disks(&snapshots));
+        check_cancelled(cancel.as_ref())?;
+        timer.complete(Instant::now());
 
         let socket = directory.path().join("control.sock");
         let console = directory.path().join("console.log");
+        timer.enter(BootPhase::Vm, Instant::now());
         let vm = match vm::start(vm::VmStart {
             root: &root,
             socket: &socket,
@@ -1300,6 +1323,15 @@ impl Cakwe {
             // Read the tail before the return drops the session directory.
             Err(source) => return Err(vm::start_error(source, &console)),
         };
+        check_cancelled(cancel.as_ref())?;
+        timer.complete(Instant::now());
+
+        timer.enter(BootPhase::Guest, Instant::now());
+        if let Err(source) = vm::probe(&vm) {
+            return Err(vm::start_error(source, &console));
+        }
+        check_cancelled(cancel.as_ref())?;
+        timer.complete(Instant::now());
 
         // The image variables form the lowest layer. The caller layer that
         // `env` carries here sits above the image layer and below the step.
@@ -1325,6 +1357,7 @@ impl Cakwe {
             },
             env,
             prepared.workload.clone(),
+            timer,
         )
     }
 
@@ -1408,6 +1441,7 @@ impl Cakwe {
             image_id,
             on_step,
             on_step_start,
+            on_boot,
             on_sample,
             on_output,
             on_queued,
@@ -1473,7 +1507,7 @@ impl Cakwe {
                 Box::new(callback) as Box<dyn FnMut(StepOutputChunk) + Send>
             )))
         });
-        let (steps, job_report) = self
+        let (steps, job_report, boot_report) = self
             .execute(ExecuteRequest {
                 prepared,
                 steps: job.steps.clone(),
@@ -1490,6 +1524,7 @@ impl Cakwe {
                 sinks: JobSinks {
                     on_step,
                     on_step_start,
+                    on_boot,
                     on_sample: on_sample.map(monitor_sample_sink),
                     on_output,
                     progress,
@@ -1497,11 +1532,12 @@ impl Cakwe {
             })
             .await?;
 
-        Ok(Outcome {
-            image_id: record.id(),
+        Ok(completed_outcome(
+            record.id(),
             steps,
-            job_report: Some(job_report),
-        })
+            job_report,
+            boot_report,
+        ))
     }
 
     /// Attach the volumes and snapshots, run the steps on a blocking
@@ -1509,7 +1545,7 @@ impl Cakwe {
     async fn execute(
         &self,
         request: ExecuteRequest,
-    ) -> Result<(Vec<FinishedStep>, crate::monitoring::JobReport)> {
+    ) -> Result<(Vec<FinishedStep>, crate::monitoring::JobReport, BootReport)> {
         let ExecuteRequest {
             prepared,
             steps,
@@ -1595,8 +1631,8 @@ impl Cakwe {
         steps: &[Step],
         mut sinks: JobSinks,
         handle: &tokio::runtime::Handle,
-    ) -> Result<(Vec<FinishedStep>, crate::monitoring::JobReport)> {
-        let mut session = self.start_session(start)?;
+    ) -> Result<(Vec<FinishedStep>, crate::monitoring::JobReport, BootReport)> {
+        let (mut session, boot_report) = self.start_session(start, sinks.on_boot.as_mut())?;
         session.set_sample_sink(sinks.on_sample);
         let current_step = Arc::new(AtomicU32::new(0));
         if let Some(on_output) = &sinks.on_output {
@@ -1689,7 +1725,7 @@ impl Cakwe {
 
         match pending_error {
             Some(error) => Err(error),
-            None => Ok((results, job_report)),
+            None => Ok((results, job_report, boot_report)),
         }
     }
 }
@@ -1721,6 +1757,47 @@ fn known_budget(budget: u32) -> Option<u32> {
     } else {
         Some(budget)
     }
+}
+
+/// Build the outcome for one completed run.
+fn completed_outcome(
+    image_id: ImageId,
+    steps: Vec<FinishedStep>,
+    job_report: crate::monitoring::JobReport,
+    boot_report: BootReport,
+) -> Outcome {
+    Outcome {
+        image_id,
+        steps,
+        job_report: Some(job_report),
+        boot_report: Some(boot_report),
+    }
+}
+
+/// Run one boot action and report the boot start and final report.
+///
+/// The callback receives [`BootEvent::Started`] before the action runs and
+/// [`BootEvent::Report`] after it returns. A cancelled error reports the
+/// cancelled outcome. Each other error reports the failed outcome.
+fn run_boot<T>(
+    mut on_boot: Option<&mut BootSink>,
+    action: impl FnOnce(&mut BootTimer) -> Result<T>,
+) -> (Result<T>, BootReport) {
+    if let Some(callback) = &mut on_boot {
+        callback(BootEvent::Started);
+    }
+    let mut timer = BootTimer::new(Instant::now());
+    let result = action(&mut timer);
+    let outcome = match &result {
+        Ok(_) => BootOutcome::Ok,
+        Err(Error::Cancelled) => BootOutcome::Cancelled,
+        Err(_) => BootOutcome::Failed,
+    };
+    let report = timer.finish(outcome, Instant::now());
+    if let Some(callback) = &mut on_boot {
+        callback(BootEvent::Report(report.clone()));
+    }
+    (result, report)
 }
 
 /// Return [`Error::Cancelled`] when a cancel token is cancelled.
@@ -1788,6 +1865,8 @@ struct JobSinks {
     on_step_start: Option<StartSink>,
     /// The callback for each finished step.
     on_step: Option<StepSink>,
+    /// The callback for boot start and the final boot report.
+    on_boot: Option<BootSink>,
     /// The callback for each measured sample.
     on_sample: Option<SampleSink>,
     /// The callback for each guest output chunk.
@@ -1801,6 +1880,7 @@ impl Default for JobSinks {
         Self {
             on_step_start: None,
             on_step: None,
+            on_boot: None,
             on_sample: None,
             on_output: None,
             progress: Progress::noop(),
@@ -2184,6 +2264,140 @@ mod tests {
             entries.next().is_none(),
             "the disk check must run before any session or volume directory exists"
         );
+        Ok(())
+    }
+
+    fn capture_boot_sink() -> (BootSink, Arc<Mutex<Vec<BootEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let sink: BootSink = Box::new(move |event| {
+            if let Ok(mut events) = captured.lock() {
+                events.push(event);
+            }
+        });
+        (sink, events)
+    }
+
+    #[test]
+    fn boot_callback_reports_start_work_and_final_report()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let callback_order = order.clone();
+        let mut sink: BootSink = Box::new(move |event| {
+            let label = match event {
+                BootEvent::Started => "started",
+                BootEvent::Report(_) => "report",
+            };
+            if let Ok(mut order) = callback_order.lock() {
+                order.push(label.to_owned());
+            }
+        });
+        let action_order = order.clone();
+        let (result, report) = run_boot(Some(&mut sink), move |timer| {
+            if let Ok(mut order) = action_order.lock() {
+                order.push("work".to_owned());
+            }
+            timer.enter(BootPhase::Disk, Instant::now());
+            timer.complete(Instant::now());
+            Ok(())
+        });
+
+        assert!(result.is_ok());
+        let labels = order
+            .lock()
+            .map_err(|_| "the boot order lock is poisoned")?
+            .clone();
+        assert_eq!(labels, ["started", "work", "report"]);
+        assert_eq!(report.outcome, BootOutcome::Ok);
+        assert_eq!(report.phases.len(), 1);
+        assert_eq!(report.phases[0].phase, BootPhase::Disk);
+        Ok(())
+    }
+
+    #[test]
+    fn boot_callback_reports_a_failed_phase() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut sink, captured) = capture_boot_sink();
+        let (result, report) = run_boot(Some(&mut sink), |timer| -> Result<()> {
+            timer.enter(BootPhase::Disk, Instant::now());
+            timer.complete(Instant::now());
+            timer.enter(BootPhase::Vm, Instant::now());
+            Err(Error::SessionStopped)
+        });
+
+        assert!(matches!(result, Err(Error::SessionStopped)));
+        assert_eq!(report.outcome, BootOutcome::Failed);
+        assert_eq!(report.phase, Some(BootPhase::Vm));
+        assert_eq!(report.phases.len(), 1);
+        assert_eq!(report.phases[0].phase, BootPhase::Disk);
+        let events = captured
+            .lock()
+            .map_err(|_| "the boot events lock is poisoned")?
+            .clone();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], BootEvent::Started));
+        let Some(BootEvent::Report(reported)) = events.get(1) else {
+            return Err("the final boot report must reach the callback".into());
+        };
+        assert_eq!(reported, &report);
+        Ok(())
+    }
+
+    #[test]
+    fn boot_callback_reports_a_cancelled_phase()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (mut sink, captured) = capture_boot_sink();
+        let (result, report) = run_boot(Some(&mut sink), |timer| -> Result<()> {
+            timer.enter(BootPhase::Disk, Instant::now());
+            timer.complete(Instant::now());
+            timer.enter(BootPhase::Vm, Instant::now());
+            timer.complete(Instant::now());
+            timer.enter(BootPhase::Guest, Instant::now());
+            Err(Error::Cancelled)
+        });
+
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(report.outcome, BootOutcome::Cancelled);
+        assert_eq!(report.phase, Some(BootPhase::Guest));
+        let phases: Vec<BootPhase> = report.phases.iter().map(|entry| entry.phase).collect();
+        assert_eq!(phases, [BootPhase::Disk, BootPhase::Vm]);
+        let events = captured
+            .lock()
+            .map_err(|_| "the boot events lock is poisoned")?
+            .clone();
+        assert_eq!(events.len(), 2);
+        let Some(BootEvent::Report(reported)) = events.get(1) else {
+            return Err("the final boot report must reach the callback".into());
+        };
+        assert_eq!(reported, &report);
+        Ok(())
+    }
+
+    #[test]
+    fn successful_run_outcome_keeps_the_callback_boot_report()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (mut sink, captured) = capture_boot_sink();
+        let (result, report) = run_boot(Some(&mut sink), |timer| -> Result<()> {
+            timer.enter(BootPhase::Disk, Instant::now());
+            timer.complete(Instant::now());
+            Ok(())
+        });
+        result?;
+        let events = captured
+            .lock()
+            .map_err(|_| "the boot events lock is poisoned")?
+            .clone();
+        let Some(BootEvent::Report(callback_report)) = events.get(1) else {
+            return Err("the final boot report must reach the callback".into());
+        };
+        let outcome = completed_outcome(
+            ImageId::new("0".repeat(64)),
+            Vec::new(),
+            crate::monitoring::JobReport::default(),
+            report,
+        );
+
+        assert_eq!(outcome.boot_report.as_ref(), Some(callback_report));
         Ok(())
     }
 

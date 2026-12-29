@@ -95,6 +95,50 @@ mod tests {
     }
 
     #[test]
+    fn boot_events_survive_a_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let started = pb::RunJobEvent {
+            event: Some(pb::run_job_event::Event::BootStarted(pb::BootStarted {})),
+        };
+        let started_bytes = started.encode_to_vec();
+        let started_back = pb::RunJobEvent::decode(started_bytes.as_slice())?;
+        assert_eq!(started_back, started);
+
+        let report = pb::RunJobEvent {
+            event: Some(pb::run_job_event::Event::BootReport(pb::BootReport {
+                outcome: "failed".to_owned(),
+                phase: Some("root".to_owned()),
+                time_taken_millis: 700,
+                disk_millis: Some(100),
+                vm_millis: Some(200),
+                guest_millis: Some(300),
+                root_millis: None,
+                monitor_millis: None,
+                mounts_millis: None,
+                network_millis: None,
+            })),
+        };
+        let report_bytes = report.encode_to_vec();
+        let report_back = pb::RunJobEvent::decode(report_bytes.as_slice())?;
+        assert_eq!(report_back, report);
+
+        let old = pb::RunJobEvent {
+            event: Some(pb::run_job_event::Event::JobFinished(pb::JobFinished {
+                image_id: "image".to_owned(),
+                exit_code: 0,
+                report: None,
+            })),
+        };
+        let old_bytes = old.encode_to_vec();
+        let old_back = pb::RunJobEvent::decode(old_bytes.as_slice())?;
+        assert_eq!(old_back, old);
+        assert!(matches!(
+            old_back.event,
+            Some(pb::run_job_event::Event::JobFinished(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn server_info_cache_space_is_optional() -> Result<(), Box<dyn std::error::Error>> {
         let old = pb::ServerInfoReply {
             api_version: "cakwe.v1".to_owned(),

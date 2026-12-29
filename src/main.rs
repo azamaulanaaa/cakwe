@@ -28,8 +28,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cakwe_core::{
-    Cakwe, CakweBuilder, CancelToken, ImageId, InterruptAction, InterruptSignal, InterruptStage,
-    ObjectSweep, PullOptions, ResourceError, RunOptions, StoreSource, VolumeName,
+    BootEvent, Cakwe, CakweBuilder, CancelToken, ImageId, InterruptAction, InterruptSignal,
+    InterruptStage, ObjectSweep, PullOptions, ResourceError, RunOptions, StoreSource, VolumeName,
 };
 use config::{CakweConfig, FormatOptions, format_yaml};
 
@@ -624,8 +624,13 @@ fn warn_job_interrupt(renderer: &progress::TerminalProgress) {
 /// Guest standard output and guest standard error go to standard
 /// output. They are program output, not app errors. App lines go to
 /// standard error with the `[cakwe]` prefix. Realtime samples stay
-/// internal. They feed the step and job reports. Step reports print
-/// at the finish of each step. The job report prints last.
+/// internal. They feed the step and job reports. The boot start line
+/// prints before boot work. The boot report line prints after boot and
+/// before the first step line. Step reports print at the finish of each
+/// step. The job report prints last. The `root`, `monitor`, `mounts`,
+/// and `network` boot phases also count in the job report time. The
+/// `disk`, `vm`, and `guest` boot phases do not count in the job report
+/// time.
 /// Return the first failing step code, or 124 for a timed out step.
 #[expect(
     clippy::expect_used,
@@ -673,6 +678,7 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     ensure_job_payloads(&job, &cli.cache_dir(), manager.network_enabled())?;
     let queued_renderer = renderer.clone();
     let interrupt_renderer = renderer.clone();
+    let boot_renderer = renderer.clone();
     let printer = std::sync::Arc::new(std::sync::Mutex::new(
         output::StepPrinter::new(renderer).parent_span(span.clone()),
     ));
@@ -723,7 +729,18 @@ async fn run(cli: &Cli, args: &RunArgs) -> Result<i32> {
     let mut live_index = 0_u32;
     let run_options = {
         let mut options = RunOptions::new();
+        let boot_span = span.clone();
         options = options.cancel_token(cancel.clone());
+        options = options.on_boot(move |event| match event {
+            BootEvent::Started => {
+                boot_renderer.finish_queued();
+                logging::emit_boot_started(Some(&boot_span));
+            }
+            BootEvent::Report(report) => {
+                logging::emit_boot_report(Some(&boot_span), &report);
+            }
+            _ => {}
+        });
         options = options.on_step_start(move |started| {
             queued_start_renderer.finish_queued();
             let printed: Result<()> = match start_printer.lock() {

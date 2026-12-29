@@ -25,8 +25,8 @@ use crate::admission::CancelToken;
 use crate::error::{Error, GuestError, HostError, InputError, Result};
 use crate::job::{OutputStream, Step, StepResult, VolumeMount};
 use crate::monitoring::{
-    GuestSnapshot, HostDiskStart, JobReport, MonitorAccumulator, SampleLineKey, StepReport,
-    TakenSnapshot, VmAllocation, VmMonitorSample, sample_line_key,
+    BootPhase, BootTimer, GuestSnapshot, HostDiskStart, JobReport, MonitorAccumulator,
+    SampleLineKey, StepReport, TakenSnapshot, VmAllocation, VmMonitorSample, sample_line_key,
 };
 use crate::resource::{ImageId, VmId, VmStatus};
 
@@ -178,6 +178,12 @@ impl VmSession {
     /// The reset makes the cgroup peaks cover the job only.
     /// A failed reset does not fail the session.
     /// The session captures host disk sizes at start for the job report.
+    /// The function records the root, monitor, mounts, and network boot
+    /// phases in `timer`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the session start passes the session inputs and the boot timer"
+    )]
     pub(crate) fn new(
         id: VmId,
         image: ImageId,
@@ -186,6 +192,7 @@ impl VmSession {
         disks: SessionDisks,
         env: SessionEnv,
         workload: Workload,
+        timer: &mut BootTimer,
     ) -> Result<Self> {
         let SessionDisks {
             volumes,
@@ -196,6 +203,7 @@ impl VmSession {
             cancel,
             network_default,
         } = disks;
+        timer.enter(BootPhase::Root, Instant::now());
         // Check the image and session layers here. A job with no steps
         // then still reports an invalid name or value instead of a silent
         // success.
@@ -255,11 +263,26 @@ impl VmSession {
         if let (Workload::Emulated(registration), Some(vm)) = (&workload, session.vm.as_ref()) {
             register_binfmt(vm, registration, session.cancel.as_ref())?;
         }
-        if let Some(vm) = session.vm.as_ref() {
-            let _ = agent_step(vm, &reset_peaks_step(), "monitor", session.cancel.as_ref());
+        super::check_cancelled(session.cancel.as_ref())?;
+        timer.complete(Instant::now());
+
+        timer.enter(BootPhase::Monitor, Instant::now());
+        if let Some(vm) = session.vm.as_ref()
+            && let Err(Error::Cancelled) =
+                agent_step(vm, &reset_peaks_step(), "monitor", session.cancel.as_ref())
+        {
+            return Err(Error::Cancelled);
         }
+        super::check_cancelled(session.cancel.as_ref())?;
+        timer.complete(Instant::now());
+
+        timer.enter(BootPhase::Mounts, Instant::now());
         session.mount_snapshots()?;
         session.mount_job_volumes()?;
+        super::check_cancelled(session.cancel.as_ref())?;
+        timer.complete(Instant::now());
+
+        timer.enter(BootPhase::Network, Instant::now());
         // A default-off session freezes the proxy before the first
         // step. The freeze does nothing when no proxy runs.
         if !session.network_default
@@ -267,6 +290,8 @@ impl VmSession {
         {
             vm.freeze_network_proxy()?;
         }
+        super::check_cancelled(session.cancel.as_ref())?;
+        timer.complete(Instant::now());
         Ok(session)
     }
 

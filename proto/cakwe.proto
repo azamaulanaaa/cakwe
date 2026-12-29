@@ -246,7 +246,34 @@ message RunJobEvent {
     StepOutputChunk step_output_chunk = 6;
     StepStarted step_started = 7;
     JobQueued queued = 8;
+    // The server sends boot events before step events. It sends the boot
+    // report before ErrorInfo on failure and cancel. An old server sends
+    // no boot events.
+    BootStarted boot_started = 9;
+    BootReport boot_report = 10;
   }
+}
+
+// One boot start event.
+// An old server sends no boot start event.
+message BootStarted {}
+
+// One boot report event. Durations use milliseconds.
+// The phase is the failed or cancelled phase. It is absent on success.
+// A phase duration is absent when boot did not reach the phase.
+// An old server sends no boot report event.
+message BootReport {
+  // The boot outcome: `ok`, `failed`, or `cancelled`.
+  string outcome = 1;
+  optional string phase = 2;
+  uint64 time_taken_millis = 3;
+  optional uint64 disk_millis = 4;
+  optional uint64 vm_millis = 5;
+  optional uint64 guest_millis = 6;
+  optional uint64 root_millis = 7;
+  optional uint64 monitor_millis = 8;
+  optional uint64 mounts_millis = 9;
+  optional uint64 network_millis = 10;
 }
 
 // The job waits for admission on the host.

@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use crate::config::CakweConfig;
 use cakwe_core::{
-    BaseDisk, HostDiskUsage, Image, Job, JobReport, MountStepReport, MountUsage, Outcome,
-    OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount, StartedStep,
-    Step, StepOutputChunk, StepReport, StepResult, VmMonitorSample, Volume, VolumeMount,
-    VolumeName,
+    BaseDisk, BootOutcome, BootPhase, BootPhaseReport, BootReport, HostDiskUsage, Image, Job,
+    JobReport, MountStepReport, MountUsage, Outcome, OutputStream, ProgressEvent, QueuedNotice,
+    QueuedReason, Resources, SnapshotMount, StartedStep, Step, StepOutputChunk, StepReport,
+    StepResult, VmMonitorSample, Volume, VolumeMount, VolumeName,
 };
 
 use crate::error::{Error, Result};
@@ -405,6 +405,55 @@ pub(crate) fn job_queued_from_proto(queued: crate::proto::pb::JobQueued) -> Queu
 /// Convert milliseconds from the wire to a duration.
 fn duration_from_millis(millis: u64) -> Duration {
     Duration::from_millis(millis)
+}
+
+/// Convert one core boot report to a wire boot report.
+pub(crate) fn boot_report_to_proto(report: &BootReport) -> crate::proto::pb::BootReport {
+    crate::proto::pb::BootReport {
+        outcome: report.outcome.as_str().to_owned(),
+        phase: report.phase.map(|phase| phase.as_str().to_owned()),
+        time_taken_millis: millis(report.time_taken),
+        disk_millis: report.phase_time(BootPhase::Disk).map(millis),
+        vm_millis: report.phase_time(BootPhase::Vm).map(millis),
+        guest_millis: report.phase_time(BootPhase::Guest).map(millis),
+        root_millis: report.phase_time(BootPhase::Root).map(millis),
+        monitor_millis: report.phase_time(BootPhase::Monitor).map(millis),
+        mounts_millis: report.phase_time(BootPhase::Mounts).map(millis),
+        network_millis: report.phase_time(BootPhase::Network).map(millis),
+    }
+}
+
+/// Convert one wire boot report to a core boot report.
+///
+/// Return `None` when the outcome name is unknown. An unknown phase name
+/// stays absent. A future server outcome must not read as success.
+pub(crate) fn boot_report_from_proto(report: crate::proto::pb::BootReport) -> Option<BootReport> {
+    let mut core = BootReport::default();
+    core.outcome = report.outcome.parse::<BootOutcome>().ok()?;
+    core.phase = report
+        .phase
+        .as_deref()
+        .and_then(|phase| phase.parse::<BootPhase>().ok());
+    core.time_taken = duration_from_millis(report.time_taken_millis);
+    let values = [
+        (BootPhase::Disk, report.disk_millis),
+        (BootPhase::Vm, report.vm_millis),
+        (BootPhase::Guest, report.guest_millis),
+        (BootPhase::Root, report.root_millis),
+        (BootPhase::Monitor, report.monitor_millis),
+        (BootPhase::Mounts, report.mounts_millis),
+        (BootPhase::Network, report.network_millis),
+    ];
+    for (phase, value) in values {
+        let Some(value) = value else {
+            continue;
+        };
+        let mut entry = BootPhaseReport::default();
+        entry.phase = phase;
+        entry.time_taken = duration_from_millis(value);
+        core.phases.push(entry);
+    }
+    Some(core)
 }
 
 /// Convert one core step report to a wire step report.
@@ -1094,18 +1143,19 @@ pub(crate) fn exported_volume_to_proto(
 #[cfg(test)]
 mod tests {
     use super::{
-        config_step_names, job_from_proto, job_queued_from_proto, job_queued_to_proto,
-        job_report_from_proto, job_report_to_proto, job_to_proto, monitor_sample_from_proto,
-        monitor_sample_to_proto, progress_from_proto, progress_to_proto, resources_from_proto,
-        resources_to_proto, step_output_chunk_from_proto, step_output_chunk_into_proto,
-        step_report_from_proto, step_report_to_proto, step_started_from_proto,
-        step_started_to_proto,
+        boot_report_from_proto, boot_report_to_proto, config_step_names, job_from_proto,
+        job_queued_from_proto, job_queued_to_proto, job_report_from_proto, job_report_to_proto,
+        job_to_proto, monitor_sample_from_proto, monitor_sample_to_proto, progress_from_proto,
+        progress_to_proto, resources_from_proto, resources_to_proto, step_output_chunk_from_proto,
+        step_output_chunk_into_proto, step_report_from_proto, step_report_to_proto,
+        step_started_from_proto, step_started_to_proto,
     };
     use crate::config::CakweConfig;
     use crate::error::Result;
     use cakwe_core::{
-        Job, OutputStream, ProgressEvent, QueuedNotice, QueuedReason, Resources, SnapshotMount,
-        StartedStep, Step, VolumeMount, VolumeName,
+        BootOutcome, BootPhase, BootPhaseReport, BootReport, Job, OutputStream, ProgressEvent,
+        QueuedNotice, QueuedReason, Resources, SnapshotMount, StartedStep, Step, VolumeMount,
+        VolumeName,
     };
 
     #[test]
@@ -1366,6 +1416,78 @@ mod tests {
         assert_eq!(back.steps[0].step_name, "build");
         assert_eq!(back.steps[0].mounts[0].peak_used_bytes, 8192);
         assert_eq!(back.host_disks[0].delta_bytes, Some(512));
+    }
+
+    #[test]
+    fn boot_report_round_trips_through_the_wire()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut report = BootReport::default();
+        report.outcome = BootOutcome::Failed;
+        report.phase = Some(BootPhase::Root);
+        report.time_taken = std::time::Duration::from_millis(700);
+        for (phase, millis) in [
+            (BootPhase::Disk, 100),
+            (BootPhase::Vm, 200),
+            (BootPhase::Guest, 300),
+        ] {
+            let mut entry = BootPhaseReport::default();
+            entry.phase = phase;
+            entry.time_taken = std::time::Duration::from_millis(millis);
+            report.phases.push(entry);
+        }
+
+        let wire = boot_report_to_proto(&report);
+        let back =
+            boot_report_from_proto(wire.clone()).ok_or("the known boot report must decode")?;
+
+        assert_eq!(wire.outcome, "failed");
+        assert_eq!(wire.phase.as_deref(), Some("root"));
+        assert_eq!(wire.time_taken_millis, 700);
+        assert_eq!(wire.disk_millis, Some(100));
+        assert_eq!(wire.root_millis, None);
+        assert_eq!(back, report);
+        assert_eq!(boot_report_to_proto(&back), wire);
+        Ok(())
+    }
+
+    #[test]
+    fn boot_report_with_unknown_outcome_does_not_decode_as_ok() {
+        let wire = crate::proto::pb::BootReport {
+            outcome: "future".to_owned(),
+            phase: None,
+            time_taken_millis: 100,
+            disk_millis: Some(100),
+            vm_millis: None,
+            guest_millis: None,
+            root_millis: None,
+            monitor_millis: None,
+            mounts_millis: None,
+            network_millis: None,
+        };
+
+        assert_eq!(boot_report_from_proto(wire), None);
+    }
+
+    #[test]
+    fn boot_report_with_all_phases_round_trips_through_the_wire()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut report = BootReport::default();
+        report.outcome = BootOutcome::Ok;
+        report.phase = None;
+        report.time_taken = std::time::Duration::from_millis(2800);
+        for (index, phase) in BootPhase::ALL.into_iter().enumerate() {
+            let mut entry = BootPhaseReport::default();
+            entry.phase = phase;
+            entry.time_taken =
+                std::time::Duration::from_millis(u64::try_from(index + 1).unwrap_or(1) * 100);
+            report.phases.push(entry);
+        }
+
+        let wire = boot_report_to_proto(&report);
+        let back = boot_report_from_proto(wire).ok_or("the boot report must decode")?;
+
+        assert_eq!(back, report);
+        Ok(())
     }
 
     #[test]

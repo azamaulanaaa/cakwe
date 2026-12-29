@@ -21,7 +21,7 @@ const CONSOLE_TAIL_MAX_BYTES: usize = 4096;
 /// The reader then keeps the correct end of the log.
 const CONSOLE_TAIL_READ_BYTES: u64 = 64 * 1024;
 
-/// Start a VM over `root` and probe the guest entrypoint.
+/// Start a VM over `root`.
 ///
 /// The guest boots the upper disk of `root` as `vda`. `disks` are
 /// attached after the root disk, as `vdb`, `vdc`, and so on. The first
@@ -29,7 +29,8 @@ const CONSOLE_TAIL_READ_BYTES: u64 = 64 * 1024;
 /// caller owns the per-job directory that holds the upper disk, the
 /// lower disks, the volume images, the control socket, and the console
 /// log. `network` sets guest network access at VM boot. `resources`
-/// sets the vCPU count and the guest memory.
+/// sets the vCPU count and the guest memory. Call [`probe`] after the
+/// worker starts to wait for the guest entrypoint.
 ///
 /// The caller maps a failure with [`start_error`] before the directory drops.
 pub(crate) struct VmStart<'a> {
@@ -90,13 +91,19 @@ pub(crate) fn start(start: VmStart<'_>) -> std::result::Result<Vm, cakwe_vm::VmE
         builder = builder.library_dir(directory);
     }
 
-    let vm = builder.start(
+    builder.start(
         root.upper().to_path_buf(),
         Control::unix_socket(socket.to_path_buf()),
         agent_bin,
-    )?;
-    vm.probe()?;
-    Ok(vm)
+    )
+}
+
+/// Probe the guest entrypoint of `vm`.
+///
+/// The call sends signal 0 through the control channel. The guest init
+/// answers it after the entrypoint starts.
+pub(crate) fn probe(vm: &Vm) -> std::result::Result<(), cakwe_vm::VmError> {
+    vm.probe()
 }
 
 /// The DNS servers for every guest, identical on every host.

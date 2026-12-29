@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 use crate::proto::pb;
 use crate::proto::pb::cakwe_server::{Cakwe as CakweService, CakweServer};
 use cakwe_core::{
-    AdmissionPolicy, CACHE_TEMP_EXPORT_PREFIX, CACHE_TEMP_SNAPSHOT_PREFIX, Cakwe as CoreCakwe,
-    CakweBuilder, CancelToken, INTERRUPT_CONFIRM_WINDOW, ImageId, InterruptAction, InterruptSignal,
-    InterruptStage, Progress, ResourceError, RunOptions, StoreSource, VolumeName, available_space,
-    is_cache_temp_name,
+    AdmissionPolicy, BootEvent, CACHE_TEMP_EXPORT_PREFIX, CACHE_TEMP_SNAPSHOT_PREFIX,
+    Cakwe as CoreCakwe, CakweBuilder, CancelToken, INTERRUPT_CONFIRM_WINDOW, ImageId,
+    InterruptAction, InterruptSignal, InterruptStage, Progress, ResourceError, RunOptions,
+    StoreSource, VolumeName, available_space, is_cache_temp_name,
 };
 use cakwe_progress::ProgressThrottle;
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
@@ -491,6 +491,35 @@ fn panic_detail(error: JoinError) -> String {
         "unknown panic".to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// Build the boot callback that sends boot events on the run stream.
+///
+/// The callback logs each boot event and sends the wire event with
+/// `try_send`. A full or closed channel drops the event.
+fn boot_event_callback(
+    events: tokio::sync::mpsc::Sender<std::result::Result<pb::RunJobEvent, Status>>,
+    parent: Span,
+) -> impl FnMut(BootEvent) + Send + 'static {
+    move |event| match event {
+        BootEvent::Started => {
+            logging::emit_boot_started(Some(&parent));
+            let event = pb::RunJobEvent {
+                event: Some(pb::run_job_event::Event::BootStarted(pb::BootStarted {})),
+            };
+            let _sent = events.try_send(Ok(event));
+        }
+        BootEvent::Report(report) => {
+            logging::emit_boot_report(Some(&parent), &report);
+            let event = pb::RunJobEvent {
+                event: Some(pb::run_job_event::Event::BootReport(
+                    wire::boot_report_to_proto(&report),
+                )),
+            };
+            let _sent = events.try_send(Ok(event));
+        }
+        _ => {}
     }
 }
 
@@ -1216,6 +1245,7 @@ impl CakweService for Service {
                 let chunk_events = events.clone();
                 let queued_events = events.clone();
                 let progress_events = events.clone();
+                let boot_events = events.clone();
                 let progress_span = inner_span.clone();
                 let progress_state = progress_log_state.clone();
                 let total_steps = u32::try_from(job.steps.len()).unwrap_or(u32::MAX);
@@ -1235,9 +1265,11 @@ impl CakweService for Service {
                 let step_span = inner_span.clone();
                 let output_span = inner_span.clone();
                 let queued_span = inner_span.clone();
+                let boot_span = inner_span.clone();
                 let result = cakwe
                     .run_with(&job, {
                         let mut options = RunOptions::new();
+                        options = options.on_boot(boot_event_callback(boot_events, boot_span));
                         options = options.on_step_start(move |started| {
                             let name = start_names
                                 .get(
@@ -2124,8 +2156,9 @@ mod tests {
 
     use super::{
         AUTH_REJECTED_INTERVAL, AuthRejectionGate, JobCancels, LiveMonitorGuard, LiveMonitors,
-        RunJobEventStream, cleanup_stale_cache_temps, fail, panic_detail, serve_admission_policy,
-        server_token, spawn_job_supervisor, token_matches, validate_snapshot_set,
+        RunJobEventStream, boot_event_callback, cleanup_stale_cache_temps, fail, panic_detail,
+        serve_admission_policy, server_token, spawn_job_supervisor, token_matches,
+        validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -2500,6 +2533,117 @@ mod tests {
             let _joined = job.await;
             drop(sender);
         });
+    }
+
+    #[test]
+    fn boot_report_is_emitted_before_step_and_error_events()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let runtime = test_runtime().ok_or("the test runtime must build")?;
+        runtime.block_on(async {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+            let mut callback = boot_event_callback(sender.clone(), tracing::Span::none());
+            callback(cakwe_core::BootEvent::Started);
+            let mut report = cakwe_core::BootReport::default();
+            report.outcome = cakwe_core::BootOutcome::Ok;
+            callback(cakwe_core::BootEvent::Report(report));
+            let step = pb::RunJobEvent {
+                event: Some(pb::run_job_event::Event::StepStarted(pb::StepStarted {
+                    index: 1,
+                    name: "build".to_owned(),
+                })),
+            };
+            sender
+                .send(Ok(step))
+                .await
+                .map_err(|_| "the test channel must accept the step event")?;
+            let first = receiver
+                .recv()
+                .await
+                .ok_or("the test channel must deliver the boot start event")?;
+            let second = receiver
+                .recv()
+                .await
+                .ok_or("the test channel must deliver the boot report event")?;
+            let third = receiver
+                .recv()
+                .await
+                .ok_or("the test channel must deliver the step event")?;
+            assert!(
+                matches!(
+                    first,
+                    Ok(pb::RunJobEvent {
+                        event: Some(pb::run_job_event::Event::BootStarted(_))
+                    })
+                ),
+                "the boot start must come first: {first:?}"
+            );
+            assert!(
+                matches!(
+                    second,
+                    Ok(pb::RunJobEvent {
+                        event: Some(pb::run_job_event::Event::BootReport(_))
+                    })
+                ),
+                "the boot report must come before the step: {second:?}"
+            );
+            assert!(
+                matches!(
+                    third,
+                    Ok(pb::RunJobEvent {
+                        event: Some(pb::run_job_event::Event::StepStarted(_))
+                    })
+                ),
+                "the step must follow the boot report: {third:?}"
+            );
+
+            for outcome in [
+                cakwe_core::BootOutcome::Failed,
+                cakwe_core::BootOutcome::Cancelled,
+            ] {
+                let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+                let mut callback = boot_event_callback(sender.clone(), tracing::Span::none());
+                let mut report = cakwe_core::BootReport::default();
+                report.outcome = outcome;
+                report.phase = Some(cakwe_core::BootPhase::Root);
+                callback(cakwe_core::BootEvent::Report(report));
+                let error = pb::RunJobEvent {
+                    event: Some(pb::run_job_event::Event::Error(pb::ErrorInfo {
+                        message: "boot failed".to_owned(),
+                    })),
+                };
+                sender
+                    .send(Ok(error))
+                    .await
+                    .map_err(|_| "the test channel must accept the error event")?;
+                let first = receiver
+                    .recv()
+                    .await
+                    .ok_or("the test channel must deliver the boot report event")?;
+                let second = receiver
+                    .recv()
+                    .await
+                    .ok_or("the test channel must deliver the error event")?;
+                assert!(
+                    matches!(
+                        first,
+                        Ok(pb::RunJobEvent {
+                            event: Some(pb::run_job_event::Event::BootReport(_))
+                        })
+                    ),
+                    "the boot report must come before the error: {first:?}"
+                );
+                assert!(
+                    matches!(
+                        second,
+                        Ok(pb::RunJobEvent {
+                            event: Some(pb::run_job_event::Event::Error(_))
+                        })
+                    ),
+                    "the error must follow the boot report: {second:?}"
+                );
+            }
+            Ok(())
+        })
     }
 
     #[test]

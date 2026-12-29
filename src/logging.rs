@@ -63,6 +63,13 @@
 //!   finished event also uses `completed`. Their `progress_kind` values
 //!   name the stage and step.
 //! - `progress_finish`: no fields. The event clears active bars.
+//! - `boot_started`: no fields. The UI layer renders one boot start line.
+//! - `boot_report`: `outcome`, optional `phase`, `time_taken_ms`,
+//!   `disk_ms`, `vm_ms`, `guest_ms`, `root_ms`, `monitor_ms`,
+//!   `mounts_ms`, and `network_ms`. The `phase` field is absent on
+//!   success. Each phase field is absent when boot did not complete the
+//!   phase. The UI layer renders one boot report line. The event holds
+//!   timing and outcome only.
 //! - `step_started`: `index`, `label`.
 //! - `step_stderr_header`: `index`, `label`.
 //! - `step_finished`: `index`, `label`, `timed_out`, `exit_code`,
@@ -112,7 +119,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use cakwe_core::{HostDiskUsage, JobReport, MountStepReport, StepReport};
+use cakwe_core::{
+    BootOutcome, BootPhase, BootPhaseReport, BootReport, HostDiskUsage, JobReport, MountStepReport,
+    StepReport,
+};
 use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 use tracing::Span;
 use tracing_subscriber::filter::Filtered;
@@ -708,6 +718,46 @@ pub(crate) fn emit_progress_finish(parent: Option<&Span>) {
         target: UI_TARGET,
         parent: parent,
         "progress_finish"
+    );
+}
+
+/// Emit the boot start event.
+///
+/// The UI layer renders `[cakwe] boot: starting`.
+pub(crate) fn emit_boot_started(parent: Option<&Span>) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::info!(
+        name: "boot_started",
+        target: UI_TARGET,
+        parent: parent,
+        "boot_started"
+    );
+}
+
+/// Emit one boot report event.
+///
+/// The `phase` field is absent on success. A phase millisecond field is
+/// absent when boot did not complete that phase.
+pub(crate) fn emit_boot_report(parent: Option<&Span>, report: &BootReport) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    let phase = report.phase.map(|phase| sanitize(phase.as_str()));
+    tracing::info!(
+        name: "boot_report",
+        target: UI_TARGET,
+        parent: parent,
+        outcome = %sanitize(report.outcome.as_str()),
+        phase = phase.as_deref(),
+        time_taken_ms = duration_ms(report.time_taken),
+        disk_ms = report.phase_time(BootPhase::Disk).map(duration_ms),
+        vm_ms = report.phase_time(BootPhase::Vm).map(duration_ms),
+        guest_ms = report.phase_time(BootPhase::Guest).map(duration_ms),
+        root_ms = report.phase_time(BootPhase::Root).map(duration_ms),
+        monitor_ms = report.phase_time(BootPhase::Monitor).map(duration_ms),
+        mounts_ms = report.phase_time(BootPhase::Mounts).map(duration_ms),
+        network_ms = report.phase_time(BootPhase::Network).map(duration_ms),
+        "boot_report"
     );
 }
 
@@ -1835,6 +1885,43 @@ fn job_report_from_fields(fields: &Fields) -> JobReport {
     report
 }
 
+/// Build one boot report from collected fields.
+///
+/// A missing outcome or phase name returns `None`. Each present phase
+/// millisecond field becomes a completed phase report in fixed order.
+fn boot_report_from_fields(fields: &Fields) -> Option<BootReport> {
+    let outcome = fields.text("outcome").parse::<BootOutcome>().ok()?;
+    let phase_text = fields.text("phase");
+    let phase = if phase_text.is_empty() {
+        None
+    } else {
+        Some(phase_text.parse::<BootPhase>().ok()?)
+    };
+    let mut report = BootReport::default();
+    report.outcome = outcome;
+    report.phase = phase;
+    report.time_taken = Duration::from_millis(fields.unsigned("time_taken_ms"));
+    let phase_fields = [
+        (BootPhase::Disk, "disk_ms"),
+        (BootPhase::Vm, "vm_ms"),
+        (BootPhase::Guest, "guest_ms"),
+        (BootPhase::Root, "root_ms"),
+        (BootPhase::Monitor, "monitor_ms"),
+        (BootPhase::Mounts, "mounts_ms"),
+        (BootPhase::Network, "network_ms"),
+    ];
+    for (boot_phase, field) in phase_fields {
+        if !fields.has(field) {
+            continue;
+        }
+        let mut entry = BootPhaseReport::default();
+        entry.phase = boot_phase;
+        entry.time_taken = Duration::from_millis(fields.unsigned(field));
+        report.phases.push(entry);
+    }
+    Some(report)
+}
+
 /// Format the app header line for one step.
 fn header_line(index: u32, label: &str) -> String {
     format!("[cakwe] step {index} ({label})")
@@ -1953,6 +2040,16 @@ where
                 }
             }
             "progress_finish" => self.renderer.finish(),
+            "boot_started" => {
+                self.renderer
+                    .print_line(&crate::monitor::format_boot_started());
+            }
+            "boot_report" => {
+                if let Some(report) = boot_report_from_fields(&fields) {
+                    self.renderer
+                        .print_line(&crate::monitor::format_boot_report(&report));
+                }
+            }
             "step_started" => {
                 let index = u32::try_from(fields.unsigned("index")).unwrap_or(u32::MAX);
                 self.renderer
@@ -2047,12 +2144,13 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        LogMode, LoggingBuilder, ServerFormat, UiLayer, Verbose, emit_empty_notice, emit_error,
-        emit_export_skipped_warning, emit_job_queued, emit_job_report, emit_payload_hash_warning,
-        emit_progress, emit_rpc_finished, emit_server_shutdown, emit_server_started,
-        emit_step_finished, emit_step_report, emit_step_started, emit_step_stderr_header,
-        emit_step_truncated, progress_is_boundary, progress_stage_key, resolve_directive,
-        resolve_server_format, server_fmt_layer, server_json_layer,
+        LogMode, LoggingBuilder, ServerFormat, UiLayer, Verbose, emit_boot_report,
+        emit_boot_started, emit_empty_notice, emit_error, emit_export_skipped_warning,
+        emit_job_queued, emit_job_report, emit_payload_hash_warning, emit_progress,
+        emit_rpc_finished, emit_server_shutdown, emit_server_started, emit_step_finished,
+        emit_step_report, emit_step_started, emit_step_stderr_header, emit_step_truncated,
+        progress_is_boundary, progress_stage_key, resolve_directive, resolve_server_format,
+        server_fmt_layer, server_json_layer,
     };
     use crate::progress::{InterruptTarget, Mode, TerminalProgress};
 
@@ -2094,6 +2192,26 @@ mod tests {
     {
         let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));
         tracing::subscriber::with_default(subscriber, action);
+    }
+
+    /// Build one boot report for the layer tests.
+    fn boot_report(
+        outcome: cakwe_core::BootOutcome,
+        phase: Option<cakwe_core::BootPhase>,
+        total_millis: u64,
+        phases: &[(cakwe_core::BootPhase, u64)],
+    ) -> cakwe_core::BootReport {
+        let mut report = cakwe_core::BootReport::default();
+        report.outcome = outcome;
+        report.phase = phase;
+        report.time_taken = Duration::from_millis(total_millis);
+        for (boot_phase, millis) in phases {
+            let mut entry = cakwe_core::BootPhaseReport::default();
+            entry.phase = *boot_phase;
+            entry.time_taken = Duration::from_millis(*millis);
+            report.phases.push(entry);
+        }
+        report
     }
 
     /// Build one step report for the layer tests.
@@ -2477,6 +2595,136 @@ mod tests {
                 "[cakwe] vm job time=30.0s cpu=60.00s (50.0%) cpu-peak=90.0% ram-peak=1.00GiB net=0.00GiB disk-io=0.00GiB (r 0.00GiB / w 0.00GiB) storage=1.50GiB (+0.50GiB)"
             ]
         );
+    }
+
+    #[test]
+    fn ui_layer_renders_boot_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let success = boot_report(
+            cakwe_core::BootOutcome::Ok,
+            None,
+            2800,
+            &[
+                (cakwe_core::BootPhase::Disk, 100),
+                (cakwe_core::BootPhase::Vm, 200),
+                (cakwe_core::BootPhase::Guest, 300),
+                (cakwe_core::BootPhase::Root, 400),
+                (cakwe_core::BootPhase::Monitor, 500),
+                (cakwe_core::BootPhase::Mounts, 600),
+                (cakwe_core::BootPhase::Network, 700),
+            ],
+        );
+        let failed = boot_report(
+            cakwe_core::BootOutcome::Failed,
+            Some(cakwe_core::BootPhase::Root),
+            700,
+            &[
+                (cakwe_core::BootPhase::Disk, 100),
+                (cakwe_core::BootPhase::Vm, 200),
+                (cakwe_core::BootPhase::Guest, 300),
+            ],
+        );
+        let cancelled = boot_report(
+            cakwe_core::BootOutcome::Cancelled,
+            Some(cakwe_core::BootPhase::Guest),
+            300,
+            &[
+                (cakwe_core::BootPhase::Disk, 100),
+                (cakwe_core::BootPhase::Vm, 200),
+            ],
+        );
+        with_ui(renderer, || {
+            emit_boot_started(None);
+            emit_boot_report(None, &success);
+            emit_boot_report(None, &failed);
+            emit_boot_report(None, &cancelled);
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] boot: starting",
+                "[cakwe] boot: ok time=2.8s disk=0.1s vm=0.2s guest=0.3s root=0.4s monitor=0.5s mounts=0.6s network=0.7s",
+                "[cakwe] boot: failed phase=root time=0.7s disk=0.1s vm=0.2s guest=0.3s",
+                "[cakwe] boot: cancelled phase=guest time=0.3s disk=0.1s vm=0.2s",
+            ]
+        );
+    }
+
+    #[test]
+    fn server_json_boot_report_keeps_documented_fields() -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let success = boot_report(
+            cakwe_core::BootOutcome::Ok,
+            None,
+            100,
+            &[(cakwe_core::BootPhase::Disk, 100)],
+        );
+        let failed = boot_report(
+            cakwe_core::BootOutcome::Failed,
+            Some(cakwe_core::BootPhase::Root),
+            700,
+            &[
+                (cakwe_core::BootPhase::Disk, 100),
+                (cakwe_core::BootPhase::Vm, 200),
+                (cakwe_core::BootPhase::Guest, 300),
+            ],
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            emit_boot_report(None, &success);
+            emit_boot_report(None, &failed);
+        });
+        let bytes = buffer
+            .lock()
+            .map_err(|_| "the test buffer lock is poisoned")?
+            .clone();
+        let text = String::from_utf8(bytes)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "one event must write one line: {text:?}");
+        let success_line = lines[0];
+        assert!(
+            success_line.contains("\"message\":\"boot_report\""),
+            "the success line must name the event: {success_line:?}"
+        );
+        assert!(
+            success_line.contains("\"outcome\":\"ok\""),
+            "the success line must hold the outcome: {success_line:?}"
+        );
+        assert!(
+            !success_line.contains("\"phase\""),
+            "the success line must omit the phase: {success_line:?}"
+        );
+        assert!(
+            success_line.contains("\"disk_ms\":100"),
+            "the success line must hold the reached phase: {success_line:?}"
+        );
+        assert!(
+            !success_line.contains("\"vm_ms\""),
+            "the success line must omit an unreached phase: {success_line:?}"
+        );
+        let failed_line = lines[1];
+        for field in [
+            "\"outcome\":\"failed\"",
+            "\"phase\":\"root\"",
+            "\"time_taken_ms\":700",
+            "\"disk_ms\":100",
+            "\"vm_ms\":200",
+            "\"guest_ms\":300",
+        ] {
+            assert!(
+                failed_line.contains(field),
+                "the failed line must hold {field}: {failed_line:?}"
+            );
+        }
+        assert!(
+            !failed_line.contains("\"root_ms\""),
+            "the failed line must omit the incomplete phase: {failed_line:?}"
+        );
+        Ok(())
     }
 
     #[test]

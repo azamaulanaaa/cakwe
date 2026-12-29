@@ -6,6 +6,7 @@
 //! server runs the job and streams step events back.
 
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::proto::pb;
@@ -349,7 +350,25 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
     let programs: Vec<String> = job.steps.iter().map(|step| step.program.clone()).collect();
     let renderer = logging::renderer_or_new(cli.verbose);
     let queued_renderer = renderer.clone();
-    let mut printer = crate::output::StepPrinter::new(renderer).parent_span(span.clone());
+    let printer = crate::output::StepPrinter::new(renderer).parent_span(span.clone());
+    receive_run_events(&mut stream, &programs, &span, queued_renderer, printer).await
+}
+
+/// Receive run events until the job ends and print each event.
+///
+/// The function finishes an active queued line before it prints each boot
+/// event. An old server sends no boot events, so the loop prints no boot
+/// lines for an old server.
+async fn receive_run_events<S>(
+    stream: &mut S,
+    programs: &[String],
+    span: &Span,
+    queued_renderer: Arc<crate::progress::TerminalProgress>,
+    mut printer: crate::output::StepPrinter,
+) -> Result<i32>
+where
+    S: tokio_stream::Stream<Item = std::result::Result<pb::RunJobEvent, tonic::Status>> + Unpin,
+{
     let mut seen_step_report = false;
     loop {
         // The poll timeout lets the queued line tick each second.
@@ -379,16 +398,26 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 return Err(remote_error(status));
             }
         };
+        if matches!(
+            &event.event,
+            Some(pb::run_job_event::Event::BootStarted(_))
+                | Some(pb::run_job_event::Event::BootReport(_))
+        ) {
+            queued_renderer.finish_queued();
+        }
+        if handle_boot_event(&event.event, Some(span)) {
+            continue;
+        }
         match event.event {
             Some(pb::run_job_event::Event::Progress(wire_event)) => {
                 if let Some(progress_event) = wire::progress_from_proto(wire_event) {
-                    logging::emit_progress(&progress_event, Some(&span));
+                    logging::emit_progress(&progress_event, Some(span));
                 }
             }
             Some(pb::run_job_event::Event::StepStarted(started)) => {
                 queued_renderer.finish_queued();
                 let started = wire::step_started_from_proto(started);
-                let program = program_for(started.index, &programs);
+                let program = program_for(started.index, programs);
                 let label = step_label(&started.name, program);
                 printer.start(started.index, &label);
             }
@@ -414,7 +443,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
             }
             Some(pb::run_job_event::Event::StepOutputChunk(wire_chunk)) => {
                 let (chunk, name) = wire::step_output_chunk_from_proto(wire_chunk);
-                let program = program_for(chunk.index, &programs);
+                let program = program_for(chunk.index, programs);
                 let label = step_label(&name, program);
                 printer.chunk(chunk.index, &label, chunk.stream, &chunk.data)?;
             }
@@ -426,6 +455,8 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                 queued_renderer.note_queued(&notice.reason, notice.position);
             }
             Some(pb::run_job_event::Event::MonitorSample(_)) => {}
+            Some(pb::run_job_event::Event::BootStarted(_))
+            | Some(pb::run_job_event::Event::BootReport(_)) => {}
             Some(pb::run_job_event::Event::JobFinished(finished)) => {
                 queued_renderer.finish_queued();
                 if let Some(report) = finished.report {
@@ -434,7 +465,7 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                         for (position, step) in report.steps.iter().enumerate() {
                             let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
                             logging::emit_step_report(
-                                Some(&span),
+                                Some(span),
                                 index,
                                 &step.step_name.clone(),
                                 step,
@@ -442,12 +473,12 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
                         }
                     }
                     logging::emit_job_finished(
-                        Some(&span),
+                        Some(span),
                         i64::from(finished.exit_code),
                         u64::try_from(report.steps.len()).unwrap_or(u64::MAX),
                         u64::try_from(report.time_taken.as_millis()).unwrap_or(u64::MAX),
                     );
-                    logging::emit_job_report(Some(&span), &report);
+                    logging::emit_job_report(Some(span), &report);
                 }
                 return Ok(finished.exit_code);
             }
@@ -457,6 +488,26 @@ async fn run(client: &mut Client, args: &RunArgs, cli: &Cli) -> Result<i32> {
             }
             None => {}
         }
+    }
+}
+
+/// Emit the UI events for one boot wire event.
+///
+/// The function returns `true` when the event is a boot event. An old
+/// server sends no boot events, so the event list prints no boot lines.
+fn handle_boot_event(event: &Option<pb::run_job_event::Event>, parent: Option<&Span>) -> bool {
+    match event {
+        Some(pb::run_job_event::Event::BootStarted(_)) => {
+            logging::emit_boot_started(parent);
+            true
+        }
+        Some(pb::run_job_event::Event::BootReport(report)) => {
+            if let Some(report) = wire::boot_report_from_proto(report.clone()) {
+                logging::emit_boot_report(parent, &report);
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1004,8 +1055,8 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        bundled_from_proto, endpoint_text, job_request_stream, server_platform_line,
-        server_version_lines, snapshot_label,
+        bundled_from_proto, endpoint_text, handle_boot_event, job_request_stream,
+        receive_run_events, server_platform_line, server_version_lines, snapshot_label,
     };
     use crate::logging::UiLayer;
     use crate::progress::{Mode, TerminalProgress};
@@ -1080,6 +1131,136 @@ mod tests {
                 "server bundled payloads: not reported (update the server)",
                 "server storage: 1.50KiB free",
                 "server platform: linux/x86_64",
+            ]
+        );
+    }
+
+    #[test]
+    fn old_server_events_print_no_boot_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));
+        tracing::subscriber::with_default(subscriber, || {
+            let events = [
+                pb::RunJobEvent {
+                    event: Some(pb::run_job_event::Event::StepStarted(pb::StepStarted {
+                        index: 1,
+                        name: "build".to_owned(),
+                    })),
+                },
+                pb::RunJobEvent {
+                    event: Some(pb::run_job_event::Event::JobFinished(pb::JobFinished {
+                        image_id: "image".to_owned(),
+                        exit_code: 0,
+                        report: None,
+                    })),
+                },
+            ];
+            for event in &events {
+                assert!(
+                    !handle_boot_event(&event.event, None),
+                    "an old server event must not be a boot event"
+                );
+            }
+        });
+        assert!(
+            captured_renderer.captured_lines().is_empty(),
+            "an old server must print no boot lines"
+        );
+    }
+
+    #[test]
+    fn old_server_receive_loop_prints_no_boot_lines() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let queued_renderer = renderer.clone();
+        let printer_renderer = renderer.clone();
+        let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));
+        let code = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async move {
+                let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                let sent = sender
+                    .send(Ok(pb::RunJobEvent {
+                        event: Some(pb::run_job_event::Event::StepStarted(pb::StepStarted {
+                            index: 1,
+                            name: "build".to_owned(),
+                        })),
+                    }))
+                    .await;
+                assert!(sent.is_ok(), "the test stream must accept the step event");
+                let sent = sender
+                    .send(Ok(pb::RunJobEvent {
+                        event: Some(pb::run_job_event::Event::JobFinished(pb::JobFinished {
+                            image_id: "image".to_owned(),
+                            exit_code: 0,
+                            report: None,
+                        })),
+                    }))
+                    .await;
+                assert!(sent.is_ok(), "the test stream must accept the job event");
+                drop(sender);
+                let mut stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+                let printer = crate::output::StepPrinter::new(printer_renderer);
+                receive_run_events(
+                    &mut stream,
+                    &[],
+                    &tracing::Span::none(),
+                    queued_renderer,
+                    printer,
+                )
+                .await
+            })
+        })?;
+
+        let lines = captured_renderer.captured_lines();
+        assert_eq!(code, 0);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.as_str() == "[cakwe] step 1 (build)"),
+            "the receive loop must handle old server events: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("boot:")),
+            "an old server must print no boot lines: {lines:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn boot_wire_events_print_boot_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let subscriber = tracing_subscriber::registry().with(UiLayer::new(renderer));
+        tracing::subscriber::with_default(subscriber, || {
+            let started = pb::RunJobEvent {
+                event: Some(pb::run_job_event::Event::BootStarted(pb::BootStarted {})),
+            };
+            assert!(handle_boot_event(&started.event, None));
+            let report = pb::RunJobEvent {
+                event: Some(pb::run_job_event::Event::BootReport(pb::BootReport {
+                    outcome: "ok".to_owned(),
+                    phase: None,
+                    time_taken_millis: 300,
+                    disk_millis: Some(100),
+                    vm_millis: Some(200),
+                    guest_millis: None,
+                    root_millis: None,
+                    monitor_millis: None,
+                    mounts_millis: None,
+                    network_millis: None,
+                })),
+            };
+            assert!(handle_boot_event(&report.event, None));
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] boot: starting",
+                "[cakwe] boot: ok time=0.3s disk=0.1s vm=0.2s",
             ]
         );
     }
