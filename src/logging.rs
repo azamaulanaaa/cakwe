@@ -75,8 +75,8 @@
 //!   `disk_ms`, `vm_ms`, `guest_ms`, `root_ms`, `monitor_ms`,
 //!   `mounts_ms`, and `network_ms`. The `phase` field is absent on
 //!   success. Each phase field is absent when boot did not complete the
-//!   phase. The UI layer renders one boot report line. The event holds
-//!   timing and outcome only.
+//!   phase. The UI layer renders one boot outcome line and one boot
+//!   report line. The event holds timing and outcome only.
 //! - `step_started`: `index`, `label`.
 //! - `step_stderr_header`: `index`, `label`.
 //! - `step_finished`: `index`, `label`, `timed_out`, `exit_code`,
@@ -2326,8 +2326,11 @@ where
             }
             "boot_report" => {
                 if let Some(report) = boot_report_from_fields(&fields) {
-                    self.renderer
-                        .print_line(&crate::monitor::format_boot_report(&report));
+                    let lines = [
+                        crate::monitor::format_boot_outcome(&report),
+                        crate::monitor::format_boot_report(&report),
+                    ];
+                    self.renderer.print_lines(&lines);
                 }
             }
             "step_started" => {
@@ -3280,10 +3283,32 @@ mod tests {
             captured_renderer.captured_lines(),
             [
                 "[cakwe] boot: starting",
-                "[cakwe] boot: ok time=2.8s disk=0.1s vm=0.2s guest=0.3s root=0.4s monitor=0.5s mounts=0.6s network=0.7s",
-                "[cakwe] boot: failed phase=root time=0.7s disk=0.1s vm=0.2s guest=0.3s",
-                "[cakwe] boot: cancelled phase=guest time=0.3s disk=0.1s vm=0.2s",
+                "[cakwe] boot: ok",
+                "[cakwe] boot: time=2.8s disk=0.1s vm=0.2s guest=0.3s root=0.4s monitor=0.5s mounts=0.6s network=0.7s",
+                "[cakwe] boot: failed phase=root",
+                "[cakwe] boot: time=0.7s disk=0.1s vm=0.2s guest=0.3s",
+                "[cakwe] boot: cancelled phase=guest",
+                "[cakwe] boot: time=0.3s disk=0.1s vm=0.2s",
             ]
+        );
+    }
+
+    #[test]
+    fn ui_layer_prints_the_boot_outcome_and_report_adjacent() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        let report = boot_report(
+            cakwe_core::BootOutcome::Ok,
+            None,
+            100,
+            &[(cakwe_core::BootPhase::Disk, 100)],
+        );
+        with_ui(renderer, || {
+            emit_boot_report(None, &report);
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            ["[cakwe] boot: ok", "[cakwe] boot: time=0.1s disk=0.1s",]
         );
     }
 
@@ -3791,10 +3816,13 @@ mod tests {
                 "[cakwe] prepare: 1 volume, 1 snapshot",
                 "[cakwe] volume build-cache: preparing 32.00MiB",
                 "[cakwe] volume build-cache: preparing 50% 16.00MiB/32.00MiB",
-                "[cakwe] volume build-cache: prepared 32.00MiB time=1.3s",
+                "[cakwe] volume build-cache: prepared 32.00MiB",
+                "[cakwe] volume build-cache: time=1.3s",
                 "[cakwe] snapshot /data: preparing",
-                "[cakwe] snapshot /data: preparing stopped at 16.00MiB time=2.5s",
-                "[cakwe] prepare: stopped time=2.5s",
+                "[cakwe] snapshot /data: preparing stopped at 16.00MiB",
+                "[cakwe] snapshot /data: time=2.5s",
+                "[cakwe] prepare: stopped",
+                "[cakwe] prepare: time=2.5s",
             ]
         );
     }

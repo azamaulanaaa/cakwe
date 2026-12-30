@@ -83,28 +83,32 @@ pub(crate) fn format_boot_started() -> String {
     "[cakwe] boot: starting".to_owned()
 }
 
-/// Format one boot report as one line.
+/// Format the boot outcome line.
 ///
-/// A successful line lists every completed phase in the fixed phase order.
-/// A failed or cancelled line names the failed or cancelled phase.
-/// The line omits a phase that boot did not complete.
-pub(crate) fn format_boot_report(report: &BootReport) -> String {
-    let mut line = match report.outcome {
-        BootOutcome::Ok => format!("[cakwe] boot: ok time={}s", seconds(report.time_taken)),
+/// A failed or cancelled outcome names the failed or cancelled phase.
+pub(crate) fn format_boot_outcome(report: &BootReport) -> String {
+    match report.outcome {
+        BootOutcome::Ok => "[cakwe] boot: ok".to_owned(),
         BootOutcome::Failed => format!(
-            "[cakwe] boot: failed phase={} time={}s",
-            report.phase.map_or("unknown", BootPhase::as_str),
-            seconds(report.time_taken)
+            "[cakwe] boot: failed phase={}",
+            report.phase.map_or("unknown", BootPhase::as_str)
         ),
         BootOutcome::Cancelled => format!(
-            "[cakwe] boot: cancelled phase={} time={}s",
-            report.phase.map_or("unknown", BootPhase::as_str),
-            seconds(report.time_taken)
+            "[cakwe] boot: cancelled phase={}",
+            report.phase.map_or("unknown", BootPhase::as_str)
         ),
         // `BootOutcome` is non-exhaustive. A future outcome must not print
         // as a successful boot.
-        _ => format!("[cakwe] boot: unknown time={}s", seconds(report.time_taken)),
-    };
+        _ => "[cakwe] boot: unknown".to_owned(),
+    }
+}
+
+/// Format the boot timing report line.
+///
+/// The line lists the total boot time and every completed phase in the
+/// fixed phase order. The line omits a phase that boot did not complete.
+pub(crate) fn format_boot_report(report: &BootReport) -> String {
+    let mut line = format!("[cakwe] boot: time={}s", seconds(report.time_taken));
     for phase in BootPhase::ALL {
         if let Some(duration) = report.phase_time(phase) {
             line.push_str(&format!(" {}={}s", phase.as_str(), seconds(duration)));
@@ -225,8 +229,8 @@ mod tests {
     };
 
     use super::{
-        format_boot_report, format_boot_started, format_job_report, format_sample,
-        format_step_report, human_rate, sample_header,
+        format_boot_outcome, format_boot_report, format_boot_started, format_job_report,
+        format_sample, format_step_report, human_rate, sample_header,
     };
     use crate::wire::{job_report_from_proto, monitor_sample_from_proto, step_report_from_proto};
 
@@ -335,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_a_successful_boot_report_in_fixed_phase_order() {
+    fn formats_a_successful_boot_outcome_and_report_in_fixed_phase_order() {
         let phases = [
             (BootPhase::Network, 700),
             (BootPhase::Mounts, 600),
@@ -347,14 +351,15 @@ mod tests {
         ];
         let report = boot_report(BootOutcome::Ok, None, 2800, &phases);
 
+        assert_eq!(format_boot_outcome(&report), "[cakwe] boot: ok");
         assert_eq!(
             format_boot_report(&report),
-            "[cakwe] boot: ok time=2.8s disk=0.1s vm=0.2s guest=0.3s root=0.4s monitor=0.5s mounts=0.6s network=0.7s"
+            "[cakwe] boot: time=2.8s disk=0.1s vm=0.2s guest=0.3s root=0.4s monitor=0.5s mounts=0.6s network=0.7s"
         );
     }
 
     #[test]
-    fn formats_a_failed_boot_report_with_completed_phases() {
+    fn formats_a_failed_boot_outcome_and_report_with_completed_phases() {
         let report = boot_report(
             BootOutcome::Failed,
             Some(BootPhase::Root),
@@ -367,13 +372,17 @@ mod tests {
         );
 
         assert_eq!(
+            format_boot_outcome(&report),
+            "[cakwe] boot: failed phase=root"
+        );
+        assert_eq!(
             format_boot_report(&report),
-            "[cakwe] boot: failed phase=root time=0.7s disk=0.1s vm=0.2s guest=0.3s"
+            "[cakwe] boot: time=0.7s disk=0.1s vm=0.2s guest=0.3s"
         );
     }
 
     #[test]
-    fn formats_a_cancelled_boot_report_with_completed_phases() {
+    fn formats_a_cancelled_boot_outcome_and_report_with_completed_phases() {
         let report = boot_report(
             BootOutcome::Cancelled,
             Some(BootPhase::Guest),
@@ -382,8 +391,12 @@ mod tests {
         );
 
         assert_eq!(
+            format_boot_outcome(&report),
+            "[cakwe] boot: cancelled phase=guest"
+        );
+        assert_eq!(
             format_boot_report(&report),
-            "[cakwe] boot: cancelled phase=guest time=0.3s disk=0.1s vm=0.2s"
+            "[cakwe] boot: time=0.3s disk=0.1s vm=0.2s"
         );
     }
 

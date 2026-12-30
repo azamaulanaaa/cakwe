@@ -12,11 +12,13 @@
 //! Each stage with a start and a finish pins progress lines.
 //! Volume compact and save stages pin lines with the plain volume name
 //! and byte counts. A cancelled save pins its cancellation line and
-//! clears its bar. Pre-boot preparation pins one phase line and one
-//! line per prepared volume or snapshot. It shows elapsed time and byte
-//! progress. The form is the cakwe form. Each app line
-//! starts with `[cakwe]`. Layer lines form one table. The colon after
-//! each layer label sits in the same column on each layer line.
+//! clears its bar. Pre-boot preparation pins a start line, an outcome
+//! line, and a report line for the phase and for each volume or
+//! snapshot. It shows elapsed time and byte progress. The form is the
+//! cakwe form. Each app line starts with `[cakwe]`. Layer lines form
+//! one table.
+//! The colon after each layer label sits in the same column on each
+//! layer line.
 //! The animated bars use the `indicatif` crate. The library computes
 //! the bar width. Plain lines keep the cakwe form.
 //! With an active bar, a force line suspends the bars around the write.
@@ -1485,6 +1487,26 @@ impl TerminalProgress {
         self.write_line(line);
     }
 
+    /// Write a block of force lines to standard error.
+    ///
+    /// The call takes the terminal lock once for the whole block.
+    /// The lines show in each mode. Active bars suspend for the whole
+    /// block. The bars draw again after. With no active bar the lines
+    /// write straight to standard error.
+    pub(crate) fn print_lines(&self, lines: &[String]) {
+        let _terminal = self.terminal_lock.lock();
+        let bars_active = self.has_active_bars();
+        #[cfg(test)]
+        for line in lines {
+            self.capture_push(line.clone());
+        }
+        self.route_block(bars_active, || {
+            for line in lines {
+                Self::write_line_to_stderr(line);
+            }
+        });
+    }
+
     /// Return the app lines that the renderer captured in tests.
     #[cfg(test)]
     #[expect(
@@ -1552,11 +1574,23 @@ impl TerminalProgress {
     fn route_line(&self, line: &str, bars_active: bool) {
         #[cfg(test)]
         self.capture_push(line.to_owned());
+        self.route_block(bars_active, || Self::write_line_to_stderr(line));
+    }
+
+    /// Route one block of writes by the active bar state.
+    ///
+    /// The caller holds the terminal lock.
+    /// An active bar suspends for the whole block. The bars draw again after.
+    /// With no active bar the block writes straight to standard error.
+    fn route_block<F>(&self, bars_active: bool, write: F)
+    where
+        F: FnOnce(),
+    {
         match (&self.multi, line_route(self.multi.is_some(), bars_active)) {
             (Some(multi), LineRoute::Suspend) => {
-                multi.suspend(|| Self::write_line_to_stderr(line));
+                multi.suspend(write);
             }
-            _ => Self::write_line_to_stderr(line),
+            _ => write(),
         }
     }
 
@@ -2136,13 +2170,15 @@ fn format_prepare_started(volumes: usize, snapshots: usize) -> String {
     format!("[cakwe] prepare: {volumes} {volume_noun}, {snapshots} {snapshot_noun}")
 }
 
-/// Format the pre-boot preparation finish line.
-fn format_prepare_finished(elapsed_ms: u64, completed: bool) -> String {
+/// Format the pre-boot preparation outcome line.
+fn format_prepare_outcome(completed: bool) -> String {
     let verb = if completed { "ready" } else { "stopped" };
-    format!(
-        "[cakwe] prepare: {verb} time={}",
-        format_elapsed_ms(elapsed_ms)
-    )
+    format!("[cakwe] prepare: {verb}")
+}
+
+/// Format the pre-boot preparation timing report line.
+fn format_prepare_report(elapsed_ms: u64) -> String {
+    format!("[cakwe] prepare: time={}", format_elapsed_ms(elapsed_ms))
 }
 
 /// Format one volume or snapshot preparation start line.
@@ -2157,32 +2193,38 @@ fn format_prepare_item_started(kind: &str, label: &str, total_bytes: u64) -> Str
     }
 }
 
-/// Format one volume or snapshot preparation finish line.
-fn format_prepare_item_finished(
+/// Format one volume or snapshot preparation outcome line.
+fn format_prepare_item_outcome(
     kind: &str,
     label: &str,
     done_bytes: u64,
-    elapsed_ms: u64,
     completed: bool,
 ) -> String {
-    let time = format_elapsed_ms(elapsed_ms);
     if completed {
         if done_bytes > 0 {
             format!(
-                "[cakwe] {kind} {label}: prepared {} time={time}",
+                "[cakwe] {kind} {label}: prepared {}",
                 crate::table::human_bytes(done_bytes)
             )
         } else {
-            format!("[cakwe] {kind} {label}: prepared time={time}")
+            format!("[cakwe] {kind} {label}: prepared")
         }
     } else if done_bytes > 0 {
         format!(
-            "[cakwe] {kind} {label}: preparing stopped at {} time={time}",
+            "[cakwe] {kind} {label}: preparing stopped at {}",
             crate::table::human_bytes(done_bytes)
         )
     } else {
-        format!("[cakwe] {kind} {label}: preparing stopped time={time}")
+        format!("[cakwe] {kind} {label}: preparing stopped")
     }
+}
+
+/// Format one volume or snapshot preparation timing report line.
+fn format_prepare_item_report(kind: &str, label: &str, elapsed_ms: u64) -> String {
+    format!(
+        "[cakwe] {kind} {label}: time={}",
+        format_elapsed_ms(elapsed_ms)
+    )
 }
 
 /// Return `true` when a plain progress line is due at a new decile.
@@ -2490,7 +2532,10 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         UiProgress::PrepareFinished {
             elapsed_ms,
             completed,
-        } => vec![format_prepare_finished(*elapsed_ms, *completed)],
+        } => vec![
+            format_prepare_outcome(*completed),
+            format_prepare_report(*elapsed_ms),
+        ],
         UiProgress::VolumePrepareStarted { label, total_bytes } => {
             state
                 .plain_gates
@@ -2522,13 +2567,10 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             state
                 .plain_gates
                 .remove(&BarKey::VolumePrepare(label.clone()));
-            vec![format_prepare_item_finished(
-                "volume",
-                label,
-                *done_bytes,
-                *elapsed_ms,
-                *completed,
-            )]
+            vec![
+                format_prepare_item_outcome("volume", label, *done_bytes, *completed),
+                format_prepare_item_report("volume", label, *elapsed_ms),
+            ]
         }
         UiProgress::SnapshotPrepareStarted { label } => {
             vec![format_prepare_item_started("snapshot", label, 0)]
@@ -2558,13 +2600,10 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             state
                 .plain_gates
                 .remove(&BarKey::SnapshotPrepare(label.clone()));
-            vec![format_prepare_item_finished(
-                "snapshot",
-                label,
-                *done_bytes,
-                *elapsed_ms,
-                *completed,
-            )]
+            vec![
+                format_prepare_item_outcome("snapshot", label, *done_bytes, *completed),
+                format_prepare_item_report("snapshot", label, *elapsed_ms),
+            ]
         }
         UiProgress::SnapshotSpoolStarted { label, total_bytes } => vec![format!(
             "[cakwe] snapshot {label}: copying {}",
@@ -2705,6 +2744,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
 mod tests {
     use indicatif::ProgressBar;
 
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
     use super::{
@@ -3954,6 +3994,44 @@ mod tests {
     }
 
     #[test]
+    fn print_lines_keeps_each_block_adjacent_under_concurrent_writes() {
+        let renderer = Arc::new(super::TerminalProgress::with_mode(
+            super::Mode::Plain,
+            false,
+        ));
+        let barrier = Arc::new(Barrier::new(2));
+        let block_renderer = renderer.clone();
+        let block_barrier = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            block_barrier.wait();
+            let lines = [
+                "[cakwe] boot: ok".to_owned(),
+                "[cakwe] boot: time=1.0s".to_owned(),
+            ];
+            for _ in 0..500 {
+                block_renderer.print_lines(&lines);
+            }
+        });
+        barrier.wait();
+        for _ in 0..500 {
+            renderer.print_line("[cakwe] other");
+            std::thread::yield_now();
+        }
+        assert!(writer.join().is_ok(), "the block writer thread must finish");
+        let lines = renderer.captured_lines();
+        assert_eq!(lines.len(), 1_500, "every line must be captured");
+        for (index, line) in lines.iter().enumerate() {
+            if line == "[cakwe] boot: ok" {
+                assert_eq!(
+                    lines.get(index + 1).map(String::as_str),
+                    Some("[cakwe] boot: time=1.0s"),
+                    "the report line must follow the outcome line with no interleaved line: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn finished_download_lines_print_in_event_order() {
         let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
         renderer.report_progress(&UiProgress::LayerDownloadStarted {
@@ -4558,7 +4636,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&ready, &mut state, false),
-            ["[cakwe] prepare: ready time=1.3s"]
+            ["[cakwe] prepare: ready", "[cakwe] prepare: time=1.3s",]
         );
         let stopped = UiProgress::PrepareFinished {
             elapsed_ms: 2500,
@@ -4566,7 +4644,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&stopped, &mut state, false),
-            ["[cakwe] prepare: stopped time=2.5s"]
+            ["[cakwe] prepare: stopped", "[cakwe] prepare: time=2.5s",]
         );
         let single = UiProgress::PrepareStarted {
             volumes: 0,
@@ -4622,7 +4700,10 @@ mod tests {
         };
         assert_eq!(
             event_lines(&finished, &mut state, false),
-            ["[cakwe] volume build-cache: prepared 32.00MiB time=1.3s"]
+            [
+                "[cakwe] volume build-cache: prepared 32.00MiB",
+                "[cakwe] volume build-cache: time=1.3s",
+            ]
         );
         assert!(
             state.plain_gates.is_empty(),
@@ -4637,7 +4718,10 @@ mod tests {
         };
         assert_eq!(
             event_lines(&stopped, &mut state, false),
-            ["[cakwe] volume build-cache: preparing stopped at 8.00MiB time=2.5s"]
+            [
+                "[cakwe] volume build-cache: preparing stopped at 8.00MiB",
+                "[cakwe] volume build-cache: time=2.5s",
+            ]
         );
     }
 
@@ -4669,7 +4753,10 @@ mod tests {
         };
         assert_eq!(
             event_lines(&stopped, &mut state, false),
-            ["[cakwe] snapshot /data: preparing stopped at 16.00MiB time=2.5s"]
+            [
+                "[cakwe] snapshot /data: preparing stopped at 16.00MiB",
+                "[cakwe] snapshot /data: time=2.5s",
+            ]
         );
         let finished = UiProgress::SnapshotPrepareFinished {
             label: "/data".to_owned(),
@@ -4680,7 +4767,10 @@ mod tests {
         };
         assert_eq!(
             event_lines(&finished, &mut state, false),
-            ["[cakwe] snapshot /data: prepared 32.00MiB time=1.3s"]
+            [
+                "[cakwe] snapshot /data: prepared 32.00MiB",
+                "[cakwe] snapshot /data: time=1.3s",
+            ]
         );
     }
 
@@ -4745,8 +4835,10 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [
-                "[cakwe] volume build-cache: prepared 32.00MiB time=1.3s",
-                "[cakwe] snapshot /data: prepared 32.00MiB time=1.3s",
+                "[cakwe] volume build-cache: prepared 32.00MiB",
+                "[cakwe] volume build-cache: time=1.3s",
+                "[cakwe] snapshot /data: prepared 32.00MiB",
+                "[cakwe] snapshot /data: time=1.3s",
             ]
         );
     }

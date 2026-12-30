@@ -1260,7 +1260,8 @@ mod tests {
             captured_renderer.captured_lines(),
             [
                 "[cakwe] boot: starting",
-                "[cakwe] boot: ok time=0.3s disk=0.1s vm=0.2s",
+                "[cakwe] boot: ok",
+                "[cakwe] boot: time=0.3s disk=0.1s vm=0.2s",
             ]
         );
     }

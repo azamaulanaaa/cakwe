@@ -625,8 +625,9 @@ fn warn_job_interrupt(renderer: &progress::TerminalProgress) {
 /// output. They are program output, not app errors. App lines go to
 /// standard error with the `[cakwe]` prefix. Realtime samples stay
 /// internal. They feed the step and job reports. The boot start line
-/// prints before boot work. The boot report line prints after boot and
-/// before the first step line. Step reports print at the finish of each
+/// prints before boot work. The boot outcome line and the boot report
+/// line print after boot and before the first step line or error line.
+/// Step reports print at the finish of each
 /// step. The job report prints last. The `root`, `monitor`, `mounts`,
 /// and `network` boot phases also count in the job report time. The
 /// `disk`, `vm`, and `guest` boot phases do not count in the job report
