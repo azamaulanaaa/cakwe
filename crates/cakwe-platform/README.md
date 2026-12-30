@@ -45,13 +45,11 @@ It rejects a non-Linux platform and an architecture without a qemu-user target.
 `Platform::guest` uses the host architecture from `std::env::consts::ARCH`.
 The guest kernel is always Linux.
 
-See [Foreign-architecture workloads](../../docs/configuration.md#foreign-architecture-workloads) for workload platform behavior.
+See the repository documentation for foreign-architecture workload behavior.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
-- [Configuration](../../docs/configuration.md)
+See the repository documentation for the documentation index, the Rust SDK, and the configuration guide.
 
 ## License
 

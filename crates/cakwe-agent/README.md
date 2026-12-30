@@ -58,13 +58,11 @@ The guest can run any Linux distribution, including a distroless image.
 
 An `aarch64-unknown-linux-gnu` agent build prepares a static libunwind compatibility directory.
 The first such build needs clang and network access when the cache is empty.
-See [Development](../../docs/development.md#prerequisites-mise-first).
+See the repository development documentation for the prerequisites.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
-- [Development and supported platforms](../../docs/development.md#supported-platforms)
+See the repository documentation for the documentation index, the Rust SDK, and development and platform support.
 
 ## License
 

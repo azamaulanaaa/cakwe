@@ -85,14 +85,11 @@ For a foreign-architecture workload, supply a qemu-user directory with `CakweBui
 For guest network access, supply a gvproxy binary with `CakweBuilder::gvproxy_bin` or the environment.
 For a runtime libkrunfw, add its directory with `CakweBuilder::library_dir`.
 
-See [Supported platforms](../../docs/development.md#supported-platforms) and [Foreign-architecture workloads](../../docs/configuration.md#foreign-architecture-workloads).
+See the repository documentation for supported platforms and foreign-architecture workloads.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
-- [Configuration](../../docs/configuration.md)
-- [Server mode](../../docs/server.md)
+See the repository documentation for the documentation index, the Rust SDK, configuration, and server mode.
 
 ## License
 

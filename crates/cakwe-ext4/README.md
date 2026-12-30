@@ -72,8 +72,7 @@ It uses only the storage that the caller supplies.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
+See the repository documentation for the documentation index and the Rust SDK.
 
 ## License
 

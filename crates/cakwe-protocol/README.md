@@ -68,9 +68,7 @@ The build script uses the vendored protoc binary unless the builder sets `PROTOC
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
-- [Development and supported platforms](../../docs/development.md#supported-platforms)
+See the repository documentation for the documentation index, the Rust SDK, and development and platform support.
 
 ## License
 

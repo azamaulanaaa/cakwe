@@ -58,8 +58,7 @@ On other hosts it keeps the default file mode.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
+See the repository documentation for the documentation index and the Rust SDK.
 
 ## License
 

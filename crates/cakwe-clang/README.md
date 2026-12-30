@@ -43,8 +43,7 @@ The crate has no Cargo features.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
+See the repository documentation for the documentation index and the Rust SDK.
 
 ## Files
 

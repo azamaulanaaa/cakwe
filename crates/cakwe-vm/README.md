@@ -85,13 +85,11 @@ Guest network access needs a gvproxy binary from `VmBuilder::network_proxy`, `CA
 The default idle command is `["/bin/sh", "-c", "exec sleep 3600"]`.
 Set `VmBuilder::idle` when the image has no shell.
 
-See [Supported platforms](../../docs/development.md#supported-platforms).
+See the repository documentation for supported platforms.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
-- [Configuration](../../docs/configuration.md)
+See the repository documentation for the documentation index, the Rust SDK, and configuration.
 
 ## License
 

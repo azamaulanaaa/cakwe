@@ -65,7 +65,7 @@ the glibc headers and libraries.
 | `abi.c` | libkrunfw ABI 6 wrapper. Linked with clang. |
 | `../cakwe-clang/src/exec.rs` | Helper process and output helpers. |
 | `src/fsutil.rs` | Stage stamp helpers. Shared file helpers live in `../cakwe-clang/src/fsutil.rs`. |
-| `../cakwe-clang/` | The clang, LLD, and LLVM toolchain helper crate. See [its README](../cakwe-clang/README.md). |
+| `../cakwe-clang/` | The clang, LLD, and LLVM toolchain helper crate. See the cakwe-clang crate documentation. |
 | `src/error.rs` | Error types and messages. |
 | `examples/bundle.rs` | Bundle one image from the command line. The example exists for golden byte checks. |
 
@@ -426,9 +426,7 @@ with code 1.
 
 ## Documentation
 
-- [Documentation index](../../docs/README.md)
-- [Rust SDK](../../docs/sdk.md)
-- [Supported platforms](../../docs/development.md#supported-platforms)
+See the repository documentation for the documentation index, the Rust SDK, and supported platforms.
 
 ## License
 
