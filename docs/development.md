@@ -122,6 +122,20 @@ through its `cakwe-libkrunfw` build dependency. With `bundle-agent` enabled,
 it gets the `cakwe-agent` source through its versioned build dependency.
 Publish `cakwe-agent` before the root `cakwe` crate.
 
+### Publishing GitHub releases
+
+- The root `cakwe` package has the cargo-dist configuration in `dist-workspace.toml`.
+- Push a tag named `v<version>` that matches the root `Cargo.toml` version to trigger `.github/workflows/release.yml`.
+- The workflow builds `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-gnu`.
+- Each build uses the four bundle features `bundle-libkrunfw`, `bundle-qemu`, `bundle-gvproxy`, and `bundle-agent`.
+- The build leaves `bundle-kernel` disabled.
+- The workflow installs the pinned toolchain from `mise.toml` with the official mise GitHub Action and installs the MinGW packages for the Windows target.
+- The workflow uses the checked-in clang wrappers for cross builds.
+- The workflow build uses `--locked` and the release profile.
+- The workflow uses the payload cache environment variables and sets `CAKWE_PUBLISH=1` for a published release.
+- Each release archive includes `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`, `README.md`, and `THIRD_PARTY_LICENSES.md`.
+- `.cakwe/release.yaml` remains the canonical cakwe build job. Keep its targets, features, toolchain, and environment in sync with the workflow and `dist-workspace.toml`.
+
 ### Checks
 
 ```sh

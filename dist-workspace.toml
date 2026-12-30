@@ -1,0 +1,32 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]
+# Where to host releases
+hosting = "github"
+# Distribute only the root cakwe package. The root package enables itself.
+dist = false
+# Build the root package alone, like the cakwe release job.
+precise-builds = true
+# Build the release binary with all four runtime payloads and no kernel payload.
+features = ["bundle-libkrunfw", "bundle-qemu", "bundle-gvproxy", "bundle-agent"]
+# Auto-includes adds LICENSE, LICENSE-APACHE, LICENSE-MIT, and README.md.
+# Add the third-party notice file.
+include = ["THIRD_PARTY_LICENSES.md"]
+# Build every target on the x86_64 Linux runner with cross-compilation.
+github-build-setup = "../build-setup.yml"
+
+[dist.github-custom-runners]
+global = "ubuntu-22.04"
+x86_64-unknown-linux-gnu = "ubuntu-22.04"
+aarch64-unknown-linux-gnu = "ubuntu-22.04"
+x86_64-pc-windows-gnu = "ubuntu-22.04"

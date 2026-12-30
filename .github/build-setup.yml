@@ -1,0 +1,77 @@
+- name: Install build packages
+  shell: bash
+  run: |
+    sudo apt-get update
+    packages="curl git ca-certificates"
+    case "${{ join(matrix.targets, ' ') }}" in
+      *-pc-windows-gnu)
+        packages="$packages mingw-w64-x86-64-dev binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64"
+        ;;
+    esac
+    sudo apt-get install -y --no-install-recommends $packages
+
+- name: Install mise toolchain
+  uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7
+  with:
+    version: "2026.12.7"
+    install: true
+    reshim: true
+    cache: false
+
+- name: Add Rust target
+  shell: bash
+  run: |
+    export PATH="$HOME/.local/share/mise/shims:$PATH"
+    target="${{ join(matrix.targets, ' ') }}"
+    rustup target add "$target"
+
+- name: Configure clang cross build wrapper
+  shell: bash
+  run: |
+    mkdir -p "$HOME/.local/bin"
+    printf '%s\n' \
+      '#!/usr/bin/env bash' \
+      'set -euo pipefail' \
+      'cargo_shim="$HOME/.local/share/mise/shims/cargo"' \
+      'unset CARGO' \
+      'case "${1:-}" in' \
+      '  build)' \
+      '    shift' \
+      '    exec "$cargo_shim" build --locked "$@"' \
+      '    ;;' \
+      '  zigbuild)' \
+      '    shift' \
+      '    exec "$cargo_shim" build --locked "$@"' \
+      '    ;;' \
+      '  xwin)' \
+      '    if [ "${2:-}" = "build" ]; then' \
+      '      shift 2' \
+      '      exec "$cargo_shim" build --locked "$@"' \
+      '    fi' \
+      '    ;;' \
+      'esac' \
+      'exec "$cargo_shim" "$@"' \
+      > "$HOME/.local/bin/cargo-dist-wrapper"
+    chmod +x "$HOME/.local/bin/cargo-dist-wrapper"
+    for tool in cargo-zigbuild cargo-xwin; do
+      printf '#!/usr/bin/env sh\necho "%s 0.34.0-clang-wrapper"\n' "$tool" > "$HOME/.local/bin/$tool"
+      chmod +x "$HOME/.local/bin/$tool"
+    done
+    echo "CARGO=$HOME/.local/bin/cargo-dist-wrapper" >> "$GITHUB_ENV"
+    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
+
+- name: Configure cakwe release environment
+  shell: bash
+  run: |
+    echo "CAKWE_LIBKRUNFW_CACHE=$GITHUB_WORKSPACE/target/cakwe-payload/libkrunfw" >> "$GITHUB_ENV"
+    echo "CAKWE_QEMU_CACHE_DIR=$GITHUB_WORKSPACE/target/cakwe-payload/qemu" >> "$GITHUB_ENV"
+    echo "CAKWE_GVPROXY_CACHE_DIR=$GITHUB_WORKSPACE/target/cakwe-payload/gvproxy" >> "$GITHUB_ENV"
+    echo "CAKWE_PUBLISH=${{ needs.plan.outputs.publishing == 'true' && '1' || '0' }}" >> "$GITHUB_ENV"
+    mkdir -p target/cakwe-payload/libkrunfw target/cakwe-payload/qemu target/cakwe-payload/gvproxy
+
+- name: Cache cakwe payloads
+  uses: actions/cache@v4
+  with:
+    path: target/cakwe-payload
+    key: cakwe-payload-${{ join(matrix.targets, '-') }}-${{ hashFiles('versions.toml', 'build.rs') }}

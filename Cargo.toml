@@ -26,6 +26,9 @@ exclude = [
 [lints]
 workspace = true
 
+[package.metadata.dist]
+dist = true
+
 [features]
 default = []
 bundle-libkrunfw = []
@@ -107,3 +110,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "server"] }
 tonic-prost = "0.14"
 zstd = "0.14"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
