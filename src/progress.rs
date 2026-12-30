@@ -1687,7 +1687,7 @@ impl TerminalProgress {
                 self.upsert_bar(
                     state,
                     key,
-                    format!("[cakwe] volume {label}: compacting"),
+                    volume_prefix(label, "compacting"),
                     0,
                     *total_bytes,
                 );
@@ -1695,13 +1695,7 @@ impl TerminalProgress {
             }
             if let UiProgress::VolumeSaveStarted { label, total_bytes } = progress {
                 let key = BarKey::VolumeSave(label.clone());
-                self.upsert_bar(
-                    state,
-                    key,
-                    format!("[cakwe] volume {label}: saving"),
-                    0,
-                    *total_bytes,
-                );
+                self.upsert_bar(state, key, volume_prefix(label, "saving"), 0, *total_bytes);
                 return;
             }
             if let UiProgress::VolumePrepareStarted { label, total_bytes } = progress {
@@ -1709,7 +1703,7 @@ impl TerminalProgress {
                 self.upsert_bar(
                     state,
                     key,
-                    format!("[cakwe] volume {label}: preparing"),
+                    volume_prefix(label, "preparing"),
                     0,
                     *total_bytes,
                 );
@@ -1951,7 +1945,7 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             total_bytes,
         } => Some((
             BarKey::VolumeCompact(label.clone()),
-            format!("[cakwe] volume {label}: compacting"),
+            volume_prefix(label, "compacting"),
             *done_bytes,
             *total_bytes,
         )),
@@ -1961,7 +1955,7 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             total_bytes,
         } => Some((
             BarKey::VolumeSave(label.clone()),
-            format!("[cakwe] volume {label}: saving"),
+            volume_prefix(label, "saving"),
             *done_bytes,
             *total_bytes,
         )),
@@ -1971,7 +1965,7 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
             total_bytes,
         } => Some((
             BarKey::VolumePrepare(label.clone()),
-            format!("[cakwe] volume {label}: preparing"),
+            volume_prefix(label, "preparing"),
             *done_bytes,
             *total_bytes,
         )),
@@ -2150,6 +2144,13 @@ fn snapshot_prefix(label: &str, verb: &str) -> String {
     format!("[cakwe] snapshot {label}: {verb}")
 }
 
+/// Format the bar prefix of one volume stage.
+///
+/// `verb` is `compacting`, `saving`, or `preparing`.
+fn volume_prefix(label: &str, verb: &str) -> String {
+    format!("[cakwe] volume ({label}): {verb}")
+}
+
 /// Format one elapsed millisecond value in seconds.
 fn format_elapsed_ms(elapsed_ms: u64) -> String {
     format!("{:.1}s", elapsed_ms as f64 / 1000.0)
@@ -2181,8 +2182,21 @@ fn format_prepare_report(elapsed_ms: u64) -> String {
     format!("[cakwe] prepare: time={}", format_elapsed_ms(elapsed_ms))
 }
 
+/// Return the display label for one preparation item.
+///
+/// A volume label sits in parentheses to match the step label style.
+/// A snapshot label stays raw.
+fn prepare_item_label(kind: &str, label: &str) -> String {
+    if kind == "volume" {
+        format!("({label})")
+    } else {
+        label.to_owned()
+    }
+}
+
 /// Format one volume or snapshot preparation start line.
 fn format_prepare_item_started(kind: &str, label: &str, total_bytes: u64) -> String {
+    let label = prepare_item_label(kind, label);
     if total_bytes > 0 {
         format!(
             "[cakwe] {kind} {label}: preparing {}",
@@ -2200,6 +2214,7 @@ fn format_prepare_item_outcome(
     done_bytes: u64,
     completed: bool,
 ) -> String {
+    let label = prepare_item_label(kind, label);
     if completed {
         if done_bytes > 0 {
             format!(
@@ -2221,6 +2236,7 @@ fn format_prepare_item_outcome(
 
 /// Format one volume or snapshot preparation timing report line.
 fn format_prepare_item_report(kind: &str, label: &str, elapsed_ms: u64) -> String {
+    let label = prepare_item_label(kind, label);
     format!(
         "[cakwe] {kind} {label}: time={}",
         format_elapsed_ms(elapsed_ms)
@@ -2550,7 +2566,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             let key = BarKey::VolumePrepare(label.clone());
             if decile_progress_due(state, &key, *done_bytes, *total_bytes) {
                 vec![format!(
-                    "[cakwe] volume {label}: preparing {}",
+                    "[cakwe] volume ({label}): preparing {}",
                     progress_value(*done_bytes, *total_bytes)
                 )]
             } else {
@@ -2658,7 +2674,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             crate::table::human_bytes(*done_bytes)
         )],
         UiProgress::VolumeCompactStarted { label, total_bytes } => vec![format!(
-            "[cakwe] volume {label}: compacting {}",
+            "[cakwe] volume ({label}): compacting {}",
             crate::table::human_bytes(*total_bytes)
         )],
         UiProgress::VolumeCompactProgress {
@@ -2669,7 +2685,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             let key = BarKey::VolumeCompact(label.clone());
             if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
                 vec![format!(
-                    "[cakwe] volume {label}: compacting {}",
+                    "[cakwe] volume ({label}): compacting {}",
                     progress_value(*done_bytes, *total_bytes)
                 )]
             } else {
@@ -2687,12 +2703,12 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 .remove(&BarKey::VolumeCompact(label.clone()));
             if *completed {
                 vec![format!(
-                    "[cakwe] volume {label}: compacted {}",
+                    "[cakwe] volume ({label}): compacted {}",
                     crate::table::human_bytes(*done_bytes)
                 )]
             } else {
                 vec![format!(
-                    "[cakwe] volume {label}: compaction stopped at {}",
+                    "[cakwe] volume ({label}): compaction stopped at {}",
                     crate::table::human_bytes(*done_bytes)
                 )]
             }
@@ -2700,7 +2716,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         UiProgress::VolumeSaveStarted { label, total_bytes } => {
             state.plain_gates.remove(&BarKey::VolumeSave(label.clone()));
             vec![format!(
-                "[cakwe] volume {label}: saving {}",
+                "[cakwe] volume ({label}): saving {}",
                 crate::table::human_bytes(*total_bytes)
             )]
         }
@@ -2712,7 +2728,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             let key = BarKey::VolumeSave(label.clone());
             if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
                 vec![format!(
-                    "[cakwe] volume {label}: saving {}",
+                    "[cakwe] volume ({label}): saving {}",
                     progress_value(*done_bytes, *total_bytes)
                 )]
             } else {
@@ -2724,7 +2740,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         } => {
             state.plain_gates.remove(&BarKey::VolumeSave(label.clone()));
             vec![format!(
-                "[cakwe] volume {label}: saved {}",
+                "[cakwe] volume ({label}): saved {}",
                 crate::table::human_bytes(*done_bytes)
             )]
         }
@@ -2733,7 +2749,7 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
         } => {
             state.plain_gates.remove(&BarKey::VolumeSave(label.clone()));
             vec![format!(
-                "[cakwe] volume {label}: save cancelled at {}",
+                "[cakwe] volume ({label}): save cancelled at {}",
                 crate::table::human_bytes(*done_bytes)
             )]
         }
@@ -3430,7 +3446,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&started, &mut state, false),
-            ["[cakwe] volume build-cache: compacting 32.00MiB"]
+            ["[cakwe] volume (build-cache): compacting 32.00MiB"]
         );
         let progress = UiProgress::VolumeCompactProgress {
             label: "build-cache".to_owned(),
@@ -3444,7 +3460,7 @@ mod tests {
         );
         assert_eq!(
             event_lines(&progress, &mut state, false),
-            ["[cakwe] volume build-cache: compacting 50% 16.00MiB/32.00MiB"]
+            ["[cakwe] volume (build-cache): compacting 50% 16.00MiB/32.00MiB"]
         );
         let total = UiProgress::VolumeCompactProgress {
             label: "build-cache".to_owned(),
@@ -3460,7 +3476,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&finished, &mut state, false),
-            ["[cakwe] volume build-cache: compacted 32.00MiB"]
+            ["[cakwe] volume (build-cache): compacted 32.00MiB"]
         );
         let cancelled = UiProgress::VolumeCompactFinished {
             label: "build-cache".to_owned(),
@@ -3470,7 +3486,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&cancelled, &mut state, false),
-            ["[cakwe] volume build-cache: compaction stopped at 16.00MiB"]
+            ["[cakwe] volume (build-cache): compaction stopped at 16.00MiB"]
         );
         assert!(
             state.plain_gates.is_empty(),
@@ -3502,9 +3518,9 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [
-                "[cakwe] volume build-cache: compacting 32.00MiB",
-                "[cakwe] volume build-cache: compacting 50% 16.00MiB/32.00MiB",
-                "[cakwe] volume build-cache: compacted 32.00MiB",
+                "[cakwe] volume (build-cache): compacting 32.00MiB",
+                "[cakwe] volume (build-cache): compacting 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume (build-cache): compacted 32.00MiB",
             ],
             "a plain progress burst must stay bounded by the plain gate"
         );
@@ -3527,7 +3543,7 @@ mod tests {
         }
         assert_eq!(
             renderer.captured_lines(),
-            ["[cakwe] volume build-cache: saving 100.00MiB"],
+            ["[cakwe] volume (build-cache): saving 100.00MiB"],
             "small consecutive save progress deltas must stay suppressed"
         );
     }
@@ -3556,12 +3572,12 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [
-                "[cakwe] volume build-cache: saving 32.00MiB",
-                "[cakwe] volume build-cache: saving 50% 16.00MiB/32.00MiB",
-                "[cakwe] volume build-cache: saved 32.00MiB",
-                "[cakwe] volume build-cache: saving 32.00MiB",
-                "[cakwe] volume build-cache: saving 50% 16.00MiB/32.00MiB",
-                "[cakwe] volume build-cache: saved 32.00MiB",
+                "[cakwe] volume (build-cache): saving 32.00MiB",
+                "[cakwe] volume (build-cache): saving 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume (build-cache): saved 32.00MiB",
+                "[cakwe] volume (build-cache): saving 32.00MiB",
+                "[cakwe] volume (build-cache): saving 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume (build-cache): saved 32.00MiB",
             ],
             "each save of one label must start with a fresh plain progress gate"
         );
@@ -3576,7 +3592,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&started, &mut state, false),
-            ["[cakwe] volume build-cache: saving 32.00MiB"]
+            ["[cakwe] volume (build-cache): saving 32.00MiB"]
         );
         let progress = UiProgress::VolumeSaveProgress {
             label: "build-cache".to_owned(),
@@ -3585,7 +3601,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&progress, &mut state, false),
-            ["[cakwe] volume build-cache: saving 50% 16.00MiB/32.00MiB"]
+            ["[cakwe] volume (build-cache): saving 50% 16.00MiB/32.00MiB"]
         );
         let finished = UiProgress::VolumeSaveFinished {
             label: "build-cache".to_owned(),
@@ -3595,7 +3611,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&finished, &mut state, false),
-            ["[cakwe] volume build-cache: saved 32.00MiB"]
+            ["[cakwe] volume (build-cache): saved 32.00MiB"]
         );
         assert!(
             state.plain_gates.is_empty(),
@@ -3608,7 +3624,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&cancelled, &mut state, false),
-            ["[cakwe] volume build-cache: save cancelled at 1.00KiB"]
+            ["[cakwe] volume (build-cache): save cancelled at 1.00KiB"]
         );
     }
 
@@ -4447,7 +4463,7 @@ mod tests {
             assert_eq!(bar.length(), Some(32 * 1024 * 1024));
             assert_eq!(
                 bar.prefix().as_str(),
-                "[cakwe] volume build-cache: compacting",
+                "[cakwe] volume (build-cache): compacting",
                 "the bar must name the volume and the compact stage"
             );
             assert_eq!(
@@ -4475,7 +4491,7 @@ mod tests {
         assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
         assert_eq!(
             renderer.captured_lines(),
-            ["[cakwe] volume build-cache: compacted 32.00MiB"],
+            ["[cakwe] volume (build-cache): compacted 32.00MiB"],
             "the finish must print the complete line"
         );
     }
@@ -4506,7 +4522,7 @@ mod tests {
         );
         assert_eq!(
             renderer.captured_lines(),
-            ["[cakwe] volume build-cache: compaction stopped at 8.00MiB"]
+            ["[cakwe] volume (build-cache): compaction stopped at 8.00MiB"]
         );
     }
 
@@ -4525,7 +4541,7 @@ mod tests {
             assert_eq!(bar.length(), Some(32 * 1024 * 1024));
             assert_eq!(
                 bar.prefix().as_str(),
-                "[cakwe] volume build-cache: saving",
+                "[cakwe] volume (build-cache): saving",
                 "the bar must name the volume"
             );
         }
@@ -4573,7 +4589,7 @@ mod tests {
         );
         assert_eq!(
             renderer.captured_lines(),
-            ["[cakwe] volume build-cache: save cancelled at 8.00MiB"]
+            ["[cakwe] volume (build-cache): save cancelled at 8.00MiB"]
         );
     }
 
@@ -4665,7 +4681,7 @@ mod tests {
         };
         assert_eq!(
             event_lines(&started, &mut state, false),
-            ["[cakwe] volume build-cache: preparing 32.00MiB"]
+            ["[cakwe] volume (build-cache): preparing 32.00MiB"]
         );
         let progress = UiProgress::VolumePrepareProgress {
             label: "build-cache".to_owned(),
@@ -4679,7 +4695,7 @@ mod tests {
         );
         assert_eq!(
             event_lines(&progress, &mut state, false),
-            ["[cakwe] volume build-cache: preparing 50% 16.00MiB/32.00MiB"]
+            ["[cakwe] volume (build-cache): preparing 50% 16.00MiB/32.00MiB"]
         );
         let earlier_decile = UiProgress::VolumePrepareProgress {
             label: "build-cache".to_owned(),
@@ -4701,8 +4717,8 @@ mod tests {
         assert_eq!(
             event_lines(&finished, &mut state, false),
             [
-                "[cakwe] volume build-cache: prepared 32.00MiB",
-                "[cakwe] volume build-cache: time=1.3s",
+                "[cakwe] volume (build-cache): prepared 32.00MiB",
+                "[cakwe] volume (build-cache): time=1.3s",
             ]
         );
         assert!(
@@ -4719,8 +4735,8 @@ mod tests {
         assert_eq!(
             event_lines(&stopped, &mut state, false),
             [
-                "[cakwe] volume build-cache: preparing stopped at 8.00MiB",
-                "[cakwe] volume build-cache: time=2.5s",
+                "[cakwe] volume (build-cache): preparing stopped at 8.00MiB",
+                "[cakwe] volume (build-cache): time=2.5s",
             ]
         );
     }
@@ -4835,8 +4851,8 @@ mod tests {
         assert_eq!(
             renderer.captured_lines(),
             [
-                "[cakwe] volume build-cache: prepared 32.00MiB",
-                "[cakwe] volume build-cache: time=1.3s",
+                "[cakwe] volume (build-cache): prepared 32.00MiB",
+                "[cakwe] volume (build-cache): time=1.3s",
                 "[cakwe] snapshot /data: prepared 32.00MiB",
                 "[cakwe] snapshot /data: time=1.3s",
             ]

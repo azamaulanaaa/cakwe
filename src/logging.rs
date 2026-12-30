@@ -3692,11 +3692,11 @@ mod tests {
         assert_eq!(
             captured_renderer.captured_lines(),
             [
-                "[cakwe] volume build-cache: compacting 32.00MiB",
-                "[cakwe] volume build-cache: compacting 50% 16.00MiB/32.00MiB",
-                "[cakwe] volume build-cache: compacted 32.00MiB",
-                "[cakwe] volume cancel-cache: compacting 32.00MiB",
-                "[cakwe] volume cancel-cache: compaction stopped at 8.00MiB",
+                "[cakwe] volume (build-cache): compacting 32.00MiB",
+                "[cakwe] volume (build-cache): compacting 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume (build-cache): compacted 32.00MiB",
+                "[cakwe] volume (cancel-cache): compacting 32.00MiB",
+                "[cakwe] volume (cancel-cache): compaction stopped at 8.00MiB",
             ]
         );
     }
@@ -3814,10 +3814,10 @@ mod tests {
             captured_renderer.captured_lines(),
             [
                 "[cakwe] prepare: 1 volume, 1 snapshot",
-                "[cakwe] volume build-cache: preparing 32.00MiB",
-                "[cakwe] volume build-cache: preparing 50% 16.00MiB/32.00MiB",
-                "[cakwe] volume build-cache: prepared 32.00MiB",
-                "[cakwe] volume build-cache: time=1.3s",
+                "[cakwe] volume (build-cache): preparing 32.00MiB",
+                "[cakwe] volume (build-cache): preparing 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume (build-cache): prepared 32.00MiB",
+                "[cakwe] volume (build-cache): time=1.3s",
                 "[cakwe] snapshot /data: preparing",
                 "[cakwe] snapshot /data: preparing stopped at 16.00MiB",
                 "[cakwe] snapshot /data: time=2.5s",

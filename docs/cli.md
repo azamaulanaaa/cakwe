@@ -15,6 +15,7 @@
 
 - Progress and app lines go to standard error. Guest output and result lines stay on standard output.
 - A run with volumes or snapshots shows preparation progress before `[cakwe] boot: starting`. Each preparation finish prints an outcome line and a separate elapsed-time report line. The outcome line says `ready` on success and `stopped` after a failure, timeout, or cancel. Image lines keep their existing form. Boot lines use one outcome line and one report line.
+- Each volume progress or status line puts the volume name in parentheses, for example `[cakwe] volume (cache): preparing ...`.
 - The display strips ANSI escape sequences from guest output. The display drops control bytes other than line feeds. Captured guest bytes stay exact.
 - Background volume saves report compaction and save start, finish, stopped, and cancellation lines. Plain and animated UI byte progress obeys throttling. Server byte progress logs stay at debug level and obey throttling. A cancelled save keeps its local copy for a later retry.
 - --verbose shows cached layers and disk details.
