@@ -1,9 +1,11 @@
 - name: Install build packages
   shell: bash
+  env:
+    TARGETS: ${{ join(matrix.targets, ' ') }}
   run: |
     sudo apt-get update
     packages="curl git ca-certificates"
-    case "${{ join(matrix.targets, ' ') }}" in
+    case "$TARGETS" in
       *-pc-windows-gnu)
         packages="$packages mingw-w64-x86-64-dev binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64"
         ;;
@@ -18,12 +20,20 @@
     reshim: true
     cache: false
 
-- name: Add Rust target
+- name: Install cargo-dist
   shell: bash
   run: |
+    mise use -g cargo-dist@0.34.0
+    mise reshim
+    echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
+
+- name: Add Rust target
+  shell: bash
+  env:
+    TARGETS: ${{ join(matrix.targets, ' ') }}
+  run: |
     export PATH="$HOME/.local/share/mise/shims:$PATH"
-    target="${{ join(matrix.targets, ' ') }}"
-    rustup target add "$target"
+    rustup target add "$TARGETS"
 
 - name: Configure clang cross build wrapper
   shell: bash
@@ -63,15 +73,15 @@
 
 - name: Configure cakwe release environment
   shell: bash
+  env:
+    PUBLISHING: ${{ needs.plan.outputs.publishing }}
   run: |
+    publish=0
+    if [ "${PUBLISHING:-false}" = "true" ]; then
+      publish=1
+    fi
     echo "CAKWE_LIBKRUNFW_CACHE=$GITHUB_WORKSPACE/target/cakwe-payload/libkrunfw" >> "$GITHUB_ENV"
     echo "CAKWE_QEMU_CACHE_DIR=$GITHUB_WORKSPACE/target/cakwe-payload/qemu" >> "$GITHUB_ENV"
     echo "CAKWE_GVPROXY_CACHE_DIR=$GITHUB_WORKSPACE/target/cakwe-payload/gvproxy" >> "$GITHUB_ENV"
-    echo "CAKWE_PUBLISH=${{ needs.plan.outputs.publishing == 'true' && '1' || '0' }}" >> "$GITHUB_ENV"
+    echo "CAKWE_PUBLISH=$publish" >> "$GITHUB_ENV"
     mkdir -p target/cakwe-payload/libkrunfw target/cakwe-payload/qemu target/cakwe-payload/gvproxy
-
-- name: Cache cakwe payloads
-  uses: actions/cache@v4
-  with:
-    path: target/cakwe-payload
-    key: cakwe-payload-${{ join(matrix.targets, '-') }}-${{ hashFiles('versions.toml', 'build.rs') }}
