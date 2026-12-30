@@ -1,6 +1,21 @@
 # Rust SDK
 
-The workspace crates are libraries too. `cakwe-agent` builds both the guest agent binary and a library helper that returns its package source directory, package version, and package license. The root `cakwe` CLI bundles the static guest agent with the `bundle-agent` feature and resolves an external agent file without it. The `cakwe-vm` and `cakwe-core` libraries do not bundle the agent. The application supplies the agent file to `CakweBuilder::prepare`, `VmBuilder::build`, or `VmBuilder::start`. cakwe-core runs a job against one store and one cache:
+The workspace crates are libraries too. `cakwe-agent` builds both the guest agent binary and a library helper that returns its package source directory, package version, and package license. The root `cakwe` CLI bundles the static guest agent with the `bundle-agent` feature and resolves an external agent file without it. The `cakwe-vm` and `cakwe-core` libraries do not bundle the agent. The application supplies the agent file to `CakweBuilder::prepare`, `VmBuilder::build`, or `VmBuilder::start`. cakwe-core runs a job against one store and one cache.
+
+## Crate guides
+
+- [cakwe-agent](../crates/cakwe-agent/README.md): guest agent binary and package metadata helpers.
+- [cakwe-core](../crates/cakwe-core/README.md): job orchestration, images, volumes, snapshots, and VM sessions.
+- [cakwe-ext4](../crates/cakwe-ext4/README.md): basic ext4 image writer and reader.
+- [cakwe-platform](../crates/cakwe-platform/README.md): platform parsing and workload classification.
+- [cakwe-progress](../crates/cakwe-progress/README.md): progress events, sinks, and throttling.
+- [cakwe-protocol](../crates/cakwe-protocol/README.md): guest control protocol, host client, and guest server.
+- [cakwe-versions](../crates/cakwe-versions/README.md): pin file parser, license metadata, and bundled payloads.
+- [cakwe-vm](../crates/cakwe-vm/README.md): libkrun VM boot and control.
+- [cakwe-clang](../crates/cakwe-clang/README.md): clang, LLD, and LLVM toolchain helper.
+- [cakwe-libkrunfw](../crates/cakwe-libkrunfw/README.md): libkrunfw build driver.
+
+## Orchestration example
 
 ```rust
 use cakwe_core::{CakweBuilder, Job, RunOptions, Step, StoreSource};

@@ -65,7 +65,7 @@ the glibc headers and libraries.
 | `abi.c` | libkrunfw ABI 6 wrapper. Linked with clang. |
 | `../cakwe-clang/src/exec.rs` | Helper process and output helpers. |
 | `src/fsutil.rs` | Stage stamp helpers. Shared file helpers live in `../cakwe-clang/src/fsutil.rs`. |
-| `../cakwe-clang/` | The clang, LLD, and LLVM toolchain helper crate. See its README. |
+| `../cakwe-clang/` | The clang, LLD, and LLVM toolchain helper crate. See [its README](../cakwe-clang/README.md). |
 | `src/error.rs` | Error types and messages. |
 | `examples/bundle.rs` | Bundle one image from the command line. The example exists for golden byte checks. |
 
@@ -424,11 +424,17 @@ The line holds the error message only.
 Command-line and configuration errors exit with code 2; driver errors exit
 with code 1.
 
+## Documentation
+
+- [Documentation index](../../docs/README.md)
+- [Rust SDK](../../docs/sdk.md)
+- [Supported platforms](../../docs/development.md#supported-platforms)
+
 ## License
 
 The library code and this build driver are licensed under
 **LGPL-2.1-only**, matching libkrunfw.
-See `LICENSE`.
+See [LICENSE](LICENSE).
 
 The bundled guest kernel is **GPL-2.0-only**.
 This library stores the kernel image but does not execute code from it,

@@ -39,6 +39,12 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
 Builder setters consume the builder and return it.
 The target defaults to the host target everywhere.
 The last call to one setter wins.
+The crate has no Cargo features.
+
+## Documentation
+
+- [Documentation index](../../docs/README.md)
+- [Rust SDK](../../docs/sdk.md)
 
 ## Files
 
@@ -56,4 +62,4 @@ The last call to one setter wins.
 ## License
 
 The helper code is licensed under **LGPL-2.1-only**.
-See `LICENSE`.
+See [LICENSE](LICENSE).
