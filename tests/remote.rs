@@ -607,3 +607,48 @@ fn remote_run_reports_snapshot_progress_before_the_image_error() -> TestResult {
     let _removed = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn server_idle_first_interrupt_exits_cleanly() -> TestResult {
+    if !bundled_payloads_available() {
+        return Ok(());
+    }
+    let (mut server, dir, _url, server_log) = start_server("idle-signal", None)?;
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -INT {}", server.child.id()))
+        .status()?;
+    assert!(status.success(), "the test must send SIGINT to the server");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(status) = server.child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let exit = exit.ok_or("the idle server must exit after the first SIGINT")?;
+    assert_eq!(
+        exit.code(),
+        Some(0),
+        "an idle signal shutdown must exit with code 0: {exit:?}"
+    );
+    let log = std::fs::read_to_string(&server_log)?;
+    assert!(
+        !log.contains("interrupt received"),
+        "an idle first interrupt must not warn: {log}"
+    );
+    assert!(
+        !log.contains("server_shutdown_cancel"),
+        "an idle shutdown must not log a cancellation event: {log}"
+    );
+    assert!(
+        log.contains("server_shutdown") && log.contains("outcome=ok"),
+        "the idle shutdown must end with a clean server_shutdown line: {log}"
+    );
+    let _removed = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

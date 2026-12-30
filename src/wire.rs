@@ -837,6 +837,16 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> crate::proto::pb::Prog
             wire.total_bytes = *total_bytes;
             wire.stored_bytes = *stored_bytes;
         }
+        ProgressEvent::VolumeSaveCancelled {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::VolumeSaveCancelled as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
         ProgressEvent::DiskStored {
             virtual_bytes,
             stored_bytes,
@@ -1075,6 +1085,11 @@ pub(crate) fn progress_from_proto(wire: crate::proto::pb::ProgressEvent) -> Opti
             done_bytes: wire.done_bytes,
             total_bytes: wire.total_bytes,
             stored_bytes: wire.stored_bytes,
+        },
+        x if x == ProgressKind::VolumeSaveCancelled as i32 => ProgressEvent::VolumeSaveCancelled {
+            label: wire.label,
+            done_bytes: wire.done_bytes,
+            total_bytes: wire.total_bytes,
         },
         x if x == ProgressKind::DiskStored as i32 => ProgressEvent::DiskStored {
             virtual_bytes: wire.virtual_bytes,
@@ -1732,6 +1747,11 @@ mod tests {
                 done_bytes: 4096,
                 total_bytes: 4096,
                 stored_bytes: 512,
+            },
+            ProgressEvent::VolumeSaveCancelled {
+                label: "build-cache".to_owned(),
+                done_bytes: 2048,
+                total_bytes: 4096,
             },
             ProgressEvent::PrepareStarted {
                 volumes: 2,

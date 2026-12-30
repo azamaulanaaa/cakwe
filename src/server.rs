@@ -85,10 +85,15 @@ pub(crate) fn serve_admission_policy(args: &ServeArgs) -> AdmissionPolicy {
 /// Return an error for a remote listen address with no token. Return an
 /// error for a listen address conflict with the client `--server` option.
 /// Return an error for two different server token values.
-/// The first interrupt logs a warning and the server continues. A
-/// second interrupt within the confirmation window cancels each
-/// running job and stops the transport. A terminate signal confirms
-/// at once with no warning.
+/// An idle server shuts down on the first interrupt with no warning.
+/// An active server logs a warning and continues. Active work covers
+/// accepted jobs, pull and export streams, and background volume
+/// saves. A second interrupt within the confirmation window or a
+/// terminate signal confirms shutdown, logs one cancellation event
+/// when work exists, cancels each job token and volume save, and
+/// stops the transport. The function waits for active job tasks
+/// before it joins the volume saves. A confirmed shutdown keeps one
+/// cancellation latch for late saves during job teardown.
 /// After `server_started` is logged, the function emits one shutdown
 /// event for a transport failure. The event carries the failure text.
 /// The function returns exit code 1. The caller writes no second
@@ -104,8 +109,11 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     let auth_present = token.is_some();
     let started = Instant::now();
 
+    let background_progress_state = Arc::new(Mutex::new(logging::ProgressLogState::new()));
+    let background_progress = logging::server_progress_sink(background_progress_state, None);
     let mut builder = CakweBuilder::new();
     builder = builder.network(!args.no_network);
+    builder = builder.progress(background_progress);
     builder = builder.admission_policy(serve_admission_policy(args));
     let (builder, agent_bin) = crate::configure_cakwe_builder(builder, cli)?;
     let cakwe = builder.prepare(
@@ -116,11 +124,13 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     cleanup_stale_cache_temps(&cli.cache_dir());
     let cache_available_bytes = available_space(&cli.cache_dir()).ok();
     let sync_manager = cakwe.clone();
+    let work = Arc::new(ActiveWork::default());
     let job_cancels = Arc::new(JobCancels::new());
     let service = Service {
-        cakwe,
+        cakwe: cakwe.clone(),
         live: Arc::new(LiveMonitors::default()),
         job_cancels: job_cancels.clone(),
+        work: work.clone(),
         next_job_id: AtomicU64::new(1),
     };
 
@@ -135,39 +145,61 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
     if !auth_present {
         logging::emit_server_auth_disabled(&args.listen);
     }
-    // The signal watcher owns the warn-first stages. The first
-    // interrupt only warns. The server logs the warning with no live
-    // countdown. The server has no renderer, so the warning line
-    // stays in the log. The server continues. A second interrupt
-    // within the confirmation window cancels each running job and
-    // stops the transport. Each signal also feeds the save wait after
-    // the transport stops. A terminate signal confirms at once with
-    // no warning. The watcher sends one terminate signal.
-    let (interrupt_tx, mut interrupt_rx) =
-        tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
+    // The signal watcher owns one confirmation state for the serving
+    // phase. An idle server shuts down on the first interrupt with no
+    // warning. An active server warns on the first interrupt and stays
+    // up. A confirming interrupt within the window or a terminate
+    // signal logs one cancellation event when work exists, cancels the
+    // active jobs and volume saves, and stops the transport. A
+    // confirmed shutdown keeps its cancellation latch for late saves
+    // during job teardown.
     let signal_job_cancels = job_cancels.clone();
+    let signal_cakwe = cakwe.clone();
+    let signal_work = work.clone();
+    let signal_shutdown = Arc::new(AtomicBool::new(false));
+    let task_signal_shutdown = signal_shutdown.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let signal_task = tokio::spawn(async move {
-        let mut stage = InterruptStage::new();
+        let mut state = ServerSignalState::new();
         loop {
             let signal = wait_for_shutdown_signal().await;
-            let _sent = interrupt_tx.send(signal);
-            match stage.on_signal(signal) {
-                InterruptAction::Warn => {
-                    let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
-                    tracing::warn!(
-                        interrupt = true,
-                        interrupt_window_seconds = window_seconds,
-                        "interrupt received, press Ctrl+C again within {window_seconds}s to stop the server"
-                    );
+            if state.is_confirmed() {
+                continue;
+            }
+            let counts = signal_work.counts();
+            let saves = signal_cakwe.running_volume_saves();
+            let active = ActiveWorkSnapshot::from_parts(counts, saves);
+            match state.on_signal(signal, &active) {
+                ServerSignalOutcome::Ignore => {}
+                ServerSignalOutcome::Warn => emit_server_interrupt_warning(),
+                ServerSignalOutcome::IdleShutdown => {
+                    if signal_work.begin_shutdown_if_idle().is_ok() {
+                        state.confirm_idle_shutdown();
+                        task_signal_shutdown.store(true, Ordering::SeqCst);
+                        let _sent = shutdown_tx.send(true);
+                    } else {
+                        emit_server_interrupt_warning();
+                    }
                 }
-                InterruptAction::Confirm => {
-                    signal_job_cancels.cancel_all();
+                ServerSignalOutcome::Confirm => {
+                    let counts = signal_work
+                        .begin_shutdown()
+                        .unwrap_or_else(|| signal_work.counts());
+                    let saves = signal_cakwe.running_volume_saves();
+                    let snapshot = ActiveWorkSnapshot::from_parts(counts, saves);
+                    task_signal_shutdown.store(true, Ordering::SeqCst);
+                    if !snapshot.is_idle() {
+                        logging::emit_server_shutdown_cancel(
+                            snapshot.jobs,
+                            snapshot.pulls,
+                            snapshot.exports,
+                            snapshot.volume_saves,
+                        );
+                        signal_job_cancels.cancel_all();
+                        signal_cakwe.cancel_volume_saves();
+                    }
                     let _sent = shutdown_tx.send(true);
                 }
-                // `InterruptAction` is non-exhaustive. A future action has
-                // no handling here yet, so the server keeps running.
-                _ => {}
             }
         }
     });
@@ -188,17 +220,36 @@ pub(crate) async fn serve(cli: &Cli, args: &ServeArgs) -> Result<i32> {
             shutdown_future,
         )
         .await;
-    // Join the pending volume syncs before the exit. The save wait
-    // counts interrupts from its own start. Drain the signals from
-    // the serve phase. The wait has no deadline. The first
-    // interrupt only warns. A second interrupt within the
-    // confirmation window cancels the saves. A terminate signal
-    // cancels the saves at once with no warning. Each failure logs
-    // at error level in the shutdown call. A sync failure alone does
-    // not change the server exit code.
-    while interrupt_rx.try_recv().is_ok() {}
-    let _sync_failure = sync_manager.shutdown_with_signals(&mut interrupt_rx).await;
     signal_task.abort();
+    let _ = signal_task.await;
+    // Wait for active job tasks to finish or unwind before joining the
+    // volume saves. A job starts its volume syncs during teardown, so
+    // this wait covers saves that start after the confirmation. The
+    // wait keeps the existing cleanup grace bound, then aborts each
+    // remaining job task. A confirmed shutdown uses the cancellation
+    // latch for every late save and does not wait for another signal.
+    let jobs_finished = tokio::time::timeout(CANCEL_GRACE, work.wait_for_jobs())
+        .await
+        .is_ok();
+    if !jobs_finished {
+        job_cancels.abort_all_on_timeout(CANCEL_GRACE);
+    }
+    let _sync_failure = if signal_shutdown.load(Ordering::SeqCst) {
+        sync_manager.shutdown_confirmed().await
+    } else {
+        let (interrupt_tx, mut interrupt_rx) =
+            tokio::sync::mpsc::unbounded_channel::<InterruptSignal>();
+        let forward_task = tokio::spawn(async move {
+            loop {
+                let signal = wait_for_shutdown_signal().await;
+                let _sent = interrupt_tx.send(signal);
+            }
+        });
+        let shutdown = sync_manager.shutdown_with_signals(&mut interrupt_rx).await;
+        forward_task.abort();
+        let _ = forward_task.await;
+        shutdown
+    };
     match result {
         Ok(()) => {
             logging::emit_server_shutdown(&args.listen, started, "ok", "");
@@ -616,14 +667,305 @@ impl LiveMonitors {
     }
 }
 
+/// The kind of server work that keeps the server active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkKind {
+    /// An accepted job run.
+    Job,
+    /// A pull stream task.
+    Pull,
+    /// An export stream task.
+    Export,
+}
+
+/// The active work counts without running volume saves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WorkCounts {
+    /// Jobs from acceptance through task completion.
+    jobs: usize,
+    /// Active pull streams.
+    pulls: usize,
+    /// Active export streams.
+    exports: usize,
+}
+
+impl WorkCounts {
+    /// Return `true` when no tracked work exists.
+    fn is_idle(self) -> bool {
+        self.jobs == 0 && self.pulls == 0 && self.exports == 0
+    }
+}
+
+/// One snapshot of all active server work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ActiveWorkSnapshot {
+    /// Jobs from acceptance through task completion.
+    jobs: usize,
+    /// Active pull streams.
+    pulls: usize,
+    /// Active export streams.
+    exports: usize,
+    /// Running background volume saves.
+    volume_saves: usize,
+}
+
+impl ActiveWorkSnapshot {
+    /// Build one snapshot from counts and the running save count.
+    fn from_parts(counts: WorkCounts, volume_saves: usize) -> Self {
+        Self {
+            jobs: counts.jobs,
+            pulls: counts.pulls,
+            exports: counts.exports,
+            volume_saves,
+        }
+    }
+
+    /// Return `true` when no active work exists.
+    fn is_idle(self) -> bool {
+        self.jobs == 0 && self.pulls == 0 && self.exports == 0 && self.volume_saves == 0
+    }
+}
+
+/// The active work tracker and shutdown guard of one server.
+#[derive(Default)]
+struct ActiveWork {
+    /// The work counts and shutdown flag behind one lock.
+    state: Mutex<WorkState>,
+    /// Wakes the job wait when a job finishes.
+    jobs_done: tokio::sync::Notify,
+}
+
+/// The mutable active work state.
+#[derive(Debug, Default)]
+struct WorkState {
+    /// Accepted jobs from run_job acceptance through task completion.
+    jobs: usize,
+    /// Active pull streams.
+    pulls: usize,
+    /// Active export streams.
+    exports: usize,
+    /// The server started shutdown and accepts no new work.
+    shutting_down: bool,
+}
+
+impl ActiveWork {
+    /// Lock the work state.
+    ///
+    /// Lock poisoning is fatal. Resuming on poisoned state can lose
+    /// the shutdown guard.
+    #[expect(
+        clippy::expect_used,
+        reason = "lock poisoning is fatal; a poisoned active work guard must not accept work after shutdown"
+    )]
+    fn lock(&self) -> MutexGuard<'_, WorkState> {
+        self.state.lock().expect("active work lock poisoned")
+    }
+
+    /// Return the current counts.
+    fn counts(&self) -> WorkCounts {
+        let state = self.lock();
+        WorkCounts {
+            jobs: state.jobs,
+            pulls: state.pulls,
+            exports: state.exports,
+        }
+    }
+
+    /// Start one work guard of `kind`, unless shutdown started.
+    fn try_acquire(self: &Arc<Self>, kind: WorkKind) -> Option<ActiveWorkGuard> {
+        let mut state = self.lock();
+        if state.shutting_down {
+            return None;
+        }
+        match kind {
+            WorkKind::Job => state.jobs = state.jobs.saturating_add(1),
+            WorkKind::Pull => state.pulls = state.pulls.saturating_add(1),
+            WorkKind::Export => state.exports = state.exports.saturating_add(1),
+        }
+        drop(state);
+        Some(ActiveWorkGuard {
+            work: Arc::clone(self),
+            kind,
+        })
+    }
+
+    /// Mark shutdown and return the counts at the mark, unless already set.
+    fn begin_shutdown(&self) -> Option<WorkCounts> {
+        let mut state = self.lock();
+        if state.shutting_down {
+            return None;
+        }
+        state.shutting_down = true;
+        Some(WorkCounts {
+            jobs: state.jobs,
+            pulls: state.pulls,
+            exports: state.exports,
+        })
+    }
+
+    /// Mark shutdown only when no tracked work exists.
+    fn begin_shutdown_if_idle(&self) -> std::result::Result<WorkCounts, WorkCounts> {
+        let mut state = self.lock();
+        if state.shutting_down {
+            return Err(WorkCounts {
+                jobs: state.jobs,
+                pulls: state.pulls,
+                exports: state.exports,
+            });
+        }
+        let counts = WorkCounts {
+            jobs: state.jobs,
+            pulls: state.pulls,
+            exports: state.exports,
+        };
+        if !counts.is_idle() {
+            return Err(counts);
+        }
+        state.shutting_down = true;
+        Ok(counts)
+    }
+
+    /// Wait until no accepted job task remains active.
+    async fn wait_for_jobs(&self) {
+        loop {
+            let notified = self.jobs_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock().jobs == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// One active work guard. Drop releases the count.
+struct ActiveWorkGuard {
+    /// The tracker that owns the count.
+    work: Arc<ActiveWork>,
+    /// The count held by this guard.
+    kind: WorkKind,
+}
+
+impl Drop for ActiveWorkGuard {
+    fn drop(&mut self) {
+        let mut state = self.work.lock();
+        match self.kind {
+            WorkKind::Job => state.jobs = state.jobs.saturating_sub(1),
+            WorkKind::Pull => state.pulls = state.pulls.saturating_sub(1),
+            WorkKind::Export => state.exports = state.exports.saturating_sub(1),
+        }
+        let job_finished = self.kind == WorkKind::Job;
+        drop(state);
+        if job_finished {
+            self.work.jobs_done.notify_waiters();
+        }
+    }
+}
+
+/// The outcome of one server signal decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerSignalOutcome {
+    /// The server already confirmed shutdown.
+    Ignore,
+    /// Warn and keep serving.
+    Warn,
+    /// No active work exists, so shut down with no warning.
+    IdleShutdown,
+    /// Confirm shutdown.
+    Confirm,
+}
+
+/// The server signal stage across the serving phase.
+#[derive(Debug, Default)]
+struct ServerSignalState {
+    /// The shared confirm window state.
+    stage: InterruptStage,
+    /// The server confirmed shutdown.
+    confirmed: bool,
+}
+
+impl ServerSignalState {
+    /// Create a signal state with no signal yet.
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return `true` when shutdown is confirmed.
+    fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// Record that the idle shutdown guard succeeded.
+    fn confirm_idle_shutdown(&mut self) {
+        self.confirmed = true;
+    }
+
+    /// Apply one signal at the current time.
+    fn on_signal(
+        &mut self,
+        signal: InterruptSignal,
+        active: &ActiveWorkSnapshot,
+    ) -> ServerSignalOutcome {
+        self.on_signal_at(signal, active, Instant::now())
+    }
+
+    /// Apply one signal at `now`.
+    fn on_signal_at(
+        &mut self,
+        signal: InterruptSignal,
+        active: &ActiveWorkSnapshot,
+        now: Instant,
+    ) -> ServerSignalOutcome {
+        if self.confirmed {
+            return ServerSignalOutcome::Ignore;
+        }
+        match self.stage.on_signal_at(signal, now) {
+            InterruptAction::Warn if active.is_idle() => ServerSignalOutcome::IdleShutdown,
+            InterruptAction::Warn => ServerSignalOutcome::Warn,
+            InterruptAction::Confirm => {
+                self.confirmed = true;
+                ServerSignalOutcome::Confirm
+            }
+            // `InterruptAction` is non-exhaustive. A future action has
+            // no handling here yet, so the server keeps running.
+            _ => ServerSignalOutcome::Ignore,
+        }
+    }
+}
+
+/// Emit the server interrupt warning.
+fn emit_server_interrupt_warning() {
+    let window_seconds = INTERRUPT_CONFIRM_WINDOW.as_secs();
+    tracing::warn!(
+        interrupt = true,
+        interrupt_window_seconds = window_seconds,
+        "interrupt received, press Ctrl+C again within {window_seconds}s to stop the server"
+    );
+}
+
+/// One registered running job.
+struct JobEntry {
+    /// The cancel token of the job.
+    cancel: CancelToken,
+    /// The abort handle of the job task, once spawned.
+    abort: Option<AbortHandle>,
+    /// The job image reference for timeout logs.
+    image: String,
+    /// The job span for timeout logs.
+    span: Span,
+}
+
 /// The cancel tokens of the running jobs, by server job id.
 ///
-/// A job registers its token when the job stream opens. The job
-/// stream removes its entry on drop. The shutdown watcher cancels
-/// each registered token on the confirming interrupt.
+/// A job registers its token after acceptance. The job task removes
+/// its entry when the task ends, after teardown finishes. The shutdown
+/// watcher cancels each registered token on the confirming interrupt.
 struct JobCancels {
-    /// The job cancel tokens by server job id.
-    state: Mutex<HashMap<u64, CancelToken>>,
+    /// The running job entries by server job id.
+    state: Mutex<HashMap<u64, JobEntry>>,
+    /// Shutdown confirmation cancels each token registered later.
+    shutting_down: AtomicBool,
 }
 
 impl JobCancels {
@@ -631,6 +973,7 @@ impl JobCancels {
     fn new() -> Self {
         Self {
             state: Mutex::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -642,27 +985,84 @@ impl JobCancels {
         clippy::expect_used,
         reason = "lock poisoning is fatal; a poisoned job cancel registry must not drop a job token silently"
     )]
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, CancelToken>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, JobEntry>> {
         self.state
             .lock()
             .expect("job cancel registry lock poisoned")
     }
 
-    /// Register one job cancel token.
-    fn register(&self, job_id: u64, token: CancelToken) {
-        let _previous = self.lock().insert(job_id, token);
+    /// Register one job cancel token and its log fields.
+    ///
+    /// A token registered after shutdown confirmation is cancelled at
+    /// once. The registry lock keeps the latch check and the insert
+    /// atomic against [`Self::cancel_all`].
+    fn register(&self, job_id: u64, token: CancelToken, image: String, span: Span) {
+        let mut state = self.lock();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            token.cancel();
+        }
+        let _previous = state.insert(
+            job_id,
+            JobEntry {
+                cancel: token,
+                abort: None,
+                image,
+                span,
+            },
+        );
     }
 
-    /// Remove one job cancel token. An unknown job id changes nothing.
+    /// Store the abort handle of one registered job.
+    fn set_abort(&self, job_id: u64, abort: AbortHandle) {
+        let mut state = self.lock();
+        if let Some(entry) = state.get_mut(&job_id) {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                entry.cancel.cancel();
+            }
+            entry.abort = Some(abort);
+        }
+    }
+
+    /// Remove one job entry. An unknown job id changes nothing.
     fn remove(&self, job_id: u64) {
         self.lock().remove(&job_id);
     }
 
-    /// Cancel each registered job token.
+    /// Cancel each registered job token and latch future registrations.
     fn cancel_all(&self) {
-        for token in self.lock().values() {
-            token.cancel();
+        self.shutting_down.store(true, Ordering::SeqCst);
+        for entry in self.lock().values() {
+            entry.cancel.cancel();
         }
+    }
+
+    /// Log a cleanup timeout for each active job and abort its task.
+    fn abort_all_on_timeout(&self, grace: Duration) {
+        let targets: Vec<(Span, String, Option<AbortHandle>)> = self
+            .lock()
+            .values()
+            .map(|entry| (entry.span.clone(), entry.image.clone(), entry.abort.clone()))
+            .collect();
+        for (span, image, abort) in targets {
+            logging::emit_job_cleanup_timeout(Some(&span), &image, grace.as_secs());
+            if let Some(abort) = abort {
+                abort.abort();
+            }
+        }
+    }
+}
+
+/// Remove one job registry entry when the job task ends.
+struct JobCancelGuard {
+    /// The registry that holds the entry.
+    cancels: Arc<JobCancels>,
+    /// The server job id of the entry.
+    job_id: u64,
+}
+
+impl Drop for JobCancelGuard {
+    fn drop(&mut self) {
+        self.cancels.remove(self.job_id);
     }
 }
 
@@ -750,10 +1150,6 @@ struct RunJobEventStream {
     job_abort: AbortHandle,
     /// The cancel token of the job task, shared with the run options.
     cancel: CancelToken,
-    /// The server job id, for the cancel registry entry.
-    job_id: u64,
-    /// The cancel token registry of the server.
-    job_cancels: Arc<JobCancels>,
     /// The done flag the supervisor sets when the job task ends.
     job_done: Arc<AtomicBool>,
     /// The job image reference for the disconnect event.
@@ -791,7 +1187,6 @@ impl tokio_stream::Stream for RunJobEventStream {
 
 impl Drop for RunJobEventStream {
     fn drop(&mut self) {
-        self.job_cancels.remove(self.job_id);
         if self.finished {
             return;
         }
@@ -872,6 +1267,8 @@ struct Service {
     live: Arc<LiveMonitors>,
     /// The cancel tokens of the running jobs, by server job id.
     job_cancels: Arc<JobCancels>,
+    /// The active work tracker and shutdown guard.
+    work: Arc<ActiveWork>,
     /// The next server job identifier for span fields.
     next_job_id: AtomicU64,
 }
@@ -908,6 +1305,16 @@ impl CakweService for Service {
         request: Request<tonic::Streaming<pb::RunJobMessage>>,
     ) -> std::result::Result<Response<Self::RunJobStream>, Status> {
         let started = Instant::now();
+        let job_guard = match self.work.try_acquire(WorkKind::Job) {
+            Some(guard) => guard,
+            None => {
+                logging::emit_rpc_started("run_job", None, None);
+                logging::emit_rpc_finished("run_job", None, None, started, "error", "");
+                return Err(Status::unavailable(
+                    "the server is shutting down. Retry after the server restarts.",
+                ));
+            }
+        };
         let mut stream = request.into_inner();
         let first = match stream.next().await {
             Some(Ok(message)) => message,
@@ -1226,12 +1633,19 @@ impl CakweService for Service {
         let task_started = started;
         let progress_log_state = Arc::new(Mutex::new(logging::ProgressLogState::new()));
         let cancel = CancelToken::new();
-        self.job_cancels.register(job_id, cancel.clone());
+        self.job_cancels
+            .register(job_id, cancel.clone(), job_image.clone(), span.clone());
+        let cancel_guard = JobCancelGuard {
+            cancels: self.job_cancels.clone(),
+            job_id,
+        };
         let job_cancel = cancel.clone();
         let job_done = Arc::new(AtomicBool::new(false));
         let job_task = tokio::spawn(
             async move {
                 let _spool_dir = spool_dir;
+                let _job_guard = job_guard;
+                let _cancel_guard = cancel_guard;
                 let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<pb::MonitorSample>(256);
                 live.register(job_id, live_tx.clone());
                 let mut live_guard = LiveMonitorGuard::new(live.clone(), job_id);
@@ -1452,9 +1866,10 @@ impl CakweService for Service {
                         }
                     }
                     Err(cakwe_core::Error::Cancelled) => {
-                        // The stream drop handler already emitted the
-                        // cancelled RPC finish. This line records that
-                        // the session cleanup after it completed.
+                        // The cancellation event does not depend on a
+                        // client stream drop. The cleanup line records
+                        // that teardown finished.
+                        logging::emit_job_cancelled(Some(&inner_span), &task_image);
                         logging::emit_job_cleanup_finished(Some(&inner_span));
                         let error = Error::Core(cakwe_core::Error::Cancelled);
                         pb::RunJobEvent {
@@ -1493,6 +1908,7 @@ impl CakweService for Service {
         // cancelled event. The grace watcher aborts the job task
         // when its cleanup outlives the grace bound.
         let job_abort = job_task.abort_handle();
+        self.job_cancels.set_abort(job_id, job_abort.clone());
         let _supervisor = spawn_job_supervisor(
             job_task,
             supervisor_events,
@@ -1506,8 +1922,6 @@ impl CakweService for Service {
             inner: ReceiverStream::new(receiver),
             job_abort,
             cancel,
-            job_id,
-            job_cancels: self.job_cancels.clone(),
             job_done,
             image: job_image,
             finished: false,
@@ -1593,6 +2007,22 @@ impl CakweService for Service {
         let started = Instant::now();
         let span = logging::rpc_span("pull_image", &reference);
         logging::emit_rpc_started("pull_image", Some(&reference), Some(&span));
+        let pull_guard = match self.work.try_acquire(WorkKind::Pull) {
+            Some(guard) => guard,
+            None => {
+                logging::emit_rpc_finished(
+                    "pull_image",
+                    Some(&reference),
+                    Some(&span),
+                    started,
+                    "error",
+                    "",
+                );
+                return Err(Status::unavailable(
+                    "the server is shutting down. Retry after the server restarts.",
+                ));
+            }
+        };
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::PullImageEvent, Status>>(64);
         let cakwe = self.cakwe.clone();
@@ -1601,6 +2031,7 @@ impl CakweService for Service {
         let progress_log_state = Arc::new(Mutex::new(logging::ProgressLogState::new()));
         tokio::spawn(
             async move {
+                let _pull_guard = pull_guard;
                 let progress_events = events.clone();
                 let progress_span = task_parent.clone();
                 let progress_state = progress_log_state.clone();
@@ -1693,6 +2124,22 @@ impl CakweService for Service {
         };
         let span = logging::rpc_span("export_volume", name.as_str());
         logging::emit_rpc_started("export_volume", Some(name.as_str()), Some(&span));
+        let export_guard = match self.work.try_acquire(WorkKind::Export) {
+            Some(guard) => guard,
+            None => {
+                logging::emit_rpc_finished(
+                    "export_volume",
+                    Some(name.as_str()),
+                    Some(&span),
+                    started,
+                    "error",
+                    "",
+                );
+                return Err(Status::unavailable(
+                    "the server is shutting down. Retry after the server restarts.",
+                ));
+            }
+        };
 
         let (events, receiver) =
             tokio::sync::mpsc::channel::<std::result::Result<pb::ExportVolumeEvent, Status>>(64);
@@ -1702,6 +2149,7 @@ impl CakweService for Service {
         let progress_log_state = Arc::new(Mutex::new(logging::ProgressLogState::new()));
         tokio::spawn(
             async move {
+                let _export_guard = export_guard;
                 let directory = match tempfile::Builder::new()
                     .prefix(CACHE_TEMP_EXPORT_PREFIX)
                     .tempdir_in(cakwe.cache_dir())
@@ -2149,16 +2597,17 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use cakwe_core::CancelToken;
+    use cakwe_core::{CakweBuilder, CancelToken, Job, RunOptions, StoreSource};
 
     use crate::proto::pb;
     use tokio_stream::StreamExt as _;
 
     use super::{
-        AUTH_REJECTED_INTERVAL, AuthRejectionGate, JobCancels, LiveMonitorGuard, LiveMonitors,
-        RunJobEventStream, boot_event_callback, cleanup_stale_cache_temps, fail, panic_detail,
-        serve_admission_policy, server_token, spawn_job_supervisor, token_matches,
-        validate_snapshot_set,
+        AUTH_REJECTED_INTERVAL, ActiveWork, ActiveWorkSnapshot, AuthRejectionGate,
+        INTERRUPT_CONFIRM_WINDOW, InterruptSignal, JobCancelGuard, JobCancels, LiveMonitorGuard,
+        LiveMonitors, RunJobEventStream, ServerSignalOutcome, ServerSignalState, WorkKind,
+        boot_event_callback, cleanup_stale_cache_temps, fail, panic_detail, serve_admission_policy,
+        server_token, spawn_job_supervisor, token_matches, validate_snapshot_set,
     };
     use crate::error::Error;
 
@@ -2456,8 +2905,6 @@ mod tests {
                 inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
                 job_abort: job.abort_handle(),
                 cancel: cancel.clone(),
-                job_id: 1,
-                job_cancels: Arc::new(JobCancels::new()),
                 job_done: Arc::new(AtomicBool::new(false)),
                 image: "alpine".to_owned(),
                 finished: false,
@@ -2498,8 +2945,6 @@ mod tests {
                 inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
                 job_abort: job.abort_handle(),
                 cancel: cancel.clone(),
-                job_id: 1,
-                job_cancels: Arc::new(JobCancels::new()),
                 job_done: Arc::new(AtomicBool::new(false)),
                 image: "alpine".to_owned(),
                 finished: false,
@@ -2735,6 +3180,322 @@ mod tests {
             monitors.senders().len(),
             1,
             "a disarmed guard must keep the entry"
+        );
+    }
+
+    #[test]
+    fn idle_first_signal_selects_a_clean_shutdown() {
+        let mut state = ServerSignalState::new();
+        let start = std::time::Instant::now();
+        let idle = ActiveWorkSnapshot::default();
+
+        assert_eq!(
+            state.on_signal_at(InterruptSignal::Interrupt, &idle, start),
+            ServerSignalOutcome::IdleShutdown,
+            "an idle first interrupt must shut down with no warning"
+        );
+        assert!(
+            !state.is_confirmed(),
+            "the idle shutdown confirms after the work guard closes"
+        );
+        state.confirm_idle_shutdown();
+        assert_eq!(
+            state.on_signal_at(InterruptSignal::Interrupt, &idle, start),
+            ServerSignalOutcome::Ignore,
+            "a later signal after confirmation must change nothing"
+        );
+    }
+
+    #[test]
+    fn active_first_signal_warns_and_a_second_signal_confirms() {
+        let mut state = ServerSignalState::new();
+        let start = std::time::Instant::now();
+        let active = ActiveWorkSnapshot {
+            jobs: 1,
+            ..ActiveWorkSnapshot::default()
+        };
+
+        assert_eq!(
+            state.on_signal_at(InterruptSignal::Interrupt, &active, start),
+            ServerSignalOutcome::Warn,
+            "an active first interrupt must warn only"
+        );
+        assert!(!state.is_confirmed(), "the server must stay active");
+        assert_eq!(
+            state.on_signal_at(
+                InterruptSignal::Interrupt,
+                &active,
+                start + INTERRUPT_CONFIRM_WINDOW - std::time::Duration::from_millis(1)
+            ),
+            ServerSignalOutcome::Confirm,
+            "a second interrupt inside the window must confirm"
+        );
+        assert!(state.is_confirmed(), "the confirmation must persist");
+    }
+
+    #[test]
+    fn expired_server_interrupt_window_warns_again() {
+        let mut state = ServerSignalState::new();
+        let start = std::time::Instant::now();
+        let active = ActiveWorkSnapshot {
+            volume_saves: 1,
+            ..ActiveWorkSnapshot::default()
+        };
+
+        assert_eq!(
+            state.on_signal_at(InterruptSignal::Interrupt, &active, start),
+            ServerSignalOutcome::Warn,
+            "the first interrupt must warn"
+        );
+        let after_window = start + INTERRUPT_CONFIRM_WINDOW;
+        assert_eq!(
+            state.on_signal_at(InterruptSignal::Interrupt, &active, after_window),
+            ServerSignalOutcome::Warn,
+            "an interrupt at the window limit must warn again"
+        );
+        assert_eq!(
+            state.on_signal_at(
+                InterruptSignal::Interrupt,
+                &active,
+                after_window + INTERRUPT_CONFIRM_WINDOW - std::time::Duration::from_millis(1)
+            ),
+            ServerSignalOutcome::Confirm,
+            "a second interrupt inside the new window must confirm"
+        );
+    }
+
+    #[test]
+    fn terminate_signal_confirms_at_once_for_active_and_idle_work() {
+        let start = std::time::Instant::now();
+        let active = ActiveWorkSnapshot {
+            exports: 1,
+            ..ActiveWorkSnapshot::default()
+        };
+        let mut active_state = ServerSignalState::new();
+        assert_eq!(
+            active_state.on_signal_at(InterruptSignal::Terminate, &active, start),
+            ServerSignalOutcome::Confirm,
+            "a terminate signal must confirm active work at once"
+        );
+
+        let mut idle_state = ServerSignalState::new();
+        assert_eq!(
+            idle_state.on_signal_at(
+                InterruptSignal::Terminate,
+                &ActiveWorkSnapshot::default(),
+                start
+            ),
+            ServerSignalOutcome::Confirm,
+            "a terminate signal must confirm an idle server at once"
+        );
+    }
+
+    #[test]
+    fn active_work_counts_and_shutdown_guard_block_new_work() {
+        let work = Arc::new(ActiveWork::default());
+        let job = work.try_acquire(WorkKind::Job);
+        assert!(job.is_some(), "a fresh server must accept a job");
+        let Some(job) = job else { return };
+        let pull = work.try_acquire(WorkKind::Pull);
+        assert!(pull.is_some(), "a fresh server must accept a pull");
+        let Some(pull) = pull else { return };
+        let export = work.try_acquire(WorkKind::Export);
+        assert!(export.is_some(), "a fresh server must accept an export");
+        let Some(export) = export else { return };
+        assert_eq!(
+            work.counts(),
+            super::WorkCounts {
+                jobs: 1,
+                pulls: 1,
+                exports: 1
+            },
+            "each accepted task must count"
+        );
+        assert!(
+            work.begin_shutdown_if_idle().is_err(),
+            "active work must block an idle shutdown"
+        );
+        drop(job);
+        drop(pull);
+        drop(export);
+        assert!(
+            work.begin_shutdown_if_idle().is_ok(),
+            "an idle server must enter shutdown"
+        );
+        assert!(
+            work.try_acquire(WorkKind::Job).is_none(),
+            "shutdown must reject a new job"
+        );
+        assert!(work.begin_shutdown().is_none(), "shutdown is one-way");
+    }
+
+    #[test]
+    fn busy_signal_confirmation_cancels_a_job_in_setup() {
+        let runtime = test_runtime();
+        assert!(runtime.is_some(), "the test runtime must build");
+        let Some(runtime) = runtime else { return };
+        runtime.block_on(async {
+            let root = match tempfile::tempdir() {
+                Ok(root) => root,
+                Err(_) => return,
+            };
+            let agent = root.path().join("cakwe-agent");
+            if std::fs::write(&agent, b"agent").is_err() {
+                return;
+            }
+            let manager = match CakweBuilder::new().prepare(
+                StoreSource::Directory(root.path().join("objects")),
+                root.path().join("cache"),
+                &agent,
+            ) {
+                Ok(manager) => manager,
+                Err(_) => return,
+            };
+            let work = Arc::new(ActiveWork::default());
+            let job_guard = work.try_acquire(WorkKind::Job);
+            assert!(job_guard.is_some(), "the setup job must be active");
+            let Some(job_guard) = job_guard else { return };
+            let cancels = Arc::new(JobCancels::new());
+            let token = CancelToken::new();
+            let task_token = token.clone();
+            let task_cancels = cancels.clone();
+            let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let _sent = paused_tx.send(());
+                let _resumed = resume_rx.await;
+                let guard_cancels = task_cancels.clone();
+                let _cancel_guard = JobCancelGuard {
+                    cancels: guard_cancels,
+                    job_id: 7,
+                };
+                let run_token = task_token.clone();
+                task_cancels.register(
+                    7,
+                    task_token,
+                    "alpine:3.22".to_owned(),
+                    tracing::Span::none(),
+                );
+                let mut options = RunOptions::new();
+                options = options.cancel_token(run_token);
+                manager.run_with(&Job::new("alpine:3.22"), options).await
+            });
+            let paused = tokio::time::timeout(std::time::Duration::from_secs(5), paused_rx).await;
+            assert!(
+                matches!(paused, Ok(Ok(()))),
+                "the job must pause before token registration"
+            );
+            let snapshot = ActiveWorkSnapshot::from_parts(work.counts(), 0);
+            let mut state = ServerSignalState::new();
+            let start = std::time::Instant::now();
+            assert_eq!(
+                state.on_signal_at(InterruptSignal::Interrupt, &snapshot, start),
+                ServerSignalOutcome::Warn,
+                "the busy first interrupt must warn"
+            );
+            assert!(
+                !token.is_cancelled(),
+                "a warning must not cancel the setup job yet"
+            );
+            assert_eq!(
+                state.on_signal_at(
+                    InterruptSignal::Interrupt,
+                    &snapshot,
+                    start + std::time::Duration::from_millis(1)
+                ),
+                ServerSignalOutcome::Confirm,
+                "the second interrupt must confirm"
+            );
+            let counts = work.begin_shutdown().unwrap_or_else(|| work.counts());
+            assert_eq!(counts.jobs, 1, "the setup job must count as active work");
+            cancels.cancel_all();
+            let _resumed = resume_tx.send(());
+            let joined = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+            let result = match joined {
+                Ok(Ok(result)) => Some(result),
+                _ => None,
+            };
+            assert!(result.is_some(), "the setup task must finish");
+            let Some(result) = result else { return };
+            assert!(
+                token.is_cancelled(),
+                "late registration must cancel the token"
+            );
+            assert!(
+                matches!(result, Err(cakwe_core::Error::Cancelled)),
+                "cancelled setup must return Cancelled: {result:?}"
+            );
+            drop(job_guard);
+        });
+    }
+
+    #[test]
+    fn job_cancel_timeout_aborts_a_registered_task() {
+        let runtime = test_runtime();
+        assert!(runtime.is_some(), "the test runtime must build");
+        let Some(runtime) = runtime else { return };
+        runtime.block_on(async {
+            let cancels = JobCancels::new();
+            let token = CancelToken::new();
+            cancels.register(3, token, "alpine".to_owned(), tracing::Span::none());
+            let task = tokio::spawn(async { std::future::pending::<()>().await });
+            cancels.set_abort(3, task.abort_handle());
+            cancels.abort_all_on_timeout(std::time::Duration::from_secs(1));
+            let joined = task.await;
+            assert!(
+                matches!(joined, Err(ref error) if error.is_cancelled()),
+                "the timeout path must abort the job task: {joined:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn wait_for_jobs_returns_after_the_last_guard_drops() {
+        let runtime = test_runtime();
+        assert!(runtime.is_some(), "the test runtime must build");
+        let Some(runtime) = runtime else { return };
+        runtime.block_on(async {
+            let work = Arc::new(ActiveWork::default());
+            let job_guard = work.try_acquire(WorkKind::Job);
+            assert!(job_guard.is_some(), "the job must acquire a guard");
+            let Some(job_guard) = job_guard else { return };
+            let waiter_work = work.clone();
+            let waiter = tokio::spawn(async move {
+                waiter_work.wait_for_jobs().await;
+            });
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !waiter.is_finished(),
+                "the job wait must hold while the job runs"
+            );
+            drop(job_guard);
+            let finished = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await;
+            assert!(
+                matches!(finished, Ok(Ok(()))),
+                "the job wait must return after task completion"
+            );
+        });
+    }
+
+    #[test]
+    fn job_cancel_entry_stays_until_the_job_guard_drops() {
+        let cancels = Arc::new(JobCancels::new());
+        let token = CancelToken::new();
+        cancels.register(7, token.clone(), "alpine".to_owned(), tracing::Span::none());
+        assert_eq!(cancels.lock().len(), 1, "the job must register");
+        cancels.cancel_all();
+        assert!(token.is_cancelled(), "the confirm must cancel the job");
+        {
+            let _guard = JobCancelGuard {
+                cancels: cancels.clone(),
+                job_id: 7,
+            };
+        }
+        assert!(
+            cancels.lock().is_empty(),
+            "the job entry must leave when the job task ends"
         );
     }
 

@@ -76,6 +76,8 @@ enum ShutdownInterrupts<'a> {
     Signals(&'a mut tokio::sync::mpsc::UnboundedReceiver<InterruptSignal>),
     /// Legacy unit values. Each unit value counts as [`InterruptSignal::Interrupt`].
     Unit(&'a mut tokio::sync::mpsc::UnboundedReceiver<()>),
+    /// A confirmed shutdown cancels each running save at once.
+    Confirmed,
 }
 
 /// Runs jobs against one store and one cache directory.
@@ -246,6 +248,24 @@ impl Cakwe {
     #[must_use]
     pub fn queued_jobs(&self) -> usize {
         self.admission.counts().1
+    }
+
+    /// Return the number of background volume saves in progress.
+    ///
+    /// A save is in progress from sync start until it records its result.
+    #[must_use]
+    pub fn running_volume_saves(&self) -> usize {
+        self.volume_registry.running_save_count()
+    }
+
+    /// Cancel each running background volume save and later volume saves.
+    ///
+    /// The call sets the shutdown latch of the manager. Each running
+    /// save stops and keeps its local copy for a later retry. Each later
+    /// save starts cancelled. Use this call only when shutdown is
+    /// confirmed.
+    pub fn cancel_volume_saves(&self) {
+        self.volume_registry.cancel_all_syncs();
     }
 
     /// Return a manager that reports progress to `progress`.
@@ -710,6 +730,26 @@ impl Cakwe {
         .await
     }
 
+    /// Wait for the background volume syncs after a confirmed shutdown.
+    ///
+    /// A server calls the function after a signal or terminate signal
+    /// confirmed shutdown. The function drains each recorded outcome,
+    /// then cancels each save that still runs at once. A later save
+    /// starts cancelled through [`Cakwe::cancel_volume_saves`]. The
+    /// function logs each failed and cancelled sync as
+    /// [`Cakwe::shutdown_with_signals`] does.
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] with the first failed sync, when a
+    /// sync fails.
+    pub async fn shutdown_confirmed(&self) -> Result<()> {
+        self.shutdown_with_grace_and_interrupts(
+            SHUTDOWN_SYNC_GRACE,
+            Some(ShutdownInterrupts::Confirmed),
+        )
+        .await
+    }
+
     /// Wait for the background volume syncs at the call, with legacy
     /// unit interrupt control.
     ///
@@ -784,6 +824,9 @@ impl Cakwe {
                 self.volume_registry
                     .join_syncs_with_unit_interrupts(receiver)
                     .await
+            }
+            Some(ShutdownInterrupts::Confirmed) => {
+                self.volume_registry.join_syncs_confirmed().await
             }
             None => self.volume_registry.join_syncs_with_grace(grace).await,
         };
@@ -1718,7 +1761,7 @@ impl Cakwe {
         // after teardown catches it.
         let failure = match session.stop() {
             Ok(()) => {
-                session.begin_volume_syncs(&self.volume_registry, handle);
+                session.begin_volume_syncs(&self.volume_registry, handle, &self.progress);
                 None
             }
             Err(error) => {
@@ -3150,6 +3193,7 @@ mod tests {
             cache,
             stable,
             lock,
+            Progress::noop(),
         );
 
         let target = root.path().join("sync-out");
@@ -3248,6 +3292,7 @@ mod tests {
             cache,
             stable.clone(),
             lock,
+            Progress::noop(),
         );
         manager.shutdown().await?;
         assert_eq!(
@@ -4467,6 +4512,7 @@ mod tests {
             cache,
             stable.clone(),
             lock,
+            Progress::noop(),
         );
 
         let shutdown = manager.shutdown().await;
@@ -4537,6 +4583,7 @@ mod tests {
             cache,
             stable.clone(),
             lock,
+            Progress::noop(),
         );
         // Wait for the marker. The task writes it at its start.
         for _ in 0..200 {
@@ -4576,6 +4623,213 @@ mod tests {
         assert_eq!(
             stored_after, stored_before,
             "a cancelled sync must publish nothing to the store"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn confirmed_shutdown_cancels_running_volume_saves() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "confirmed-cache".parse()?;
+        manager
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        let file = std::fs::File::create(&stable)?;
+        file.set_len(512 * 1024 * 1024)?;
+        drop(file);
+        let lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
+        let cache = DiskCache::new(manager.store.clone(), name.as_str());
+        let stored_before = cache.stored_size().await?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate_sink = gate.clone();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+            if matches!(event, ProgressEvent::VolumeSaveStarted { .. }) {
+                let _sent = started_tx.send(());
+                let (lock, wake) = &*gate_sink;
+                if let Ok(mut released) = lock.lock() {
+                    while !*released {
+                        released = match wake.wait(released) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                }
+            }
+        });
+        manager.volume_registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            stable.clone(),
+            lock,
+            progress,
+        );
+        let started =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv()).await;
+        let started = matches!(started, Ok(Some(())));
+        assert!(
+            manager.running_volume_saves() > 0,
+            "the running sync must count as active work"
+        );
+
+        manager.cancel_volume_saves();
+        {
+            let (lock, wake) = &*gate;
+            if let Ok(mut released) = lock.lock() {
+                *released = true;
+                wake.notify_all();
+            }
+        }
+        assert!(
+            started,
+            "the save must report its start before the cancellation"
+        );
+        let shutdown = manager.shutdown_confirmed().await;
+
+        assert!(
+            matches!(shutdown, Ok(())),
+            "a cancelled sync is not a shutdown failure: {shutdown:?}"
+        );
+        assert_eq!(
+            manager.running_volume_saves(),
+            0,
+            "no volume save may remain active after a confirmed shutdown"
+        );
+        assert!(stable.exists(), "a cancelled sync must keep the local copy");
+        let stored_after = DiskCache::new(manager.store.clone(), name.as_str())
+            .stored_size()
+            .await?;
+        assert_eq!(
+            stored_after, stored_before,
+            "a cancelled sync must publish nothing to the store"
+        );
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(Error::Host(crate::error::HostError::Io(
+                    std::io::Error::other("the test event lock must stay valid"),
+                )));
+            }
+        };
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveStarted { .. })),
+            "the save must report its start: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveCancelled { .. })),
+            "the confirmed shutdown must report the save cancellation: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveFinished { .. })),
+            "a cancelled save must not report a finish: {events:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn confirmed_shutdown_cancels_a_late_save_after_confirm() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "late-cache".parse()?;
+        manager
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
+            .await?;
+
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &Progress::noop(),
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        drop(attached);
+
+        let stable = volume::stable_path(manager.cache_dir(), &name);
+        let file = std::fs::File::create(&stable)?;
+        file.set_len(4096)?;
+        drop(file);
+        let lock = volume::VolumeLock::acquire(&manager.cache_dir().join("locks"), &name)?;
+        let cache = DiskCache::new(manager.store.clone(), name.as_str());
+        let stored_before = cache.stored_size().await?;
+        manager.cancel_volume_saves();
+        manager.volume_registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            stable.clone(),
+            lock,
+            Progress::noop(),
+        );
+
+        let shutdown = manager.shutdown_confirmed().await;
+
+        assert!(
+            matches!(shutdown, Ok(())),
+            "a late cancelled sync is not a shutdown failure: {shutdown:?}"
+        );
+        assert_eq!(
+            manager.running_volume_saves(),
+            0,
+            "a late save must not remain active after a confirmed shutdown"
+        );
+        assert!(
+            stable.exists(),
+            "a late cancelled save must keep the local copy"
+        );
+        let stored_after = DiskCache::new(manager.store.clone(), name.as_str())
+            .stored_size()
+            .await?;
+        assert_eq!(
+            stored_after, stored_before,
+            "a late cancelled save must publish nothing to the store"
         );
         Ok(())
     }

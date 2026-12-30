@@ -435,6 +435,7 @@ const _: () = {
 };
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::store::{Digest, Store};
@@ -669,6 +670,61 @@ mod tests {
             "a dense save must report the save finish: {events:?}"
         );
         assert_no_scratch_entries(directory.path())?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_cancellable_reports_a_started_cancelled_save() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("volume.qcow2");
+        std::fs::write(&source, vec![0_u8; 64 * 1024])?;
+        let flags = Arc::new(AtomicBool::new(false));
+        let flag_for_sink = flags.clone();
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if matches!(event, ProgressEvent::VolumeSaveStarted { .. }) {
+                flag_for_sink.store(true, Ordering::SeqCst);
+            }
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        let cache = DiskCache::new(store, "cancel-save").progress(progress);
+
+        let result = cache.save_cancellable(&source, flags).await;
+
+        assert!(
+            matches!(result, Err(DiskError::Cancelled)),
+            "the cancelled save must return cancelled: {result:?}"
+        );
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(DiskError::Io(std::io::Error::other(
+                    "the test lock must stay valid",
+                )));
+            }
+        };
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveStarted { .. })),
+            "the save must report the start before the cancellation: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveCancelled { .. })),
+            "the save must report the cancellation: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::VolumeSaveFinished { .. })),
+            "a cancelled save must not report a finish: {events:?}"
+        );
         Ok(())
     }
 

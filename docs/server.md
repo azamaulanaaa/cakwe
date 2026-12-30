@@ -34,6 +34,14 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 - The server default sets no concurrent-job limit; --max-jobs N caps it.
 - Volume export fails at once when a job holds the volume.
 
+**Signals and shutdown:**
+
+- The first SIGINT on an idle server starts a clean shutdown. It logs no interrupt warning and no cancellation event.
+- The first SIGINT on a busy server logs a warning and keeps the server running. A server is busy while it has an accepted job, an active pull stream, an active export stream, or a running background volume save. A job counts from `run_job` acceptance through task completion, including cleanup and teardown.
+- A second SIGINT within 5 seconds or a terminate signal confirms shutdown. A confirmed shutdown with active work logs one `server_shutdown_cancel` event with the work counts, then cancels each job token and each running volume save and stops the transport for active pull and export streams. A shutdown with no active work logs no cancellation event.
+- The server waits for active job tasks to finish or unwind before it joins the volume saves. The wait uses the existing cleanup grace bound. A volume save that starts during job teardown after confirmation is cancelled without another key press.
+- A cancelled job logs `job_cancelled` and `job_cleanup_finished`. A signal-driven shutdown ends with `server_shutdown` and returns exit code 0.
+
 **Disk diagnostics and temp cleanup:**
 
 - The server start log includes `cache_available_bytes` when the cache filesystem reports free space.
@@ -48,5 +56,6 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 - The boot report shows the total boot time and the completed phase times. A failed or cancelled line names the failed or cancelled phase. A phase that boot did not reach stays out of the line.
 - Local and remote clients print the same boot lines. A direct boot session prints no boot lines.
 - `JobReport.time_taken` keeps its meaning. The `root`, `monitor`, `mounts`, and `network` boot phases also count in the job time. The `disk`, `vm`, and `guest` boot phases do not count in the job time.
+- Background volume saves log compaction and save start, finish, stopped, and cancellation lines. Byte progress lines stay at debug level. Each concurrent volume stage keeps its own throttle.
 - The server logs to standard error, one line per event. --verbose and RUST_LOG control the detail; CAKWE_LOG_FORMAT=json gives machine-readable lines.
 

@@ -585,6 +585,20 @@ pub enum ProgressEvent {
         stored_bytes: u64,
     },
 
+    /// The save of one volume stopped before it published a stored copy.
+    ///
+    /// A cancellation before the save starts reports no save events. A
+    /// cancellation after the save starts reports this event with the
+    /// last reported zstd input bytes.
+    VolumeSaveCancelled {
+        /// The plain volume name.
+        label: String,
+        /// The last reported zstd input bytes consumed.
+        done_bytes: u64,
+        /// The qcow2 input size in bytes passed to zstd after compaction.
+        total_bytes: u64,
+    },
+
     /// The base disk is in the cache directory.
     BaseDiskReady {
         /// The platform manifest digest in OCI text form.

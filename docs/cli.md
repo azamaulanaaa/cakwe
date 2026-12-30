@@ -16,6 +16,7 @@
 - Progress and app lines go to standard error. Guest output and result lines stay on standard output.
 - A run with volumes or snapshots shows preparation progress before `[cakwe] boot: starting`. It shows elapsed time at each finish and a stopped line after a failure, timeout, or cancel. Image and boot lines keep their forms.
 - The display strips ANSI escape sequences from guest output. The display drops control bytes other than line feeds. Captured guest bytes stay exact.
+- Background volume saves report compaction and save start, finish, stopped, and cancellation lines. Plain and animated UI byte progress obeys throttling. Server byte progress logs stay at debug level and obey throttling. A cancelled save keeps its local copy for a later retry.
 - --verbose shows cached layers and disk details.
 - RUST_LOG filters diagnostics (client default: warn).
 

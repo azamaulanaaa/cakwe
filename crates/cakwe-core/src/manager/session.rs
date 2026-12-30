@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use cakwe_progress::Progress;
 use cakwe_vm::{
     CaptureOptions, ExecCapture, ExecRequest, OutputStream as VmOutputStream, Vm, VmState,
     exec_capture_with,
@@ -820,8 +821,9 @@ impl VmSession {
         &mut self,
         registry: &VolumeRegistry,
         handle: &tokio::runtime::Handle,
+        progress: &Progress,
     ) {
-        begin_volume_syncs_for(&mut self.volumes, registry, handle);
+        begin_volume_syncs_for(&mut self.volumes, registry, handle, progress);
     }
 
     /// Discard the attached volumes after a failed stop.
@@ -847,6 +849,7 @@ fn begin_volume_syncs_for(
     volumes: &mut [AttachedVolume],
     registry: &VolumeRegistry,
     handle: &tokio::runtime::Handle,
+    progress: &Progress,
 ) {
     for volume in volumes {
         let (Some(cache), Some(lock)) = (volume.take_cache(), volume.take_lock()) else {
@@ -859,6 +862,7 @@ fn begin_volume_syncs_for(
             cache,
             volume.stable_path.clone(),
             lock,
+            progress.clone(),
         );
     }
 }
@@ -1967,6 +1971,7 @@ mod tests {
             &mut fixture.attached,
             &fixture.registry,
             &tokio::runtime::Handle::current(),
+            &Progress::noop(),
         );
 
         assert!(
@@ -2007,6 +2012,54 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn begin_volume_syncs_forwards_the_progress_sink() -> Result<()> {
+        let mut fixture = attached_volume_fixture().await?;
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+
+        begin_volume_syncs_for(
+            &mut fixture.attached,
+            &fixture.registry,
+            &tokio::runtime::Handle::current(),
+            &progress,
+        );
+        let outcomes = fixture
+            .registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(Error::Host(crate::error::HostError::Io(
+                    std::io::Error::other("the test event lock must stay valid"),
+                )));
+            }
+        };
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                cakwe_progress::ProgressEvent::VolumeSaveStarted { .. }
+            )),
+            "the handoff must forward save progress: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                cakwe_progress::ProgressEvent::VolumeSaveFinished { .. }
+            )),
+            "the handoff must forward the save finish: {events:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn begin_volume_syncs_accepts_a_missing_session_link() -> Result<()> {
         let mut fixture = attached_volume_fixture().await?;
         let session_path = fixture.attached[0].path.clone();
@@ -2021,6 +2074,7 @@ mod tests {
             &mut fixture.attached,
             &fixture.registry,
             &tokio::runtime::Handle::current(),
+            &Progress::noop(),
         );
 
         assert!(stable.exists(), "the stable copy must stay for the sync");
@@ -2053,6 +2107,7 @@ mod tests {
             &mut fixture.attached,
             &fixture.registry,
             &tokio::runtime::Handle::current(),
+            &Progress::noop(),
         );
 
         assert!(

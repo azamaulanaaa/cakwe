@@ -207,6 +207,11 @@ fn all_events() -> Vec<ProgressEvent> {
             total_bytes: 100,
             stored_bytes: 25,
         },
+        ProgressEvent::VolumeSaveCancelled {
+            label: "build-cache".to_owned(),
+            done_bytes: 50,
+            total_bytes: 100,
+        },
     ]
 }
 
@@ -246,7 +251,7 @@ fn reports_every_event_variant() -> Result<(), Box<dyn std::error::Error>> {
         events: seen.clone(),
     });
     let expected = all_events();
-    assert_eq!(expected.len(), 38, "the fixture must cover every variant");
+    assert_eq!(expected.len(), 39, "the fixture must cover every variant");
     for event in &expected {
         progress.report(event);
     }
@@ -254,7 +259,7 @@ fn reports_every_event_variant() -> Result<(), Box<dyn std::error::Error>> {
         Ok(events) => events.clone(),
         Err(_) => return Err("the test lock must stay valid".into()),
     };
-    assert_eq!(received.len(), 38, "every variant must reach the sink");
+    assert_eq!(received.len(), 39, "every variant must reach the sink");
     assert!(
         received.contains(&ProgressEvent::PullStarted {
             reference: "alpine:3.20".to_owned(),

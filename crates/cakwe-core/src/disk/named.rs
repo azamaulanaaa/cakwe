@@ -27,7 +27,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use crate::store::{Digest, Store, StoreError, StreamOperation};
@@ -44,6 +44,55 @@ const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// The number of compressed chunks buffered between compression and upload.
 const STREAM_QUEUE_CHUNKS: usize = 4;
+
+/// Report a cancelled save when a started save task drops before completion.
+///
+/// The guard becomes active after [`ProgressEvent::VolumeSaveStarted`].
+/// Drop emits [`ProgressEvent::VolumeSaveCancelled`] when the cancel flag
+/// is set and no earlier cancellation report ran. A successful save
+/// disarms the guard.
+struct SaveCancelledGuard<'a> {
+    /// The save progress sink and plain volume name.
+    progress: Option<(&'a Progress, &'a str)>,
+    /// The cancel flag of the save.
+    cancelled: Option<Arc<AtomicBool>>,
+    /// The shared last reported input byte count.
+    done_bytes: Arc<AtomicU64>,
+    /// The qcow2 input size passed to zstd.
+    total_bytes: u64,
+    /// The shared flag that records one cancellation report.
+    reported: Arc<AtomicBool>,
+}
+
+impl SaveCancelledGuard<'_> {
+    /// Mark the save as reported so drop emits no cancellation event.
+    fn disarm(&self) {
+        self.reported.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for SaveCancelledGuard<'_> {
+    fn drop(&mut self) {
+        if self.reported.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let cancelled = self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        if !cancelled {
+            return;
+        }
+        let Some((progress, label)) = self.progress else {
+            return;
+        };
+        progress.report(&ProgressEvent::VolumeSaveCancelled {
+            label: label.to_owned(),
+            done_bytes: self.done_bytes.load(Ordering::SeqCst),
+            total_bytes: self.total_bytes,
+        });
+    }
+}
 
 /// The synchronous writer side of the compression-to-store channel.
 struct ChannelWriter {
@@ -393,6 +442,8 @@ impl NamedArchive {
     /// [`crate::DiskError::Cancelled`] when the
     /// caller sets `cancelled` during compaction, before the replacement,
     /// during compression, or while the compressed stream uploads. A
+    /// cancellation after the save starts reports [`ProgressEvent::VolumeSaveCancelled`]
+    /// with the last reported input bytes. A
     /// cancelled call publishes no stored object and leaves no temporary
     /// file. A flag set after the upload completes does not cancel the
     /// save. The
@@ -518,6 +569,16 @@ impl NamedArchive {
         let source = path.to_owned();
         let thread_cancelled = cancelled.clone();
         let reported = progress.map(|(progress, label)| (progress.clone(), label.to_owned()));
+        let save_done = Arc::new(AtomicU64::new(0));
+        let reported_done = save_done.clone();
+        let cancelled_reported = Arc::new(AtomicBool::new(false));
+        let cancel_guard = SaveCancelledGuard {
+            progress,
+            cancelled: cancelled.clone(),
+            done_bytes: save_done.clone(),
+            total_bytes,
+            reported: cancelled_reported.clone(),
+        };
         let failed_flag = producer_failed;
         // Compress on a blocking thread and stream compressed chunks to the
         // store upload. A long compression must not block a runtime worker
@@ -525,6 +586,7 @@ impl NamedArchive {
         let compressed = tokio::task::spawn_blocking(move || {
             let mut writer = ChannelWriter::new(sender, thread_cancelled.clone());
             let mut report = |done_bytes: u64| {
+                reported_done.store(done_bytes, Ordering::SeqCst);
                 if let Some((progress, label)) = &reported {
                     progress.report(&ProgressEvent::VolumeSaveProgress {
                         label: label.clone(),
@@ -559,8 +621,23 @@ impl NamedArchive {
         let compressed = compressed
             .await
             .map_err(|source| DiskError::Io(std::io::Error::other(source)))?;
+        let report_cancelled = || {
+            if cancelled_reported.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if let Some((progress, label)) = progress {
+                progress.report(&ProgressEvent::VolumeSaveCancelled {
+                    label: label.to_owned(),
+                    done_bytes: save_done.load(Ordering::SeqCst),
+                    total_bytes,
+                });
+            }
+        };
         let (stored, digest) = match (upload, compressed) {
-            (_, Err(DiskError::Cancelled)) => return Err(DiskError::Cancelled),
+            (_, Err(DiskError::Cancelled)) => {
+                report_cancelled();
+                return Err(DiskError::Cancelled);
+            }
             (Ok(()), Ok(result)) => result,
             (Ok(()), Err(error)) => return Err(compress_error(error, path)),
             (Err(error), Ok(_)) => {
@@ -568,6 +645,7 @@ impl NamedArchive {
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::SeqCst))
                 {
+                    report_cancelled();
                     return Err(DiskError::Cancelled);
                 }
                 return Err(error.into());
@@ -578,6 +656,7 @@ impl NamedArchive {
                     .is_some_and(|flag| flag.load(Ordering::SeqCst))
                     || matches!(&producer_error, DiskError::Cancelled)
                 {
+                    report_cancelled();
                     return Err(DiskError::Cancelled);
                 }
                 if matches!(
@@ -601,6 +680,7 @@ impl NamedArchive {
                 stored_bytes: stored,
             });
         }
+        cancel_guard.disarm();
         Ok((stored, digest))
     }
 

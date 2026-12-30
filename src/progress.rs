@@ -11,7 +11,8 @@
 //! Cached layers and the pull status show only in verbose mode.
 //! Each stage with a start and a finish pins progress lines.
 //! Volume compact and save stages pin lines with the plain volume name
-//! and byte counts. Pre-boot preparation pins one phase line and one
+//! and byte counts. A cancelled save pins its cancellation line and
+//! clears its bar. Pre-boot preparation pins one phase line and one
 //! line per prepared volume or snapshot. It shows elapsed time and byte
 //! progress. The form is the cakwe form. Each app line
 //! starts with `[cakwe]`. Layer lines form one table. The colon after
@@ -555,6 +556,15 @@ pub(crate) enum UiProgress {
         /// The stored artifact size in bytes.
         stored_bytes: u64,
     },
+    /// The save of one volume stopped before it published a stored copy.
+    VolumeSaveCancelled {
+        /// The plain volume name.
+        label: String,
+        /// The last reported zstd input bytes consumed.
+        done_bytes: u64,
+        /// The qcow2 input size in bytes passed to zstd after compaction.
+        total_bytes: u64,
+    },
     /// The compressed disk artifact is in the store.
     DiskStored {
         /// The virtual disk size in bytes.
@@ -954,6 +964,15 @@ impl UiProgress {
                 done_bytes: *done_bytes,
                 total_bytes: *total_bytes,
                 stored_bytes: *stored_bytes,
+            },
+            ProgressEvent::VolumeSaveCancelled {
+                label,
+                done_bytes,
+                total_bytes,
+            } => Self::VolumeSaveCancelled {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
             },
             ProgressEvent::DiskStored {
                 virtual_bytes,
@@ -1817,7 +1836,8 @@ fn finished_bar_key(progress: &UiProgress) -> Option<BarKey> {
         UiProgress::VolumeCompactFinished { label, .. } => {
             Some(BarKey::VolumeCompact(label.clone()))
         }
-        UiProgress::VolumeSaveFinished { label, .. } => Some(BarKey::VolumeSave(label.clone())),
+        UiProgress::VolumeSaveFinished { label, .. }
+        | UiProgress::VolumeSaveCancelled { label, .. } => Some(BarKey::VolumeSave(label.clone())),
         UiProgress::VolumePrepareFinished { label, .. } => {
             Some(BarKey::VolumePrepare(label.clone()))
         }
@@ -2638,30 +2658,46 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
                 )]
             }
         }
-        UiProgress::VolumeSaveStarted { label, total_bytes } => vec![format!(
-            "[cakwe] volume {label}: saving {}",
-            crate::table::human_bytes(*total_bytes)
-        )],
+        UiProgress::VolumeSaveStarted { label, total_bytes } => {
+            state.plain_gates.remove(&BarKey::VolumeSave(label.clone()));
+            vec![format!(
+                "[cakwe] volume {label}: saving {}",
+                crate::table::human_bytes(*total_bytes)
+            )]
+        }
         UiProgress::VolumeSaveProgress {
             label,
             done_bytes,
             total_bytes,
         } => {
-            if *total_bytes > 0 && *done_bytes >= *total_bytes {
-                Vec::new()
-            } else {
+            let key = BarKey::VolumeSave(label.clone());
+            if plain_progress_due(state, &key, *done_bytes, *total_bytes) {
                 vec![format!(
                     "[cakwe] volume {label}: saving {}",
                     progress_value(*done_bytes, *total_bytes)
                 )]
+            } else {
+                Vec::new()
             }
         }
         UiProgress::VolumeSaveFinished {
             label, done_bytes, ..
-        } => vec![format!(
-            "[cakwe] volume {label}: saved {}",
-            crate::table::human_bytes(*done_bytes)
-        )],
+        } => {
+            state.plain_gates.remove(&BarKey::VolumeSave(label.clone()));
+            vec![format!(
+                "[cakwe] volume {label}: saved {}",
+                crate::table::human_bytes(*done_bytes)
+            )]
+        }
+        UiProgress::VolumeSaveCancelled {
+            label, done_bytes, ..
+        } => {
+            state.plain_gates.remove(&BarKey::VolumeSave(label.clone()));
+            vec![format!(
+                "[cakwe] volume {label}: save cancelled at {}",
+                crate::table::human_bytes(*done_bytes)
+            )]
+        }
     }
 }
 
@@ -3435,6 +3471,63 @@ mod tests {
     }
 
     #[test]
+    fn plain_volume_save_progress_suppresses_small_deltas() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Plain, false);
+        let total_bytes = 100 * 1024 * 1024;
+        renderer.report_progress(&UiProgress::VolumeSaveStarted {
+            label: "build-cache".to_owned(),
+            total_bytes,
+        });
+        for delta_mib in 1..=4_u64 {
+            renderer.report_progress(&UiProgress::VolumeSaveProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: delta_mib * 1024 * 1024,
+                total_bytes,
+            });
+        }
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] volume build-cache: saving 100.00MiB"],
+            "small consecutive save progress deltas must stay suppressed"
+        );
+    }
+
+    #[test]
+    fn a_second_save_of_the_same_label_emits_progress_normally() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Plain, false);
+        let total_bytes = 32 * 1024 * 1024;
+        for _save in 0..2 {
+            renderer.report_progress(&UiProgress::VolumeSaveStarted {
+                label: "build-cache".to_owned(),
+                total_bytes,
+            });
+            renderer.report_progress(&UiProgress::VolumeSaveProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: 16 * 1024 * 1024,
+                total_bytes,
+            });
+            renderer.report_progress(&UiProgress::VolumeSaveFinished {
+                label: "build-cache".to_owned(),
+                done_bytes: total_bytes,
+                total_bytes,
+                stored_bytes: 1024,
+            });
+        }
+        assert_eq!(
+            renderer.captured_lines(),
+            [
+                "[cakwe] volume build-cache: saving 32.00MiB",
+                "[cakwe] volume build-cache: saving 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume build-cache: saved 32.00MiB",
+                "[cakwe] volume build-cache: saving 32.00MiB",
+                "[cakwe] volume build-cache: saving 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume build-cache: saved 32.00MiB",
+            ],
+            "each save of one label must start with a fresh plain progress gate"
+        );
+    }
+
+    #[test]
     fn volume_save_events_pin_plain_lines() {
         let mut state = State::default();
         let started = UiProgress::VolumeSaveStarted {
@@ -3463,6 +3556,19 @@ mod tests {
         assert_eq!(
             event_lines(&finished, &mut state, false),
             ["[cakwe] volume build-cache: saved 32.00MiB"]
+        );
+        assert!(
+            state.plain_gates.is_empty(),
+            "a finished save must remove its plain progress gate"
+        );
+        let cancelled = UiProgress::VolumeSaveCancelled {
+            label: "build-cache".to_owned(),
+            done_bytes: 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&cancelled, &mut state, false),
+            ["[cakwe] volume build-cache: save cancelled at 1.00KiB"]
         );
     }
 
@@ -4362,6 +4468,35 @@ mod tests {
             stored_bytes: 1024,
         });
         assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
+    }
+
+    #[test]
+    fn a_volume_save_cancel_clears_the_bar_in_animated_mode() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::VolumeSaveStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        });
+        renderer.report_progress(&UiProgress::VolumeSaveProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 8 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        });
+        assert_eq!(bar_count(&renderer), 1, "the save bar must stay active");
+        renderer.report_progress(&UiProgress::VolumeSaveCancelled {
+            label: "build-cache".to_owned(),
+            done_bytes: 8 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        });
+        assert_eq!(
+            bar_count(&renderer),
+            0,
+            "the cancelled event must clear the bar"
+        );
+        assert_eq!(
+            renderer.captured_lines(),
+            ["[cakwe] volume build-cache: save cancelled at 8.00MiB"]
+        );
     }
 
     #[test]

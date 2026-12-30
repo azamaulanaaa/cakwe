@@ -36,6 +36,10 @@
 //!   `cache_available_bytes`. The last field is absent when the free-space
 //!   check fails.
 //! - `server_shutdown`: `listen`, `duration_ms`, `outcome`, `detail`.
+//! - `server_shutdown_cancel`: `jobs`, `pulls`, `exports`, `volume_saves`.
+//!   The event is a warning. It records active work before a confirmed
+//!   shutdown cancels jobs and volume saves and stops the transport
+//!   for active pull and export streams.
 //! - `server_auth_disabled`: `listen`. The event is a warning.
 //! - `auth_rejected`: `reason`, `suppressed`. The event is a warning.
 //!   The `suppressed` value counts the hidden rejections since the
@@ -61,7 +65,8 @@
 //!   `virtual_bytes`, `stored_bytes`, `volumes`, `snapshots`, and
 //!   `completed`. Volume compact, save, and prepare events use
 //!   `label`, `done_bytes`, and `total_bytes`. A compact or prepare
-//!   finished event also uses `completed`. A prepare start uses
+//!   finished event also uses `completed`. A cancelled volume save
+//!   uses `label`, `done_bytes`, and `total_bytes`. A prepare start uses
 //!   `volumes` and `snapshots`. Their `progress_kind` values name the
 //!   stage and step.
 //! - `progress_finish`: no fields. The event clears active bars.
@@ -89,6 +94,8 @@
 //!   An empty reason names the resources. A position of zero names
 //!   an unknown position.
 //! - `job_cleanup_finished`: no fields.
+//! - `job_cancelled`: `image`. The event is a warning. It records that a
+//!   cancelled job stopped its run before cleanup.
 //! - `job_cleanup_timeout`: `image` and `grace_secs`.
 //! - `job_report`: `time_taken_ms`, `cpu_seconds_ms`,
 //!   `cpu_percent_avg`, `cpu_peak_percent`, `ram_peak_bytes`,
@@ -510,6 +517,29 @@ pub(crate) fn emit_server_auth_disabled(listen: &std::net::SocketAddr) {
         target: SERVER_TARGET,
         listen = %listen,
         "server_auth_disabled"
+    );
+}
+
+/// Emit one server shutdown cancellation event.
+///
+/// The server emits the event before a confirmed shutdown cancels jobs
+/// and volume saves and stops the transport for active pull and export
+/// streams. The counts cover accepted jobs, active pull streams,
+/// active export streams, and running volume saves.
+pub(crate) fn emit_server_shutdown_cancel(
+    jobs: usize,
+    pulls: usize,
+    exports: usize,
+    volume_saves: usize,
+) {
+    tracing::warn!(
+        name: "server_shutdown_cancel",
+        target: SERVER_TARGET,
+        jobs = u64::try_from(jobs).unwrap_or(u64::MAX),
+        pulls = u64::try_from(pulls).unwrap_or(u64::MAX),
+        exports = u64::try_from(exports).unwrap_or(u64::MAX),
+        volume_saves = u64::try_from(volume_saves).unwrap_or(u64::MAX),
+        "server_shutdown_cancel"
     );
 }
 
@@ -981,6 +1011,23 @@ pub(crate) fn emit_job_cleanup_finished(parent: Option<&Span>) {
     );
 }
 
+/// Emit one job cancellation notice.
+///
+/// The server emits the event when a cancelled run returns after
+/// teardown. The event records the cancellation before the cleanup
+/// finished notice and does not depend on a response stream drop.
+pub(crate) fn emit_job_cancelled(parent: Option<&Span>, image: &str) {
+    let none = Span::none();
+    let parent = parent.unwrap_or(&none);
+    tracing::warn!(
+        name: "job_cancelled",
+        target: SERVER_TARGET,
+        parent: parent,
+        image = %sanitize(image),
+        "job_cancelled"
+    );
+}
+
 /// Emit one job cleanup timeout warning.
 ///
 /// The server emits the event when the grace watcher aborts a
@@ -1377,6 +1424,18 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             stored_bytes = stored_bytes,
             "progress"
         ),
+        ProgressEvent::VolumeSaveCancelled {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_save_cancelled",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
         ProgressEvent::DiskStored {
             virtual_bytes,
             stored_bytes,
@@ -1500,22 +1559,39 @@ pub(crate) fn progress_sink(parent: Option<Span>) -> Progress {
     Progress::from_closure(move |event| emit_progress(event, parent.as_ref()))
 }
 
-/// The gate state for periodic server progress logs.
+/// The throttle state for one active byte progress stage.
 #[derive(Debug)]
-pub(crate) struct ProgressLogState {
-    /// The stage key of the last byte progress event.
-    stage: String,
+struct ProgressStage {
+    /// The total bytes of the active progress sequence.
+    total_bytes: u64,
+    /// The last done byte count reported to this stage.
+    last_done_bytes: u64,
     /// The byte and time gate for periodic reports.
     throttle: ProgressThrottle,
 }
 
-impl ProgressLogState {
-    /// Create a gate state with no stage and a fresh throttle.
-    pub(crate) fn new() -> Self {
+impl ProgressStage {
+    /// Create a fresh stage for one total size.
+    fn new(total_bytes: u64) -> Self {
         Self {
-            stage: String::new(),
+            total_bytes,
+            last_done_bytes: 0,
             throttle: ProgressThrottle::new(),
         }
+    }
+}
+
+/// The gate state for periodic server progress logs.
+#[derive(Debug, Default)]
+pub(crate) struct ProgressLogState {
+    /// The byte and time gate for each active byte progress stage.
+    stages: HashMap<String, ProgressStage>,
+}
+
+impl ProgressLogState {
+    /// Create a gate state with no active stage.
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -1553,6 +1629,47 @@ fn progress_stage_key(event: &ProgressEvent) -> String {
     }
 }
 
+/// Return the throttle key that one boundary event clears.
+///
+/// Each concurrent stage keeps its own throttle. A start or finish
+/// event clears only its own stage key.
+fn progress_boundary_stage_key(event: &ProgressEvent) -> Option<String> {
+    match event {
+        ProgressEvent::LayerDownloadStarted { digest, .. }
+        | ProgressEvent::LayerDownloaded { digest, .. }
+        | ProgressEvent::LayerCached { digest, .. } => Some(format!("download:{digest}")),
+        ProgressEvent::LayerExtractStarted { digest, .. }
+        | ProgressEvent::LayerExtracted { digest, .. } => Some(format!("extract:{digest}")),
+        ProgressEvent::ExportStarted { .. } | ProgressEvent::ExportFinished { .. } => {
+            Some("export".to_owned())
+        }
+        ProgressEvent::SnapshotSpoolStarted { label, .. }
+        | ProgressEvent::SnapshotSpoolFinished { label, .. } => Some(format!("spool:{label}")),
+        ProgressEvent::SnapshotUploadStarted { label, .. }
+        | ProgressEvent::SnapshotUploadFinished { label, .. } => Some(format!("upload:{label}")),
+        ProgressEvent::VolumeCompactStarted { label, .. }
+        | ProgressEvent::VolumeCompactFinished { label, .. } => {
+            Some(format!("volume-compact:{label}"))
+        }
+        ProgressEvent::BaseDiskBuildStarted { .. }
+        | ProgressEvent::BaseDiskReady { .. }
+        | ProgressEvent::BaseDiskCached { .. }
+        | ProgressEvent::DiskStored { .. } => Some("disk-convert".to_owned()),
+        ProgressEvent::VolumeSaveStarted { label, .. }
+        | ProgressEvent::VolumeSaveFinished { label, .. }
+        | ProgressEvent::VolumeSaveCancelled { label, .. } => Some(format!("volume-save:{label}")),
+        ProgressEvent::VolumePrepareStarted { label, .. }
+        | ProgressEvent::VolumePrepareFinished { label, .. } => {
+            Some(format!("volume-prepare:{label}"))
+        }
+        ProgressEvent::SnapshotPrepareStarted { label }
+        | ProgressEvent::SnapshotPrepareFinished { label, .. } => {
+            Some(format!("snapshot-prepare:{label}"))
+        }
+        _ => None,
+    }
+}
+
 /// Emit one server progress event with stage boundary and periodic rules.
 ///
 /// Boundary events emit at once. Byte events emit when the shared
@@ -1568,25 +1685,57 @@ pub(crate) fn emit_server_progress(
 ) {
     let mut state = state.lock().expect("server progress state lock poisoned");
     if progress_is_boundary(event) {
-        state.stage = String::new();
-        state.throttle = ProgressThrottle::new();
+        if let Some(key) = progress_boundary_stage_key(event) {
+            state.stages.remove(&key);
+        }
+        drop(state);
         emit_progress(event, parent);
         return;
     }
     let Some(ui) = UiProgress::from_event(event) else {
         return;
     };
-    let Some((done, _total)) = ui.byte_counts() else {
+    let Some((done, total)) = ui.byte_counts() else {
         return;
     };
     let key = progress_stage_key(event);
-    if state.stage != key {
-        state.stage = key;
-        state.throttle = ProgressThrottle::new();
-    }
-    if state.throttle.should_report(done) {
+    let due = match state.stages.remove(&key) {
+        Some(mut stage) => {
+            if stage.total_bytes != total || done < stage.last_done_bytes {
+                stage = ProgressStage::new(total);
+            }
+            let due = stage.throttle.should_report(done);
+            stage.last_done_bytes = done;
+            if done < total {
+                state.stages.insert(key, stage);
+            }
+            due
+        }
+        None => {
+            let mut stage = ProgressStage::new(total);
+            let due = stage.throttle.should_report(done);
+            stage.last_done_bytes = done;
+            if done < total {
+                state.stages.insert(key, stage);
+            }
+            due
+        }
+    };
+    drop(state);
+    if due {
         emit_progress(event, parent);
     }
+}
+
+/// Return a server progress sink with stage boundary and periodic rules.
+///
+/// The sink shares `state` across concurrent background work. Each byte
+/// progress stage keeps its own throttle. Boundary events emit at once.
+pub(crate) fn server_progress_sink(
+    state: Arc<Mutex<ProgressLogState>>,
+    parent: Option<Span>,
+) -> Progress {
+    Progress::from_closure(move |event| emit_server_progress(&state, event, parent.as_ref()))
 }
 
 /// One field value from a tracing event.
@@ -1894,6 +2043,11 @@ fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
             done_bytes: done(),
             total_bytes: total_bytes(),
             stored_bytes: fields.unsigned("stored_bytes"),
+        },
+        "volume_save_cancelled" => UiProgress::VolumeSaveCancelled {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
         },
         "disk_stored" => UiProgress::DiskStored {
             virtual_bytes: fields.unsigned("virtual_bytes"),
@@ -2270,13 +2424,14 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::{
-        LogMode, LoggingBuilder, ServerFormat, UiLayer, Verbose, emit_boot_report,
-        emit_boot_started, emit_empty_notice, emit_error, emit_export_skipped_warning,
-        emit_job_queued, emit_job_report, emit_payload_hash_warning, emit_progress,
-        emit_rpc_finished, emit_server_shutdown, emit_server_started, emit_step_finished,
-        emit_step_report, emit_step_started, emit_step_stderr_header, emit_step_truncated,
-        progress_is_boundary, progress_stage_key, resolve_directive, resolve_server_format,
-        server_fmt_layer, server_json_layer,
+        LogMode, LoggingBuilder, ProgressLogState, ServerFormat, UiLayer, Verbose,
+        emit_boot_report, emit_boot_started, emit_empty_notice, emit_error,
+        emit_export_skipped_warning, emit_job_cancelled, emit_job_queued, emit_job_report,
+        emit_payload_hash_warning, emit_progress, emit_rpc_finished, emit_server_shutdown,
+        emit_server_shutdown_cancel, emit_server_started, emit_step_finished, emit_step_report,
+        emit_step_started, emit_step_stderr_header, emit_step_truncated, progress_is_boundary,
+        progress_stage_key, resolve_directive, resolve_server_format, server_fmt_layer,
+        server_json_layer, server_progress_sink,
     };
     use crate::progress::{InterruptTarget, Mode, TerminalProgress};
 
@@ -2565,6 +2720,361 @@ mod tests {
             text.contains("\"detail\":\"the transport stopped\""),
             "the object must hold the detail field: {text:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn server_shutdown_cancel_warns_with_active_work_counts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            emit_server_shutdown_cancel(2, 1, 3, 4);
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        let line = text.lines().next().ok_or("the event must write one line")?;
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "one event must write one line: {text:?}"
+        );
+        assert!(
+            line.contains("\"level\":\"WARN\""),
+            "the cancellation must warn: {line:?}"
+        );
+        assert!(
+            line.contains("\"message\":\"server_shutdown_cancel\""),
+            "the event must name the cancellation: {line:?}"
+        );
+        assert!(
+            line.contains("\"jobs\":2")
+                && line.contains("\"pulls\":1")
+                && line.contains("\"exports\":3")
+                && line.contains("\"volume_saves\":4"),
+            "the event must carry each count: {line:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn job_cancelled_warns_with_the_image() -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_fmt_layer(writer, false, tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            emit_job_cancelled(None, "alpine:3.20");
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        let line = text.lines().next().ok_or("the event must write one line")?;
+        assert!(
+            line.contains("WARN") && line.contains("job_cancelled"),
+            "the cancellation must warn and name the event: {line:?}"
+        );
+        assert!(
+            line.contains("image=alpine:3.20"),
+            "the event must name the image: {line:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn server_progress_sink_logs_volume_lifecycle_and_throttles_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("debug"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let progress = server_progress_sink(Arc::new(Mutex::new(ProgressLogState::new())), None);
+        let total = 128 * 1024 * 1024;
+        tracing::subscriber::with_default(subscriber, || {
+            progress.report(&ProgressEvent::VolumeCompactStarted {
+                label: "build-cache".to_owned(),
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeCompactProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: 1024,
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeCompactFinished {
+                label: "build-cache".to_owned(),
+                done_bytes: total,
+                total_bytes: total,
+                completed: false,
+            });
+            progress.report(&ProgressEvent::VolumeSaveStarted {
+                label: "build-cache".to_owned(),
+                total_bytes: total,
+            });
+            for step in 1..=8_u64 {
+                progress.report(&ProgressEvent::VolumeSaveProgress {
+                    label: "build-cache".to_owned(),
+                    done_bytes: step * 1024 * 1024,
+                    total_bytes: total,
+                });
+            }
+            progress.report(&ProgressEvent::VolumeSaveProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: 18 * 1024 * 1024,
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeSaveProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: 18 * 1024 * 1024 + 1,
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeSaveFinished {
+                label: "build-cache".to_owned(),
+                done_bytes: total,
+                total_bytes: total,
+                stored_bytes: 1024,
+            });
+            progress.report(&ProgressEvent::VolumeSaveCancelled {
+                label: "build-cache".to_owned(),
+                done_bytes: 1024,
+                total_bytes: total,
+            });
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        for kind in [
+            "volume_compact_started",
+            "volume_compact_finished",
+            "volume_save_started",
+            "volume_save_finished",
+            "volume_save_cancelled",
+        ] {
+            assert!(
+                text.contains(&format!("\"progress_kind\":\"{kind}\"")),
+                "the log must hold the {kind} line: {text:?}"
+            );
+        }
+        assert_eq!(
+            text.matches("\"progress_kind\":\"volume_compact_progress\"")
+                .count(),
+            0,
+            "a small compact progress below the throttle must not log: {text:?}"
+        );
+        assert_eq!(
+            text.matches("\"progress_kind\":\"volume_save_progress\"")
+                .count(),
+            1,
+            "save progress must log once after the 16 MiB step and stay bounded: {text:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn server_progress_boundary_keeps_other_label_throttle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("debug"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let state = Arc::new(Mutex::new(ProgressLogState::new()));
+        let progress = server_progress_sink(state.clone(), None);
+        let total = 128 * 1024 * 1024;
+        tracing::subscriber::with_default(subscriber, || {
+            progress.report(&ProgressEvent::VolumeSaveStarted {
+                label: "label-b".to_owned(),
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeSaveProgress {
+                label: "label-b".to_owned(),
+                done_bytes: 18 * 1024 * 1024,
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeSaveStarted {
+                label: "label-a".to_owned(),
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeSaveProgress {
+                label: "label-b".to_owned(),
+                done_bytes: 18 * 1024 * 1024 + 1,
+                total_bytes: total,
+            });
+            progress.report(&ProgressEvent::VolumeSaveFinished {
+                label: "label-a".to_owned(),
+                done_bytes: total,
+                total_bytes: total,
+                stored_bytes: 1024,
+            });
+            progress.report(&ProgressEvent::VolumeSaveFinished {
+                label: "label-b".to_owned(),
+                done_bytes: total,
+                total_bytes: total,
+                stored_bytes: 1024,
+            });
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        assert_eq!(
+            text.matches("\"progress_kind\":\"volume_save_progress\"")
+                .count(),
+            1,
+            "another label boundary must not reset the label-b throttle: {text:?}"
+        );
+        assert!(
+            text.contains("\"label\":\"label-b\"") && text.contains("\"done_bytes\":18874368"),
+            "the one logged label-b progress must keep its byte count: {text:?}"
+        );
+        let remaining = match state.lock() {
+            Ok(state) => state.stages.len(),
+            Err(_) => return Err("the test state lock must stay valid".into()),
+        };
+        assert_eq!(remaining, 0, "finished label throttles must be evicted");
+        Ok(())
+    }
+
+    #[test]
+    fn disk_convert_progress_sequences_keep_independent_stage_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("debug"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let state = Arc::new(Mutex::new(ProgressLogState::new()));
+        let progress = server_progress_sink(state.clone(), None);
+        let mib = 1024 * 1024;
+        tracing::subscriber::with_default(subscriber, || {
+            for total in [64 * mib, 64 * mib, 128 * mib] {
+                progress.report(&ProgressEvent::DiskConvertProgress {
+                    done_bytes: 16 * mib,
+                    total_bytes: total,
+                });
+                progress.report(&ProgressEvent::DiskConvertProgress {
+                    done_bytes: 32 * mib,
+                    total_bytes: total,
+                });
+                progress.report(&ProgressEvent::DiskConvertProgress {
+                    done_bytes: total,
+                    total_bytes: total,
+                });
+            }
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        assert_eq!(
+            text.matches("\"progress_kind\":\"disk_convert_progress\"")
+                .count(),
+            9,
+            "each sequential disk convert sequence must log its progress: {text:?}"
+        );
+        let remaining = match state.lock() {
+            Ok(state) => state.stages.len(),
+            Err(_) => return Err("the test state lock must stay valid".into()),
+        };
+        assert_eq!(
+            remaining, 0,
+            "a completed disk convert stage must evict its state"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_convert_regression_resets_the_throttle() -> Result<(), Box<dyn std::error::Error>> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buffer = buffer.clone();
+        let writer = move || SharedWriter(writer_buffer.clone());
+        let layer = server_json_layer(writer, tracing_subscriber::EnvFilter::new("debug"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let state = Arc::new(Mutex::new(ProgressLogState::new()));
+        let progress = server_progress_sink(state, None);
+        let mib = 1024 * 1024;
+        tracing::subscriber::with_default(subscriber, || {
+            progress.report(&ProgressEvent::DiskConvertProgress {
+                done_bytes: 32 * mib,
+                total_bytes: 128 * mib,
+            });
+            progress.report(&ProgressEvent::DiskConvertProgress {
+                done_bytes: 16 * mib,
+                total_bytes: 128 * mib,
+            });
+        });
+        let bytes = match buffer.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => return Err("the test buffer lock must stay valid".into()),
+        };
+        let text = String::from_utf8(bytes)?;
+        assert_eq!(
+            text.matches("\"progress_kind\":\"disk_convert_progress\"")
+                .count(),
+            2,
+            "a done byte regression must start a fresh throttle: {text:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_progress_boundaries_evict_the_convert_throttle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mib = 1024 * 1024;
+        let boundaries = [
+            ProgressEvent::BaseDiskBuildStarted {
+                reference: "alpine:3.20".to_owned(),
+                manifest_digest: "sha256:abc".to_owned(),
+                layers: 1,
+            },
+            ProgressEvent::BaseDiskReady {
+                manifest_digest: "sha256:abc".to_owned(),
+                virtual_bytes: 64 * mib,
+                stored_bytes: 32 * mib,
+            },
+            ProgressEvent::BaseDiskCached {
+                manifest_digest: "sha256:abc".to_owned(),
+            },
+            ProgressEvent::DiskStored {
+                virtual_bytes: 64 * mib,
+                stored_bytes: 32 * mib,
+            },
+        ];
+        for boundary in boundaries {
+            let state = Arc::new(Mutex::new(ProgressLogState::new()));
+            let progress = server_progress_sink(state.clone(), None);
+            progress.report(&ProgressEvent::DiskConvertProgress {
+                done_bytes: 16 * mib,
+                total_bytes: 64 * mib,
+            });
+            let present = match state.lock() {
+                Ok(state) => state.stages.contains_key("disk-convert"),
+                Err(_) => return Err("the test state lock must stay valid".into()),
+            };
+            assert!(present, "the convert stage must keep throttle state");
+            progress.report(&boundary);
+            let present = match state.lock() {
+                Ok(state) => state.stages.contains_key("disk-convert"),
+                Err(_) => return Err("the test state lock must stay valid".into()),
+            };
+            assert!(
+                !present,
+                "the boundary `{boundary:?}` must evict the convert throttle"
+            );
+        }
         Ok(())
     }
 

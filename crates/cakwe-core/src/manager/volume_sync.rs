@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::disk::{DiskCache, DiskError};
+use cakwe_progress::Progress;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
@@ -100,6 +101,8 @@ pub(crate) enum VolumeSnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct VolumeRegistry {
     states: Arc<Mutex<HashMap<VolumeName, VolumeState>>>,
+    /// The shutdown latch. A set flag cancels each sync when it starts.
+    cancel_on_start: Arc<AtomicBool>,
 }
 
 /// Run one background sync and return its outcome.
@@ -107,15 +110,18 @@ pub(crate) struct VolumeRegistry {
 /// The function writes the dirty marker beside the local copy. The
 /// function then uploads the copy to the store. A success deletes
 /// the local copy and the marker. A failure keeps both files. An
-/// explicit cancel before publish keeps both files too.
+/// explicit cancel before publish keeps both files too. The function
+/// sends volume compact, save, and cancellation progress to `progress`.
 async fn run_sync(
-    cache: &DiskCache,
+    cache: DiskCache,
     stable_path: &std::path::Path,
     cancelled: Arc<AtomicBool>,
+    progress: Progress,
 ) -> SyncOutcome {
     if let Err(source) = write_dirty_marker(stable_path) {
         return SyncOutcome::Failed(DiskError::Io(source));
     }
+    let cache = cache.progress(progress);
     match cache.save_cancellable(stable_path, cancelled.clone()).await {
         Ok(_) => match remove_synced_copy(stable_path) {
             Ok(()) => SyncOutcome::Synced,
@@ -147,6 +153,7 @@ impl VolumeRegistry {
     pub(crate) fn new() -> Self {
         Self {
             states: Arc::new(Mutex::new(HashMap::new())),
+            cancel_on_start: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -213,7 +220,9 @@ impl VolumeRegistry {
     /// task on `handle` and stores the task handle. The task owns `lock`
     /// until it ends. The task writes the dirty marker at its start.
     /// The task records its outcome in the state before it returns. A
-    /// successful task deletes the local copy and the marker.
+    /// successful task deletes the local copy and the marker. The
+    /// function sends progress events to `progress`. A set shutdown
+    /// latch makes the new task start cancelled.
     pub(crate) fn begin_sync(
         &self,
         handle: &Handle,
@@ -221,22 +230,30 @@ impl VolumeRegistry {
         cache: DiskCache,
         stable_path: PathBuf,
         lock: VolumeLock,
+        progress: Progress,
     ) {
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.lock_states().insert(
-            name.clone(),
-            VolumeState::Syncing(SyncingVolume {
-                task: None,
-                cancelled: cancelled.clone(),
-                outcome: None,
-            }),
-        );
+        {
+            let mut states = self.lock_states();
+            cancelled.store(
+                self.cancel_on_start.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            states.insert(
+                name.clone(),
+                VolumeState::Syncing(SyncingVolume {
+                    task: None,
+                    cancelled: cancelled.clone(),
+                    outcome: None,
+                }),
+            );
+        }
         let registry = self.clone();
         let task_name = name.clone();
         let task_cancelled = cancelled.clone();
         let task = handle.spawn(async move {
             let _lock = lock;
-            let outcome = run_sync(&cache, &stable_path, task_cancelled).await;
+            let outcome = run_sync(cache, &stable_path, task_cancelled, progress).await;
             registry.complete_sync(&task_name, outcome);
         });
         let mut task = Some(task);
@@ -313,6 +330,38 @@ impl VolumeRegistry {
         }
     }
 
+    /// Cancel every running sync and cancel each later sync at its start.
+    ///
+    /// The function sets the shutdown latch. The call sets the cancel
+    /// flag of each running task and aborts the task. A later call to
+    /// [`Self::begin_sync`] starts cancelled. The function keeps the
+    /// state entry for the join to settle.
+    pub(crate) fn cancel_all_syncs(&self) {
+        self.cancel_on_start.store(true, Ordering::SeqCst);
+        let states = self.lock_states();
+        for state in states.values() {
+            if let VolumeState::Syncing(syncing) = state {
+                syncing.cancelled.store(true, Ordering::SeqCst);
+                if let Some(task) = &syncing.task {
+                    task.abort();
+                }
+            }
+        }
+    }
+
+    /// Return the number of volumes with a sync still in progress.
+    ///
+    /// A sync is in progress while the task has recorded no outcome.
+    pub(crate) fn running_save_count(&self) -> usize {
+        let states = self.lock_states();
+        states
+            .values()
+            .filter(
+                |state| matches!(state, VolumeState::Syncing(syncing) if syncing.outcome.is_none()),
+            )
+            .count()
+    }
+
     /// Return the names of the volumes with a sync still in progress.
     ///
     /// A sync is in progress while the task has recorded no outcome.
@@ -379,6 +428,17 @@ impl VolumeRegistry {
             .await
     }
 
+    /// Wait for the running syncs after a confirmed shutdown.
+    ///
+    /// The function drains recorded outcomes, then cancels each task
+    /// that still runs at once. A task that already recorded an outcome
+    /// keeps that outcome. A later sync starts cancelled through the
+    /// shutdown latch.
+    pub(crate) async fn join_syncs_confirmed(&self) -> Vec<(VolumeName, SyncOutcome)> {
+        self.join_syncs_inner(None, Some(InterruptReceiver::Confirmed))
+            .await
+    }
+
     /// Wait for the running syncs and return the outcomes.
     ///
     /// A deadline cancels each task that outruns it. An interrupt
@@ -419,7 +479,7 @@ impl VolumeRegistry {
         let mut unfinished: Vec<(VolumeName, Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
         let mut stage = InterruptStage::new();
         let mut grace_active = deadline.is_some();
-        let mut force_cancel = false;
+        let mut force_cancel = matches!(interrupts.as_ref(), Some(InterruptReceiver::Confirmed));
         for (name, cancelled, mut task) in tasks {
             if force_cancel {
                 unfinished.push((name, cancelled, task));
@@ -462,6 +522,7 @@ impl VolumeRegistry {
                 Ok(()) => SyncOutcome::Failed(DiskError::Io(std::io::Error::other(
                     "the volume sync task ended without an outcome",
                 ))),
+                Err(_) if cancelled.load(Ordering::SeqCst) => SyncOutcome::Cancelled,
                 Err(source) => SyncOutcome::Failed(DiskError::Io(std::io::Error::other(format!(
                     "the volume sync task stopped before it finished: {source}"
                 )))),
@@ -549,6 +610,8 @@ enum InterruptReceiver<'a> {
     Signals(&'a mut tokio::sync::mpsc::UnboundedReceiver<InterruptSignal>),
     /// Legacy unit values. Each unit value counts as [`InterruptSignal::Interrupt`].
     Units(&'a mut tokio::sync::mpsc::UnboundedReceiver<()>),
+    /// A confirmed shutdown. The wait cancels each save at once.
+    Confirmed,
 }
 
 /// Wait for one interrupt signal.
@@ -572,7 +635,9 @@ async fn recv_interrupt(interrupts: &mut Option<InterruptReceiver<'_>>) -> Optio
             }
             Some(InterruptSignal::Interrupt)
         }
-        None => std::future::pending::<Option<InterruptSignal>>().await,
+        Some(InterruptReceiver::Confirmed) | None => {
+            std::future::pending::<Option<InterruptSignal>>().await
+        }
     }
 }
 
@@ -672,6 +737,7 @@ mod tests {
             cache,
             path.clone(),
             lock,
+            Progress::noop(),
         );
         let outcomes = registry
             .join_syncs_with_grace(Duration::from_secs(30))
@@ -725,6 +791,7 @@ mod tests {
             cache,
             path.clone(),
             lock,
+            Progress::noop(),
         );
         // Wait until the task records the failure. The join call
         // below must still drain the recorded outcome.
@@ -826,6 +893,7 @@ mod tests {
             cache,
             path.clone(),
             lock,
+            Progress::noop(),
         );
         // Wait for the marker. The task writes it at its start.
         for _ in 0..200 {
@@ -924,6 +992,7 @@ mod tests {
             cache,
             path.clone(),
             lock,
+            Progress::noop(),
         );
 
         let outcomes = registry.join_syncs_with_grace(Duration::from_secs(5)).await;
@@ -1245,6 +1314,284 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn join_syncs_confirmed_cancels_a_running_sync() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+
+        let outcomes = registry.join_syncs_confirmed().await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "a confirmed join must cancel the sync: {:?}",
+            outcomes[0].1
+        );
+        assert_eq!(
+            registry.snapshot(&name),
+            Some(VolumeSnapshot::Dirty),
+            "a cancelled sync must leave the volume dirty"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_all_syncs_marks_a_running_sync_cancelled() -> Result<()> {
+        let registry = VolumeRegistry::new();
+        let name: VolumeName = "fixture".parse()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        registry.lock_states().insert(
+            name.clone(),
+            VolumeState::Syncing(SyncingVolume {
+                task: Some(task),
+                cancelled: cancelled.clone(),
+                outcome: None,
+            }),
+        );
+
+        registry.cancel_all_syncs();
+
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "the call must set the cancel flag of a running sync"
+        );
+        let outcomes = registry.join_syncs_confirmed().await;
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "the running sync must settle as cancelled: {:?}",
+            outcomes[0].1
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_all_syncs_cancels_a_running_real_save_and_reports_progress() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = stable_file(directory.path(), 512 * 1024 * 1024)?;
+        let store = Store::new(InMemory::new());
+        let name: VolumeName = "fixture".parse()?;
+        let locks = directory.path().join("locks");
+        let lock = VolumeLock::acquire(&locks, &name)?;
+        let registry = VolumeRegistry::new();
+        let cache = DiskCache::new(store.clone(), name.as_str());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate_sink = gate.clone();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+            if matches!(
+                event,
+                cakwe_progress::ProgressEvent::VolumeSaveStarted { .. }
+            ) {
+                let _sent = started_tx.send(());
+                let (lock, wake) = &*gate_sink;
+                if let Ok(mut released) = lock.lock() {
+                    while !*released {
+                        released = match wake.wait(released) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                }
+            }
+        });
+
+        registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            path.clone(),
+            lock,
+            progress,
+        );
+        let started = tokio::time::timeout(Duration::from_secs(5), started_rx.recv()).await;
+        let started = matches!(started, Ok(Some(())));
+        registry.cancel_all_syncs();
+        {
+            let (lock, wake) = &*gate;
+            if let Ok(mut released) = lock.lock() {
+                *released = true;
+                wake.notify_all();
+            }
+        }
+        assert!(
+            started,
+            "the save must report its start before the cancellation"
+        );
+        let outcomes = registry.join_syncs_confirmed().await;
+
+        assert_eq!(outcomes.len(), 1, "one running sync must settle");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "the running save must stop as cancelled: {:?}",
+            outcomes[0].1
+        );
+        assert_eq!(
+            registry.running_save_count(),
+            0,
+            "no sync may remain active after the join"
+        );
+        assert!(path.exists(), "a cancelled save must keep the local copy");
+        assert!(
+            store
+                .has_named("volumes.fixture")
+                .await
+                .is_ok_and(|present| !present),
+            "a cancelled save must publish nothing"
+        );
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(Error::Host(crate::error::HostError::Io(
+                    std::io::Error::other("the test event lock must stay valid"),
+                )));
+            }
+        };
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                cakwe_progress::ProgressEvent::VolumeSaveStarted { label, .. }
+                    if label == "fixture"
+            )),
+            "the save must report its start: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                cakwe_progress::ProgressEvent::VolumeSaveCancelled { label, .. }
+                    if label == "fixture"
+            )),
+            "the aborted save must report its cancellation: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                cakwe_progress::ProgressEvent::VolumeSaveFinished { .. }
+            )),
+            "a cancelled save must not report a finish: {events:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_all_syncs_cancels_a_late_sync() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = stable_file(directory.path(), 512 * 1024 * 1024)?;
+        let store = Store::new(InMemory::new());
+        let name: VolumeName = "fixture".parse()?;
+        let locks = directory.path().join("locks");
+        let lock = VolumeLock::acquire(&locks, &name)?;
+        let registry = VolumeRegistry::new();
+        let cache = DiskCache::new(store.clone(), name.as_str());
+        registry.cancel_all_syncs();
+
+        registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            path.clone(),
+            lock,
+            Progress::noop(),
+        );
+        let outcomes = registry.join_syncs_confirmed().await;
+
+        assert_eq!(outcomes.len(), 1, "one late sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Cancelled),
+            "a late sync after cancellation must stop: {:?}",
+            outcomes[0].1
+        );
+        assert_eq!(
+            registry.running_save_count(),
+            0,
+            "no sync may remain active after the join"
+        );
+        assert!(path.exists(), "a cancelled sync must keep the local copy");
+        assert!(
+            store
+                .has_named("volumes.fixture")
+                .await
+                .is_ok_and(|present| !present),
+            "a cancelled sync must publish nothing"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn background_sync_reports_save_progress() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = stable_file(directory.path(), 4096)?;
+        let store = Store::new(InMemory::new());
+        let name: VolumeName = "fixture".parse()?;
+        let locks = directory.path().join("locks");
+        let lock = VolumeLock::acquire(&locks, &name)?;
+        let registry = VolumeRegistry::new();
+        let cache = DiskCache::new(store.clone(), name.as_str());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+
+        registry.begin_sync(
+            &tokio::runtime::Handle::current(),
+            name.clone(),
+            cache,
+            path,
+            lock,
+            progress,
+        );
+        let outcomes = registry
+            .join_syncs_with_grace(Duration::from_secs(30))
+            .await;
+
+        assert_eq!(outcomes.len(), 1, "one sync must run");
+        assert!(
+            matches!(&outcomes[0].1, SyncOutcome::Synced),
+            "the sync must publish the copy: {:?}",
+            outcomes[0].1
+        );
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(Error::Host(crate::error::HostError::Io(
+                    std::io::Error::other("the test event lock must stay valid"),
+                )));
+            }
+        };
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, cakwe_progress::ProgressEvent::VolumeSaveStarted { label, .. } if label == "fixture")),
+            "the background sync must report the save start: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, cakwe_progress::ProgressEvent::VolumeSaveFinished { label, .. } if label == "fixture")),
+            "the background sync must report the save finish: {events:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn another_writer_gets_volume_busy_during_a_sync() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = stable_file(directory.path(), 512 * 1024 * 1024)?;
@@ -1261,6 +1608,7 @@ mod tests {
             cache,
             path,
             lock,
+            Progress::noop(),
         );
         assert!(
             matches!(
