@@ -58,10 +58,12 @@
 //!   `done_bytes`, `total_bytes`, `elapsed_ms`,
 //!   `layers`, `total_layer_bytes`, `manifest_digest`, `platform`,
 //!   `downloaded_layers`, `cached_layers`, `image_existed`, `label`,
-//!   `virtual_bytes`, and `stored_bytes`. Volume compact and save events
-//!   use `label`, `done_bytes`, and `total_bytes`. A volume compact
-//!   finished event also uses `completed`. Their `progress_kind` values
-//!   name the stage and step.
+//!   `virtual_bytes`, `stored_bytes`, `volumes`, `snapshots`, and
+//!   `completed`. Volume compact, save, and prepare events use
+//!   `label`, `done_bytes`, and `total_bytes`. A compact or prepare
+//!   finished event also uses `completed`. A prepare start uses
+//!   `volumes` and `snapshots`. Their `progress_kind` values name the
+//!   stage and step.
 //! - `progress_finish`: no fields. The event clears active bars.
 //! - `boot_started`: no fields. The UI layer renders one boot start line.
 //! - `boot_report`: `outcome`, optional `phase`, `time_taken_ms`,
@@ -1403,6 +1405,89 @@ pub(crate) fn emit_progress(event: &ProgressEvent, parent: Option<&Span>) {
             manifest_digest = %sanitize(manifest_digest),
             "progress"
         ),
+        ProgressEvent::PrepareStarted { volumes, snapshots } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "prepare_started",
+            volumes = u64::try_from(*volumes).unwrap_or(u64::MAX),
+            snapshots = u64::try_from(*snapshots).unwrap_or(u64::MAX),
+            "progress"
+        ),
+        ProgressEvent::PrepareFinished { elapsed, completed } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "prepare_finished",
+            elapsed_ms = duration_ms(*elapsed),
+            completed = completed,
+            "progress"
+        ),
+        ProgressEvent::VolumePrepareStarted { label, total_bytes } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_prepare_started",
+            label = %sanitize(label),
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::VolumePrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_prepare_progress",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::VolumePrepareFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            elapsed,
+            completed,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "volume_prepare_finished",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            elapsed_ms = duration_ms(*elapsed),
+            completed = completed,
+            "progress"
+        ),
+        ProgressEvent::SnapshotPrepareStarted { label } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_prepare_started",
+            label = %sanitize(label),
+            "progress"
+        ),
+        ProgressEvent::SnapshotPrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => tracing::debug!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_prepare_progress",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            "progress"
+        ),
+        ProgressEvent::SnapshotPrepareFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            elapsed,
+            completed,
+        } => tracing::info!(
+            name: "progress", target: UI_TARGET, parent: parent,
+            progress_kind = "snapshot_prepare_finished",
+            label = %sanitize(label),
+            done_bytes = done_bytes,
+            total_bytes = total_bytes,
+            elapsed_ms = duration_ms(*elapsed),
+            completed = completed,
+            "progress"
+        ),
         _ => {}
     }
 }
@@ -1446,6 +1531,8 @@ fn progress_is_boundary(event: &ProgressEvent) -> bool {
             | ProgressEvent::SnapshotUploadProgress { .. }
             | ProgressEvent::VolumeCompactProgress { .. }
             | ProgressEvent::VolumeSaveProgress { .. }
+            | ProgressEvent::VolumePrepareProgress { .. }
+            | ProgressEvent::SnapshotPrepareProgress { .. }
     )
 }
 
@@ -1460,6 +1547,8 @@ fn progress_stage_key(event: &ProgressEvent) -> String {
         ProgressEvent::SnapshotUploadProgress { label, .. } => format!("upload:{label}"),
         ProgressEvent::VolumeCompactProgress { label, .. } => format!("volume-compact:{label}"),
         ProgressEvent::VolumeSaveProgress { label, .. } => format!("volume-save:{label}"),
+        ProgressEvent::VolumePrepareProgress { label, .. } => format!("volume-prepare:{label}"),
+        ProgressEvent::SnapshotPrepareProgress { label, .. } => format!("snapshot-prepare:{label}"),
         _ => String::new(),
     }
 }
@@ -1817,6 +1906,43 @@ fn progress_from_fields(fields: &Fields) -> Option<UiProgress> {
         },
         "base_disk_cached" => UiProgress::BaseDiskCached {
             manifest_digest: fields.text("manifest_digest"),
+        },
+        "prepare_started" => UiProgress::PrepareStarted {
+            volumes: field_usize(fields, "volumes"),
+            snapshots: field_usize(fields, "snapshots"),
+        },
+        "prepare_finished" => UiProgress::PrepareFinished {
+            elapsed_ms: fields.unsigned("elapsed_ms"),
+            completed: fields.truth("completed"),
+        },
+        "volume_prepare_started" => UiProgress::VolumePrepareStarted {
+            label: label(),
+            total_bytes: total_bytes(),
+        },
+        "volume_prepare_progress" => UiProgress::VolumePrepareProgress {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "volume_prepare_finished" => UiProgress::VolumePrepareFinished {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+            elapsed_ms: fields.unsigned("elapsed_ms"),
+            completed: fields.truth("completed"),
+        },
+        "snapshot_prepare_started" => UiProgress::SnapshotPrepareStarted { label: label() },
+        "snapshot_prepare_progress" => UiProgress::SnapshotPrepareProgress {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+        },
+        "snapshot_prepare_finished" => UiProgress::SnapshotPrepareFinished {
+            label: label(),
+            done_bytes: done(),
+            total_bytes: total_bytes(),
+            elapsed_ms: fields.unsigned("elapsed_ms"),
+            completed: fields.truth("completed"),
         },
         _ => return None,
     })
@@ -3036,6 +3162,129 @@ mod tests {
                 "[cakwe] volume build-cache: compacted 32.00MiB",
                 "[cakwe] volume cancel-cache: compacting 32.00MiB",
                 "[cakwe] volume cancel-cache: compaction stopped at 8.00MiB",
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_progress_has_stage_keys_and_boundaries() {
+        let started = ProgressEvent::PrepareStarted {
+            volumes: 1,
+            snapshots: 1,
+        };
+        assert!(
+            progress_is_boundary(&started),
+            "the preparation start must clear the stage gate"
+        );
+        let volume = ProgressEvent::VolumePrepareProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 2048,
+            total_bytes: 4096,
+        };
+        assert!(
+            !progress_is_boundary(&volume),
+            "volume prepare byte progress must not clear the stage gate"
+        );
+        assert_eq!(
+            progress_stage_key(&volume),
+            "volume-prepare:build-cache",
+            "the volume prepare stage key must name the volume"
+        );
+        let snapshot = ProgressEvent::SnapshotPrepareProgress {
+            label: "/data".to_owned(),
+            done_bytes: 2048,
+            total_bytes: 4096,
+        };
+        assert!(
+            !progress_is_boundary(&snapshot),
+            "snapshot prepare byte progress must not clear the stage gate"
+        );
+        assert_eq!(
+            progress_stage_key(&snapshot),
+            "snapshot-prepare:/data",
+            "the snapshot prepare stage key must name the snapshot"
+        );
+        let finished = ProgressEvent::PrepareFinished {
+            elapsed: Duration::from_secs(1),
+            completed: false,
+        };
+        assert!(
+            progress_is_boundary(&finished),
+            "the preparation finish must clear the stage gate"
+        );
+    }
+
+    #[test]
+    fn ui_layer_renders_prepare_progress_lines() {
+        let renderer = Arc::new(TerminalProgress::with_mode(Mode::Plain, false));
+        let captured_renderer = renderer.clone();
+        with_ui(renderer, || {
+            emit_progress(
+                &ProgressEvent::PrepareStarted {
+                    volumes: 1,
+                    snapshots: 1,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumePrepareStarted {
+                    label: "build-cache".to_owned(),
+                    total_bytes: 32 * 1024 * 1024,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumePrepareProgress {
+                    label: "build-cache".to_owned(),
+                    done_bytes: 16 * 1024 * 1024,
+                    total_bytes: 32 * 1024 * 1024,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::VolumePrepareFinished {
+                    label: "build-cache".to_owned(),
+                    done_bytes: 32 * 1024 * 1024,
+                    total_bytes: 32 * 1024 * 1024,
+                    elapsed: Duration::from_millis(1300),
+                    completed: true,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::SnapshotPrepareStarted {
+                    label: "/data".to_owned(),
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::SnapshotPrepareFinished {
+                    label: "/data".to_owned(),
+                    done_bytes: 16 * 1024 * 1024,
+                    total_bytes: 32 * 1024 * 1024,
+                    elapsed: Duration::from_millis(2500),
+                    completed: false,
+                },
+                None,
+            );
+            emit_progress(
+                &ProgressEvent::PrepareFinished {
+                    elapsed: Duration::from_millis(2500),
+                    completed: false,
+                },
+                None,
+            );
+        });
+        assert_eq!(
+            captured_renderer.captured_lines(),
+            [
+                "[cakwe] prepare: 1 volume, 1 snapshot",
+                "[cakwe] volume build-cache: preparing 32.00MiB",
+                "[cakwe] volume build-cache: preparing 50% 16.00MiB/32.00MiB",
+                "[cakwe] volume build-cache: prepared 32.00MiB time=1.3s",
+                "[cakwe] snapshot /data: preparing",
+                "[cakwe] snapshot /data: preparing stopped at 16.00MiB time=2.5s",
+                "[cakwe] prepare: stopped time=2.5s",
             ]
         );
     }

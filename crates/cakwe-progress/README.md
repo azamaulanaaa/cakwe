@@ -1,6 +1,6 @@
 # cakwe-progress
 
-This crate reports progress events for cakwe pulls, disk builds, exports, snapshots, and volume operations.
+This crate reports progress events for cakwe pulls, disk builds, exports, snapshots, volume operations, and pre-boot preparation.
 
 The crate sends one event to one sink.
 A sink may drop an event.
@@ -10,7 +10,7 @@ The crate has no dependencies and does no I/O on the reporting path.
 
 - `ProgressSink` is the receiver trait with one `report(&self, event: &ProgressEvent)` method.
 - `Progress` is a cloneable handle with `new`, `from_closure`, `noop`, `is_noop`, and `report`.
-- `ProgressEvent` lists the events for pull, base disk, export, snapshot, and volume work.
+- `ProgressEvent` lists the events for pull, base disk, export, snapshot, volume, and preparation work.
 - `ProgressThrottle` gates periodic reports with `new`, `with_steps`, and `should_report`.
 - `PROGRESS_STEP_BYTES` is the default byte step of 16 MiB.
 - `PROGRESS_STEP_INTERVAL` is the default time step of one second.

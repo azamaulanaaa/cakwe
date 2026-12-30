@@ -259,11 +259,37 @@ impl NamedArchive {
     /// archive is not valid zstd data.
     /// Returns [`crate::DiskError::Store`] when a store operation fails.
     pub(crate) async fn load(&self, path: &Path) -> Result<Option<u64>> {
+        self.load_with_progress(path, |_| {}).await
+    }
+
+    /// Fetch and decompress the disk into `path` with a byte callback.
+    ///
+    /// `on_written` receives the compressed byte count of each write from
+    /// the store. The function keeps the load, error, and rename rules of
+    /// [`Self::load`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails or the
+    /// archive is not valid zstd data.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    pub(crate) async fn load_with_progress<F>(
+        &self,
+        path: &Path,
+        on_written: F,
+    ) -> Result<Option<u64>>
+    where
+        F: FnMut(u64) + Send + Unpin,
+    {
         if !self.store.has_named(&self.key).await? {
             return Ok(None);
         }
 
-        match crate::disk::store::stream_decode_named(&self.store, &self.key, path).await {
+        match crate::disk::store::stream_decode_named(&self.store, &self.key, path, on_written)
+            .await
+        {
             Ok(Some(_)) => Ok(Some(qcow2::size(path)?)),
             Ok(None) => Ok(None),
             Err(DiskError::Io(source)) => Err(write_error(

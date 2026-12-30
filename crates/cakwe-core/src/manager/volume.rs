@@ -26,11 +26,13 @@
 //! a snapshot after the job.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::disk::DiskCache;
 use crate::store::Store;
-use cakwe_progress::Progress;
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_vm::DiskAttachment;
 
 use super::volume_sync::{VolumeRegistry, VolumeSnapshot};
@@ -195,7 +197,7 @@ pub(crate) fn requests(job_volumes: &[VolumeMount], steps: &[Step]) -> Result<Ve
 /// request with a size that differs from the stored volume is an
 /// error.
 ///
-/// The `progress` sink receives the save events of each attached
+/// The `progress` sink receives the prepare events of each attached
 /// volume. The `registry` tracks the pre-attach state of each
 /// volume for a later restore.
 pub(crate) async fn attach(
@@ -227,7 +229,8 @@ pub(crate) async fn attach(
         let mut cache = DiskCache::new(store.clone(), name.as_str()).progress(progress.clone());
         cache = cache.size(request.size.unwrap_or(DEFAULT_VOLUME_SIZE));
 
-        let (size, _) = ensure_local_copy(&cache, &stable, name, true).await?;
+        let (size, _) =
+            ensure_local_copy_with_progress(&cache, &stable, name, true, progress).await?;
         if let Some(wanted) = request.size
             && size != wanted
         {
@@ -354,6 +357,39 @@ pub(crate) async fn ensure_local_copy(
     name: &VolumeName,
     create_missing: bool,
 ) -> Result<(u64, bool)> {
+    let mut preparer = VolumePreparer::disabled();
+    ensure_local_copy_inner(cache, stable, name, create_missing, &mut preparer).await
+}
+
+/// Ensure the local copy of one volume exists with preparation progress.
+///
+/// The function reports preparation start, progress, and finish events to
+/// `progress`. A local copy that already checks valid reports no events.
+///
+/// # Errors
+///
+/// Returns the same errors as [`ensure_local_copy`].
+pub(crate) async fn ensure_local_copy_with_progress(
+    cache: &DiskCache,
+    stable: &Path,
+    name: &VolumeName,
+    create_missing: bool,
+    progress: &Progress,
+) -> Result<(u64, bool)> {
+    let mut preparer = VolumePreparer::new(progress, name);
+    let result = ensure_local_copy_inner(cache, stable, name, create_missing, &mut preparer).await;
+    preparer.finish(result.is_ok());
+    result
+}
+
+/// Run the local-copy check and materialization with one preparer.
+async fn ensure_local_copy_inner(
+    cache: &DiskCache,
+    stable: &Path,
+    name: &VolumeName,
+    create_missing: bool,
+    preparer: &mut VolumePreparer,
+) -> Result<(u64, bool)> {
     let marker = marker_path(stable);
     let mut cause: Option<String> = None;
     if stable.is_file() {
@@ -373,27 +409,42 @@ pub(crate) async fn ensure_local_copy(
         ));
     }
 
-    if !cache.exists().await? {
+    let stored_bytes = cache.stored_size().await?;
+    let Some(stored_bytes) = stored_bytes else {
         if !create_missing && cause.is_none() {
             return Err(Error::Resource(ResourceError::VolumeNotFound(name.clone())));
         }
         if let Some(cause_text) = &cause {
             tracing::warn!(volume = %name, path = %stable.display(), error = %cause_text, "no usable store copy exists: a fresh empty volume replaces the lost copy");
         }
-        let disk = cache.materialize(stable).await?;
+        let progress = preparer.begin(cache.configured_size());
+        let disk = cache
+            .materialize_with_prepare_progress(stable, &progress)
+            .await?;
         remove_if_exists(&marker)?;
         return Ok((disk.size(), true));
-    }
+    };
 
-    match cache.materialize(stable).await {
+    let progress = preparer.begin(stored_bytes);
+    match cache
+        .materialize_with_prepare_progress(stable, &progress)
+        .await
+    {
         Ok(disk) => match crate::disk::check_volume_image(stable) {
             Ok(_) => {
                 remove_if_exists(&marker)?;
                 Ok((disk.size(), true))
             }
             Err(error) => {
-                replace_corrupt_store(cache, stable, name, cause.as_deref(), error.to_string())
-                    .await
+                replace_corrupt_store(
+                    cache,
+                    stable,
+                    name,
+                    cause.as_deref(),
+                    error.to_string(),
+                    preparer,
+                )
+                .await
             }
         },
         Err(error) => {
@@ -406,12 +457,134 @@ pub(crate) async fn ensure_local_copy(
                     )
             );
             if corrupt_load {
-                replace_corrupt_store(cache, stable, name, cause.as_deref(), error.to_string())
-                    .await
+                replace_corrupt_store(
+                    cache,
+                    stable,
+                    name,
+                    cause.as_deref(),
+                    error.to_string(),
+                    preparer,
+                )
+                .await
             } else {
                 Err(error.into())
             }
         }
+    }
+}
+
+/// Report preparation start, progress, and finish for one volume.
+struct VolumePreparer {
+    /// The destination sink. The value is `None` when events are off.
+    progress: Option<Progress>,
+    /// The plain volume name.
+    label: String,
+    /// The time the preparation started. The value is `None` before start.
+    started: Option<Instant>,
+    /// The last reported byte count.
+    done: Arc<AtomicU64>,
+    /// The last reported total byte count.
+    total: Arc<AtomicU64>,
+    /// The sink passed to the local copy loader.
+    sink: Option<Progress>,
+}
+
+impl VolumePreparer {
+    /// Create a preparer that reports nothing.
+    fn disabled() -> Self {
+        Self {
+            progress: None,
+            label: String::new(),
+            started: None,
+            done: Arc::new(AtomicU64::new(0)),
+            total: Arc::new(AtomicU64::new(0)),
+            sink: None,
+        }
+    }
+
+    /// Create a preparer for one volume name.
+    fn new(progress: &Progress, name: &VolumeName) -> Self {
+        Self {
+            progress: Some(progress.clone()),
+            label: name.as_str().to_owned(),
+            started: None,
+            done: Arc::new(AtomicU64::new(0)),
+            total: Arc::new(AtomicU64::new(0)),
+            sink: None,
+        }
+    }
+
+    /// Start preparation with `total_bytes` and return the progress sink.
+    fn begin(&mut self, total_bytes: u64) -> Progress {
+        if self.started.is_some() {
+            return self.sink.clone().unwrap_or_else(Progress::noop);
+        }
+        self.restart(total_bytes)
+    }
+
+    /// Restart preparation for a new attempt with `total_bytes`.
+    ///
+    /// The call resets the elapsed time and byte counts. It emits a new
+    /// [`ProgressEvent::VolumePrepareStarted`] event and returns the
+    /// progress sink for the new attempt.
+    fn restart(&mut self, total_bytes: u64) -> Progress {
+        let Some(progress) = self.progress.clone() else {
+            return Progress::noop();
+        };
+        self.started = Some(Instant::now());
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total_bytes, Ordering::Relaxed);
+        progress.report(&ProgressEvent::VolumePrepareStarted {
+            label: self.label.clone(),
+            total_bytes,
+        });
+        if let Some(sink) = &self.sink {
+            return sink.clone();
+        }
+        let real = progress;
+        let done = self.done.clone();
+        let total = self.total.clone();
+        let label = self.label.clone();
+        let sink = Progress::from_closure(move |event| {
+            if let ProgressEvent::VolumePrepareProgress {
+                label: event_label,
+                done_bytes,
+                total_bytes,
+            } = event
+                && event_label == &label
+            {
+                done.store(*done_bytes, Ordering::Relaxed);
+                total.store(*total_bytes, Ordering::Relaxed);
+            }
+            real.report(event);
+        });
+        self.sink = Some(sink.clone());
+        sink
+    }
+
+    /// Emit the finish event when preparation started.
+    fn finish(&mut self, completed: bool) {
+        let Some(started) = self.started.take() else {
+            return;
+        };
+        let Some(progress) = self.progress.take() else {
+            return;
+        };
+        let total_bytes = self.total.load(Ordering::Relaxed);
+        let done_bytes = self.done.load(Ordering::Relaxed);
+        let done_bytes = if completed {
+            done_bytes.max(total_bytes)
+        } else {
+            done_bytes
+        };
+        self.sink = None;
+        progress.report(&ProgressEvent::VolumePrepareFinished {
+            label: std::mem::take(&mut self.label),
+            done_bytes,
+            total_bytes,
+            elapsed: started.elapsed(),
+            completed,
+        });
     }
 }
 
@@ -432,6 +605,7 @@ async fn replace_corrupt_store(
     name: &VolumeName,
     local_cause: Option<&str>,
     store_cause: String,
+    preparer: &mut VolumePreparer,
 ) -> Result<(u64, bool)> {
     match local_cause {
         Some(local_cause) => {
@@ -445,7 +619,10 @@ async fn replace_corrupt_store(
         tracing::warn!(volume = %name, path = %stable.display(), error = %error, "the corrupt store volume copy could not be deleted");
         return Err(error.into());
     }
-    let disk = cache.materialize(stable).await?;
+    let progress = preparer.restart(cache.configured_size());
+    let disk = cache
+        .materialize_with_prepare_progress(stable, &progress)
+        .await?;
     remove_if_exists(&marker_path(stable))?;
     Ok((disk.size(), true))
 }

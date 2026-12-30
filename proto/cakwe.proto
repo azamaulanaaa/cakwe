@@ -333,10 +333,19 @@ enum ProgressKind {
   PROGRESS_KIND_VOLUME_COMPACT_STARTED = 22;
   PROGRESS_KIND_VOLUME_COMPACT_PROGRESS = 23;
   PROGRESS_KIND_VOLUME_COMPACT_FINISHED = 24;
+  PROGRESS_KIND_PREPARE_STARTED = 25;
+  PROGRESS_KIND_PREPARE_FINISHED = 26;
+  PROGRESS_KIND_VOLUME_PREPARE_STARTED = 27;
+  PROGRESS_KIND_VOLUME_PREPARE_PROGRESS = 28;
+  PROGRESS_KIND_VOLUME_PREPARE_FINISHED = 29;
+  PROGRESS_KIND_SNAPSHOT_PREPARE_STARTED = 30;
+  PROGRESS_KIND_SNAPSHOT_PREPARE_PROGRESS = 31;
+  PROGRESS_KIND_SNAPSHOT_PREPARE_FINISHED = 32;
 }
 
-// One progress step for a pull or a base disk build. Fields that the
-// kind does not use stay at the zero value. Durations use milliseconds.
+// One progress step for a pull, a base disk build, or pre-boot
+// preparation. Fields that the kind does not use stay at the zero value.
+// Durations use milliseconds.
 message ProgressEvent {
   // The step that the event reports. The client ignores an unknown kind.
   ProgressKind kind = 1;
@@ -378,8 +387,13 @@ message ProgressEvent {
   string label = 18;
   // True when the volume compaction completed. A volume compact finished
   // event uses it. The value is false when compaction stopped by
-  // cancellation, error, or an unsupported result during the walk.
+  // cancellation, error, or an unsupported result during the walk. The
+  // prepare finish events use it too.
   bool completed = 19;
+  // The number of volumes to prepare. A prepare started event uses it.
+  uint32 volumes = 20;
+  // The number of snapshots to prepare. A prepare started event uses it.
+  uint32 snapshots = 21;
 }
 
 // One started step. The index is the 1-based step position.

@@ -43,6 +43,7 @@ cakwe --server http://127.0.0.1:50051 --token secret run --file examples/zig/cak
 **Display and logging:**
 
 - Queued jobs show the wait reason, elapsed wait, and queue position. Local runs show the same.
+- Before boot, a job with volumes or snapshots shows one prepare start line with the volume and snapshot counts. It shows one prepare finish line with the elapsed time. The finish line says `ready` on success and `stopped` after a failure, timeout, or cancel. Each volume that loads or is created shows a start line and a finish line with elapsed time. Each snapshot shows a start line and a finish line with elapsed time. A valid local volume copy shows no per-volume lines. A corrupt-store replacement starts another preparation attempt with its own start line. A prepared volume or snapshot shows byte progress when it is available. A newly created volume also shows its preparation byte progress. The prepare phase ends before `[cakwe] boot: starting`. The boot time does not include preparation.
 - A job prints `[cakwe] boot: starting` before boot work. The job prints one boot report line before the first step line or before an error line.
 - The boot report shows the total boot time and the completed phase times. A failed or cancelled line names the failed or cancelled phase. A phase that boot did not reach stays out of the line.
 - Local and remote clients print the same boot lines. A direct boot session prints no boot lines.

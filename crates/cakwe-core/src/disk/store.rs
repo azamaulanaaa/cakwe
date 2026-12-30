@@ -664,6 +664,52 @@ impl AsyncWrite for ChannelSink {
     }
 }
 
+/// An async writer that calls a callback with each written byte count.
+struct CallbackWriter<W, F> {
+    inner: W,
+    on_written: F,
+}
+
+impl<W, F> CallbackWriter<W, F> {
+    /// Wrap `inner` with `on_written`.
+    fn new(inner: W, on_written: F) -> Self {
+        Self { inner, on_written }
+    }
+}
+
+impl<W, F> AsyncWrite for CallbackWriter<W, F>
+where
+    W: AsyncWrite + Unpin,
+    F: FnMut(u64) + Unpin,
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(context, buffer) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    (this.on_written)(written as u64);
+                }
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_shutdown(context)
+    }
+}
+
 /// Drain one compressed channel reader to its end.
 fn drain_channel(reader: &mut impl Read) -> std::io::Result<()> {
     std::io::copy(reader, &mut std::io::sink())?;
@@ -790,19 +836,25 @@ async fn stream_decode_content(store: &Store, digest: &Digest, target: &Path) ->
 
 /// Stream a named object through the decoder into `target`.
 ///
-/// The function returns `Ok(Some(size))` after publishing `target`.
-/// It returns `Ok(None)` when the named object is absent.
-pub(crate) async fn stream_decode_named(
+/// `on_written` receives the compressed byte count of each write from
+/// the store. The function returns `Ok(Some(size))` after publishing
+/// `target`. It returns `Ok(None)` when the named object is absent.
+pub(crate) async fn stream_decode_named<F>(
     store: &Store,
     key: &str,
     target: &Path,
-) -> Result<Option<u64>> {
+    on_written: F,
+) -> Result<Option<u64>>
+where
+    F: FnMut(u64) + Send + Unpin,
+{
     let (temporary, output) = decode_temp(target)?;
     let (sender, receiver) = mpsc::channel(STREAM_QUEUE_CAPACITY);
     let decoding = tokio::task::spawn_blocking(move || {
         decode_channel_to_file(ChannelRead::new(receiver), output)
     });
-    let fetched = store.get_named(key, ChannelSink::new(sender)).await;
+    let writer = CallbackWriter::new(ChannelSink::new(sender), on_written);
+    let fetched = store.get_named(key, writer).await;
     let decoded = decoding
         .await
         .map_err(|error| DiskError::Io(std::io::Error::other(error)))?;

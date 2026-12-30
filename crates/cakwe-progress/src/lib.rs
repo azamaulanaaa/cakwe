@@ -1,8 +1,8 @@
 //! Progress events for `cakwe` work.
 //!
 //! The crates that do slow work emit events. The sink receives each event.
-//! Events cover pulls, disk builds, exports, snapshot transfers, and volume
-//! compaction and saves. A sink may drop an event. Text payload fields are
+//! Events cover pulls, disk builds, exports, snapshot transfers, volume
+//! compaction and saves, and pre-boot preparation. A sink may drop an event. Text payload fields are
 //! plain `String` values by design. The crate stays dependency-free and
 //! opaque to sinks.
 //!
@@ -599,6 +599,104 @@ pub enum ProgressEvent {
     BaseDiskCached {
         /// The platform manifest digest in OCI text form.
         manifest_digest: String,
+    },
+
+    /// Pre-boot volume and snapshot preparation starts.
+    ///
+    /// `volumes` and `snapshots` count the inputs to prepare.
+    PrepareStarted {
+        /// The number of volumes to prepare.
+        volumes: usize,
+        /// The number of snapshots to prepare.
+        snapshots: usize,
+    },
+
+    /// Pre-boot volume and snapshot preparation ends.
+    ///
+    /// `completed` is `true` when all inputs prepared. It is `false`
+    /// after a failure, timeout, or cancel.
+    PrepareFinished {
+        /// The time the preparation took.
+        elapsed: Duration,
+        /// True when all preparation work completed.
+        completed: bool,
+    },
+
+    /// The local copy of one volume starts to prepare.
+    ///
+    /// `label` is the plain volume name. `total_bytes` is the bytes to
+    /// load from the store, or the new virtual disk size for a new
+    /// volume.
+    VolumePrepareStarted {
+        /// The plain volume name.
+        label: String,
+        /// The total bytes of the preparation.
+        total_bytes: u64,
+    },
+
+    /// The local copy of one volume prepared more data.
+    ///
+    /// `done_bytes` and `total_bytes` count the bytes moved or converted.
+    VolumePrepareProgress {
+        /// The plain volume name.
+        label: String,
+        /// The bytes prepared so far.
+        done_bytes: u64,
+        /// The total bytes of the preparation.
+        total_bytes: u64,
+    },
+
+    /// The local copy of one volume finished preparation.
+    ///
+    /// `completed` is `true` on success. It is `false` after a failure.
+    VolumePrepareFinished {
+        /// The plain volume name.
+        label: String,
+        /// The bytes prepared.
+        done_bytes: u64,
+        /// The total bytes of the preparation.
+        total_bytes: u64,
+        /// The time the preparation took.
+        elapsed: Duration,
+        /// True when the volume copy is ready.
+        completed: bool,
+    },
+
+    /// The disk of one snapshot starts to prepare.
+    ///
+    /// `label` is the guest mount path of the snapshot.
+    SnapshotPrepareStarted {
+        /// The guest mount path of the snapshot.
+        label: String,
+    },
+
+    /// The disk of one snapshot prepared more data.
+    ///
+    /// `done_bytes` and `total_bytes` count the bytes converted into
+    /// the snapshot qcow2.
+    SnapshotPrepareProgress {
+        /// The guest mount path of the snapshot.
+        label: String,
+        /// The bytes prepared so far.
+        done_bytes: u64,
+        /// The total bytes of the snapshot disk.
+        total_bytes: u64,
+    },
+
+    /// The disk of one snapshot finished preparation.
+    ///
+    /// `completed` is `true` on success. It is `false` after a failure.
+    SnapshotPrepareFinished {
+        /// The guest mount path of the snapshot.
+        label: String,
+        /// The bytes prepared.
+        done_bytes: u64,
+        /// The total bytes of the snapshot disk.
+        total_bytes: u64,
+        /// The time the preparation took.
+        elapsed: Duration,
+        /// True when the snapshot disk is ready.
+        completed: bool,
     },
 }
 

@@ -183,6 +183,9 @@
 //! captured [`StepResult`] stays unchanged.
 //! The step callback receives one [`FinishedStep`] value per step.
 //! The value carries the measured [`StepReport`] for that step.
+//! Before [`BootEvent::Started`], the progress sink receives volume and
+//! snapshot preparation events. Each finished volume or snapshot event
+//! carries the elapsed time and completion state.
 //! The boot callback receives [`BootEvent::Started`] before boot work and
 //! [`BootEvent::Report`] with the final [`BootReport`] on success, failure,
 //! and cancel.

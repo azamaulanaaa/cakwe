@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::store::{Digest, Store};
-use cakwe_progress::Progress;
+use cakwe_progress::{Progress, ProgressEvent, ProgressThrottle};
 
 use crate::disk::builder::Result;
 use crate::disk::ext4::Ext4Disk;
@@ -140,6 +140,12 @@ impl DiskCache {
         self.disk.key()
     }
 
+    /// Return the configured virtual size for a new disk.
+    #[must_use]
+    pub(crate) fn configured_size(&self) -> u64 {
+        self.size.unwrap_or(MIN_IMAGE_SIZE)
+    }
+
     /// Return `true` when the store has the cache image.
     /// # Errors
     ///
@@ -177,12 +183,86 @@ impl DiskCache {
     /// Returns [`crate::DiskError::Io`] with [`std::io::ErrorKind::InvalidData`]
     /// when the stored archive is not valid zstd data.
     pub async fn materialize(&self, path: &Path) -> Result<CachedDisk> {
-        if let Some(size) = self.disk.load(path).await? {
-            return Ok(CachedDisk {
-                path: path.to_owned(),
-                size,
-                loaded: true,
-            });
+        self.materialize_with(path, MaterializeMode::Legacy).await
+    }
+
+    /// Materialize the cache and report labeled preparation events.
+    ///
+    /// The function reports [`ProgressEvent::VolumePrepareProgress`] events
+    /// with the cache name to `progress`. It reports the first progress
+    /// value at once. Later values obey [`ProgressThrottle`]. It reports no
+    /// start or finish event. The caller reports those around the call. A
+    /// noop sink takes the plain [`Self::materialize`] path. The function
+    /// keeps the load, create, error, and storage rules of
+    /// [`Self::materialize`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SizeError::InvalidSize`] when the size is not a multiple of one block group.
+    /// Returns [`crate::Ext4Error::Format`] when the ext4 formatter fails.
+    /// Returns [`crate::DiskError::Store`] when a store operation fails.
+    /// Returns [`crate::DiskError::OutOfSpace`] when a write on the
+    /// target filesystem finds no space.
+    /// Returns [`crate::DiskError::Io`] when a file operation fails.
+    /// Returns [`crate::DiskError::Io`] with [`std::io::ErrorKind::InvalidData`]
+    /// when the stored archive is not valid zstd data.
+    pub(crate) async fn materialize_with_prepare_progress(
+        &self,
+        path: &Path,
+        progress: &Progress,
+    ) -> Result<CachedDisk> {
+        if progress.is_noop() {
+            return self.materialize(path).await;
+        }
+        self.materialize_with(path, MaterializeMode::Prepared(progress))
+            .await
+    }
+
+    /// Run the shared materialize body with one progress mode.
+    async fn materialize_with(&self, path: &Path, mode: MaterializeMode<'_>) -> Result<CachedDisk> {
+        match mode {
+            MaterializeMode::Legacy => {
+                if let Some(size) = self.disk.load(path).await? {
+                    return Ok(CachedDisk {
+                        path: path.to_owned(),
+                        size,
+                        loaded: true,
+                    });
+                }
+            }
+            MaterializeMode::Prepared(progress) => {
+                if let Some(total_bytes) = self.disk.stored_size().await? {
+                    let label = self.name.clone();
+                    let event_progress = progress.clone();
+                    let mut received = 0_u64;
+                    let mut reported_any = false;
+                    let mut throttle = ProgressThrottle::new();
+                    let loaded = self
+                        .disk
+                        .load_with_progress(path, move |written| {
+                            received = received.saturating_add(written);
+                            let done_bytes = received.min(total_bytes);
+                            if done_bytes < total_bytes
+                                && (!reported_any || throttle.should_report(done_bytes))
+                            {
+                                reported_any = true;
+                                event_progress.report(&ProgressEvent::VolumePrepareProgress {
+                                    label: label.clone(),
+                                    done_bytes,
+                                    total_bytes,
+                                });
+                            }
+                        })
+                        .await?;
+                    if let Some(size) = loaded {
+                        return Ok(CachedDisk {
+                            path: path.to_owned(),
+                            size,
+                            loaded: true,
+                        });
+                    }
+                }
+            }
         }
 
         let size = self.size.unwrap_or(MIN_IMAGE_SIZE);
@@ -190,8 +270,11 @@ impl DiskCache {
         let disk = Ext4Disk::create(&raw, size, self.name.as_bytes())?;
         disk.finish()?;
 
-        let progress = self.progress.clone().unwrap_or_else(Progress::noop);
-        let image = convert_with_progress(&raw, path, &progress)?;
+        let convert_progress = match mode {
+            MaterializeMode::Legacy => self.progress.clone().unwrap_or_else(Progress::noop),
+            MaterializeMode::Prepared(progress) => prepare_convert_progress(progress, &self.name),
+        };
+        let image = convert_with_progress(&raw, path, &convert_progress)?;
         std::fs::remove_file(&raw)?;
         self.disk.save(image.path()).await?;
 
@@ -301,6 +384,50 @@ impl DiskCache {
     }
 }
 
+/// The progress mode for one materialize call.
+#[derive(Clone, Copy)]
+enum MaterializeMode<'a> {
+    /// Report the legacy disk convert events through `DiskCache::progress`.
+    Legacy,
+    /// Report labeled preparation progress events through the sink.
+    Prepared(&'a Progress),
+}
+
+/// Return a convert sink that reports labeled preparation progress.
+///
+/// The first progress value reports at once. Later values obey
+/// [`ProgressThrottle`]. Values at the total stay out of this stream.
+fn prepare_convert_progress(progress: &Progress, name: &str) -> Progress {
+    let label = name.to_owned();
+    let event_progress = progress.clone();
+    let gate = std::sync::Mutex::new((false, ProgressThrottle::new()));
+    Progress::from_closure(move |event| {
+        let ProgressEvent::DiskConvertProgress {
+            done_bytes,
+            total_bytes,
+        } = event
+        else {
+            return;
+        };
+        let done_bytes = (*done_bytes).min(*total_bytes);
+        if done_bytes >= *total_bytes {
+            return;
+        }
+        let Ok(mut gate) = gate.lock() else {
+            return;
+        };
+        let (reported_any, throttle) = &mut *gate;
+        if !*reported_any || throttle.should_report(done_bytes) {
+            *reported_any = true;
+            event_progress.report(&ProgressEvent::VolumePrepareProgress {
+                label: label.clone(),
+                done_bytes,
+                total_bytes: *total_bytes,
+            });
+        }
+    })
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static + ?Sized>() {}
     assert_send_sync::<DiskCache>();
@@ -363,6 +490,83 @@ mod tests {
             )
         });
         assert!(reached_total, "the build must reach the total size");
+        Ok(())
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned cache progress lock must fail the test loudly"
+    )]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn materialize_with_prepare_progress_reports_loaded_bytes() -> Result<()> {
+        let store = Store::new(InMemory::new());
+        let directory = tempfile::tempdir()?;
+        let raw = directory.path().join("dense.ext4");
+        let mut bytes = vec![0_u8; 4 * 1024 * 1024];
+        let mut state = 0x1234_5678_u32;
+        for byte in &mut bytes {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        std::fs::write(&raw, &bytes)?;
+        let source = directory.path().join("dense.qcow2");
+        crate::disk::qcow2::convert(&raw, &source)?;
+        let cache = DiskCache::new(store, "fixture");
+        let (stored_bytes, _) = cache.save(&source).await?;
+        assert!(stored_bytes > 64 * 1024, "the fixture must span writes");
+
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            recorded
+                .lock()
+                .expect("cache progress lock poisoned")
+                .push(event.clone());
+        });
+        let target = directory.path().join("loaded.qcow2");
+        let loaded = cache
+            .materialize_with_prepare_progress(&target, &progress)
+            .await?;
+        assert!(loaded.loaded(), "the disk must load from the store");
+        assert_eq!(loaded.size(), 4 * 1024 * 1024);
+
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => {
+                return Err(DiskError::Io(std::io::Error::other(
+                    "the test lock must stay valid",
+                )));
+            }
+        };
+        let points: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::VolumePrepareProgress {
+                    label,
+                    done_bytes,
+                    total_bytes,
+                } if label == "fixture" => Some((*done_bytes, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !points.is_empty(),
+            "a large load must report byte progress: {events:?}"
+        );
+        assert_eq!(
+            points[0].1, stored_bytes,
+            "the progress total must match the stored archive size"
+        );
+        assert!(
+            points
+                .iter()
+                .all(|(done, total)| *done > 0 && *done < *total && *total == stored_bytes),
+            "each progress point must stay below the total: {points:?}"
+        );
+        assert!(
+            points.windows(2).all(|pair| pair[1].0 > pair[0].0),
+            "load progress must grow monotonically: {points:?}"
+        );
         Ok(())
     }
 

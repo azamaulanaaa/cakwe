@@ -11,7 +11,9 @@
 //! Cached layers and the pull status show only in verbose mode.
 //! Each stage with a start and a finish pins progress lines.
 //! Volume compact and save stages pin lines with the plain volume name
-//! and byte counts. The form is the cakwe form. Each app line
+//! and byte counts. Pre-boot preparation pins one phase line and one
+//! line per prepared volume or snapshot. It shows elapsed time and byte
+//! progress. The form is the cakwe form. Each app line
 //! starts with `[cakwe]`. Layer lines form one table. The colon after
 //! each layer label sits in the same column on each layer line.
 //! The animated bars use the `indicatif` crate. The library computes
@@ -77,6 +79,10 @@ enum BarKey {
     VolumeCompact(String),
     /// The bar for one volume save. The value is the plain volume name.
     VolumeSave(String),
+    /// The bar for one volume preparation. The value is the plain volume name.
+    VolumePrepare(String),
+    /// The bar for one snapshot preparation. The value is the snapshot label.
+    SnapshotPrepare(String),
     /// The bar for one queued admission wait.
     Queued,
     /// The bar for one interrupt confirmation countdown.
@@ -570,6 +576,76 @@ pub(crate) enum UiProgress {
         /// The platform manifest digest in OCI text form.
         manifest_digest: String,
     },
+    /// Pre-boot volume and snapshot preparation starts.
+    PrepareStarted {
+        /// The number of volumes to prepare.
+        volumes: usize,
+        /// The number of snapshots to prepare.
+        snapshots: usize,
+    },
+    /// Pre-boot preparation ends.
+    PrepareFinished {
+        /// The time the preparation took in milliseconds.
+        elapsed_ms: u64,
+        /// True when all preparation work completed.
+        completed: bool,
+    },
+    /// One volume copy starts to prepare.
+    VolumePrepareStarted {
+        /// The plain volume name.
+        label: String,
+        /// The total bytes of the preparation.
+        total_bytes: u64,
+    },
+    /// One volume copy made preparation progress.
+    VolumePrepareProgress {
+        /// The plain volume name.
+        label: String,
+        /// The bytes prepared so far.
+        done_bytes: u64,
+        /// The total bytes of the preparation.
+        total_bytes: u64,
+    },
+    /// One volume copy finished preparation.
+    VolumePrepareFinished {
+        /// The plain volume name.
+        label: String,
+        /// The bytes prepared.
+        done_bytes: u64,
+        /// The total bytes of the preparation.
+        total_bytes: u64,
+        /// The time the preparation took in milliseconds.
+        elapsed_ms: u64,
+        /// True when the copy is ready.
+        completed: bool,
+    },
+    /// One snapshot disk starts to prepare.
+    SnapshotPrepareStarted {
+        /// The guest mount path of the snapshot.
+        label: String,
+    },
+    /// One snapshot disk made preparation progress.
+    SnapshotPrepareProgress {
+        /// The guest mount path of the snapshot.
+        label: String,
+        /// The bytes prepared so far.
+        done_bytes: u64,
+        /// The total bytes of the snapshot disk.
+        total_bytes: u64,
+    },
+    /// One snapshot disk finished preparation.
+    SnapshotPrepareFinished {
+        /// The guest mount path of the snapshot.
+        label: String,
+        /// The bytes prepared.
+        done_bytes: u64,
+        /// The total bytes of the snapshot disk.
+        total_bytes: u64,
+        /// The time the preparation took in milliseconds.
+        elapsed_ms: u64,
+        /// True when the snapshot disk is ready.
+        completed: bool,
+    },
 }
 
 impl UiProgress {
@@ -612,6 +688,16 @@ impl UiProgress {
                 ..
             }
             | Self::VolumeSaveProgress {
+                done_bytes,
+                total_bytes,
+                ..
+            }
+            | Self::VolumePrepareProgress {
+                done_bytes,
+                total_bytes,
+                ..
+            }
+            | Self::SnapshotPrepareProgress {
                 done_bytes,
                 total_bytes,
                 ..
@@ -887,6 +973,67 @@ impl UiProgress {
             },
             ProgressEvent::BaseDiskCached { manifest_digest } => Self::BaseDiskCached {
                 manifest_digest: manifest_digest.clone(),
+            },
+            ProgressEvent::PrepareStarted { volumes, snapshots } => Self::PrepareStarted {
+                volumes: *volumes,
+                snapshots: *snapshots,
+            },
+            ProgressEvent::PrepareFinished { elapsed, completed } => Self::PrepareFinished {
+                elapsed_ms: duration_ms(*elapsed),
+                completed: *completed,
+            },
+            ProgressEvent::VolumePrepareStarted { label, total_bytes } => {
+                Self::VolumePrepareStarted {
+                    label: label.clone(),
+                    total_bytes: *total_bytes,
+                }
+            }
+            ProgressEvent::VolumePrepareProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => Self::VolumePrepareProgress {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+            },
+            ProgressEvent::VolumePrepareFinished {
+                label,
+                done_bytes,
+                total_bytes,
+                elapsed,
+                completed,
+            } => Self::VolumePrepareFinished {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+                elapsed_ms: duration_ms(*elapsed),
+                completed: *completed,
+            },
+            ProgressEvent::SnapshotPrepareStarted { label } => Self::SnapshotPrepareStarted {
+                label: label.clone(),
+            },
+            ProgressEvent::SnapshotPrepareProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => Self::SnapshotPrepareProgress {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+            },
+            ProgressEvent::SnapshotPrepareFinished {
+                label,
+                done_bytes,
+                total_bytes,
+                elapsed,
+                completed,
+            } => Self::SnapshotPrepareFinished {
+                label: label.clone(),
+                done_bytes: *done_bytes,
+                total_bytes: *total_bytes,
+                elapsed_ms: duration_ms(*elapsed),
+                completed: *completed,
             },
             _ => return None,
         })
@@ -1504,6 +1651,22 @@ impl TerminalProgress {
                 );
                 return;
             }
+            if let UiProgress::VolumePrepareStarted { label, total_bytes } = progress {
+                let key = BarKey::VolumePrepare(label.clone());
+                self.upsert_bar(
+                    state,
+                    key,
+                    format!("[cakwe] volume {label}: preparing"),
+                    0,
+                    *total_bytes,
+                );
+                return;
+            }
+            if let UiProgress::SnapshotPrepareStarted { label } = progress {
+                let key = BarKey::SnapshotPrepare(label.clone());
+                self.upsert_bar(state, key, snapshot_prefix(label, "preparing"), 0, 0);
+                return;
+            }
         }
         let lines = pinned_lines(progress, state, self.verbose);
         if lines.is_empty() {
@@ -1655,6 +1818,12 @@ fn finished_bar_key(progress: &UiProgress) -> Option<BarKey> {
             Some(BarKey::VolumeCompact(label.clone()))
         }
         UiProgress::VolumeSaveFinished { label, .. } => Some(BarKey::VolumeSave(label.clone())),
+        UiProgress::VolumePrepareFinished { label, .. } => {
+            Some(BarKey::VolumePrepare(label.clone()))
+        }
+        UiProgress::SnapshotPrepareFinished { label, .. } => {
+            Some(BarKey::SnapshotPrepare(label.clone()))
+        }
         _ => None,
     }
 }
@@ -1739,6 +1908,26 @@ fn transient_spec(progress: &UiProgress) -> Option<(BarKey, String, u64, u64)> {
         } => Some((
             BarKey::VolumeSave(label.clone()),
             format!("[cakwe] volume {label}: saving"),
+            *done_bytes,
+            *total_bytes,
+        )),
+        UiProgress::VolumePrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => Some((
+            BarKey::VolumePrepare(label.clone()),
+            format!("[cakwe] volume {label}: preparing"),
+            *done_bytes,
+            *total_bytes,
+        )),
+        UiProgress::SnapshotPrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => Some((
+            BarKey::SnapshotPrepare(label.clone()),
+            snapshot_prefix(label, "preparing"),
             *done_bytes,
             *total_bytes,
         )),
@@ -1902,9 +2091,96 @@ fn is_internal_layer(state: &State, index: usize) -> bool {
 
 /// Format the bar prefix of one snapshot stage.
 ///
-/// `verb` is `copying` or `uploading`.
+/// `verb` is `copying`, `uploading`, or `preparing`.
 fn snapshot_prefix(label: &str, verb: &str) -> String {
     format!("[cakwe] snapshot {label}: {verb}")
+}
+
+/// Format one elapsed millisecond value in seconds.
+fn format_elapsed_ms(elapsed_ms: u64) -> String {
+    format!("{:.1}s", elapsed_ms as f64 / 1000.0)
+}
+
+/// Format the pre-boot preparation start line.
+fn format_prepare_started(volumes: usize, snapshots: usize) -> String {
+    let volume_noun = count_noun(
+        u64::try_from(volumes).unwrap_or(u64::MAX),
+        "volume",
+        "volumes",
+    );
+    let snapshot_noun = count_noun(
+        u64::try_from(snapshots).unwrap_or(u64::MAX),
+        "snapshot",
+        "snapshots",
+    );
+    format!("[cakwe] prepare: {volumes} {volume_noun}, {snapshots} {snapshot_noun}")
+}
+
+/// Format the pre-boot preparation finish line.
+fn format_prepare_finished(elapsed_ms: u64, completed: bool) -> String {
+    let verb = if completed { "ready" } else { "stopped" };
+    format!(
+        "[cakwe] prepare: {verb} time={}",
+        format_elapsed_ms(elapsed_ms)
+    )
+}
+
+/// Format one volume or snapshot preparation start line.
+fn format_prepare_item_started(kind: &str, label: &str, total_bytes: u64) -> String {
+    if total_bytes > 0 {
+        format!(
+            "[cakwe] {kind} {label}: preparing {}",
+            crate::table::human_bytes(total_bytes)
+        )
+    } else {
+        format!("[cakwe] {kind} {label}: preparing")
+    }
+}
+
+/// Format one volume or snapshot preparation finish line.
+fn format_prepare_item_finished(
+    kind: &str,
+    label: &str,
+    done_bytes: u64,
+    elapsed_ms: u64,
+    completed: bool,
+) -> String {
+    let time = format_elapsed_ms(elapsed_ms);
+    if completed {
+        if done_bytes > 0 {
+            format!(
+                "[cakwe] {kind} {label}: prepared {} time={time}",
+                crate::table::human_bytes(done_bytes)
+            )
+        } else {
+            format!("[cakwe] {kind} {label}: prepared time={time}")
+        }
+    } else if done_bytes > 0 {
+        format!(
+            "[cakwe] {kind} {label}: preparing stopped at {} time={time}",
+            crate::table::human_bytes(done_bytes)
+        )
+    } else {
+        format!("[cakwe] {kind} {label}: preparing stopped time={time}")
+    }
+}
+
+/// Return `true` when a plain progress line is due at a new decile.
+///
+/// The gate drops the stage key at the total. The finish event of the
+/// stage pins the last line. The source throttle bounds the event rate.
+fn decile_progress_due(state: &mut State, key: &BarKey, done_bytes: u64, total_bytes: u64) -> bool {
+    if total_bytes > 0 && done_bytes >= total_bytes {
+        state.plain_gates.remove(key);
+        return false;
+    }
+    let gate = state.plain_gates.entry(key.clone()).or_default();
+    let decile = percent(done_bytes, total_bytes) / DECILE_STEP;
+    if decile <= gate.last_decile {
+        return false;
+    }
+    gate.last_decile = decile;
+    true
 }
 
 /// Return `true` when a plain progress line is due for one stage.
@@ -2188,6 +2464,88 @@ fn pinned_lines(event: &UiProgress, state: &mut State, verbose: bool) -> Vec<Str
             "[cakwe] base disk {}: ready (cached)",
             short_digest(manifest_digest)
         )],
+        UiProgress::PrepareStarted { volumes, snapshots } => {
+            vec![format_prepare_started(*volumes, *snapshots)]
+        }
+        UiProgress::PrepareFinished {
+            elapsed_ms,
+            completed,
+        } => vec![format_prepare_finished(*elapsed_ms, *completed)],
+        UiProgress::VolumePrepareStarted { label, total_bytes } => {
+            state
+                .plain_gates
+                .remove(&BarKey::VolumePrepare(label.clone()));
+            vec![format_prepare_item_started("volume", label, *total_bytes)]
+        }
+        UiProgress::VolumePrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            let key = BarKey::VolumePrepare(label.clone());
+            if decile_progress_due(state, &key, *done_bytes, *total_bytes) {
+                vec![format!(
+                    "[cakwe] volume {label}: preparing {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        UiProgress::VolumePrepareFinished {
+            label,
+            done_bytes,
+            elapsed_ms,
+            completed,
+            ..
+        } => {
+            state
+                .plain_gates
+                .remove(&BarKey::VolumePrepare(label.clone()));
+            vec![format_prepare_item_finished(
+                "volume",
+                label,
+                *done_bytes,
+                *elapsed_ms,
+                *completed,
+            )]
+        }
+        UiProgress::SnapshotPrepareStarted { label } => {
+            vec![format_prepare_item_started("snapshot", label, 0)]
+        }
+        UiProgress::SnapshotPrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            let key = BarKey::SnapshotPrepare(label.clone());
+            if decile_progress_due(state, &key, *done_bytes, *total_bytes) {
+                vec![format!(
+                    "[cakwe] snapshot {label}: preparing {}",
+                    progress_value(*done_bytes, *total_bytes)
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        UiProgress::SnapshotPrepareFinished {
+            label,
+            done_bytes,
+            elapsed_ms,
+            completed,
+            ..
+        } => {
+            state
+                .plain_gates
+                .remove(&BarKey::SnapshotPrepare(label.clone()));
+            vec![format_prepare_item_finished(
+                "snapshot",
+                label,
+                *done_bytes,
+                *elapsed_ms,
+                *completed,
+            )]
+        }
         UiProgress::SnapshotSpoolStarted { label, total_bytes } => vec![format!(
             "[cakwe] snapshot {label}: copying {}",
             crate::table::human_bytes(*total_bytes)
@@ -4045,6 +4403,216 @@ mod tests {
             renderer.captured_lines(),
             ["[cakwe] snapshot /data: copied 2.00KiB"],
             "the finish must print the complete line"
+        );
+    }
+
+    #[test]
+    fn prepare_phase_lines_show_counts_elapsed_and_state() {
+        let mut state = State::default();
+        let started = UiProgress::PrepareStarted {
+            volumes: 2,
+            snapshots: 1,
+        };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            ["[cakwe] prepare: 2 volumes, 1 snapshot"]
+        );
+        let ready = UiProgress::PrepareFinished {
+            elapsed_ms: 1300,
+            completed: true,
+        };
+        assert_eq!(
+            event_lines(&ready, &mut state, false),
+            ["[cakwe] prepare: ready time=1.3s"]
+        );
+        let stopped = UiProgress::PrepareFinished {
+            elapsed_ms: 2500,
+            completed: false,
+        };
+        assert_eq!(
+            event_lines(&stopped, &mut state, false),
+            ["[cakwe] prepare: stopped time=2.5s"]
+        );
+        let single = UiProgress::PrepareStarted {
+            volumes: 0,
+            snapshots: 1,
+        };
+        assert_eq!(
+            event_lines(&single, &mut state, false),
+            ["[cakwe] prepare: 0 volumes, 1 snapshot"]
+        );
+    }
+
+    #[test]
+    fn volume_prepare_events_pin_progress_elapsed_and_stop_lines() {
+        let mut state = State::default();
+        let started = UiProgress::VolumePrepareStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            ["[cakwe] volume build-cache: preparing 32.00MiB"]
+        );
+        let progress = UiProgress::VolumePrepareProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            progress.byte_counts(),
+            Some((16 * 1024 * 1024, 32 * 1024 * 1024)),
+            "the byte counts must carry done and total"
+        );
+        assert_eq!(
+            event_lines(&progress, &mut state, false),
+            ["[cakwe] volume build-cache: preparing 50% 16.00MiB/32.00MiB"]
+        );
+        let earlier_decile = UiProgress::VolumePrepareProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 8 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&earlier_decile, &mut state, false),
+            Vec::<String>::new(),
+            "plain lines must stay at new deciles"
+        );
+        let finished = UiProgress::VolumePrepareFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            elapsed_ms: 1300,
+            completed: true,
+        };
+        assert_eq!(
+            event_lines(&finished, &mut state, false),
+            ["[cakwe] volume build-cache: prepared 32.00MiB time=1.3s"]
+        );
+        assert!(
+            state.plain_gates.is_empty(),
+            "the finish must drop the plain progress gate"
+        );
+        let stopped = UiProgress::VolumePrepareFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 8 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            elapsed_ms: 2500,
+            completed: false,
+        };
+        assert_eq!(
+            event_lines(&stopped, &mut state, false),
+            ["[cakwe] volume build-cache: preparing stopped at 8.00MiB time=2.5s"]
+        );
+    }
+
+    #[test]
+    fn snapshot_prepare_events_pin_progress_elapsed_and_stop_lines() {
+        let mut state = State::default();
+        let started = UiProgress::SnapshotPrepareStarted {
+            label: "/data".to_owned(),
+        };
+        assert_eq!(
+            event_lines(&started, &mut state, false),
+            ["[cakwe] snapshot /data: preparing"]
+        );
+        let progress = UiProgress::SnapshotPrepareProgress {
+            label: "/data".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(
+            event_lines(&progress, &mut state, false),
+            ["[cakwe] snapshot /data: preparing 50% 16.00MiB/32.00MiB"]
+        );
+        let stopped = UiProgress::SnapshotPrepareFinished {
+            label: "/data".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            elapsed_ms: 2500,
+            completed: false,
+        };
+        assert_eq!(
+            event_lines(&stopped, &mut state, false),
+            ["[cakwe] snapshot /data: preparing stopped at 16.00MiB time=2.5s"]
+        );
+        let finished = UiProgress::SnapshotPrepareFinished {
+            label: "/data".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            elapsed_ms: 1300,
+            completed: true,
+        };
+        assert_eq!(
+            event_lines(&finished, &mut state, false),
+            ["[cakwe] snapshot /data: prepared 32.00MiB time=1.3s"]
+        );
+    }
+
+    #[test]
+    fn prepare_starts_create_and_finish_bars_in_animated_mode() {
+        let renderer = super::TerminalProgress::with_mode(super::Mode::Animated, false);
+        renderer.report_progress(&UiProgress::VolumePrepareStarted {
+            label: "build-cache".to_owned(),
+            total_bytes: 32 * 1024 * 1024,
+        });
+        let volume_key = BarKey::VolumePrepare("build-cache".to_owned());
+        let volume_bar = bar(&renderer, &volume_key);
+        assert!(
+            matches!(volume_bar, Some(ref bar) if bar.position() == 0 && bar.length() == Some(32 * 1024 * 1024)),
+            "the volume prepare bar must carry the total"
+        );
+        renderer.report_progress(&UiProgress::VolumePrepareProgress {
+            label: "build-cache".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        });
+        let moved_bar = bar(&renderer, &volume_key);
+        assert!(
+            matches!(moved_bar, Some(ref moved) if moved.position() == 16 * 1024 * 1024),
+            "the volume prepare progress must move the bar"
+        );
+        renderer.report_progress(&UiProgress::VolumePrepareFinished {
+            label: "build-cache".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            elapsed_ms: 1300,
+            completed: true,
+        });
+        assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
+
+        renderer.report_progress(&UiProgress::SnapshotPrepareStarted {
+            label: "/data".to_owned(),
+        });
+        let snapshot_key = BarKey::SnapshotPrepare("/data".to_owned());
+        assert!(
+            bar(&renderer, &snapshot_key).is_some(),
+            "the snapshot prepare bar must exist"
+        );
+        renderer.report_progress(&UiProgress::SnapshotPrepareProgress {
+            label: "/data".to_owned(),
+            done_bytes: 16 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+        });
+        let snapshot_bar = bar(&renderer, &snapshot_key);
+        assert!(
+            matches!(snapshot_bar, Some(ref moved) if moved.position() == 16 * 1024 * 1024 && moved.length() == Some(32 * 1024 * 1024)),
+            "the snapshot progress must set the total and position"
+        );
+        renderer.report_progress(&UiProgress::SnapshotPrepareFinished {
+            label: "/data".to_owned(),
+            done_bytes: 32 * 1024 * 1024,
+            total_bytes: 32 * 1024 * 1024,
+            elapsed_ms: 1300,
+            completed: true,
+        });
+        assert_eq!(bar_count(&renderer), 0, "the finish must clear the bar");
+        assert_eq!(
+            renderer.captured_lines(),
+            [
+                "[cakwe] volume build-cache: prepared 32.00MiB time=1.3s",
+                "[cakwe] snapshot /data: prepared 32.00MiB time=1.3s",
+            ]
         );
     }
 }

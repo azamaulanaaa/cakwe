@@ -23,7 +23,7 @@ use crate::disk::{
 };
 use crate::store::Store;
 use cakwe_platform::{Error as WorkloadError, Execution};
-use cakwe_progress::Progress;
+use cakwe_progress::{Progress, ProgressEvent};
 use cakwe_vm::DiskAttachment;
 
 use crate::admission::{
@@ -1102,26 +1102,32 @@ impl Cakwe {
         let prepared = self.prepare(id, &progress).await?;
         check_upper_disk_space(&self.cache_dir, &prepared.base, 0)?;
         let first_index = prepared.warm_layers.len() + 1;
-        let (permit, directory, attached) = self
-            .prepare_volumes_with_admission(
-                permit,
-                &requests,
-                Resources::default(),
-                first_index,
-                VolumeLockWait {
-                    on_queued: None,
-                    cancel: None,
-                    timeout: VOLUME_LOCK_WAIT_TIMEOUT,
-                },
-            )
+        let (permit, directory, attached, attached_snapshots) =
+            with_prepare_phase(&progress, requests.len(), snapshots.len(), async {
+                let (permit, directory, attached) = self
+                    .prepare_volumes_with_admission(
+                        permit,
+                        &requests,
+                        Resources::default(),
+                        first_index,
+                        &progress,
+                        VolumeLockWait {
+                            on_queued: None,
+                            cancel: None,
+                            timeout: VOLUME_LOCK_WAIT_TIMEOUT,
+                        },
+                    )
+                    .await?;
+                let attached_snapshots = snapshot::attach(
+                    directory.path(),
+                    snapshots,
+                    first_index + attached.len(),
+                    &progress,
+                )
+                .await?;
+                Ok((permit, directory, attached, attached_snapshots))
+            })
             .await?;
-        let attached_snapshots = snapshot::attach(
-            directory.path(),
-            snapshots,
-            first_index + attached.len(),
-            &progress,
-        )
-        .await?;
         let network = self.network;
         let network_default = network;
         let manager = self.clone();
@@ -1154,6 +1160,7 @@ impl Cakwe {
         &self,
         requests: &[volume::VolumeRequest],
         first_index: usize,
+        progress: &Progress,
     ) -> Result<(tempfile::TempDir, Vec<volume::AttachedVolume>)> {
         let directory = tempfile::Builder::new()
             .prefix(CACHE_TEMP_SESSION_PREFIX)
@@ -1163,7 +1170,7 @@ impl Cakwe {
             &self.cache_dir,
             directory.path(),
             requests,
-            &self.progress,
+            progress,
             &self.volume_registry,
             first_index,
         )
@@ -1193,6 +1200,7 @@ impl Cakwe {
         requests: &[volume::VolumeRequest],
         resources: Resources,
         first_index: usize,
+        progress: &Progress,
         wait: VolumeLockWait<'_>,
     ) -> Result<(
         AdmissionPermit,
@@ -1210,7 +1218,7 @@ impl Cakwe {
             if cancel.is_some_and(|token| token.is_cancelled()) {
                 return Err(Error::Cancelled);
             }
-            match self.prepare_volumes(requests, first_index).await {
+            match self.prepare_volumes(requests, first_index, progress).await {
                 Ok((directory, attached)) => return Ok((permit, directory, attached)),
                 Err(Error::Resource(ResourceError::VolumeBusy(volume)))
                     if self.admission.policy().mode == AdmissionMode::Wait =>
@@ -1563,28 +1571,34 @@ impl Cakwe {
         } = request;
         let first_index = prepared.warm_layers.len() + 1;
         check_upper_disk_space(&self.cache_dir, &prepared.base, resources.disk_mib)?;
-        let (permit, directory, attached) = self
-            .prepare_volumes_with_admission(
-                permit,
-                &requests,
-                resources,
-                first_index,
-                VolumeLockWait {
-                    on_queued,
-                    cancel: cancel.as_ref(),
-                    timeout: VOLUME_LOCK_WAIT_TIMEOUT,
-                },
-            )
+        let (permit, directory, attached, attached_snapshots) =
+            with_prepare_phase(&sinks.progress, requests.len(), snapshots.len(), async {
+                let (permit, directory, attached) = self
+                    .prepare_volumes_with_admission(
+                        permit,
+                        &requests,
+                        resources,
+                        first_index,
+                        &sinks.progress,
+                        VolumeLockWait {
+                            on_queued,
+                            cancel: cancel.as_ref(),
+                            timeout: VOLUME_LOCK_WAIT_TIMEOUT,
+                        },
+                    )
+                    .await?;
+                check_cancelled(cancel.as_ref())?;
+                let attached_snapshots = snapshot::attach(
+                    directory.path(),
+                    &snapshots,
+                    first_index + attached.len(),
+                    &sinks.progress,
+                )
+                .await?;
+                check_cancelled(cancel.as_ref())?;
+                Ok((permit, directory, attached, attached_snapshots))
+            })
             .await?;
-        check_cancelled(cancel.as_ref())?;
-        let attached_snapshots = snapshot::attach(
-            directory.path(),
-            &snapshots,
-            first_index + attached.len(),
-            &sinks.progress,
-        )
-        .await?;
-        check_cancelled(cancel.as_ref())?;
         let manager = self.clone();
         let handle = tokio::runtime::Handle::current();
 
@@ -1772,6 +1786,36 @@ fn completed_outcome(
         job_report: Some(job_report),
         boot_report: Some(boot_report),
     }
+}
+
+/// Run the pre-boot preparation work and report its phase boundaries.
+///
+/// The function reports [`ProgressEvent::PrepareStarted`] before `action`
+/// when the counts are not zero. It reports
+/// [`ProgressEvent::PrepareFinished`] after `action` with the elapsed time
+/// and the result state.
+async fn with_prepare_phase<T, F>(
+    progress: &Progress,
+    volumes: usize,
+    snapshots: usize,
+    action: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let report = volumes.saturating_add(snapshots) > 0;
+    let started = Instant::now();
+    if report {
+        progress.report(&ProgressEvent::PrepareStarted { volumes, snapshots });
+    }
+    let result = action.await;
+    if report {
+        progress.report(&ProgressEvent::PrepareFinished {
+            elapsed: started.elapsed(),
+            completed: result.is_ok(),
+        });
+    }
+    result
 }
 
 /// Run one boot action and report the boot start and final report.
@@ -3271,6 +3315,222 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn prepare_phase_reports_start_finish_and_state() -> Result<()> {
+        let seen = Arc::new(Mutex::new(Vec::<cakwe_progress::ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+
+        with_prepare_phase(&progress, 2, 1, async { Ok::<(), Error>(()) }).await?;
+        let success = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err(std::io::Error::other("the progress lock is poisoned").into()),
+        };
+        assert_eq!(success.len(), 2, "one start and one finish: {success:?}");
+        assert!(matches!(
+            success.first(),
+            Some(ProgressEvent::PrepareStarted {
+                volumes: 2,
+                snapshots: 1
+            })
+        ));
+        assert!(matches!(
+            success.last(),
+            Some(ProgressEvent::PrepareFinished {
+                completed: true,
+                ..
+            })
+        ));
+
+        if let Ok(mut events) = seen.lock() {
+            events.clear();
+        }
+        let result = with_prepare_phase(&progress, 1, 0, async {
+            Err::<(), Error>(Error::Cancelled)
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        let stopped = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err(std::io::Error::other("the progress lock is poisoned").into()),
+        };
+        assert_eq!(stopped.len(), 2, "one start and one finish: {stopped:?}");
+        assert!(matches!(
+            stopped.first(),
+            Some(ProgressEvent::PrepareStarted {
+                volumes: 1,
+                snapshots: 0
+            })
+        ));
+        assert!(matches!(
+            stopped.last(),
+            Some(ProgressEvent::PrepareFinished {
+                completed: false,
+                ..
+            })
+        ));
+
+        if let Ok(mut events) = seen.lock() {
+            events.clear();
+        }
+        with_prepare_phase(&progress, 0, 0, async { Ok::<(), Error>(()) }).await?;
+        let empty = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err(std::io::Error::other("the progress lock is poisoned").into()),
+        };
+        assert!(
+            empty.is_empty(),
+            "a run with no volumes or snapshots must report no prepare phase: {empty:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_reports_prepare_progress_before_boot_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "prepare-cache".parse()?;
+        let requests = vec![volume::VolumeRequest {
+            name: name.clone(),
+            size: Some(crate::disk::MIN_IMAGE_SIZE),
+        }];
+        let permit = manager
+            .admission
+            .acquire(admission_request(Resources::default(), vec![name]), None)
+            .await?;
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        let boot_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let boot_capture = boot_events.clone();
+        let missing = root.path().join("missing.tar");
+        let result = manager
+            .execute(ExecuteRequest {
+                prepared: test_prepared(root.path())?,
+                steps: Vec::new(),
+                snapshots: vec![SnapshotMount::new(missing, "/data")],
+                job_volumes: Vec::new(),
+                env: SessionEnv::default(),
+                network: false,
+                network_default: false,
+                resources: Resources::default(),
+                permit,
+                requests,
+                cancel: None,
+                on_queued: None,
+                sinks: JobSinks {
+                    on_boot: Some(Box::new(move |event| {
+                        if matches!(event, BootEvent::Started)
+                            && let Ok(mut events) = boot_capture.lock()
+                        {
+                            events.push("started".to_owned());
+                        }
+                    })),
+                    progress,
+                    ..Default::default()
+                },
+            })
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Guest(GuestError::SnapshotSpoolNotFound(_)))
+            ),
+            "the missing snapshot spool must fail preparation: {result:?}"
+        );
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err(std::io::Error::other("the progress lock is poisoned").into()),
+        };
+        let index_of =
+            |predicate: &dyn Fn(&ProgressEvent) -> bool| events.iter().position(predicate);
+        let prepare_started = index_of(&|event| {
+            matches!(
+                event,
+                ProgressEvent::PrepareStarted {
+                    volumes: 1,
+                    snapshots: 1
+                }
+            )
+        })
+        .ok_or_else(|| std::io::Error::other("the prepare start must fire"))?;
+        let volume_started = index_of(&|event| {
+            matches!(
+                event,
+                ProgressEvent::VolumePrepareStarted { label, .. } if label == "prepare-cache"
+            )
+        })
+        .ok_or_else(|| std::io::Error::other("the volume prepare start must fire"))?;
+        let volume_finished = index_of(&|event| {
+            matches!(
+                event,
+                ProgressEvent::VolumePrepareFinished {
+                    label,
+                    completed: true,
+                    ..
+                } if label == "prepare-cache"
+            )
+        })
+        .ok_or_else(|| std::io::Error::other("the volume prepare finish must fire"))?;
+        let snapshot_started = index_of(&|event| {
+            matches!(
+                event,
+                ProgressEvent::SnapshotPrepareStarted { label } if label == "/data"
+            )
+        })
+        .ok_or_else(|| std::io::Error::other("the snapshot prepare start must fire"))?;
+        let snapshot_finished = index_of(&|event| {
+            matches!(
+                event,
+                ProgressEvent::SnapshotPrepareFinished {
+                    label,
+                    completed: false,
+                    ..
+                } if label == "/data"
+            )
+        })
+        .ok_or_else(|| std::io::Error::other("the snapshot prepare finish must fire"))?;
+        let prepare_finished = index_of(&|event| {
+            matches!(
+                event,
+                ProgressEvent::PrepareFinished {
+                    completed: false,
+                    ..
+                }
+            )
+        })
+        .ok_or_else(|| std::io::Error::other("the prepare stop must fire"))?;
+        assert!(
+            prepare_started < volume_started
+                && volume_started < volume_finished
+                && volume_finished < snapshot_started
+                && snapshot_started < snapshot_finished
+                && snapshot_finished < prepare_finished,
+            "the prepare events must keep their phase order: {events:?}"
+        );
+        let boot = match boot_events.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err(std::io::Error::other("the boot lock is poisoned").into()),
+        };
+        assert!(
+            boot.is_empty(),
+            "a preparation failure must not report boot start: {boot:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn prepare_volumes_retries_a_busy_lock_and_reports_the_wait() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -3310,6 +3570,7 @@ mod tests {
                     &requests,
                     Resources::default(),
                     0,
+                    &Progress::noop(),
                     VolumeLockWait {
                         on_queued: Some(sink),
                         cancel: None,
@@ -3380,6 +3641,7 @@ mod tests {
                 &requests,
                 Resources::default(),
                 0,
+                &Progress::noop(),
                 VolumeLockWait {
                     on_queued: None,
                     cancel: None,
@@ -3456,6 +3718,7 @@ mod tests {
                 &requests,
                 Resources::default(),
                 0,
+                &Progress::noop(),
                 VolumeLockWait {
                     on_queued: Some(sink),
                     cancel: Some(&cancel),
@@ -3551,6 +3814,82 @@ mod tests {
                 .exists()
                 .await?,
             "a local hit must not recreate the store copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_reports_volume_prepare_events_to_the_given_sink() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "reported-cache".parse()?;
+        manager
+            .create_volume(&name, crate::disk::MIN_IMAGE_SIZE)
+            .await?;
+        let stored_bytes = DiskCache::new(manager.store.clone(), name.as_str())
+            .stored_size()
+            .await?
+            .ok_or_else(|| std::io::Error::other("the volume must be stored"))?;
+
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: None,
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &progress,
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        assert_eq!(attached.len(), 1);
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err(std::io::Error::other("the progress lock is poisoned").into()),
+        };
+        let started = events.iter().position(|event| {
+            matches!(
+                event,
+                ProgressEvent::VolumePrepareStarted { label, total_bytes }
+                    if label == "reported-cache" && *total_bytes == stored_bytes
+            )
+        });
+        let finished = events.iter().position(|event| {
+            matches!(
+                event,
+                ProgressEvent::VolumePrepareFinished {
+                    label,
+                    done_bytes,
+                    total_bytes,
+                    completed: true,
+                    ..
+                } if label == "reported-cache"
+                    && *done_bytes == stored_bytes
+                    && *total_bytes == stored_bytes
+            )
+        });
+        let started =
+            started.ok_or_else(|| std::io::Error::other("the volume prepare start must fire"))?;
+        let finished =
+            finished.ok_or_else(|| std::io::Error::other("the volume prepare finish must fire"))?;
+        assert!(
+            started < finished,
+            "the volume prepare start must come before its finish: {events:?}"
         );
         Ok(())
     }
@@ -3880,6 +4219,149 @@ mod tests {
             crate::disk::check_volume_image(&stable)?,
             crate::DEFAULT_VOLUME_SIZE,
             "a store copy with no qcow2 header must create a fresh empty volume"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_restarts_preparation_when_the_store_copy_is_corrupt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = CakweBuilder::new().prepare(
+            StoreSource::Directory(root.path().join("objects")),
+            root.path().join("cache"),
+            test_agent(root.path())?,
+        )?;
+        let name: VolumeName = "restart-cache".parse()?;
+        let garbage = root.path().join("garbage.bin");
+        let mut bytes = vec![0_u8; 4 * 1024 * 1024];
+        let mut state = 0x9e37_79b9_u32;
+        for byte in &mut bytes {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        bytes[0] = 0;
+        std::fs::write(&garbage, &bytes)?;
+        let cache = DiskCache::new(manager.store.clone(), name.as_str());
+        cache.save(&garbage).await?;
+        let stored_bytes = cache
+            .stored_size()
+            .await?
+            .ok_or_else(|| std::io::Error::other("the corrupt store copy must exist"))?;
+
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEvent>::new()));
+        let recorded = seen.clone();
+        let progress = Progress::from_closure(move |event| {
+            if let Ok(mut events) = recorded.lock() {
+                events.push(event.clone());
+            }
+        });
+        let directory = tempfile::tempdir()?;
+        let request = volume::VolumeRequest {
+            name: name.clone(),
+            size: Some(crate::disk::MIN_IMAGE_SIZE),
+        };
+        let attached = volume::attach(
+            &manager.store,
+            manager.cache_dir(),
+            directory.path(),
+            std::slice::from_ref(&request),
+            &progress,
+            &manager.volume_registry,
+            0,
+        )
+        .await?;
+        assert_eq!(attached.len(), 1);
+        let events = match seen.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return Err(std::io::Error::other("the progress lock is poisoned").into()),
+        };
+        let mut starts: Vec<u64> = Vec::new();
+        let mut current_total: Option<u64> = None;
+        let mut last_done = 0_u64;
+        let mut finished_total: Option<u64> = None;
+        let mut first_segment_saw_progress = false;
+        for event in &events {
+            match event {
+                ProgressEvent::VolumePrepareStarted { label, total_bytes }
+                    if label.as_str() == name.as_str() =>
+                {
+                    starts.push(*total_bytes);
+                    current_total = Some(*total_bytes);
+                    last_done = 0;
+                }
+                ProgressEvent::VolumePrepareProgress {
+                    label,
+                    done_bytes,
+                    total_bytes,
+                } if label.as_str() == name.as_str() => {
+                    assert_eq!(
+                        Some(*total_bytes),
+                        current_total,
+                        "a progress total must match its latest start total"
+                    );
+                    assert!(
+                        *done_bytes >= last_done,
+                        "progress must not regress within one attempt: {events:?}"
+                    );
+                    assert!(
+                        *done_bytes <= *total_bytes,
+                        "progress must stay within its total: {events:?}"
+                    );
+                    if starts.len() == 1 {
+                        first_segment_saw_progress = true;
+                    }
+                    last_done = *done_bytes;
+                }
+                ProgressEvent::VolumePrepareFinished {
+                    label,
+                    done_bytes,
+                    total_bytes,
+                    completed: true,
+                    ..
+                } if label.as_str() == name.as_str() => {
+                    assert_eq!(
+                        Some(*total_bytes),
+                        current_total,
+                        "the finish total must match its latest start total"
+                    );
+                    assert_eq!(
+                        done_bytes, total_bytes,
+                        "a completed finish must carry its full total"
+                    );
+                    finished_total = Some(*total_bytes);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            starts.first().copied(),
+            Some(stored_bytes),
+            "the corrupt load must start with the stored size"
+        );
+        assert!(
+            first_segment_saw_progress,
+            "the corrupt load must report progress before the replacement"
+        );
+        assert!(
+            starts.len() >= 2,
+            "the replacement must start a new preparation attempt: {events:?}"
+        );
+        let Some(final_start) = starts.last().copied() else {
+            return Err(std::io::Error::other("the replacement must emit a start").into());
+        };
+        assert_eq!(
+            final_start,
+            crate::disk::MIN_IMAGE_SIZE,
+            "the replacement total must use the configured volume size"
+        );
+        assert_eq!(
+            finished_total,
+            Some(final_start),
+            "the finish total must match the replacement start total"
+        );
+        assert_ne!(
+            starts[0], final_start,
+            "the replacement total must differ from the corrupt load total"
         );
         Ok(())
     }

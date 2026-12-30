@@ -859,9 +859,77 @@ pub(crate) fn progress_to_proto(event: &ProgressEvent) -> crate::proto::pb::Prog
             wire.kind = ProgressKind::BaseDiskCached as i32;
             wire.manifest_digest = manifest_digest.clone();
         }
+        ProgressEvent::PrepareStarted { volumes, snapshots } => {
+            wire.kind = ProgressKind::PrepareStarted as i32;
+            wire.volumes = count32(*volumes);
+            wire.snapshots = count32(*snapshots);
+        }
+        ProgressEvent::PrepareFinished { elapsed, completed } => {
+            wire.kind = ProgressKind::PrepareFinished as i32;
+            wire.elapsed_millis = millis(*elapsed);
+            wire.completed = *completed;
+        }
+        ProgressEvent::VolumePrepareStarted { label, total_bytes } => {
+            wire.kind = ProgressKind::VolumePrepareStarted as i32;
+            wire.label = label.clone();
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::VolumePrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::VolumePrepareProgress as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::VolumePrepareFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            elapsed,
+            completed,
+        } => {
+            wire.kind = ProgressKind::VolumePrepareFinished as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+            wire.elapsed_millis = millis(*elapsed);
+            wire.completed = *completed;
+        }
+        ProgressEvent::SnapshotPrepareStarted { label } => {
+            wire.kind = ProgressKind::SnapshotPrepareStarted as i32;
+            wire.label = label.clone();
+        }
+        ProgressEvent::SnapshotPrepareProgress {
+            label,
+            done_bytes,
+            total_bytes,
+        } => {
+            wire.kind = ProgressKind::SnapshotPrepareProgress as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+        }
+        ProgressEvent::SnapshotPrepareFinished {
+            label,
+            done_bytes,
+            total_bytes,
+            elapsed,
+            completed,
+        } => {
+            wire.kind = ProgressKind::SnapshotPrepareFinished as i32;
+            wire.label = label.clone();
+            wire.done_bytes = *done_bytes;
+            wire.total_bytes = *total_bytes;
+            wire.elapsed_millis = millis(*elapsed);
+            wire.completed = *completed;
+        }
         // Snapshot spool and upload progress stays on the client.
-        // The wire format does not carry the snapshot events. The
-        // server reports its own receive progress in the server log.
+        // The wire format carries the prepare events, not the snapshot
+        // spool and upload events. The server reports its own receive
+        // progress in the server log.
         ProgressEvent::SnapshotSpoolStarted { .. }
         | ProgressEvent::SnapshotSpoolProgress { .. }
         | ProgressEvent::SnapshotSpoolFinished { .. }
@@ -1020,6 +1088,55 @@ pub(crate) fn progress_from_proto(wire: crate::proto::pb::ProgressEvent) -> Opti
         x if x == ProgressKind::BaseDiskCached as i32 => ProgressEvent::BaseDiskCached {
             manifest_digest: wire.manifest_digest,
         },
+        x if x == ProgressKind::PrepareStarted as i32 => ProgressEvent::PrepareStarted {
+            volumes: wire.volumes as usize,
+            snapshots: wire.snapshots as usize,
+        },
+        x if x == ProgressKind::PrepareFinished as i32 => ProgressEvent::PrepareFinished {
+            elapsed,
+            completed: wire.completed,
+        },
+        x if x == ProgressKind::VolumePrepareStarted as i32 => {
+            ProgressEvent::VolumePrepareStarted {
+                label: wire.label,
+                total_bytes: wire.total_bytes,
+            }
+        }
+        x if x == ProgressKind::VolumePrepareProgress as i32 => {
+            ProgressEvent::VolumePrepareProgress {
+                label: wire.label,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+            }
+        }
+        x if x == ProgressKind::VolumePrepareFinished as i32 => {
+            ProgressEvent::VolumePrepareFinished {
+                label: wire.label,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+                elapsed,
+                completed: wire.completed,
+            }
+        }
+        x if x == ProgressKind::SnapshotPrepareStarted as i32 => {
+            ProgressEvent::SnapshotPrepareStarted { label: wire.label }
+        }
+        x if x == ProgressKind::SnapshotPrepareProgress as i32 => {
+            ProgressEvent::SnapshotPrepareProgress {
+                label: wire.label,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+            }
+        }
+        x if x == ProgressKind::SnapshotPrepareFinished as i32 => {
+            ProgressEvent::SnapshotPrepareFinished {
+                label: wire.label,
+                done_bytes: wire.done_bytes,
+                total_bytes: wire.total_bytes,
+                elapsed,
+                completed: wire.completed,
+            }
+        }
         _ => return None,
     };
     Some(event)
@@ -1142,6 +1259,8 @@ pub(crate) fn exported_volume_to_proto(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
         boot_report_from_proto, boot_report_to_proto, config_step_names, job_from_proto,
         job_queued_from_proto, job_queued_to_proto, job_report_from_proto, job_report_to_proto,
@@ -1613,6 +1732,45 @@ mod tests {
                 done_bytes: 4096,
                 total_bytes: 4096,
                 stored_bytes: 512,
+            },
+            ProgressEvent::PrepareStarted {
+                volumes: 2,
+                snapshots: 1,
+            },
+            ProgressEvent::PrepareFinished {
+                elapsed: Duration::from_millis(1200),
+                completed: true,
+            },
+            ProgressEvent::VolumePrepareStarted {
+                label: "build-cache".to_owned(),
+                total_bytes: 8192,
+            },
+            ProgressEvent::VolumePrepareProgress {
+                label: "build-cache".to_owned(),
+                done_bytes: 4096,
+                total_bytes: 8192,
+            },
+            ProgressEvent::VolumePrepareFinished {
+                label: "build-cache".to_owned(),
+                done_bytes: 8192,
+                total_bytes: 8192,
+                elapsed: Duration::from_millis(1200),
+                completed: true,
+            },
+            ProgressEvent::SnapshotPrepareStarted {
+                label: "/data".to_owned(),
+            },
+            ProgressEvent::SnapshotPrepareProgress {
+                label: "/data".to_owned(),
+                done_bytes: 4096,
+                total_bytes: 8192,
+            },
+            ProgressEvent::SnapshotPrepareFinished {
+                label: "/data".to_owned(),
+                done_bytes: 8192,
+                total_bytes: 8192,
+                elapsed: Duration::from_millis(1200),
+                completed: false,
             },
         ];
 
