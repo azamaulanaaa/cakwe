@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cakwe-agent",
  "cakwe-clang",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cakwe-clang",
  "cakwe-protocol",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe-clang"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "serde",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe-ext4"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe-libkrunfw"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cakwe-clang",
  "cakwe-versions",
@@ -340,18 +340,18 @@ dependencies = [
 
 [[package]]
 name = "cakwe-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "cakwe-progress"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "cakwe-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "prost",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe-versions"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sha2 0.10.9",
  "thiserror",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "cakwe-vm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cakwe-protocol",
  "env_logger",

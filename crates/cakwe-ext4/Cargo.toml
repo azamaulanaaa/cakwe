@@ -1,6 +1,6 @@
 [package]
 name = "cakwe-ext4"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Creates and reads a basic ext4 filesystem subset in pure Rust"

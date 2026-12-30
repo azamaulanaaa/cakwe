@@ -1,6 +1,6 @@
 [package]
 name = "cakwe"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Fast, ephemeral CI jobs and one-off commands in lightweight VMs, from the OCI images you already use — with persistent build caches, clean directory snapshots, and a built-in job server"
@@ -41,15 +41,15 @@ bundle-kernel = ["cakwe-libkrunfw/bundle-kernel"]
 members = ["crates/*"]
 
 [workspace.dependencies]
-cakwe-clang = { version = "0.2.0", path = "crates/cakwe-clang" }
-cakwe-core = { version = "0.2.0", path = "crates/cakwe-core" }
-cakwe-ext4 = { version = "0.2.0", path = "crates/cakwe-ext4" }
-cakwe-libkrunfw = { version = "0.2.0", path = "crates/cakwe-libkrunfw" }
-cakwe-platform = { version = "0.2.0", path = "crates/cakwe-platform" }
-cakwe-progress = { version = "0.2.0", path = "crates/cakwe-progress" }
-cakwe-protocol = { version = "0.2.0", path = "crates/cakwe-protocol" }
-cakwe-versions = { version = "0.2.0", path = "crates/cakwe-versions" }
-cakwe-vm = { version = "0.2.0", path = "crates/cakwe-vm" }
+cakwe-clang = { version = "0.3.0", path = "crates/cakwe-clang" }
+cakwe-core = { version = "0.3.0", path = "crates/cakwe-core" }
+cakwe-ext4 = { version = "0.3.0", path = "crates/cakwe-ext4" }
+cakwe-libkrunfw = { version = "0.3.0", path = "crates/cakwe-libkrunfw" }
+cakwe-platform = { version = "0.3.0", path = "crates/cakwe-platform" }
+cakwe-progress = { version = "0.3.0", path = "crates/cakwe-progress" }
+cakwe-protocol = { version = "0.3.0", path = "crates/cakwe-protocol" }
+cakwe-versions = { version = "0.3.0", path = "crates/cakwe-versions" }
+cakwe-vm = { version = "0.3.0", path = "crates/cakwe-vm" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -66,7 +66,7 @@ unreachable = "deny"
 dbg_macro = "deny"
 
 [build-dependencies]
-cakwe-agent = { version = "0.2.0", path = "crates/cakwe-agent" }
+cakwe-agent = { version = "0.3.0", path = "crates/cakwe-agent" }
 cakwe-clang.workspace = true
 cakwe-libkrunfw.workspace = true
 cakwe-versions.workspace = true

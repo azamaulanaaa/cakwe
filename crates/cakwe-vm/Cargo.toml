@@ -1,6 +1,6 @@
 [package]
 name = "cakwe-vm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Boots libkrun VMs in a supervised worker and runs guest commands through a vsock-to-AF_UNIX-socket control channel, with consoles, guest networking, and pause/resume"
