@@ -13,7 +13,9 @@
 # environment, or payload volumes. The protocol steps check each
 # cakwe-protocol feature combination and guard the tree against bincode.
 # The driver-test step runs the libkrunfw driver crate tests with all
-# features.
+# features. The image-pull step runs the ignored registry tests over HTTPS
+# against Docker Hub. It needs network access and counts toward Docker Hub
+# pull limits.
 #
 # Volumes hold the large consumers. The apt cache volume persists the
 # downloaded Debian packages between runs. The mise volume mounts at
@@ -140,6 +142,21 @@ steps:
       - name: cakwe-out-libkrunfw
         path: /work/target/libkrunfw
         size: 1GiB
+  - name: image-pull
+    env:
+      CARGO_TARGET_DIR: "/cargo-cache"
+    run: |
+      set -eu
+      cargo test --locked -p cakwe-core --test image_resolve -- --ignored
+      cargo test --locked -p cakwe-core --test image_pull -- --ignored
+    timeout: "900s"
+    volumes:
+      - name: mise-cache
+        path: /root/.local/share/mise
+        size: 12GiB
+      - name: cakwe-cargo-cache-v2
+        path: /cargo-cache
+        size: 40GiB
   - name: root-default-check
     env:
       CARGO_TARGET_DIR: "/cargo-cache"

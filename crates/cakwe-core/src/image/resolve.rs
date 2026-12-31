@@ -246,7 +246,16 @@ impl Default for Resolver {
 
 impl Resolver {
     /// Create a resolver with the default OCI client configuration.
+    ///
+    /// The first call installs the process-wide `rustls` ring provider when
+    /// no provider is installed. Later calls keep the installed provider.
     pub fn new() -> Self {
+        // The OCI client uses rustls without a built-in provider.
+        #[expect(
+            deprecated,
+            reason = "ring is the selected provider and has no post-quantum key exchange"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         Self {
             client: Client::new(ClientConfig::default()),
         }
@@ -969,6 +978,12 @@ mod tests {
     fn error_is_send_and_sync() {
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<ResolveError>();
+    }
+
+    #[test]
+    fn new_installs_a_rustls_provider() {
+        let _resolver = super::Resolver::new();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]
