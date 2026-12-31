@@ -24,6 +24,8 @@ features = ["bundle-libkrunfw", "bundle-qemu", "bundle-gvproxy", "bundle-agent"]
 include = ["THIRD_PARTY_LICENSES.md"]
 # Build every target on the x86_64 Linux runner with cross-compilation.
 github-build-setup = "../build-setup.yml"
+# The release workflow is maintained by hand after cargo-dist generation.
+allow-dirty = ["ci"]
 
 [dist.github-custom-runners]
 global = "ubuntu-22.04"
