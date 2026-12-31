@@ -8,6 +8,8 @@ Every run starts clean, isolated from your host and from the previous run. The j
 
 ## Quickstart
 
+New to cakwe? Follow the [Getting started guide](docs/getting-started.md).
+
 - Tested platforms: x86_64 Linux (GNU) and aarch64 Linux (GNU) with KVM, plus x86_64 Windows (GNU) under WHP. On Linux your user needs access to `/dev/kvm`.
 - Experimental host: arm64 macOS — see [Supported platforms](docs/development.md#supported-platforms).
 - The guest OS is always Linux; only the host varies.
@@ -38,6 +40,8 @@ Global options go before the subcommand — for example, set a store and cache d
 ## Documentation
 
 - [Documentation index](docs/README.md)
+- [Getting started](docs/getting-started.md): installation, first local command, first YAML job, and server quickstart.
+- [LLM getting started](docs/getting-started.llm.md): compact reference for AI coding assistants.
 - [Jobs and configuration](docs/configuration.md): jobs, steps, environments, resources, volumes, snapshots, caches, and `.cakweignore`.
 - [Server mode](docs/server.md): remote job submission and server behavior.
 - [Command reference](docs/cli.md): global options, output, commands, and options for `run`.
